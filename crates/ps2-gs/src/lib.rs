@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod coverage;
+pub mod fragment;
 pub mod packet;
 pub mod raster;
 pub mod regs;

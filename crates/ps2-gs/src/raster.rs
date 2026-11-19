@@ -1,11 +1,14 @@
-//! GS software rasterizer (`Phase 2b Step 2` + `Step 3a` nearest texturing).
+//! GS software rasterizer (`Phase 2b Step 2` + `Step 3a` nearest texturing + `Step 3b` per-fragment pipeline).
 //!
 //! Implements vertex assembly (`XYZ2`/`XYZF2` draw kick, `XYZ3`/`XYZF3` vertex-only / ADC),
 //! flat & Gouraud shading (`PRIM.IIP` / `PRMODECONT`), nearest-sampled textures (`PRIM.TME`,
 //! `PRIM.FST` `UV`/`STQ`, `TEX0`/`TEX2`/`TEXFLUSH`, `CLUT` `CSM1`/`CSM2`/`TEXCLUT`/`CLD`/`CSA`,
-//! `CLAMP`, `TEXA`, `TCC`/`TFX`), `XYOFFSET`, `SCISSOR`, `ZBUF` & `TEST.ZTE`/`ZTST`/`ZMSK`, and
-//! `FRAME` (`FBMSK` + 32/24/16-bit formats). All pixel coverage tests delegate exclusively to
-//! [`crate::coverage::is_pixel_covered_active`].
+//! `CLAMP`, `TEXA`, `TCC`/`TFX`), fog (`PRIM.FGE`, `FOG`/`XYZF2`/`XYZF3`, `FOGCOL`), alpha test
+//! (`TEST.ATE`/`ATST`/`AREF`/`AFAIL`), destination alpha test (`TEST.DATE`/`DATM`), depth test
+//! (`ZBUF`, `TEST.ZTE`/`ZTST`/`ZMSK`), alpha blending (`PRIM.ABE`, `ALPHA_1/2`, `PABE`),
+//! dithering (`DTHE`/`DIMX`), color clamping (`COLCLAMP`), alpha correction (`FBA_1/2`), scanline
+//! masking (`SCANMSK`), `XYOFFSET`, `SCISSOR`, and `FRAME` (`FBMSK` + 32/24/16-bit formats).
+//! All pixel coverage tests delegate exclusively to [`crate::coverage::is_pixel_covered_active`].
 
 use tracing::warn;
 
@@ -13,7 +16,13 @@ use crate::coverage::{
     edge_fn, is_pixel_covered_active, pixel_sample_fp, snap_coord_to_pixel, CoveragePrimitive,
     ACTIVE_COVERAGE,
 };
-use crate::regs::{ContextRegs, GsRegs, PrimReg, PrimitiveType, TexAReg, XyzReg};
+use crate::fragment::{
+    apply_alpha_blend, apply_dither_and_colclamp, apply_fba, apply_fog, eval_alpha_test,
+    eval_dest_alpha_test, scanmsk_allows_y, should_alpha_blend,
+};
+use crate::regs::{
+    ContextRegs, DimxReg, FogColReg, GsRegs, PrimReg, PrimitiveType, ScanMskReg, TexAReg, XyzReg,
+};
 use crate::texture::{apply_tfx, sample_nearest_texel, sanitize_q, ClutCache};
 use crate::vram::{GsVram, PixelFormat};
 
@@ -152,13 +161,11 @@ impl RasterizerState {
 
         if drawing_kick {
             let eff_prim = regs.effective_prim();
-            if (eff_prim.fge() || eff_prim.abe() || eff_prim.aa1())
-                && !self.warned_unsupported_features
-            {
+            if eff_prim.aa1() && !self.warned_unsupported_features {
                 self.warned_unsupported_features = true;
                 warn!(
                     prim = eff_prim.0,
-                    "Step 3a rasterizer ignoring FGE/ABE/AA1 until Step 3b/3c"
+                    "Step 3b rasterizer ignoring AA1 until Step 3c"
                 );
             }
             self.draw_assembled(regs, vram, eff_prim);
@@ -216,11 +223,19 @@ impl RasterizerState {
             ctx,
             clut: &self.clut,
             texa: regs.texa,
+            fogcol: regs.fogcol,
+            scanmsk: regs.scanmsk,
+            dimx: regs.dimx,
             scissor: [scax0, scax1, scay0, scay1],
             fb_fmt,
             z_fmt: PixelFormat::from_zbuf_raw(ctx.zbuf.zsm_raw()),
             tme: eff_prim.tme(),
             fst: eff_prim.fst(),
+            fge: eff_prim.fge(),
+            abe: eff_prim.abe(),
+            dthe: regs.dthe,
+            colclamp: regs.colclamp,
+            pabe: regs.pabe,
         };
         let gouraud = eff_prim.iip();
 
@@ -353,54 +368,174 @@ fn vertex_stq_f64(v: GsVertex) -> (f64, f64, f64) {
     )
 }
 
+#[inline]
+const fn is_16bit_frame_format(fmt: PixelFormat) -> bool {
+    matches!(
+        fmt,
+        PixelFormat::Psmct16 | PixelFormat::Psmct16s | PixelFormat::Psmz16 | PixelFormat::Psmz16s
+    )
+}
+
+#[inline]
+fn read_fb_dst(
+    vram: &GsVram,
+    fb_fmt: PixelFormat,
+    fbp: u32,
+    fbw: u32,
+    px: u32,
+    py: u32,
+) -> (u32, u32) {
+    let raw = vram.read_page_pixel_raw(fb_fmt, fbp, fbw, px, py);
+    let rgba32 = match fb_fmt {
+        PixelFormat::Psmct32 | PixelFormat::Psmz32 => raw,
+        PixelFormat::Psmct24 | PixelFormat::Psmz24 => raw & 0x00FF_FFFF,
+        PixelFormat::Psmct16
+        | PixelFormat::Psmct16s
+        | PixelFormat::Psmz16
+        | PixelFormat::Psmz16s => expand_rgb5551_to_rgba32(raw as u16),
+        _ => 0,
+    };
+    (raw, rgba32)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_fb_pixel(
+    vram: &mut GsVram,
+    fb_fmt: PixelFormat,
+    fbp: u32,
+    fbw: u32,
+    px: u32,
+    py: u32,
+    rgba32: u32,
+    dst_rgba32: u32,
+    fbmsk: u32,
+) {
+    let masked_32 = if fbmsk == 0 {
+        rgba32
+    } else {
+        (rgba32 & !fbmsk) | (dst_rgba32 & fbmsk)
+    };
+    match fb_fmt {
+        PixelFormat::Psmct32 | PixelFormat::Psmz32 => {
+            vram.write_page_pixel_raw(fb_fmt, fbp, fbw, px, py, masked_32);
+        }
+        PixelFormat::Psmct24 | PixelFormat::Psmz24 => {
+            vram.write_page_pixel_raw(fb_fmt, fbp, fbw, px, py, masked_32 & 0x00FF_FFFF);
+        }
+        PixelFormat::Psmct16
+        | PixelFormat::Psmct16s
+        | PixelFormat::Psmz16
+        | PixelFormat::Psmz16s => {
+            let packed_16 = u32::from(pack_rgba32_to_rgb5551(masked_32));
+            vram.write_page_pixel_raw(fb_fmt, fbp, fbw, px, py, packed_16);
+        }
+        _ => {}
+    }
+}
+
 #[derive(Copy, Clone)]
 struct RenderTarget<'a> {
     ctx: &'a ContextRegs,
     clut: &'a ClutCache,
     texa: TexAReg,
+    fogcol: FogColReg,
+    scanmsk: ScanMskReg,
+    dimx: DimxReg,
     scissor: [i32; 4],
     fb_fmt: PixelFormat,
     z_fmt: Option<PixelFormat>,
     tme: bool,
     fst: bool,
+    fge: bool,
+    abe: bool,
+    dthe: bool,
+    colclamp: bool,
+    pabe: bool,
 }
 
-#[inline]
-fn shade_fragment(
-    target: RenderTarget<'_>,
-    vram: &mut GsVram,
+#[derive(Copy, Clone)]
+struct FragmentInput {
     px: u32,
     py: u32,
     vert_rgba: [u8; 4],
     texel_uv: Option<(i32, i32)>,
+    fog: u8,
     z: u32,
-) {
-    let rgba32 = match texel_uv {
-        Some((iu, iv)) => {
-            let texel = sample_nearest_texel(vram, target.clut, target.ctx, target.texa, iu, iv);
-            apply_tfx(target.ctx.tex0, vert_rgba, texel)
-        }
-        None => pack_rgba32(vert_rgba[0], vert_rgba[1], vert_rgba[2], vert_rgba[3]),
-    };
-    shade_pixel(target, vram, px, py, rgba32, z);
 }
 
-fn shade_pixel(target: RenderTarget<'_>, vram: &mut GsVram, px: u32, py: u32, rgba32: u32, z: u32) {
+fn shade_fragment(target: RenderTarget<'_>, vram: &mut GsVram, frag: FragmentInput) {
+    // 1. Scanline mask (`SCANMSK`, skips both FB and ZB).
+    if !scanmsk_allows_y(target.scanmsk, frag.py) {
+        return;
+    }
+
     let ctx = target.ctx;
     let fbp = ctx.frame.fbp();
     let fbw = ctx.frame.fbw();
     let zbp = ctx.zbuf.zbp();
 
-    // 1. Z-buffer test (`TEST.ZTE` and `TEST.ZTST`, `ps2tek` `#gstestsandpixelcontrol`).
-    if ctx.test.zte() {
+    // 2. Texture mapping & TFX (`PRIM.TME`).
+    let src_rgba = match frag.texel_uv {
+        Some((iu, iv)) => {
+            let texel = sample_nearest_texel(vram, target.clut, ctx, target.texa, iu, iv);
+            let packed = apply_tfx(ctx.tex0, frag.vert_rgba, texel);
+            [
+                packed as u8,
+                (packed >> 8) as u8,
+                (packed >> 16) as u8,
+                (packed >> 24) as u8,
+            ]
+        }
+        None => frag.vert_rgba,
+    };
+
+    // 3. Fogging (`PRIM.FGE`, RGB only; alpha untouched).
+    let src_rgb = if target.fge {
+        apply_fog(
+            [src_rgba[0], src_rgba[1], src_rgba[2]],
+            frag.fog,
+            target.fogcol,
+        )
+    } else {
+        [src_rgba[0], src_rgba[1], src_rgba[2]]
+    };
+    let src_a = src_rgba[3];
+
+    // 4. Alpha test (`TEST.ATE`/`ATST`/`AREF`/`AFAIL`).
+    let mut mask = eval_alpha_test(ctx.test, src_a);
+    if !mask.rgb && !mask.depth {
+        return;
+    }
+
+    // Read existing destination pixel once if needed by DATE, ABE, AFAIL=RGB_ONLY, or FBMSK.
+    let blend_active = should_alpha_blend(target.abe, target.pabe, src_a);
+    let fbmsk = ctx.frame.fbmsk();
+    let write_fb = mask.rgb && fbmsk != 0xFFFF_FFFF;
+    let needs_dst = ctx.test.date() || (write_fb && (blend_active || !mask.alpha || fbmsk != 0));
+    let (dst_raw, dst_rgba32) = if needs_dst {
+        read_fb_dst(vram, target.fb_fmt, fbp, fbw, frag.px, frag.py)
+    } else {
+        (0, 0)
+    };
+
+    // 5. Destination alpha test (`TEST.DATE`/`DATM`; failure suppresses both FB and ZB writes).
+    if !eval_dest_alpha_test(ctx.test, target.fb_fmt, dst_raw) {
+        return;
+    }
+
+    // 6. Depth test (`TEST.ZTE`/`ZTST` & `ZBUF.ZMSK`; failure suppresses both FB and ZB writes).
+    if !ctx.test.zte() {
+        mask.depth = false;
+    } else {
         match ctx.test.ztst() {
             0 => return, // NEVER
             1 => {}      // ALWAYS
             2 | 3 => {
                 if let Some(zf) = target.z_fmt {
-                    let mask = z_format_mask(zf);
-                    let test_z = z & mask;
-                    let buf_z = vram.read_page_pixel_raw(zf, zbp, fbw, px, py) & mask;
+                    let z_mask = z_format_mask(zf);
+                    let test_z = frag.z & z_mask;
+                    let buf_z = vram.read_page_pixel_raw(zf, zbp, fbw, frag.px, frag.py) & z_mask;
                     let passed = if ctx.test.ztst() == 2 {
                         test_z >= buf_z
                     } else {
@@ -413,57 +548,62 @@ fn shade_pixel(target: RenderTarget<'_>, vram: &mut GsVram, px: u32, py: u32, rg
             }
             _ => {}
         }
-
-        // 2. Z-buffer update unless masked by `ZBUF.ZMSK`.
-        if !ctx.zbuf.zmsk() {
-            if let Some(zf) = target.z_fmt {
-                let mask = z_format_mask(zf);
-                vram.write_page_pixel_raw(zf, zbp, fbw, px, py, z & mask);
-            }
+        if ctx.zbuf.zmsk() {
+            mask.depth = false;
         }
     }
 
-    // 3. Framebuffer write (`FRAME.FBMSK` applied before format conversion per `ps2tek`).
-    let fbmsk = ctx.frame.fbmsk();
-    if fbmsk == 0xFFFF_FFFF {
-        return;
+    // 7-12a. Alpha blend, dithering (`DTHE`/`DIMX`), `COLCLAMP`, `FBA`, `RGB_ONLY`, `FBMSK`, FB write.
+    if write_fb {
+        let dst_rgb = [
+            dst_rgba32 as u8,
+            (dst_rgba32 >> 8) as u8,
+            (dst_rgba32 >> 16) as u8,
+        ];
+        let dst_a = (dst_rgba32 >> 24) as u8;
+        let blended_rgb = if blend_active {
+            apply_alpha_blend(ctx.alpha, src_rgb, src_a, dst_rgb, dst_a)
+        } else {
+            [
+                i32::from(src_rgb[0]),
+                i32::from(src_rgb[1]),
+                i32::from(src_rgb[2]),
+            ]
+        };
+        let is_16bit = is_16bit_frame_format(target.fb_fmt);
+        let final_rgb = apply_dither_and_colclamp(
+            blended_rgb,
+            target.dthe,
+            target.dimx,
+            target.colclamp,
+            is_16bit,
+            frag.px,
+            frag.py,
+        );
+        let mut final_a = apply_fba(src_a, ctx.fba);
+        if !mask.alpha {
+            final_a = dst_a;
+        }
+        let rgba32 = pack_rgba32(final_rgb[0], final_rgb[1], final_rgb[2], final_a);
+        write_fb_pixel(
+            vram,
+            target.fb_fmt,
+            fbp,
+            fbw,
+            frag.px,
+            frag.py,
+            rgba32,
+            dst_rgba32,
+            fbmsk,
+        );
     }
 
-    let fb_fmt = target.fb_fmt;
-    match fb_fmt {
-        PixelFormat::Psmct32 | PixelFormat::Psmz32 => {
-            let final_color = if fbmsk == 0 {
-                rgba32
-            } else {
-                let old = vram.read_page_pixel_raw(fb_fmt, fbp, fbw, px, py);
-                (rgba32 & !fbmsk) | (old & fbmsk)
-            };
-            vram.write_page_pixel_raw(fb_fmt, fbp, fbw, px, py, final_color);
+    // 12b. Z-buffer write (gated by `AFAIL`, `DATE`, `ZTE`, `ZTST`, `ZMSK`).
+    if mask.depth {
+        if let Some(zf) = target.z_fmt {
+            let z_mask = z_format_mask(zf);
+            vram.write_page_pixel_raw(zf, zbp, fbw, frag.px, frag.py, frag.z & z_mask);
         }
-        PixelFormat::Psmct24 | PixelFormat::Psmz24 => {
-            let final_24 = if fbmsk == 0 {
-                rgba32 & 0x00FF_FFFF
-            } else {
-                let old = vram.read_page_pixel_raw(fb_fmt, fbp, fbw, px, py);
-                ((rgba32 & !fbmsk) | (old & fbmsk)) & 0x00FF_FFFF
-            };
-            vram.write_page_pixel_raw(fb_fmt, fbp, fbw, px, py, final_24);
-        }
-        PixelFormat::Psmct16
-        | PixelFormat::Psmct16s
-        | PixelFormat::Psmz16
-        | PixelFormat::Psmz16s => {
-            let masked_32 = if fbmsk == 0 {
-                rgba32
-            } else {
-                let old_16 = vram.read_page_pixel_raw(fb_fmt, fbp, fbw, px, py) as u16;
-                let old_32 = expand_rgb5551_to_rgba32(old_16);
-                (rgba32 & !fbmsk) | (old_32 & fbmsk)
-            };
-            let packed_16 = u32::from(pack_rgba32_to_rgb5551(masked_32));
-            vram.write_page_pixel_raw(fb_fmt, fbp, fbw, px, py, packed_16);
-        }
-        _ => {}
     }
 }
 
@@ -490,9 +630,23 @@ fn raster_point(target: RenderTarget<'_>, vram: &mut GsVram, v: GsVertex) {
     };
 
     for py in min_y..=max_y {
+        if !scanmsk_allows_y(target.scanmsk, py as u32) {
+            continue;
+        }
         for px in min_x..=max_x {
             if is_pixel_covered_active(&prim, px, py) {
-                shade_fragment(target, vram, px as u32, py as u32, vert_rgba, texel_uv, v.z);
+                shade_fragment(
+                    target,
+                    vram,
+                    FragmentInput {
+                        px: px as u32,
+                        py: py as u32,
+                        vert_rgba,
+                        texel_uv,
+                        fog: v.fog,
+                        z: v.z,
+                    },
+                );
             }
         }
     }
@@ -536,11 +690,14 @@ fn raster_line(
     );
 
     for py in min_y..=max_y {
+        if !scanmsk_allows_y(target.scanmsk, py as u32) {
+            continue;
+        }
         for px in min_x..=max_x {
             if !is_pixel_covered_active(&prim, px, py) {
                 continue;
             }
-            let (vert_rgba, z, texel_uv) = if steps == 0 {
+            let (vert_rgba, z, fog, texel_uv) = if steps == 0 {
                 let uv = if target.tme {
                     if target.fst {
                         Some((i32::from(v1.u_raw) >> 4, i32::from(v1.v_raw) >> 4))
@@ -550,7 +707,7 @@ fn raster_line(
                 } else {
                     None
                 };
-                (flat_rgba, v1.z, uv)
+                (flat_rgba, v1.z, v1.fog, uv)
             } else {
                 let t = if adx >= ady {
                     px.abs_diff(ix0) as u128
@@ -558,6 +715,8 @@ fn raster_line(
                     py.abs_diff(iy0) as u128
                 };
                 let z = lerp_u32(v0.z, v1.z, t, steps);
+                // Always linearly interpolate fog across lines regardless of `PRIM.IIP` (`G-023`).
+                let fog = lerp_u8(v0.fog, v1.fog, t, steps);
                 let vert_rgba = if gouraud {
                     [
                         lerp_u8(v0.r, v1.r, t, steps),
@@ -587,9 +746,20 @@ fn raster_line(
                 } else {
                     None
                 };
-                (vert_rgba, z, uv)
+                (vert_rgba, z, fog, uv)
             };
-            shade_fragment(target, vram, px as u32, py as u32, vert_rgba, texel_uv, z);
+            shade_fragment(
+                target,
+                vram,
+                FragmentInput {
+                    px: px as u32,
+                    py: py as u32,
+                    vert_rgba,
+                    texel_uv,
+                    fog,
+                    z,
+                },
+            );
         }
     }
 }
@@ -617,9 +787,10 @@ fn raster_sprite(target: RenderTarget<'_>, vram: &mut GsVram, v0: GsVertex, v1: 
     let (min_x, max_x, min_y, max_y) =
         clipped_bbox(min_x_fp, max_x_fp, min_y_fp, max_y_fp, target.scissor);
 
-    // `Play! GSH_OpenGL.cpp` (`BSD-2`, `FETCHED`): sprite uses final vertex `v1`'s color & Z.
+    // `Play! GSH_OpenGL.cpp` / `GSH_Vulkan.cpp` (`BSD-2`, `FETCHED`): sprite uses final vertex `v1`'s color, Z & fog.
     let vert_rgba = [v1.r, v1.g, v1.b, v1.a];
     let z = v1.z;
+    let fog = v1.fog;
     let dx_fp = i64::from(max_x_fp) - i64::from(min_x_fp);
     let dy_fp = i64::from(max_y_fp) - i64::from(min_y_fp);
     let tw = f64::from(target.ctx.tex0.width());
@@ -634,6 +805,9 @@ fn raster_sprite(target: RenderTarget<'_>, vram: &mut GsVram, v0: GsVertex, v1: 
     let v_bot = (tb / sanitize_q(qb)) * th;
 
     for py in min_y..=max_y {
+        if !scanmsk_allows_y(target.scanmsk, py as u32) {
+            continue;
+        }
         for px in min_x..=max_x {
             if !is_pixel_covered_active(&prim, px, py) {
                 continue;
@@ -660,7 +834,18 @@ fn raster_sprite(target: RenderTarget<'_>, vram: &mut GsVram, v0: GsVertex, v1: 
             } else {
                 None
             };
-            shade_fragment(target, vram, px as u32, py as u32, vert_rgba, texel_uv, z);
+            shade_fragment(
+                target,
+                vram,
+                FragmentInput {
+                    px: px as u32,
+                    py: py as u32,
+                    vert_rgba,
+                    texel_uv,
+                    fog,
+                    z,
+                },
+            );
         }
     }
 }
@@ -717,6 +902,9 @@ fn raster_triangle(
     );
 
     for py in min_y..=max_y {
+        if !scanmsk_allows_y(target.scanmsk, py as u32) {
+            continue;
+        }
         for px in min_x..=max_x {
             if !is_pixel_covered_active(&prim, px, py) {
                 continue;
@@ -730,6 +918,9 @@ fn raster_triangle(
                 + w1 * u128::from(verts[1].z)
                 + w2 * u128::from(verts[2].z))
                 / denom) as u32;
+
+            // Always linearly interpolate fog across triangles regardless of `PRIM.IIP` (`G-023`).
+            let fog = bilerp_u8(verts[0].fog, verts[1].fog, verts[2].fog, w0, w1, w2, denom);
 
             let vert_rgba = if gouraud {
                 [
@@ -768,7 +959,18 @@ fn raster_triangle(
                 None
             };
 
-            shade_fragment(target, vram, px as u32, py as u32, vert_rgba, texel_uv, z);
+            shade_fragment(
+                target,
+                vram,
+                FragmentInput {
+                    px: px as u32,
+                    py: py as u32,
+                    vert_rgba,
+                    texel_uv,
+                    fog,
+                    z,
+                },
+            );
         }
     }
 }
@@ -1327,6 +1529,468 @@ mod tests {
             gs.vram
                 .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 11, 11),
             gs.vram.read_pixel_raw(PixelFormat::Psmct32, 64, 1, 3, 3)
+        );
+    }
+
+    fn pack_xyzf(x_px: i32, y_px: i32, z24: u32, fog: u8) -> u64 {
+        let x = ((x_px * 16) as u16) as u64;
+        let y = ((y_px * 16) as u16) as u64;
+        x | (y << 16) | (u64::from(z24 & 0x00FF_FFFF) << 32) | (u64::from(fog) << 56)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pack_test_full(
+        ate: bool,
+        atst: u8,
+        aref: u8,
+        afail: u8,
+        date: bool,
+        datm: u8,
+        zte: bool,
+        ztst: u8,
+    ) -> u64 {
+        u64::from(ate)
+            | (u64::from(atst & 0x7) << 1)
+            | (u64::from(aref) << 4)
+            | (u64::from(afail & 0x3) << 12)
+            | (u64::from(date) << 14)
+            | (u64::from(datm & 0x1) << 15)
+            | (u64::from(zte) << 16)
+            | (u64::from(ztst & 0x3) << 17)
+    }
+
+    fn pack_alpha_reg(a: u8, b: u8, c: u8, d: u8, fix: u8) -> u64 {
+        u64::from(a & 3)
+            | (u64::from(b & 3) << 2)
+            | (u64::from(c & 3) << 4)
+            | (u64::from(d & 3) << 6)
+            | (u64::from(fix) << 32)
+    }
+
+    #[test]
+    fn alpha_test_afail_modes_interact_with_ztest_date_and_fba() {
+        let mut gs = GsState::new();
+        setup_basic_32(&mut gs, 32, 32);
+
+        // Seed [0..32, 0..32] with FB = 0x2233_4455 (A=0x22, bit7=0) and Z = 100.
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(false, 1, 0, 0, false, 0, true, 1),
+        );
+        gs.write_internal_reg(gs_reg::PRIM, 6);
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0x55, 0x44, 0x33, 0x22));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 100));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(32, 32, 100));
+
+        // 1. AFAIL=KEEP (0) with ATST=GREATER (6), AREF=0x80, src A=0x40 (fails), Z=200 (passes GEQUAL):
+        // Neither FB nor ZB updated.
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(true, 6, 0x80, 0, false, 0, true, 2),
+        );
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0xAA, 0xBB, 0xCC, 0x40));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 200));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 4, 200));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 1, 1),
+            0x2233_4455
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 1, 1),
+            100
+        );
+
+        // 2. AFAIL=FB_ONLY (1): Z=200 passes -> FB updated (including A), Z stays 100!
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(true, 6, 0x80, 1, false, 0, true, 2),
+        );
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 0, 200));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 4, 200));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 5, 1),
+            0x40CC_BBAA
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 5, 1),
+            100
+        );
+
+        // 2b. AFAIL=FB_ONLY (1) when Z-test FAILS (Z=50 < 100): neither FB nor Z updated!
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0xFF, 0x00, 0x00, 0x40));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 0, 50));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 4, 50));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 5, 1),
+            0x40CC_BBAA
+        );
+
+        // 3. AFAIL=ZB_ONLY (2): Z=250 passes -> FB stays 0x2233_4455, Z becomes 250!
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(true, 6, 0x80, 2, false, 0, true, 2),
+        );
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0x11, 0x22, 0x33, 0x40));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 0, 250));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(12, 4, 250));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 9, 1),
+            0x2233_4455
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 9, 1),
+            250
+        );
+
+        // 4. AFAIL=RGB_ONLY (3) with FBA=1: RGB updated, dst alpha 0x22 preserved (NOT forced to 0xA2), Z stays 100!
+        gs.write_internal_reg(gs_reg::FBA_1, 1);
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(true, 6, 0x80, 3, false, 0, true, 2),
+        );
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0x10, 0x20, 0x30, 0x40));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(12, 0, 300));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(16, 4, 300));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 13, 1),
+            0x2230_2010
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 13, 1),
+            100
+        );
+
+        // 5. Passing ATE with FBA=1 sets alpha bit 7 (`0x40 | 0x80 = 0xC0`), then DATE DATM=1 passes ONLY where bit 7==1.
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(true, 2, 0x80, 0, false, 0, true, 2),
+        );
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0x01, 0x02, 0x03, 0x40));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(16, 0, 200));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(20, 4, 200));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 17, 1),
+            0xC003_0201
+        );
+
+        // DATE=1, DATM=1 (pass only if dst bit7==1) over [12..24, 0..4]: (13,1) has A=0x22 (fails -> unchanged),
+        // (17,1) has A=0xC0 (passes -> updated + Z becomes 400).
+        gs.write_internal_reg(gs_reg::FBA_1, 0);
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(false, 1, 0, 0, true, 1, true, 2),
+        );
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0xEE, 0xDD, 0xCC, 0x10));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(12, 0, 400));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(24, 4, 400));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 13, 1),
+            0x2230_2010
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 13, 1),
+            100
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 17, 1),
+            0x10CC_DDEE
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 17, 1),
+            400
+        );
+
+        // 6. AFAIL=RGB_ONLY on PSMCT16 preserves destination alpha bit 15 (`G-024`, `FETCHED` Play!).
+        gs.write_internal_reg(gs_reg::FRAME_1, pack_frame(16, 1, 0x02, 0)); // PSMCT16 page 16
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(false, 1, 0, 0, false, 0, true, 1),
+        );
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0xF8, 0x00, 0x00, 0x80)); // A1=1, R5=31 -> 0x801F
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 100));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 4, 100));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct16, 16, 1, 1, 1),
+            0x801F
+        );
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(true, 0, 0, 3, false, 0, true, 1), // NEVER + RGB_ONLY
+        );
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0x00, 0xF8, 0x00, 0x00)); // G5=31, A1=0
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 200));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 4, 200));
+        // Preserves bit 15 = 1 (`0x83E0`) and leaves Z at 100.
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct16, 16, 1, 1, 1),
+            0x83E0
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 1, 1),
+            100
+        );
+    }
+
+    #[test]
+    fn alpha_blending_colclamp_pabe_and_16bit_dst_alpha_ad() {
+        let mut gs = GsState::new();
+        setup_basic_32(&mut gs, 32, 32);
+
+        // Backdrop Cd = (200, 40, 100), Ad = 0x40.
+        gs.write_internal_reg(gs_reg::PRIM, 6);
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(200, 40, 100, 0x40));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 1));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(32, 32, 1));
+
+        // Additive (Cs - 0) * FIX(0x80) >> 7 + Cd with Cs=(100, 20, 200) -> raw (300, 60, 300).
+        gs.write_internal_reg(gs_reg::ALPHA_1, pack_alpha_reg(0, 2, 2, 1, 0x80));
+        gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 6)); // Sprite + ABE
+
+        // COLCLAMP=1 -> clamps to (255, 60, 255), A = As = 0x55.
+        gs.write_internal_reg(gs_reg::COLCLAMP, 1);
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(100, 20, 200, 0x55));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 1));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 4, 1));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 1, 1),
+            0x55FF_3CFF
+        );
+
+        // COLCLAMP=0 -> wraps & 0xFF: (44, 60, 44).
+        gs.write_internal_reg(gs_reg::COLCLAMP, 0);
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 0, 1));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 4, 1));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 5, 1),
+            0x552C_3C2C
+        );
+
+        // PABE=1 with COLCLAMP=1: As=0x7F -> unblended (100, 20, 200); As=0x80 -> blended (255, 60, 255).
+        gs.write_internal_reg(gs_reg::COLCLAMP, 1);
+        gs.write_internal_reg(gs_reg::PABE, 1);
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(100, 20, 200, 0x7F));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 0, 1));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(12, 4, 1));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 9, 1),
+            0x7FC8_1464
+        );
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(100, 20, 200, 0x80));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(12, 0, 1));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(16, 4, 1));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 13, 1),
+            0x80FF_3CFF
+        );
+
+        // 16-bit destination alpha Ad unpacking (`G-026`, `FETCHED` Play! `a1 * 128` -> 0x80 unity):
+        // C = Ad, A = Cs, B = 0, D = 0 -> (Cs * Ad) >> 7.
+        gs.write_internal_reg(gs_reg::PABE, 0);
+        gs.write_internal_reg(gs_reg::FRAME_1, pack_frame(16, 1, 0x02, 0)); // PSMCT16 page 16
+        gs.write_internal_reg(gs_reg::PRIM, 6); // ABE=0 seed
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0, 0, 0, 0x00)); // bit 15 = 0 -> Ad = 0x00
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 1));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 4, 1));
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0, 0, 0, 0x80)); // bit 15 = 1 -> Ad = 0x80
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 0, 1));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 4, 1));
+
+        gs.write_internal_reg(gs_reg::ALPHA_1, pack_alpha_reg(0, 2, 1, 2, 0)); // Cs * Ad >> 7
+        gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 6)); // Sprite + ABE
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0xF8, 0x00, 0x00, 0x00)); // R5 = 31
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 1));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 4, 1));
+        // Where dst bit 15 == 0 -> R = 0; where dst bit 15 == 1 -> Ad = 0x80 -> R = (248*128)>>7 = 248 -> R5=31.
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct16, 16, 1, 1, 1),
+            0x0000
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct16, 16, 1, 5, 1),
+            0x001F
+        );
+    }
+
+    #[test]
+    fn fog_interpolates_on_triangles_and_lines_regardless_of_iip_and_uses_v1_on_sprite() {
+        let mut gs = GsState::new();
+        setup_basic_32(&mut gs, 32, 32);
+        // FOGCOL = (200, 100, 0)
+        gs.write_internal_reg(gs_reg::FOGCOL, 200 | (100 << 8));
+
+        // 1. Flat Triangle (`PRIM = Triangle | FGE = 3 | 32 = 0x23`, IIP = 0):
+        // Flat color from v2 = (0, 200, 200, 0x77); F interpolated from v0(0), v1(255), v2(0).
+        gs.write_internal_reg(gs_reg::PRIM, 3 | (1 << 5));
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(255, 0, 0, 0x10));
+        gs.write_internal_reg(gs_reg::XYZF2, pack_xyzf(0, 0, 1, 0));
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0, 255, 0, 0x20));
+        gs.write_internal_reg(gs_reg::XYZF2, pack_xyzf(16, 0, 1, 255));
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0, 200, 200, 0x77));
+        gs.write_internal_reg(gs_reg::XYZF2, pack_xyzf(0, 16, 1, 0));
+        // At (0, 0): F=0 -> R=(255*200)>>8=199, G=(255*100)>>8=99, B=0, A=0x77 (preserved!).
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 0, 0),
+            0x7700_63C7
+        );
+        // At (8, 0): w1 = 0.5 -> F = 127 -> R=(128*200)>>8=100, G=((127*200)>>8)+((128*100)>>8)=99+50=149, B=(127*200)>>8=99, A=0x77.
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 8, 0),
+            0x7763_9564
+        );
+
+        // 2. Flat Line (`PRIM = Line | FGE = 1 | 32 = 0x21`, IIP=0) using `FOG` + `XYZ2` (`FOG` bits 56..=63):
+        gs.write_internal_reg(gs_reg::PRIM, 1 | (1 << 5));
+        gs.write_internal_reg(gs_reg::FOG, 0u64 << 56);
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0, 0, 0, 0x55));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 20, 1));
+        gs.write_internal_reg(gs_reg::FOG, 255u64 << 56);
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0, 200, 200, 0x66));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 20, 1));
+        // At (0, 20): F=0 -> (199, 99, 0, 0x66); at (4, 20): F=127 -> (100, 149, 99, 0x66).
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 0, 20),
+            0x6600_63C7
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 4, 20),
+            0x6663_9564
+        );
+
+        // 3. Sprite (`PRIM = Sprite | FGE = 6 | 32 = 0x26`): uses provoking vertex v1.fog (128), ignoring v0.fog (0).
+        gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 5));
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(255, 255, 255, 0x11));
+        gs.write_internal_reg(gs_reg::XYZF2, pack_xyzf(16, 20, 1, 0));
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(40, 200, 160, 0x80));
+        gs.write_internal_reg(gs_reg::XYZF2, pack_xyzf(24, 24, 1, 128));
+        // F=128: R=((128*40)>>8)+((127*200)>>8)=20+99=119, G=((128*200)>>8)+((127*100)>>8)=100+49=149, B=((128*160)>>8)+0=80.
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 17, 21),
+            0x8050_9577
+        );
+    }
+
+    #[test]
+    fn dither_dimx_on_psmct16_vs_psmct32_and_scanmsk_skips_fb_and_zb() {
+        let mut gs = GsState::new();
+        setup_basic_32(&mut gs, 32, 32);
+
+        // DIMX: row 0 = [-4, +3, 0, 0] (`-4` = 0b100 = 4, `+3` = 0b011 = 3).
+        let dimx_raw: u64 = 4u64 | (3u64 << 4);
+        gs.write_internal_reg(gs_reg::DIMX, dimx_raw);
+        gs.write_internal_reg(gs_reg::DTHE, 1);
+        gs.write_internal_reg(gs_reg::COLCLAMP, 1);
+
+        // 1. On PSMCT32, DTHE does NOT alter pixel value (`G-028`): R=100 stays 100 everywhere.
+        gs.write_internal_reg(gs_reg::PRIM, 6);
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(100, 100, 100, 0x80));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 10));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 4, 10));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 0, 0),
+            0x8064_6464
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 1, 0),
+            0x8064_6464
+        );
+
+        // 2. On PSMCT16, R=101: at (0,0) 101-4=97 -> 97>>3=12; at (1,0) 101+3=104 -> 104>>3=13!
+        gs.write_internal_reg(gs_reg::FRAME_1, pack_frame(16, 1, 0x02, 0));
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(101, 101, 101, 0x80));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 10));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 4, 10));
+        let px00 = gs
+            .vram
+            .read_page_pixel_raw(PixelFormat::Psmct16, 16, 1, 0, 0);
+        let px10 = gs
+            .vram
+            .read_page_pixel_raw(PixelFormat::Psmct16, 16, 1, 1, 0);
+        assert_eq!(px00, 0x8000 | 12 | (12 << 5) | (12 << 10));
+        assert_eq!(px10, 0x8000 | 13 | (13 << 5) | (13 << 10));
+
+        // 3. SCANMSK=2 (skip even Y) & SCANMSK=3 (skip odd Y) skip BOTH FB and ZB on PSMCT32.
+        gs.write_internal_reg(gs_reg::FRAME_1, pack_frame(0, 1, 0x00, 0));
+        gs.write_internal_reg(gs_reg::DTHE, 0);
+        gs.write_internal_reg(gs_reg::SCANMSK, 2); // prohibit even Y
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0xAA, 0xBB, 0xCC, 0x80));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 0, 500));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(12, 4, 500));
+        // Even Y=0 skipped (both FB & Z stay 0); odd Y=1 written!
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 9, 0),
+            0
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 9, 0),
+            0
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 9, 1),
+            0x80CC_BBAA
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 9, 1),
+            500
+        );
+
+        gs.write_internal_reg(gs_reg::SCANMSK, 3); // prohibit odd Y
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0x11, 0x22, 0x33, 0x80));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 0, 900));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(12, 4, 900));
+        // Even Y=0 now written; odd Y=1 unchanged!
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 9, 0),
+            0x8033_2211
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 9, 0),
+            900
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 9, 1),
+            0x80CC_BBAA
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 9, 1),
+            500
         );
     }
 }

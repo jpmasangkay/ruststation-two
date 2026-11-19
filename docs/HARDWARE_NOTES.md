@@ -657,6 +657,42 @@ Unconfirmed sub-pixel rounding, sprite corner normalization, Bresenham endpoint 
   2. **`tests/gs_probes/18_tex_tri_non_dyadic_uv.gsp`** (`local/pcsx2/18_tex_tri_non_dyadic_uv.{elf,_ours.png}`): non-dyadic 2D `U` & `V` (`W=190, H=150`, `8x8` plaid) separating `A1` vs `A2` at `(40, 80)` (`dx=0, dy=50, u=1`) and testing independent `V` and simultaneous `(U, V)` ties.
   3. **`tests/gs_probes/19_tex_tri_dyadic.gsp`** (`local/pcsx2/19_tex_tri_dyadic.{elf,_ours.png}`): dyadic `1` texel/pixel triangle (`W=16, H=16`, `16x16` plaid, `dU/dx=1, dV/dy=1`) separating fixed-point models (`0` flips) from `C2_tri_eps` (flips every interior pixel).
 
+---
+
+## 17. Graphics Synthesizer (`crates/ps2-gs`) — Phase 2b Step 3b (Per-Fragment Pipeline)
+
+### 17.1 Stage Order & Primary-Source Formulas (`crates/ps2-gs/src/fragment.rs`, `raster.rs`)
+Implemented strictly from clean-room primary sources (`local/ps2tek/index.html`, `ps2sdk` `AFL-2.0` commit `b04e8973`, `Play!` `BSD-2` commit `1f272327` `GSH_Vulkan.cpp`/`GSH_VulkanDrawDesktop.cpp`/`GSH_VulkanDrawUtils.cpp`/`GSH_VulkanMemoryUtils.cpp`, all `FETCHED`; plus Sony GS User's Manual summaries `SEARCH-ONLY`):
+
+1. **`SCANMSK` (`0x22`, `FETCHED` `ps2sdk gs_gp.h` & `Play! GSH_VulkanDrawDesktop.cpp:701-722`)**: `2` skips even `Y`, `3` skips odd `Y` (inhibiting both FB and ZB writes); `0` and reserved `1` (`G-029`) allow all scanlines.
+2. **Texture Mapping + `TFX` (Step 3a)**: Produces post-`TFX` `[r, g, b, a]` in `0..=255`.
+3. **Fog (`PRIM.FGE`, `FOG.F` [bits `56..=63`], `XYZF2`/`XYZF3`, `FOGCOL`, `FETCHED` `ps2tek` `#gsfog`, `ps2sdk gs_gp.h`, `Play! GSH_Vulkan.cpp:667,1168-1173,1269`)**:
+   - Always linearly interpolates vertex fog `F` across `Line` and `Triangle` regardless of `PRIM.IIP` (matching `ps2tek`/`Play!` and consistent with `Z` in `G-012`); uses provoking final vertex `v1.fog` on `Sprite` and `v0.fog` on `Point`.
+   - Blends RGB only via `((F * C) >> 8) + (((255 - F) * FOGCOL) >> 8)` (`ps2tek`, `FETCHED`); alpha `As` passes untouched. Flat `IIP=0` fog and `F=0x00`/`0xFF` `>> 8` rounding registered under `G-023` (`GUESS`).
+4. **Alpha Test (`TEST.ATE`/`ATST`/`AREF`/`AFAIL`, `FETCHED` `ps2tek`, `ps2sdk libgs.h`, `Play! GSH_VulkanDrawUtils.cpp:247-311`)**:
+   - All 8 `ATST` modes (`NEVER`, `ALWAYS`, `LESS`, `LEQUAL`, `EQUAL`, `GEQUAL`, `GREATER`, `NOTEQUAL`) tested against post-`TFX` `As`.
+   - On failure, `AFAIL` clears individual write permissions (`KEEP` = none, `FB_ONLY` = clear depth, `ZB_ONLY` = clear rgb+alpha, `RGB_ONLY` = clear depth+alpha); `DATE` and `ZTE` still gate remaining writes (`FETCHED` `Play! GSH_VulkanDrawDesktop.cpp:772-860`). On `PSMCT16`/`16S`, `RGB_ONLY` preserves destination bit 15 (`FETCHED` `Play!`, vs GS manual `SEARCH-ONLY` fallback to `FB_ONLY`; registered under `G-024`).
+5. **Destination Alpha Test (`TEST.DATE`/`DATM`, `FETCHED` `ps2tek`, `Play! GSH_VulkanDrawUtils.cpp:313-351`)**:
+   - Tests bit 7 of destination alpha (`dst_raw & 0x8000_0000`) on 32-bit targets, bit 15 (`dst_raw & 0x8000`) on 16-bit targets, and passes unconditionally on `PSMCT24`/`PSMZ24` (`G-025`). Failure inhibits both FB and ZB writes.
+6. **Depth Test (`TEST.ZTE`/`ZTST`, `ZBUF.ZMSK`, `FETCHED` `ps2tek`, `Play!`)**: Failure inhibits both FB and ZB writes; `ZTE=0` (`G-013`) or `ZMSK=1` inhibits Z-buffer write.
+7. **Alpha Blending (`PRIM.ABE`, `ALPHA_1/2` `FIX` [bits `32..=39`], `PABE`, `FETCHED` `ps2tek`, `ps2sdk gs_gp.h`, `Play! GSH_VulkanDrawDesktop.cpp:861-883`, `GSH_VulkanMemoryUtils.cpp:176-189`)**:
+   - Active iff `PRIM.ABE && (!PABE || (As & 0x80) != 0)` (`PABE` `SEARCH-ONLY` GS manual; `G-026`).
+   - Computes `(((A - B) * C) >> 7) + D` on RGB using signed `i32` arithmetic right shift (`>> 7`, `Play! ShiftRightArithmetic`), leaving alpha at `As`. On `PSMCT16`/`16S`, destination 1-bit alpha unpacks to `a1 << 7` (`0x00` or `0x80`, unity in `>> 7`; `FETCHED` `Play!`, silent in `ps2tek` -> `G-026`); on `PSMCT24`, `Ad = 0` (`G-025`).
+8. **Dithering (`DTHE`, `DIMX`, `FETCHED` `ps2sdk libgs.h:780-818` 3-bit signed `-4..=+3` nibbles; `SEARCH-ONLY` GS manual)**:
+   - Applies `RGB += DIMX[y & 3][x & 3]` only on 16-bit targets (`PSMCT16`/`PSMCT16S`/`PSMZ16`/`PSMZ16S`) before `COLCLAMP` and `>> 3` quantization (`G-028`).
+9. **Color Clamping (`COLCLAMP`, `FETCHED` `ps2tek`, `Play!`)**: `1` clamps RGB to `0..=255`; `0` wraps via `& 0xFF` (`G-027`).
+10. **Alpha Correction (`FBA_1/2`, `FETCHED` `Play! GSH_VulkanDrawDesktop.cpp:885-888`, `ps2sdk gs_gp.h`) & `RGB_ONLY` / `FBMSK`**:
+    - `FBA=1` forces `out_a |= 0x80` (bit 7 on 32-bit, bit 15 on 16-bit) after `ATE`/`PABE`/`ABE` and before `AFAIL=RGB_ONLY` alpha restoration and `FBMSK` masking (`G-024`, `G-027`).
+
+### 17.2 Step 3b Deterministic Gate & ELF Self-Check Suites
+- Added 4 deterministic `.gsp` fixtures to `tests/gs_render/`, verified in both `crates/ps2-autotest/src/gs_gate.rs` (`GS_RENDER_GATE_SUITES`, `20/20`) and `crates/ps2-autotest/src/gs_elf_gate.rs` (`STEP3B_GS_ELF_SUITES`, `20/20` `EE -> GIF -> GS` bit-identical round-trip):
+  1. `17_alpha_blend_colclamp.gsp`: src-over `ALPHA`, additive overflow + subtractive underflow under `COLCLAMP=1/0`, `C=Ad`, and `PABE=1` (`As=0x7F` vs `0x80`).
+  2. `18_alpha_test_date_fba.gsp`: `ATE` + all 4 `AFAIL` modes (`KEEP`, `FB_ONLY`, `ZB_ONLY`, `RGB_ONLY`) with Z-probe verification, `FBA=1`, and `DATE`/`DATM=0/1` on `PSMCT32` and `PSMCT16`.
+  3. `19_fog_dither_scanmsk.gsp`: `FGE`/`FOGCOL`/`XYZF2` Gouraud triangle, `SCANMSK=2/3` (FB & ZB), and `DTHE`/`DIMX` Bayer dithering on `PSMCT16`.
+  4. `20_tex_blend_fog_combo.gsp`: full pipeline ordering (`TME` + `TFX` -> `FGE` -> `ATE` -> `ABE` -> `COLCLAMP` -> `FBA`) across textured sprite and textured Gouraud triangle.
+- **PCSX2 / real hardware status**: All Step 3b stages remain untested against PCSX2 `v2.8.2` Software and real PS2 hardware (scheduled for Step 4 probes `21`/`22`; `G-023`..`G-029`).
+
+
 
 
 

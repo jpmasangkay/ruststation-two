@@ -61,6 +61,26 @@ pub const STEP3A_GS_ELF_SUITES: [(&str, &str); 7] = [
     ("gs_render/16_tex_tfx_tcc", "16_tex_tfx_tcc.gsp"),
 ];
 
+/// Step 3b per-fragment pipeline GS Render Gate fixtures (`17..=20`).
+pub const STEP3B_GS_ELF_SUITES: [(&str, &str); 4] = [
+    (
+        "gs_render/17_alpha_blend_colclamp",
+        "17_alpha_blend_colclamp.gsp",
+    ),
+    (
+        "gs_render/18_alpha_test_date_fba",
+        "18_alpha_test_date_fba.gsp",
+    ),
+    (
+        "gs_render/19_fog_dither_scanmsk",
+        "19_fog_dither_scanmsk.gsp",
+    ),
+    (
+        "gs_render/20_tex_blend_fog_combo",
+        "20_tex_blend_fog_combo.gsp",
+    ),
+];
+
 const MAX_ELF_IDLE_CYCLES: u64 = 5_000_000;
 
 fn gs_render_dir() -> PathBuf {
@@ -245,10 +265,11 @@ pub fn verify_gsp_elf_roundtrip(name: &str, gsp_path: &Path) -> Result<u64, Stri
     Ok(cycles)
 }
 
-/// Run EE -> GIF -> GS ELF self-check across Step 2 (`01..=09`) and Step 3a (`10..=16`) GS gate suites.
+/// Run EE -> GIF -> GS ELF self-check across Step 2 (`01..=09`), Step 3a (`10..=16`), and Step 3b (`17..=20`) GS gate suites.
 pub fn run_gs_elf_gate() -> (usize, Vec<(&'static str, String)>) {
     let base_dir = gs_render_dir();
-    let total = FROZEN_GS_ELF_SUITES.len() + STEP3A_GS_ELF_SUITES.len();
+    let total =
+        FROZEN_GS_ELF_SUITES.len() + STEP3A_GS_ELF_SUITES.len() + STEP3B_GS_ELF_SUITES.len();
     let mut passed = 0usize;
     let mut failures = Vec::new();
 
@@ -257,6 +278,7 @@ pub fn run_gs_elf_gate() -> (usize, Vec<(&'static str, String)>) {
     for (idx, &(name, rel_path)) in FROZEN_GS_ELF_SUITES
         .iter()
         .chain(STEP3A_GS_ELF_SUITES.iter())
+        .chain(STEP3B_GS_ELF_SUITES.iter())
         .enumerate()
     {
         let path = base_dir.join(rel_path);
@@ -543,5 +565,16 @@ mod tests {
                 ((47, 37), 0x805E_C9C9, "dx=7,dy=7 (7,7)"),
             ],
         );
+    }
+
+    #[test]
+    fn step3b_fragment_elf_roundtrip_matches_direct_replay() {
+        let base_dir = gs_render_dir();
+        for &(name, rel_path) in &STEP3B_GS_ELF_SUITES {
+            let path = base_dir.join(rel_path);
+            let cycles = verify_gsp_elf_roundtrip(name, &path)
+                .unwrap_or_else(|e| panic!("ELF self-check failed for {name}: {e}"));
+            assert!(cycles > 0, "{name} executed zero cycles");
+        }
     }
 }

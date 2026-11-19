@@ -12,7 +12,7 @@ pub struct GsGateSuite {
     verify: fn(&GsState) -> Result<(), String>,
 }
 
-pub static GS_RENDER_GATE_SUITES: [GsGateSuite; 16] = [
+pub static GS_RENDER_GATE_SUITES: [GsGateSuite; 20] = [
     GsGateSuite {
         name: "gs_render/01_host_to_local_psmct32",
         rel_path: "01_host_to_local_psmct32.gsp",
@@ -92,6 +92,26 @@ pub static GS_RENDER_GATE_SUITES: [GsGateSuite; 16] = [
         name: "gs_render/16_tex_tfx_tcc",
         rel_path: "16_tex_tfx_tcc.gsp",
         verify: verify_16_tex_tfx_tcc,
+    },
+    GsGateSuite {
+        name: "gs_render/17_alpha_blend_colclamp",
+        rel_path: "17_alpha_blend_colclamp.gsp",
+        verify: verify_17_alpha_blend_colclamp,
+    },
+    GsGateSuite {
+        name: "gs_render/18_alpha_test_date_fba",
+        rel_path: "18_alpha_test_date_fba.gsp",
+        verify: verify_18_alpha_test_date_fba,
+    },
+    GsGateSuite {
+        name: "gs_render/19_fog_dither_scanmsk",
+        rel_path: "19_fog_dither_scanmsk.gsp",
+        verify: verify_19_fog_dither_scanmsk,
+    },
+    GsGateSuite {
+        name: "gs_render/20_tex_blend_fog_combo",
+        rel_path: "20_tex_blend_fog_combo.gsp",
+        verify: verify_20_tex_blend_fog_combo,
     },
 ];
 
@@ -1296,6 +1316,194 @@ fn verify_16_tex_tfx_tcc(gs: &GsState) -> Result<(), String> {
     expect_pixel(gs, f, 0, 1, (9, 17), 0x3C28_5064, "tfx=1 decal tcc=1")?;
     expect_pixel(gs, f, 0, 1, (17, 17), 0x9C9C_88C4, "tfx=2 hi tcc=1")?;
     expect_pixel(gs, f, 0, 1, (25, 17), 0x3C9C_88C4, "tfx=3 hi2 tcc=1")?;
+    Ok(())
+}
+
+fn verify_17_alpha_blend_colclamp(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    // Backdrop untouched corner: Cd=(200,40,100), Ad=0x40
+    expect_pixel(gs, f, 0, 1, (60, 60), 0x4064_28C8, "backdrop")?;
+    // Patch A: standard src-over (Cs-Cd)*As>>7 + Cd
+    expect_pixel(gs, f, 0, 1, (2, 2), 0x408C_7878, "src-over blend")?;
+    // Patch B: additive overflow with COLCLAMP=1 -> clamp to 255
+    expect_pixel(gs, f, 0, 1, (10, 2), 0x55FF_3CFF, "add overflow colclamp=1")?;
+    // Patch C: additive overflow with COLCLAMP=0 -> & 0xFF wrap
+    expect_pixel(gs, f, 0, 1, (18, 2), 0x552C_3C2C, "add overflow colclamp=0")?;
+    // Patch D: subtractive underflow with COLCLAMP=1 -> clamp to 0
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (26, 2),
+        0x6000_1400,
+        "sub underflow colclamp=1",
+    )?;
+    // Patch E: subtractive underflow with COLCLAMP=0 -> & 0xFF wrap
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (34, 2),
+        0x60CE_14D8,
+        "sub underflow colclamp=0",
+    )?;
+    // Patch F: C=Ad (0x40) multiplicative blend
+    expect_pixel(gs, f, 0, 1, (2, 18), 0x3378_2850, "c=Ad blend")?;
+    // Patch G/H: PABE=1 gating on As bit 7 (`0x7F` unblended vs `0x80` blended)
+    expect_pixel(gs, f, 0, 1, (10, 18), 0x7FC8_1464, "pabe As=0x7F unblended")?;
+    expect_pixel(gs, f, 0, 1, (18, 18), 0x80FF_3CFF, "pabe As=0x80 blended")?;
+    Ok(())
+}
+
+fn verify_18_alpha_test_date_fba(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    let zf = PixelFormat::Psmz32;
+    let f16 = PixelFormat::Psmct16;
+    // Row y=2: four AFAIL modes on failing ATST=GREATER(0x40 > 0x80) at Z=200
+    expect_pixel(gs, f, 0, 1, (2, 2), 0x2233_4455, "afail=KEEP fb")?;
+    expect_pixel(gs, zf, 0x30, 1, (2, 2), 100, "afail=KEEP zb")?;
+    expect_pixel(gs, f, 0, 1, (10, 2), 0x40CC_BBAA, "afail=FB_ONLY fb")?;
+    expect_pixel(gs, zf, 0x30, 1, (10, 2), 100, "afail=FB_ONLY zb")?;
+    expect_pixel(gs, f, 0, 1, (18, 2), 0x2233_4455, "afail=ZB_ONLY fb")?;
+    expect_pixel(gs, zf, 0x30, 1, (18, 2), 200, "afail=ZB_ONLY zb")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (26, 2),
+        0x22CC_BBAA,
+        "afail=RGB_ONLY fb (dst alpha preserved)",
+    )?;
+    expect_pixel(gs, zf, 0x30, 1, (26, 2), 100, "afail=RGB_ONLY zb")?;
+    // Row y=6: Z-probe at Z=150 proves ZB_ONLY wrote Z=200 while KEEP/FB_ONLY/RGB_ONLY left Z=100
+    expect_pixel(gs, f, 0, 1, (2, 6), 0x8020_F010, "zprobe over KEEP")?;
+    expect_pixel(gs, f, 0, 1, (10, 6), 0x8020_F010, "zprobe over FB_ONLY")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (18, 6),
+        0x2233_4455,
+        "zprobe rejected by ZB_ONLY",
+    )?;
+    expect_pixel(gs, f, 0, 1, (26, 6), 0x8020_F010, "zprobe over RGB_ONLY")?;
+    // DATE=1 on PSMCT32: left had FBA-forced A=0xB0 (bit7=1), right had A=0x22 (bit7=0)
+    expect_pixel(gs, f, 0, 1, (2, 18), 0x7040_20EE, "DATE DATM=1 pass")?;
+    expect_pixel(gs, f, 0, 1, (10, 18), 0x2233_4455, "DATE DATM=1 reject")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (2, 22),
+        0xB033_2211,
+        "DATE DATM=0 reject (FBA alpha=0xB0)",
+    )?;
+    expect_pixel(gs, f, 0, 1, (10, 22), 0x9020_EE40, "DATE DATM=0 pass")?;
+    // Secondary PSMCT16 target at page 16: FBA sets bit 15 and DATE DATM=1 gates on bit 15
+    expect_pixel(gs, f16, 16, 1, (2, 2), 0x001F, "PSMCT16 DATE DATM=1 reject")?;
+    expect_pixel(
+        gs,
+        f16,
+        16,
+        1,
+        (10, 2),
+        0x83E0,
+        "PSMCT16 FBA+DATE DATM=1 pass",
+    )?;
+    Ok(())
+}
+
+fn verify_19_fog_dither_scanmsk(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    let zf = PixelFormat::Psmz32;
+    let f16 = PixelFormat::Psmct16;
+    // Gouraud fogged triangle (`FOGCOL=(200,100,50)`):
+    expect_pixel(gs, f, 0, 1, (0, 0), 0x80EF_27C7, "fog tri v0 F=255")?;
+    expect_pixel(gs, f, 0, 1, (16, 0), 0x8068_6D9F, "fog tri mid F=127")?;
+    expect_pixel(gs, f, 0, 1, (0, 16), 0x80BF_36C7, "fog tri left mid F=191")?;
+    expect_pixel(gs, f, 0, 1, (28, 0), 0x8037_6CB6, "fog tri far F=31")?;
+    // SCANMSK=2 (odd rows only, Z=500) followed by SCANMSK=3 (even rows only, Z=900):
+    expect_pixel(gs, f, 0, 1, (40, 0), 0x8044_EE22, "scanmsk even row fb")?;
+    expect_pixel(gs, zf, 0x30, 1, (40, 0), 900, "scanmsk even row zb")?;
+    expect_pixel(gs, f, 0, 1, (40, 1), 0x8022_44EE, "scanmsk odd row fb")?;
+    expect_pixel(gs, zf, 0x30, 1, (40, 1), 500, "scanmsk odd row zb")?;
+    // DTHE=1 + DIMX on PSMCT16 page 16:
+    expect_pixel(gs, f16, 16, 1, (0, 0), 0xB18C, "dither (0,0) off=-4 -> 12")?;
+    expect_pixel(gs, f16, 16, 1, (1, 0), 0xB18C, "dither (1,0) off=+2 -> 12")?;
+    expect_pixel(gs, f16, 16, 1, (3, 0), 0xB5AD, "dither (3,0) off=+3 -> 13")?;
+    expect_pixel(gs, f16, 16, 1, (1, 2), 0xB5AD, "dither (1,2) off=+3 -> 13")?;
+    expect_pixel(gs, f16, 16, 1, (2, 2), 0xB18C, "dither (2,2) off=-4 -> 12")?;
+    expect_pixel(
+        gs,
+        f16,
+        16,
+        1,
+        (8, 0),
+        0x8000,
+        "dither black underflow clamped",
+    )?;
+    expect_pixel(gs, f16, 16, 1, (3, 8), 0xB18C, "dthe=0 uniform 12")?;
+    Ok(())
+}
+
+fn verify_20_tex_blend_fog_combo(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    // Backdrop corner
+    expect_pixel(gs, f, 0, 1, (60, 60), 0x20B4_3C14, "combo backdrop")?;
+    // Combo 1: Modulate -> Fog(F=128) -> ATE(>=0x40) -> ABE(src-over) -> FBA=1
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (2, 2),
+        0xC083_565B,
+        "combo1 left half (As=0x40->FBA 0xC0)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (10, 2),
+        0x808F_A367,
+        "combo1 right half (As=0x80)",
+    )?;
+    // Combo 2: AREF=0x60 rejects left half even with FBA=1; right half passes
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (22, 2),
+        0x20B4_3C14,
+        "combo2 left half ATE reject",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (30, 2),
+        0x808F_A367,
+        "combo2 right half ATE pass",
+    )?;
+    // Combo 3: Textured Gouraud + Fog + half-strength Additive Blend Triangle
+    expect_pixel(gs, f, 0, 1, (0, 24), 0x40C7_6D77, "combo3 tri v0 u=0 F=255")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (16, 24),
+        0x80FB_8D47,
+        "combo3 tri mid u=2 F=127",
+    )?;
     Ok(())
 }
 
