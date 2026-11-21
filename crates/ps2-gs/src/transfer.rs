@@ -70,6 +70,12 @@ impl TransferState {
         *self = Self::new();
     }
 
+    /// Return `true` when a `Local -> Host` (`TRXDIR == 1`) transfer has unread VRAM data.
+    #[inline(always)]
+    pub const fn is_local_to_host_active(&self) -> bool {
+        matches!(self.mode, TransferMode::LocalToHost)
+    }
+
     #[inline]
     pub const fn mode(&self) -> TransferMode {
         self.mode

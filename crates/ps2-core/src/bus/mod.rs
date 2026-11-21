@@ -27,7 +27,7 @@ use crate::gif::GifUnit;
 use crate::mmu::{Tlb, TlbEntry, TranslatedAddr, Vtlb, VtlbTarget};
 use crate::scheduler::{HardwareEventKind, Scheduler};
 use crate::vif::{VifKind, VifUnit};
-use crate::vu::micro::{exec_macro_op, step_micro_liw};
+use crate::vu::micro::{exec_macro_op, step_micro_liw_with_io, VuMicroIo};
 use crate::vu::{VuState, VU0_TPC_MASK, VU1_TPC_MASK, VU_REVISION_ID};
 
 pub use dmac::{DmaChannel, EeDmac, UnimplementedDmaTransfer};
@@ -791,25 +791,56 @@ impl Bus {
         if self.vu0.running || self.vu1.running {
             let vu0_was_running = self.vu0.running;
             let vu1_was_running = self.vu1.running;
+            let mut vu1_kicked_path1 = false;
             let vu_steps = 1.max(ee_cycles / 2);
             for _ in 0..vu_steps {
-                if self.vu0.running {
+                let mut stepped = false;
+                if self.vu0.running && !self.vu0.xgkick_stall {
                     let (vu0_code, rest) = self.vu_mem.split_at_mut(0x4000);
-                    step_micro_liw(
+                    let io0 = VuMicroIo {
+                        vif_top: 0,
+                        vif_itop: self.vif0.itop,
+                        is_vu1: false,
+                    };
+                    let _ = step_micro_liw_with_io(
                         &mut self.vu0,
                         &vu0_code[..0x1000],
                         &mut rest[..0x1000],
                         VU0_TPC_MASK,
+                        io0,
                     );
+                    stepped = true;
                 }
-                if self.vu1.running {
+                if self.vu1.running && !self.vu1.xgkick_stall {
                     let (_, vu1_half) = self.vu_mem.split_at_mut(0x8000);
                     let (vu1_code, vu1_data) = vu1_half.split_at_mut(0x4000);
-                    step_micro_liw(&mut self.vu1, vu1_code, vu1_data, VU1_TPC_MASK);
+                    let io1 = VuMicroIo {
+                        vif_top: self.vif1.top,
+                        vif_itop: self.vif1.itop,
+                        is_vu1: true,
+                    };
+                    let outcome = step_micro_liw_with_io(
+                        &mut self.vu1,
+                        vu1_code,
+                        vu1_data,
+                        VU1_TPC_MASK,
+                        io1,
+                    );
+                    if let Some(addr) = outcome.xgkick_addr {
+                        let should_stall = self.gif.kick_path1_xgkick(addr);
+                        if should_stall && self.vu1.running {
+                            self.vu1.xgkick_stall = true;
+                        }
+                        vu1_kicked_path1 = true;
+                    }
+                    stepped = true;
                 }
-                if !self.vu0.running && !self.vu1.running {
+                if !stepped {
                     break;
                 }
+            }
+            if vu1_kicked_path1 {
+                self.schedule_gif_tick_if_needed();
             }
             if (vu0_was_running && !self.vu0.running) || (vu1_was_running && !self.vu1.running) {
                 self.step_vifs();
@@ -838,12 +869,22 @@ impl Bus {
                 }
                 HardwareEventKind::GifTick => {
                     self.gif_tick_scheduled = false;
-                    let progressed = self.gif.step(&mut self.gs, &mut self.intc);
-                    if progressed {
+                    let outcome = self.gif.step_with_vu1_mem(
+                        Some(&self.vu_mem[0xC000..0x10000]),
+                        &mut self.gs,
+                        &mut self.intc,
+                    );
+                    if outcome.path1_stall_released {
+                        self.vu1.xgkick_stall = false;
+                    }
+                    if outcome.progressed {
                         let next_cycle = event.trigger_cycle + 2;
                         self.step_vifs();
                         self.schedule_dmac_tick_at_if_needed(next_cycle);
-                        if self.gif.can_step(&self.gs) {
+                        if self
+                            .gif
+                            .can_step_with_vu1_mem(&self.gs, Some(&self.vu_mem[0xC000..0x10000]))
+                        {
                             self.gif_tick_scheduled = true;
                             self.scheduler
                                 .schedule_at(next_cycle, HardwareEventKind::GifTick);
@@ -885,14 +926,16 @@ impl Bus {
         progressed |= self.dmac.step_vif_channel(
             dmac::dmac_ch::VIF0,
             &mut self.vif0,
-            &self.ram,
-            &self.scratchpad,
+            &mut self.gs,
+            &mut self.ram,
+            &mut self.scratchpad,
         );
         progressed |= self.dmac.step_vif_channel(
             dmac::dmac_ch::VIF1,
             &mut self.vif1,
-            &self.ram,
-            &self.scratchpad,
+            &mut self.gs,
+            &mut self.ram,
+            &mut self.scratchpad,
         );
         progressed |= self
             .dmac
@@ -904,10 +947,10 @@ impl Bus {
     #[inline]
     fn can_any_fifo_dma_progress(&self) -> bool {
         self.dmac
-            .vif_channel_can_step(dmac::dmac_ch::VIF0, &self.vif0)
+            .vif_channel_can_step(dmac::dmac_ch::VIF0, &self.vif0, &self.gs)
             || self
                 .dmac
-                .vif_channel_can_step(dmac::dmac_ch::VIF1, &self.vif1)
+                .vif_channel_can_step(dmac::dmac_ch::VIF1, &self.vif1, &self.gs)
             || self.dmac.gif_channel_can_step(&self.gif)
     }
 
@@ -934,7 +977,11 @@ impl Bus {
 
     #[inline]
     fn schedule_gif_tick_at_if_needed(&mut self, trigger_cycle: u64) {
-        if !self.gif_tick_scheduled && self.gif.can_step(&self.gs) {
+        if !self.gif_tick_scheduled
+            && self
+                .gif
+                .can_step_with_vu1_mem(&self.gs, Some(&self.vu_mem[0xC000..0x10000]))
+        {
             self.gif_tick_scheduled = true;
             self.scheduler
                 .schedule_at(trigger_cycle, HardwareEventKind::GifTick);
@@ -965,11 +1012,17 @@ impl Bus {
         let mut guard = 0u32;
         while self.vu0.running && guard < 65_536 {
             let (vu0_code, rest) = self.vu_mem.split_at_mut(0x4000);
-            step_micro_liw(
+            let io0 = VuMicroIo {
+                vif_top: 0,
+                vif_itop: self.vif0.itop,
+                is_vu1: false,
+            };
+            let _ = step_micro_liw_with_io(
                 &mut self.vu0,
                 &vu0_code[..0x1000],
                 &mut rest[..0x1000],
                 VU0_TPC_MASK,
+                io0,
             );
             guard += 1;
         }
@@ -1240,6 +1293,9 @@ impl Bus {
         match paddr {
             0x1000_0000..=0x1000_1FFF => self.timers.write32(paddr, val),
             0x1000_3000..=0x1000_30FF => {
+                if (paddr & 0xFF) == 0 && (val & 1) != 0 {
+                    self.vu1.xgkick_stall = false;
+                }
                 let path3_dma_ongoing = self.dmac.is_channel_active(dmac::dmac_ch::GIF);
                 self.gif.write32(paddr, val, path3_dma_ongoing);
                 self.step_vifs();
@@ -1281,11 +1337,13 @@ impl Bus {
                     &mut self.scratchpad,
                     &mut self.scheduler,
                 );
-                if matches!(paddr, 0x1000_8000 | 0x1000_9000 | 0x1000_A000) {
-                    self.dmac_tick_scheduled = self.can_any_fifo_dma_progress();
-                } else {
-                    self.schedule_dmac_tick_if_needed();
+                if matches!(paddr, 0x1000_8000 | 0x1000_9000 | 0x1000_A000)
+                    && (val & dmac::chcr_bits::STR) != 0
+                {
+                    self.scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
+                    self.dmac_tick_scheduled = false;
                 }
+                self.schedule_dmac_tick_if_needed();
             }
             0x1000_F000 => self.intc.write_stat(val),
             0x1000_F010 => self.intc.write_mask(val),
@@ -1302,6 +1360,7 @@ impl Bus {
             0x1200_0000..=0x1200_1FFF => {
                 self.gs.write32(paddr, val);
                 self.schedule_gif_tick_if_needed();
+                self.schedule_dmac_tick_if_needed();
             }
             _ => {
                 self.record_unimplemented_ee_reg(paddr, 4, true, val);
@@ -1315,6 +1374,7 @@ impl Bus {
             0x1200_0000..=0x1200_1FFF => {
                 self.gs.write64(paddr, val);
                 self.schedule_gif_tick_if_needed();
+                self.schedule_dmac_tick_if_needed();
             }
             _ => {
                 self.write_mmio32(paddr, val as u32);
@@ -2206,5 +2266,576 @@ mod tests {
         assert_eq!(bus.read64(0xB200_1000) & 1, 1);
         assert_eq!(bus.read64(0xB200_1080), 0x1234_5678_0000_00F5);
         assert_eq!(bus.gif.path3_fifo_len(), 0);
+    }
+
+    fn make_giftag_qwc(
+        nloop: u16,
+        eop: bool,
+        pre: bool,
+        prim: u16,
+        flg: u8,
+        nregs: u8,
+        regs: u64,
+    ) -> Reg128 {
+        let mut lo = u64::from(nloop & 0x7FFF);
+        if eop {
+            lo |= 1 << 15;
+        }
+        if pre {
+            lo |= 1 << 46;
+        }
+        lo |= u64::from(prim & 0x7FF) << 47;
+        lo |= u64::from(flg & 0x3) << 58;
+        lo |= u64::from(nregs & 0xF) << 60;
+        Reg128::from_u64_pair(lo, regs)
+    }
+
+    #[test]
+    fn bus_vu1_xgkick_e_bit_drain_and_second_kick_stall() {
+        use crate::bus::gs_stub::gs_reg;
+        use crate::vu::micro::UPPER_BIT_E;
+
+        let mut bus = Bus::new();
+        let nop_upper: u32 = 0x0000_02FF;
+        let nop_lower: u32 = 0x8000_033C;
+        let xgkick = |is: u32| -> u32 { 0x8000_0000 | (is << 11) | 0x6FC };
+        let iaddiu = |it: u32, is: u32, imm15: u32| -> u32 {
+            (0x08 << 25) | (((imm15 >> 11) & 0xF) << 21) | (it << 16) | (is << 11) | (imm15 & 0x7FF)
+        };
+
+        // Write a 4-QWC PACKED A+D GIF packet in VU1 Data Memory at QWC 0x010 (0xB100_C100):
+        // tag (NLOOP=3, EOP=1) + 3 register writes (FOGCOL, CLAMP_1, LABEL).
+        let p1 = [
+            make_giftag_qwc(3, true, false, 0, 0, 1, 0xE),
+            Reg128::from_u64_pair(0x0011_2233, u64::from(gs_reg::FOGCOL)),
+            Reg128::from_u64_pair(0x0000_0005, u64::from(gs_reg::CLAMP_1)),
+            Reg128::from_u64_pair((0xFFFFu64 << 32) | 0x1234, u64::from(gs_reg::LABEL)),
+        ];
+        for (i, q) in p1.iter().enumerate() {
+            bus.write128(0xB100_C000 + (0x10 + i as u32) * 16, *q);
+        }
+
+        // Part 1: Single XGKICK immediately followed by E-bit.
+        // VU1 halts (`vu1.running == false`) BEFORE PATH1 finishes draining; GIF PATH1 must
+        // keep draining cleanly all the way to `EOP == 1`!
+        let prog_e_bit = [
+            (nop_upper, iaddiu(1, 0, 0x0010)),
+            (UPPER_BIT_E | nop_upper, xgkick(1)),
+            (nop_upper, nop_lower),
+        ];
+        for (i, &(u, l)) in prog_e_bit.iter().enumerate() {
+            bus.write32(0xB100_8000 + (i as u32) * 8, l);
+            bus.write32(0xB100_8004 + (i as u32) * 8, u);
+        }
+        bus.start_vu1_micro(0);
+        // Step 6 EE cycles (3 VU steps): VU1 runs LIW 0..2 and halts via E-bit while PATH1 is mid-stream.
+        bus.step_timers(6);
+        assert!(!bus.vu1.running, "VU1 must have halted via E-bit");
+        assert!(
+            bus.gif.path1_stream_active(),
+            "GIF PATH1 must still be draining after VU1 halted"
+        );
+        // Advance scheduler to finish draining all 4 QWCs to EOP == 1.
+        bus.step_timers(16);
+        assert!(!bus.gif.path1_stream_active());
+        assert!(!bus.gif.is_any_path_busy());
+        assert_eq!(bus.gs.internal_reg(gs_reg::FOGCOL), 0x0011_2233);
+        assert_eq!(bus.gs.internal_reg(gs_reg::CLAMP_1), 0x0000_0005);
+        assert_eq!(bus.gs.siglblid >> 32, 0x1234);
+
+        // Part 2: Back-to-back XGKICK inside one VU1 microprogram.
+        // Packet 2 at QWC 0x020 updates FOGCOL -> 0x0044_5566.
+        let p2 = [
+            make_giftag_qwc(1, true, false, 0, 0, 1, 0xE),
+            Reg128::from_u64_pair(0x0044_5566, u64::from(gs_reg::FOGCOL)),
+        ];
+        for (i, q) in p2.iter().enumerate() {
+            bus.write128(0xB100_C000 + (0x20 + i as u32) * 16, *q);
+        }
+
+        // Program:
+        // 0: IADDIU vi01, vi00, 0x0010
+        // 1: IADDIU vi02, vi00, 0x0020
+        // 2: XGKICK vi01                (starts PATH1 packet 1 concurrently)
+        // 3: XGKICK vi02                (queues packet 2 -> stalls LIW 4 until packet 1 EOP!)
+        // 4: IADDIU vi05, vi00, 0x00AA  (sentinel proving stall happened BEFORE executing LIW 4)
+        // 5: E-bit NOP / NOP
+        let prog_two_kicks = [
+            (nop_upper, iaddiu(1, 0, 0x0010)),
+            (nop_upper, iaddiu(2, 0, 0x0020)),
+            (nop_upper, xgkick(1)),
+            (nop_upper, xgkick(2)),
+            (nop_upper, iaddiu(5, 0, 0x00AA)),
+            (UPPER_BIT_E | nop_upper, nop_lower),
+            (nop_upper, nop_lower),
+        ];
+        for (i, &(u, l)) in prog_two_kicks.iter().enumerate() {
+            bus.write32(0xB100_8000 + (i as u32) * 8, l);
+            bus.write32(0xB100_8004 + (i as u32) * 8, u);
+        }
+        bus.vu1.reset_unit();
+        bus.start_vu1_micro(0);
+
+        // Step 2 EE cycles per BUSCLK beat (LIWs 0..3):
+        // - Beat 1 (LIW 0): IADDIU vi01
+        // - Beat 2 (LIW 1): IADDIU vi02
+        // - Beat 3 (LIW 2): XGKICK vi01 (schedules GifTick at +2; scheduler advance fires beat 1/4 of p1)
+        // - Beat 4 (LIW 3): XGKICK vi02 (queues kick 2, sets xgkick_stall=true; beat 2/4 of p1 drains)
+        for _ in 0..4 {
+            bus.step_timers(2);
+        }
+        assert!(bus.vu1.running);
+        assert!(bus.vu1.xgkick_stall);
+        assert_eq!(bus.vu1.tpc, 4);
+        assert_eq!(bus.vu1.read_vi(5), 0); // LIW 4 has NOT executed yet!
+
+        // Beat 5 drains QWC 3/4 of p1: VU1 must stay stalled at TPC=4 (`vi05 == 0`).
+        bus.step_timers(2);
+        assert!(bus.vu1.xgkick_stall);
+        assert_eq!(bus.vu1.tpc, 4);
+        assert_eq!(bus.vu1.read_vi(5), 0);
+
+        // Beat 6 drains QWC 4/4 (EOP == 1) of p1 -> promotes p2 and clears `xgkick_stall`!
+        bus.step_timers(2);
+        assert!(!bus.vu1.xgkick_stall);
+        assert_eq!(bus.vu1.read_vi(5), 0); // LIW 4 runs on the next VU step after unstall.
+
+        // Beat 7 runs LIW 4 (`IADDIU vi05, 0x00AA`), and remaining beats finish LIW 5..6 & p2.
+        bus.step_timers(2);
+        assert_eq!(bus.vu1.read_vi(5), 0x00AA);
+        for _ in 0..8 {
+            bus.step_timers(2);
+        }
+        assert!(!bus.vu1.running);
+        assert!(!bus.vu1.xgkick_stall);
+        assert!(!bus.gif.is_any_path_busy());
+        assert_eq!(bus.gs.internal_reg(gs_reg::FOGCOL), 0x0044_5566);
+    }
+
+    #[test]
+    fn bus_d1_vif1_vram_readback_wakes_on_fdr_and_busdir_toggle() {
+        use crate::bus::gs_stub::gs_reg;
+        use ps2_gs::PixelFormat;
+
+        let mut bus = Bus::new();
+        for x in 0..4u32 {
+            bus.gs.core.vram.write_pixel_raw(
+                PixelFormat::Psmct32,
+                0,
+                1,
+                x,
+                0,
+                0x80A0_0000 | (x + 1),
+            );
+        }
+
+        // Send TRXDIR=1 setup via GIF_FIFO (`PATH3`) and drain it.
+        let setup = [
+            make_giftag_qwc(4, true, false, 0, 0, 1, 0xE),
+            Reg128::from_u64_pair(1u64 << 16, u64::from(gs_reg::BITBLTBUF)),
+            Reg128::from_u64_pair(0, u64::from(gs_reg::TRXPOS)),
+            Reg128::from_u64_pair((1u64 << 32) | 4u64, u64::from(gs_reg::TRXREG)),
+            Reg128::from_u64_pair(1, u64::from(gs_reg::TRXDIR)),
+        ];
+        for q in setup {
+            bus.write128(0xB000_6000, q);
+        }
+        bus.step_timers(12);
+        assert!(bus.gs.is_local_to_host_active());
+
+        // Case 1: Arm D1 DIR=0 BEFORE setting VIF1_STAT.FDR=1 and GS_BUSDIR=1.
+        bus.write32(0xB000_9010, 0x0001_0000); // D1_MADR
+        bus.write32(0xB000_9020, 1); // D1_QWC = 1 (4 pixels)
+        bus.write32(0xB000_9000, dmac::chcr_bits::STR); // DIR=0, MOD=0, STR=1
+        bus.step_timers(10);
+        assert_eq!(bus.read32(0xB000_9020), 1); // Still stalled!
+
+        // Toggle FDR=1 (still stalled while GS_BUSDIR == 0).
+        bus.write32(0xB000_3C00, 1 << 23);
+        bus.step_timers(10);
+        assert_eq!(bus.read32(0xB000_9020), 1);
+
+        // Toggle GS_BUSDIR=1 -> wakes D1 immediately and finishes readback with CIS1!
+        bus.write64(0xB200_1040, 1);
+        bus.step_timers(4);
+        assert_eq!(bus.read32(0xB000_9000) & dmac::chcr_bits::STR, 0);
+        assert_eq!(bus.read32(0xB000_9020), 0);
+        assert_ne!(bus.read32(0xB000_E010) & (1 << 1), 0); // D_STAT.CIS1
+        for x in 0..4u32 {
+            assert_eq!(
+                bus.read32(0x8001_0000 + x * 4),
+                0x80A0_0000 | (x + 1),
+                "pixel {x} mismatch"
+            );
+        }
+
+        // Reset BUSDIR=0 and FDR=0, prepare a second TRXDIR=1 transfer.
+        bus.write64(0xB200_1040, 0);
+        bus.write32(0xB000_3C00, 0);
+        bus.write32(0xB000_E010, 1 << 1); // W1C CIS1
+        for q in setup {
+            bus.write128(0xB000_6000, q);
+        }
+        bus.step_timers(12);
+        assert!(bus.gs.is_local_to_host_active());
+
+        // Case 2: Set GS_BUSDIR=1 and arm D1 DIR=0 BEFORE setting VIF1_STAT.FDR=1!
+        bus.write64(0xB200_1040, 1);
+        bus.write32(0xB000_9010, 0x0001_1000);
+        bus.write32(0xB000_9020, 1);
+        bus.write32(0xB000_9000, dmac::chcr_bits::STR);
+        bus.step_timers(10);
+        assert_eq!(bus.read32(0xB000_9020), 1); // Stalled waiting for FDR=1
+
+        // Writing VIF1_STAT.FDR=1 must wake D1 immediately!
+        bus.write32(0xB000_3C00, 1 << 23);
+        bus.step_timers(4);
+        assert_eq!(bus.read32(0xB000_9000) & dmac::chcr_bits::STR, 0);
+        assert_eq!(bus.read32(0xB000_9020), 0);
+        assert_ne!(bus.read32(0xB000_E010) & (1 << 1), 0);
+        for x in 0..4u32 {
+            assert_eq!(bus.read32(0x8001_1000 + x * 4), 0x80A0_0000 | (x + 1));
+        }
+        assert_eq!(bus.pending_ee_mmio_error, None);
+        assert_eq!(bus.dmac.unimplemented_transfer, None);
+    }
+
+    #[test]
+    fn bus_end_to_end_3d_pipeline_d1_vif1_vu1_xgkick_gs_raster_d1_readback() {
+        use crate::bus::gs_stub::gs_reg;
+        use crate::vu::micro::UPPER_BIT_E;
+
+        let mut bus = Bus::new();
+
+        // ---------------------------------------------------------------------
+        // 1. Setup 64x64 PSMCT32 framebuffer (`FBP=0, FBW=1`), clear to #102030,
+        //    and upload a 4x4 PSMCT32 two-tone texture at `TBP0=0x0040, TBW=1`.
+        // ---------------------------------------------------------------------
+        // A+D setup: PRMODECONT, FRAME_1, ZBUF_1 (ZMSK=1), XYOFFSET_1 (2048,2048),
+        // SCISSOR_1 (0..=63), TEST_1 (ZTE=1, ZTST=ALWAYS), CLAMP_1 (CLAMP), TEX1_1 (NEAREST),
+        // BITBLTBUF/TRXPOS/TRXREG/TRXDIR=0 for 4x4 texture at TBP0=0x0040, followed by IMAGE tag.
+        let mut init_qwcs: Vec<Reg128> = vec![
+            make_giftag_qwc(12, false, false, 0, 0, 1, 0xE),
+            Reg128::from_u64_pair(1, u64::from(gs_reg::PRMODECONT)),
+            Reg128::from_u64_pair(
+                1u64 << 16, // FBP=0, FBW=1 (64px), PSMCT32
+                u64::from(gs_reg::FRAME_1),
+            ),
+            Reg128::from_u64_pair(
+                (1u64 << 32) | 0x0080, // ZBP=0x80, ZMSK=1
+                u64::from(gs_reg::ZBUF_1),
+            ),
+            Reg128::from_u64_pair(
+                (0x8000u64 << 32) | 0x8000u64, // XYOFFSET=(2048.0, 2048.0)
+                u64::from(gs_reg::XYOFFSET_1),
+            ),
+            Reg128::from_u64_pair(
+                (63u64 << 48) | (63u64 << 16), // SCISSOR=(0..=63, 0..=63)
+                u64::from(gs_reg::SCISSOR_1),
+            ),
+            Reg128::from_u64_pair(
+                (1u64 << 16) | (1u64 << 17), // ZTE=1, ZTST=ALWAYS(1)
+                u64::from(gs_reg::TEST_1),
+            ),
+            Reg128::from_u64_pair(0x0005, u64::from(gs_reg::CLAMP_1)),
+            Reg128::from_u64_pair(0, u64::from(gs_reg::TEX1_1)),
+            Reg128::from_u64_pair(
+                (1u64 << 48) | (0x0040u64 << 32), // DBP=0x40, DBW=1, DPSM=PSMCT32
+                u64::from(gs_reg::BITBLTBUF),
+            ),
+            Reg128::from_u64_pair(0, u64::from(gs_reg::TRXPOS)),
+            Reg128::from_u64_pair((4u64 << 32) | 4u64, u64::from(gs_reg::TRXREG)),
+            Reg128::from_u64_pair(0, u64::from(gs_reg::TRXDIR)),
+            // IMAGE upload of 4x4 texture (4 QWCs = 16 pixels): cols 0..1 = #C06040, cols 2..3 = #20A0E0.
+            make_giftag_qwc(4, false, false, 0, 2, 1, 0),
+        ];
+        for _row in 0..4 {
+            init_qwcs.push(Reg128::from_u32x4(
+                0x8040_60C0,
+                0x8040_60C0,
+                0x80E0_A020,
+                0x80E0_A020,
+            ));
+        }
+
+        // Bind TEX0_1 (`TBP0=0x40, TBW=1, PSMCT32, TW=2 [4], TH=2 [4], TCC=1, TFX=0 Modulate`)
+        // and draw 64x64 flat background clear sprite (`#102030`, `0x8030_2010`).
+        let tex0_val = 0x0040u64 | (1u64 << 14) | (2u64 << 26) | (2u64 << 30) | (1u64 << 34);
+        init_qwcs.push(make_giftag_qwc(5, true, false, 0, 0, 1, 0xE));
+        init_qwcs.push(Reg128::from_u64_pair(tex0_val, u64::from(gs_reg::TEX0_1)));
+        init_qwcs.push(Reg128::from_u64_pair(0x0006, u64::from(gs_reg::PRIM))); // Sprite flat
+        init_qwcs.push(Reg128::from_u64_pair(
+            0x3F80_0000_8030_2010u64,
+            u64::from(gs_reg::RGBAQ),
+        ));
+        init_qwcs.push(Reg128::from_u64_pair(
+            (0x8000u64 << 16) | 0x8000u64,
+            u64::from(gs_reg::XYZ2),
+        ));
+        init_qwcs.push(Reg128::from_u64_pair(
+            ((0x8000u64 + (64 << 4)) << 16) | (0x8000u64 + (64 << 4)),
+            u64::from(gs_reg::XYZ2),
+        ));
+
+        // Send init packet via DMAC D2 (`PATH3`) Normal mode from EE RDRAM `0x0002_0000`.
+        let init_ram = 0x0002_0000usize;
+        for (i, q) in init_qwcs.iter().enumerate() {
+            bus.ram[init_ram + i * 16..init_ram + (i + 1) * 16].copy_from_slice(&q.0.to_le_bytes());
+        }
+        bus.write32(0xB000_A010, init_ram as u32);
+        bus.write32(0xB000_A020, init_qwcs.len() as u32);
+        bus.write32(0xB000_A000, dmac::chcr_bits::STR | dmac::chcr_bits::DIR);
+        for _ in 0..80 {
+            bus.step_timers(2);
+        }
+        assert_eq!(bus.read32(0xB000_A000) & dmac::chcr_bits::STR, 0);
+        assert!(!bus.gif.is_any_path_busy());
+
+        // ---------------------------------------------------------------------
+        // 2. Assemble VU1 vertex-transform microprogram (`MPG` upload via VIF1):
+        //    Reads `TOP` via `XTOP vi01`, loads scale/offset (`[top+0]`, `[top+1]`),
+        //    copies GIFtag (`[top+2]`) + 3 vertices' UV/RGBA, transforms 3 positions
+        //    via `MUL` + `ADD` + `FTOI4` into `[top+16..top+25]`, executes `XGKICK`,
+        //    and halts with `E`-bit.
+        // ---------------------------------------------------------------------
+        let nop_u: u32 = 0x0000_02FF;
+        let nop_l: u32 = 0x8000_033C;
+        let mul_xyzw = |fd: u32, fs: u32, ft: u32| -> u32 {
+            (0xF << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x2A
+        };
+        let add_xyzw = |fd: u32, fs: u32, ft: u32| -> u32 {
+            (0xF << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x28
+        };
+        let ftoi4_xyzw =
+            |ft: u32, fs: u32| -> u32 { (0xF << 21) | (ft << 16) | (fs << 11) | 0x17D };
+        let lq = |ft: u32, imm11: u32, is: u32| -> u32 {
+            (0xF << 21) | (ft << 16) | (is << 11) | (imm11 & 0x7FF)
+        };
+        let sq = |fs: u32, imm11: u32, it: u32| -> u32 {
+            (0x01 << 25) | (0xF << 21) | (it << 16) | (fs << 11) | (imm11 & 0x7FF)
+        };
+        let xtop = |it: u32| -> u32 { 0x8000_0000 | (it << 16) | 0x6BC };
+        let xgkick = |is: u32| -> u32 { 0x8000_0000 | (is << 11) | 0x6FC };
+        let iaddiu = |it: u32, is: u32, imm15: u32| -> u32 {
+            (0x08 << 25) | (((imm15 >> 11) & 0xF) << 21) | (it << 16) | (is << 11) | (imm15 & 0x7FF)
+        };
+
+        let vu1_prog: &[(u32, u32)] = &[
+            // Setup base pointers and load scale (vf01), offset (vf02), GIFtag (vf03).
+            (nop_u, xtop(1)),
+            (nop_u, iaddiu(2, 1, 16)), // vi02 = TOP + 16 (output GIF packet)
+            (nop_u, lq(1, 0, 1)),      // vf01 = scale
+            (nop_u, lq(2, 1, 1)),      // vf02 = offset (+2048.0, +2048.0, z, 0)
+            (nop_u, lq(3, 2, 1)),      // vf03 = GIFtag
+            (nop_u, sq(3, 0, 2)),      // [out+0] = GIFtag
+            // Vertex 0: copy UV/RGBA, transform pos -> [out+3]
+            (nop_u, lq(4, 3, 1)),
+            (nop_u, sq(4, 1, 2)),
+            (nop_u, lq(5, 4, 1)),
+            (nop_u, sq(5, 2, 2)),
+            (nop_u, lq(6, 5, 1)),
+            (mul_xyzw(7, 6, 1), nop_l),
+            (add_xyzw(8, 7, 2), nop_l),
+            (ftoi4_xyzw(9, 8), nop_l),
+            (nop_u, sq(9, 3, 2)),
+            // Vertex 1: copy UV/RGBA, transform pos -> [out+6]
+            (nop_u, lq(4, 6, 1)),
+            (nop_u, sq(4, 4, 2)),
+            (nop_u, lq(5, 7, 1)),
+            (nop_u, sq(5, 5, 2)),
+            (nop_u, lq(6, 8, 1)),
+            (mul_xyzw(7, 6, 1), nop_l),
+            (add_xyzw(8, 7, 2), nop_l),
+            (ftoi4_xyzw(9, 8), nop_l),
+            (nop_u, sq(9, 6, 2)),
+            // Vertex 2: copy UV/RGBA, transform pos -> [out+9]
+            (nop_u, lq(4, 9, 1)),
+            (nop_u, sq(4, 7, 2)),
+            (nop_u, lq(5, 10, 1)),
+            (nop_u, sq(5, 8, 2)),
+            (nop_u, lq(6, 11, 1)),
+            (mul_xyzw(7, 6, 1), nop_l),
+            (add_xyzw(8, 7, 2), nop_l),
+            (ftoi4_xyzw(9, 8), nop_l),
+            (nop_u, sq(9, 9, 2)),
+            // Kick GIF PATH1 at `vi02` and halt cleanly via E-bit + delay slot.
+            (UPPER_BIT_E | nop_u, xgkick(2)),
+            (nop_u, nop_l),
+        ];
+
+        // Helper to push a 12-QWC triangle buffer (`scale`, `offset`, `GIFtag`, 3x `(UV, RGBA, pos)`).
+        let pack_tri_buf = |scale: [f32; 4],
+                            offset: [f32; 4],
+                            rgba: [u32; 4],
+                            verts: [([u32; 2], [f32; 3]); 3]|
+         -> Vec<u32> {
+            let mut words = Vec::with_capacity(12 * 4);
+            for f in scale {
+                words.push(f.to_bits());
+            }
+            for f in offset {
+                words.push(f.to_bits());
+            }
+            // GIFtag: PACKED, NLOOP=3, EOP=1, PRE=1, PRIM=0x011B (Tri+Gouraud+TME+FST),
+            // NREGS=3, REGS = [UV(3), RGBAQ(1), XYZ2(4)] -> 0x413.
+            let tag = make_giftag_qwc(3, true, true, 0x011B, 0, 3, 0x413);
+            words.extend_from_slice(tag.u32_lanes());
+            for (uv_fp, pos) in verts {
+                words.extend_from_slice(&[uv_fp[0], uv_fp[1], 0, 0]);
+                words.extend_from_slice(&rgba);
+                words.extend_from_slice(&[pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits(), 0]);
+            }
+            words
+        };
+
+        // Buffer 0 (Triangle A -> screen (4,4), (36,4), (4,36), unity white modulation)
+        let tri_a = pack_tri_buf(
+            [16.0, 16.0, 1.0, 1.0],
+            [2052.0, 2052.0, 100.0, 0.0],
+            [0x80, 0x80, 0x80, 0x80],
+            [
+                ([0, 0], [0.0, 0.0, 0.0]),
+                ([64, 0], [2.0, 0.0, 0.0]),
+                ([0, 64], [0.0, 2.0, 0.0]),
+            ],
+        );
+        // Buffer 1 (Triangle B -> screen (38,36), (58,36), (38,56), tinted modulation)
+        let tri_b = pack_tri_buf(
+            [10.0, 10.0, 1.0, 1.0],
+            [2086.0, 2084.0, 100.0, 0.0],
+            [0x80, 0x40, 0x40, 0x80],
+            [
+                ([0, 0], [0.0, 0.0, 0.0]),
+                ([64, 0], [2.0, 0.0, 0.0]),
+                ([0, 64], [0.0, 2.0, 0.0]),
+            ],
+        );
+
+        // ---------------------------------------------------------------------
+        // 3. Build VIF1 command stream in EE RDRAM and transfer via DMAC D1 Source Chain:
+        //    MPG (upload VU1 prog at 0) + BASE(0) + OFST(0x40) + STCYCL(1,1) +
+        //    UNPACK V4-32 FLG=1 NUM=12 (Buffer 0) + MSCAL(0) +
+        //    UNPACK V4-32 FLG=1 NUM=12 (Buffer 1) + MSCAL(0) + FLUSH.
+        // ---------------------------------------------------------------------
+        let mut vif_words: Vec<u32> = Vec::new();
+        // MPG NUM = vu1_prog.len(), addr = 0 (`0x4A`)
+        vif_words.push((0x4Au32 << 24) | ((vu1_prog.len() as u32) << 16));
+        for &(u, l) in vu1_prog {
+            vif_words.push(l);
+            vif_words.push(u);
+        }
+        vif_words.push(0x03u32 << 24); // BASE = 0x000
+        vif_words.push((0x02u32 << 24) | 0x0040); // OFST = 0x040
+        vif_words.push((0x01u32 << 24) | 0x0101); // STCYCL CL=1, WL=1
+                                                  // UNPACK V4-32 (`0x6C`), NUM=12, FLG=1 (bit 15 -> add TOPS = 0x000), addr=0
+        vif_words.push((0x6Cu32 << 24) | (12u32 << 16) | (1u32 << 15));
+        vif_words.extend_from_slice(&tri_a);
+        vif_words.push(0x14u32 << 24); // MSCAL 0 (latches TOP=0, swaps DBF=1 -> TOPS=0x40, runs VU1)
+                                       // UNPACK V4-32 (`0x6C`), NUM=12, FLG=1 (adds TOPS = 0x040!), addr=0
+        vif_words.push((0x6Cu32 << 24) | (12u32 << 16) | (1u32 << 15));
+        vif_words.extend_from_slice(&tri_b);
+        vif_words.push(0x14u32 << 24); // MSCAL 0 (waits for VU1, latches TOP=0x40, runs VU1)
+        vif_words.push(0x11u32 << 24); // FLUSH (waits for VU1 + GIF PATH1 to complete)
+        while !vif_words.len().is_multiple_of(4) {
+            vif_words.push(0); // Pad to QWC boundary with NOP
+        }
+        let vif_qwc = (vif_words.len() / 4) as u32;
+
+        // Place DMAC D1 Source Chain (`END`, QWC = vif_qwc) at EE RDRAM `0x0003_0000`.
+        let chain_ram = 0x0003_0000usize;
+        let dmatag_lo = (vif_qwc & 0xFFFF) | (7u32 << 28); // END
+        bus.ram[chain_ram..chain_ram + 4].copy_from_slice(&dmatag_lo.to_le_bytes());
+        bus.ram[chain_ram + 4..chain_ram + 8].copy_from_slice(&0u32.to_le_bytes());
+        for (i, w) in vif_words.iter().enumerate() {
+            let off = chain_ram + 16 + i * 4;
+            bus.ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // Launch DMAC D1 (`VIF1`) Source Chain (`DIR=1, MOD=1, STR=1`).
+        bus.write32(0xB000_9030, chain_ram as u32);
+        bus.write32(
+            0xB000_9000,
+            dmac::chcr_bits::DIR | (1 << 2) | dmac::chcr_bits::STR,
+        );
+
+        // Step deterministically until D1, VIF1, VU1, and GIF are completely idle.
+        for _ in 0..600 {
+            bus.step_timers(2);
+            if (bus.read32(0xB000_9000) & dmac::chcr_bits::STR) == 0
+                && bus.vif1.is_idle()
+                && !bus.vu1.running
+                && !bus.gif.is_any_path_busy()
+            {
+                break;
+            }
+        }
+        assert_eq!(bus.read32(0xB000_9000) & dmac::chcr_bits::STR, 0);
+        assert!(bus.vif1.is_idle());
+        assert!(!bus.vu1.running);
+        assert!(!bus.gif.is_any_path_busy());
+        assert_eq!(bus.vif1.top, 0x0040); // Confirms second buffer TOP swap happened!
+
+        // ---------------------------------------------------------------------
+        // 4. Read back entire 64x64 PSMCT32 framebuffer (`1024` QWCs) into EE RDRAM
+        //    at `0x0004_0000` via hardware `TRXDIR=1 + VIF1_STAT.FDR=1 + GS_BUSDIR=1 + DMAC D1 DIR=0`.
+        // ---------------------------------------------------------------------
+        let readback_setup = [
+            make_giftag_qwc(4, true, false, 0, 0, 1, 0xE),
+            Reg128::from_u64_pair(1u64 << 16, u64::from(gs_reg::BITBLTBUF)), // SBP=0, SBW=1, PSMCT32
+            Reg128::from_u64_pair(0, u64::from(gs_reg::TRXPOS)),
+            Reg128::from_u64_pair((64u64 << 32) | 64u64, u64::from(gs_reg::TRXREG)),
+            Reg128::from_u64_pair(1, u64::from(gs_reg::TRXDIR)), // Local -> Host
+        ];
+        for q in readback_setup {
+            bus.write128(0xB000_6000, q);
+        }
+        bus.step_timers(12);
+        assert!(bus.gs.is_local_to_host_active());
+
+        let fb_out_ram = 0x0004_0000u32;
+        bus.write32(0xB000_E010, 1 << 1); // Clear D_STAT.CIS1
+        bus.write32(0xB000_3C00, 1 << 23); // VIF1_STAT.FDR = 1 (VIF1 -> Mem)
+        bus.write64(0xB200_1040, 1); // GS_BUSDIR = 1 (GS -> EE)
+        bus.write32(0xB000_9010, fb_out_ram); // D1_MADR
+        bus.write32(0xB000_9020, 1024); // D1_QWC = 64 * 64 * 4 / 16
+        bus.write32(0xB000_9000, dmac::chcr_bits::STR); // DIR=0, MOD=0, STR=1
+
+        for _ in 0..1100 {
+            bus.step_timers(2);
+            if (bus.read32(0xB000_9000) & dmac::chcr_bits::STR) == 0 {
+                break;
+            }
+        }
+        assert_eq!(bus.read32(0xB000_9000) & dmac::chcr_bits::STR, 0);
+        assert_eq!(bus.read32(0xB000_9020), 0);
+        assert_ne!(bus.read32(0xB000_E010) & (1 << 1), 0); // D_STAT.CIS1 set!
+
+        // Restore normal EE -> GS bus direction.
+        bus.write64(0xB200_1040, 0);
+        bus.write32(0xB000_3C00, 0);
+
+        let fb_pixel = |x: u32, y: u32| -> u32 {
+            let off = (fb_out_ram as usize) + ((y * 64 + x) as usize) * 4;
+            u32::from_le_bytes([
+                bus.ram[off],
+                bus.ram[off + 1],
+                bus.ram[off + 2],
+                bus.ram[off + 3],
+            ])
+        };
+
+        // Assert exact pixels read back into EE RDRAM!
+        // Background outside both triangles:
+        assert_eq!(fb_pixel(60, 4), 0x8030_2010);
+        assert_eq!(fb_pixel(2, 2), 0x8030_2010);
+        // Triangle A (Buffer 0, TOP=0x000, textured unity modulation):
+        assert_eq!(fb_pixel(8, 8), 0x8040_60C0); // Left half of 4x4 texture
+        assert_eq!(fb_pixel(24, 6), 0x80E0_A020); // Right half of 4x4 texture
+                                                  // Triangle B (Buffer 1, TOP=0x040, tinted modulation via double-buffered XTOP + XGKICK):
+        assert_eq!(fb_pixel(40, 40), 0x8020_30C0); // Left half * (0x80, 0x40, 0x40) >> 7
+        assert_eq!(fb_pixel(50, 38), 0x8070_5020); // Right half * (0x80, 0x40, 0x40) >> 7
+
+        assert_eq!(bus.pending_ee_mmio_error, None);
+        assert_eq!(bus.dmac.unimplemented_transfer, None);
     }
 }

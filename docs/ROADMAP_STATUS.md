@@ -25,6 +25,6 @@
 - `VU1` cycle-accurate parallel timing and cycle-accurate stall backpressure deferred to Phase 4.
 
 ## Phase 2b Scope
-- **GS Software Rasterizer (`ps2-gs`)**: Implement the platform-independent GS software renderer.
-- **GS Dump Runner (`ps2-gs-runner`)**: Headless `.gs` dump replay and golden PNG pixel comparison.
-- **`VU1 XGKICK -> GIF PATH1`**: `VU1` micromode `XGKICK` feeding `GIF PATH1` (`GIF_CNT[20..=29]`, `TOP`/`XTOP`).
+- **GS Software Rasterizer (`ps2-gs`)**: Platform-independent GS software renderer (Steps 1–3c complete; `22/22` GS Render Gate + `22/22` GS ELF Gate + `10/15 PASS, 5 KNOWN-DIFF` PCSX2-observed probes).
+- **GS Dump Runner (`ps2-gs-runner`)**: Headless `.gsp`/`.gs` replay, golden PNG comparison, and PCSX2 ELF emitter.
+- **`VU1 XGKICK -> GIF PATH1` & `DMAC D1` VRAM Readback**: Complete (`XTOP`/`XITOP`/`XGKICK` live VU1 memory streaming, `GIF_CNT[20..=29]`, second-`XGKICK` stall, `VIF1` double-buffering, hardware-accurate `D1` `VIF1` `DIR == 0` `GS -> EE` readback, and full end-to-end 3D pipeline integration test).

@@ -22,6 +22,7 @@
 //!     and interleaved slice transfers (`TQWC` quadwords transferred followed by `SQWC * 16` byte skip
 //!     on `MADR` after every slice, including the final slice).
 
+use crate::bus::gs_stub::GsPrivilegedStub;
 use crate::gif::GifUnit;
 use crate::scheduler::{HardwareEventKind, Scheduler};
 use crate::vif::VifUnit;
@@ -587,8 +588,14 @@ impl EeDmac {
         }
     }
 
-    /// Return `true` if `ch_idx` (`VIF0` or `VIF1`) is active and not currently blocked on VIF FIFO / `REFS`.
-    pub fn vif_channel_can_step(&self, ch_idx: usize, vif: &VifUnit) -> bool {
+    /// Return `true` if `ch_idx` (`VIF0` or `VIF1`) is active and not currently blocked on VIF FIFO,
+    /// `REFS`, or `GS -> EE` readback readiness (`D1 DIR == 0`, `VIF1_STAT.FDR == 1`, `GS_BUSDIR == 1`).
+    pub fn vif_channel_can_step(
+        &self,
+        ch_idx: usize,
+        vif: &VifUnit,
+        gs: &GsPrivilegedStub,
+    ) -> bool {
         if !self.dma_enabled() || ch_idx > dmac_ch::VIF1 {
             return false;
         }
@@ -596,8 +603,18 @@ impl EeDmac {
         if (ch.chcr & chcr_bits::STR) == 0 {
             return false;
         }
-        if ch_idx == dmac_ch::VIF1 && vif.fdr && (ch.chcr & chcr_bits::DIR) == 0 {
-            return false;
+        if ch_idx == dmac_ch::VIF1 {
+            if (ch.chcr & chcr_bits::DIR) == 0 {
+                // Hardware `GS -> EE` Local-to-Host VRAM readback travels `GS -> GIF (BUSDIR=1) ->
+                // VIF1 (FDR=1) -> DMAC D1 (DIR=0, MOD=0)` (`ps2tek` `#dmacio`, `Play! Vif1.cpp`, `FETCHED`).
+                return vif.fdr
+                    && gs.busdir_gs_to_ee()
+                    && ch.mode() == 0
+                    && (ch.qwc == 0 || gs.is_local_to_host_active());
+            }
+            if vif.fdr {
+                return false;
+            }
         }
         self.fifo_channel_can_step_inner(ch_idx, vif)
     }
@@ -619,14 +636,19 @@ impl EeDmac {
 
     /// Advance `ch_idx` (`dmac_ch::VIF0` or `dmac_ch::VIF1`) by at most one BUSCLK beat (`1` tag or `1` QWC).
     ///
+    /// For `D1` (`VIF1`) with `CHCR.DIR == 0`, `VIF1_STAT.FDR == 1`, and `GS_BUSDIR == 1`, pulls
+    /// `1` QWC per BUSCLK (`2` EE cycles) from [`GsPrivilegedStub::read_local_to_host_qwc`] into EE
+    /// RDRAM or Scratchpad (bit 31) and raises `D_STAT.CIS1` on completion.
+    ///
     /// Returns `true` if the channel advanced or completed (so another BUSCLK tick may be needed),
-    /// or `false` if blocked (DMAC disabled/suspended, VIF FIFO full, or `REFS` stall).
+    /// or `false` if blocked (DMAC disabled/suspended, VIF FIFO full, `REFS` stall, or GS readback not ready).
     pub fn step_vif_channel(
         &mut self,
         ch_idx: usize,
         vif: &mut VifUnit,
-        ram: &[u8],
-        scratchpad: &[u8],
+        gs: &mut GsPrivilegedStub,
+        ram: &mut [u8],
+        scratchpad: &mut [u8],
     ) -> bool {
         if !self.dma_enabled() || ch_idx > dmac_ch::VIF1 {
             return false;
@@ -635,11 +657,50 @@ impl EeDmac {
             self.fifo_dma[ch_idx] = FifoDmaState::default();
             return false;
         }
-        if ch_idx == dmac_ch::VIF1 && vif.fdr && (self.channels[ch_idx].chcr & chcr_bits::DIR) == 0
-        {
-            return false;
+        if ch_idx == dmac_ch::VIF1 {
+            if (self.channels[ch_idx].chcr & chcr_bits::DIR) == 0 {
+                if !vif.fdr || !gs.busdir_gs_to_ee() || self.channels[ch_idx].mode() != 0 {
+                    return false;
+                }
+                return self.step_gs_readback_channel(dmac_ch::VIF1, gs, ram, scratchpad);
+            }
+            if vif.fdr {
+                return false;
+            }
         }
         self.step_fifo_channel_inner(ch_idx, vif, ram, scratchpad)
+    }
+
+    /// Pull one 128-bit quadword from an active GS `Local -> Host` (`TRXDIR == 1`) transfer into
+    /// EE RDRAM or Scratchpad (when `MADR` bit 31 is set), advancing `MADR += 16` and `QWC -= 1`.
+    fn step_gs_readback_channel(
+        &mut self,
+        ch_idx: usize,
+        gs: &mut GsPrivilegedStub,
+        ram: &mut [u8],
+        scratchpad: &mut [u8],
+    ) -> bool {
+        let qwc_left = self.channels[ch_idx].qwc;
+        if qwc_left == 0 {
+            self.complete_channel(ch_idx);
+            self.fifo_dma[ch_idx] = FifoDmaState::default();
+            return true;
+        }
+        let Some(qwc) = gs.read_local_to_host_qwc() else {
+            return false;
+        };
+        let dst_addr = self.channels[ch_idx].madr;
+        write_dest_qwc(ram, scratchpad, dst_addr, qwc);
+
+        let ch = &mut self.channels[ch_idx];
+        let spr_bit = dst_addr & 0x8000_0000;
+        ch.madr = spr_bit | (dst_addr.wrapping_add(16) & 0x7FFF_FFF0);
+        ch.qwc = qwc_left - 1;
+        if ch.qwc == 0 {
+            self.complete_channel(ch_idx);
+            self.fifo_dma[ch_idx] = FifoDmaState::default();
+        }
+        true
     }
 
     /// Advance `D2` (`GIF` `PATH3`) by at most one BUSCLK beat (`1` source-chain tag or `1` QWC).
@@ -800,6 +861,20 @@ impl EeDmac {
 
         match ch_idx {
             dmac_ch::VIF0 | dmac_ch::VIF1 => {
+                let ch = &self.channels[ch_idx];
+                // On `VIF1`, `DIR == 0` (`GS -> EE` VRAM readback) is supported in Normal mode (`MOD == 0`).
+                if ch_idx == dmac_ch::VIF1 && (ch.chcr & chcr_bits::DIR) == 0 && ch.mode() != 0 {
+                    self.fifo_dma[ch_idx] = FifoDmaState::default();
+                    self.unimplemented_transfer = Some(UnimplementedDmaTransfer {
+                        channel: ch_idx as u8,
+                        channel_name: DmaChannel::name(ch_idx),
+                        chcr: ch.chcr,
+                        madr: ch.madr,
+                        qwc: ch.qwc,
+                        tadr: ch.tadr,
+                    });
+                    return;
+                }
                 // Scheduler-driven 1 QWC per BUSCLK (2 EE cycles): transfer runs incrementally
                 // in `step_vif_channel` and honors VIF FIFO backpressure mid-packet.
                 scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
@@ -807,8 +882,8 @@ impl EeDmac {
             }
             dmac_ch::GIF => {
                 let ch = &self.channels[ch_idx];
-                // TODO(verify): `ps2tek` is silent on GIF->EE VRAM DMA readback (`DIR == 0`),
-                // `Interleave` mode on `D2`, and `CHCR.TTE` 64-to-128 expansion on `GIF`.
+                // On real PS2 hardware, `D2` (`GIF`) is unidirectional `EE -> GS` (`ps2tek` `#dmacio`:
+                // `CHCR.DIR` is only effective for `VIF1` and `SIF2`; `GS -> EE` VRAM readback uses `D1`).
                 if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 || ch.tte() {
                     self.fifo_dma[ch_idx] = FifoDmaState::default();
                     self.unimplemented_transfer = Some(UnimplementedDmaTransfer {
@@ -1186,6 +1261,19 @@ fn read_source_qwc(ram: &[u8], scratchpad: &[u8], addr: u32, allow_spr: bool) ->
     out
 }
 
+/// Write one 16-byte aligned quadword to EE RAM or Scratchpad (`bit 31` selects 16 KB Scratchpad).
+#[inline]
+fn write_dest_qwc(ram: &mut [u8], scratchpad: &mut [u8], addr: u32, qwc: ps2_common::Reg128) {
+    let bytes = qwc.0.to_le_bytes();
+    if (addr & 0x8000_0000) != 0 {
+        let off = (addr as usize) & (SCRATCHPAD_SIZE - 16);
+        scratchpad[off..off + 16].copy_from_slice(&bytes);
+    } else {
+        let off = (addr as usize) & (EE_RAM_SIZE - 16);
+        ram[off..off + 16].copy_from_slice(&bytes);
+    }
+}
+
 #[inline(always)]
 fn read_le_u32(buf: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
@@ -1389,6 +1477,7 @@ mod tests {
         let mut spr = vec![0u8; SCRATCHPAD_SIZE];
         let mut sched = Scheduler::new();
         let mut vif0 = VifUnit::new(VifKind::Vif0);
+        let mut gs = GsPrivilegedStub::new();
         let mut vu0 = VuState::new();
         let mut vu0_micro = vec![0u8; 0x1000];
         let mut vu0_data = vec![0u8; 0x1000];
@@ -1431,7 +1520,7 @@ mod tests {
         // `work_words` holds 4 QWCs (QWCs 0..3) and `dma_fifo` holds 8 QWCs (QWCs 4..11).
         // Starting at QWC 12, DMAC must stall mid-packet with `STR == 1` and `QWC == 8`.
         for _ in 0..30 {
-            dmac.step_vif_channel(dmac_ch::VIF0, &mut vif0, &ram, &spr);
+            dmac.step_vif_channel(dmac_ch::VIF0, &mut vif0, &mut gs, &mut ram, &mut spr);
             vif0.step(&mut vu0, &mut vu0_micro, &mut vu0_data, None);
         }
         assert!(vif0.stat_vis);
@@ -1443,7 +1532,7 @@ mod tests {
         vif0.write32(0x1000_3810, 0x08);
         for _ in 0..30 {
             vif0.step(&mut vu0, &mut vu0_micro, &mut vu0_data, None);
-            dmac.step_vif_channel(dmac_ch::VIF0, &mut vif0, &ram, &spr);
+            dmac.step_vif_channel(dmac_ch::VIF0, &mut vif0, &mut gs, &mut ram, &mut spr);
         }
         vif0.step(&mut vu0, &mut vu0_micro, &mut vu0_data, None);
         assert_eq!(dmac.channels[dmac_ch::VIF0].qwc, 0);
@@ -1464,6 +1553,7 @@ mod tests {
         let mut spr = vec![0u8; SCRATCHPAD_SIZE];
         let mut sched = Scheduler::new();
         let mut vif1 = VifUnit::new(VifKind::Vif1);
+        let mut gs = GsPrivilegedStub::new();
         let mut vu1 = VuState::new();
         let mut vu1_micro = vec![0u8; 0x4000];
         let mut vu1_data = vec![0u8; 0x4000];
@@ -1493,7 +1583,7 @@ mod tests {
         );
 
         for _ in 0..8 {
-            dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &ram, &spr);
+            dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr);
             vif1.step(&mut vu1, &mut vu1_micro, &mut vu1_data, Some(&mut gif));
         }
 
@@ -1504,5 +1594,108 @@ mod tests {
             let word = read_le_u32(&vu1_data, 4 * 16 + i * 4);
             assert_eq!(word, [0x11u32, 0x22, 0x33, 0x44][i]);
         }
+    }
+
+    #[test]
+    fn dmac_vif1_d1_dir0_gs_local_to_host_readback_rdram_and_scratchpad() {
+        use crate::bus::gs_stub::gs_reg;
+        use crate::bus::intc::EeIntc;
+        use crate::vif::{VifKind, VifUnit};
+        use ps2_gs::PixelFormat;
+
+        let mut dmac = EeDmac::new();
+        let mut ram = vec![0u8; EE_RAM_SIZE];
+        let mut spr = vec![0u8; SCRATCHPAD_SIZE];
+        let mut sched = Scheduler::new();
+        let mut vif1 = VifUnit::new(VifKind::Vif1);
+        let mut gs = GsPrivilegedStub::new();
+        let mut intc = EeIntc::new();
+
+        // Populate a 4x2 PSMCT32 region at (2, 1) in GS VRAM (`FBP=0, FBW=1`).
+        let expected: [u32; 8] = [
+            0x8011_2233,
+            0x8044_5566,
+            0x8077_8899,
+            0x80AA_BBCC,
+            0x80DE_AD01,
+            0x80BE_EF02,
+            0x80CA_FE03,
+            0x80BA_BE04,
+        ];
+        for (idx, &px) in expected.iter().enumerate() {
+            let x = 2 + (idx as u32 % 4);
+            let y = 1 + (idx as u32 / 4);
+            gs.core
+                .vram
+                .write_pixel_raw(PixelFormat::Psmct32, 0, 1, x, y, px);
+        }
+
+        // Configure GS Local -> Host (`TRXDIR = 1`): SBP=0, SBW=1, SPSM=PSMCT32, SSA=(2,1), RR=(4x2).
+        assert!(gs.write_internal_reg(gs_reg::BITBLTBUF, 1 << 16, &mut intc));
+        assert!(gs.write_internal_reg(gs_reg::TRXPOS, (1u64 << 16) | 2u64, &mut intc));
+        assert!(gs.write_internal_reg(gs_reg::TRXREG, (2u64 << 32) | 4u64, &mut intc));
+        assert!(gs.write_internal_reg(gs_reg::TRXDIR, 1, &mut intc));
+        assert!(gs.is_local_to_host_active());
+
+        // Arm D1 (`VIF1`) with DIR=0, MOD=0, MADR=0x2000, QWC=2 (`8` 32-bit pixels = 2 QWCs).
+        dmac.write32(0x1000_9010, 0x2000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_9020, 2, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_9000, chcr_bits::STR, &mut ram, &mut spr, &mut sched);
+
+        // Must stall while VIF1_STAT.FDR == 0 and GS_BUSDIR == 0!
+        assert!(!dmac.vif_channel_can_step(dmac_ch::VIF1, &vif1, &gs));
+        assert!(!dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr));
+
+        // Setting FDR=1 alone still stalls while GS_BUSDIR == 0.
+        vif1.write32(0x1000_3C00, 1 << 23);
+        assert!(!dmac.vif_channel_can_step(dmac_ch::VIF1, &vif1, &gs));
+
+        // Setting GS_BUSDIR=1 unblocks `1 QWC / BUSCLK` readback into EE RDRAM.
+        gs.write64(0x1200_1040, 1);
+        assert!(dmac.vif_channel_can_step(dmac_ch::VIF1, &vif1, &gs));
+
+        // Beat 1 transfers QWC 0 (4 pixels), keeping STR=1, QWC=1, MADR=0x2010.
+        assert!(dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr));
+        assert_eq!(dmac.channels[dmac_ch::VIF1].qwc, 1);
+        assert_eq!(dmac.channels[dmac_ch::VIF1].madr, 0x2010);
+        assert_ne!(dmac.channels[dmac_ch::VIF1].chcr & chcr_bits::STR, 0);
+
+        // Beat 2 transfers QWC 1 (4 pixels), clears STR, sets D_STAT.CIS1, and advances MADR=0x2020.
+        assert!(dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr));
+        assert_eq!(dmac.channels[dmac_ch::VIF1].qwc, 0);
+        assert_eq!(dmac.channels[dmac_ch::VIF1].madr, 0x2020);
+        assert_eq!(dmac.channels[dmac_ch::VIF1].chcr & chcr_bits::STR, 0);
+        assert_ne!(dmac.d_stat & (1 << 1), 0);
+        for (i, &exp) in expected.iter().enumerate() {
+            assert_eq!(read_le_u32(&ram, 0x2000 + i * 4), exp);
+        }
+
+        // Verify Scratchpad destination (`MADR` bit 31 = 0x8000_0200) with unaligned 3x1 `PSMCT24`
+        // (`9` bytes -> 1 QWC zero-padded tail).
+        gs.core
+            .vram
+            .write_pixel_raw(PixelFormat::Psmct24, 0, 1, 0, 0, 0x0011_2233);
+        gs.core
+            .vram
+            .write_pixel_raw(PixelFormat::Psmct24, 0, 1, 1, 0, 0x0044_5566);
+        gs.core
+            .vram
+            .write_pixel_raw(PixelFormat::Psmct24, 0, 1, 2, 0, 0x0077_8899);
+        assert!(gs.write_internal_reg(gs_reg::BITBLTBUF, (1u64 << 24) | (1u64 << 16), &mut intc));
+        assert!(gs.write_internal_reg(gs_reg::TRXPOS, 0, &mut intc));
+        assert!(gs.write_internal_reg(gs_reg::TRXREG, (1u64 << 32) | 3u64, &mut intc));
+        assert!(gs.write_internal_reg(gs_reg::TRXDIR, 1, &mut intc));
+
+        dmac.write32(0x1000_E010, 1 << 1, &mut ram, &mut spr, &mut sched); // Clear CIS1
+        dmac.write32(0x1000_9010, 0x8000_0200, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_9020, 1, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_9000, chcr_bits::STR, &mut ram, &mut spr, &mut sched);
+        assert!(dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr));
+        assert_eq!(dmac.channels[dmac_ch::VIF1].madr, 0x8000_0210); // Bit 31 preserved!
+        assert_ne!(dmac.d_stat & (1 << 1), 0);
+        assert_eq!(
+            &spr[0x0200..0x0210],
+            &[0x33, 0x22, 0x11, 0x66, 0x55, 0x44, 0x99, 0x88, 0x77, 0, 0, 0, 0, 0, 0, 0]
+        );
     }
 }

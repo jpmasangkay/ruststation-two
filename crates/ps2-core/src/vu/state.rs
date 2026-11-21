@@ -75,6 +75,9 @@ pub struct VuState {
     pub branch_delay_active: bool,
     /// Pending branch target in 8-byte LIW instruction units.
     pub branch_delay_target: u16,
+    /// Stalls the instruction after a second `VU1` `XGKICK` until the active `GIF PATH1` transfer finishes
+    /// (`local/ps2tek/index.html` `#vupipelining`, `FETCHED`).
+    pub xgkick_stall: bool,
     /// Micro-mode pipeline timing and hazard tracker.
     pub pipeline: VuPipeline,
 }
@@ -109,6 +112,7 @@ impl VuState {
             finish_after_slot: false,
             branch_delay_active: false,
             branch_delay_target: 0,
+            xgkick_stall: false,
             pipeline: VuPipeline::new(),
         }
     }
@@ -124,6 +128,7 @@ impl VuState {
         self.finish_after_slot = false;
         self.branch_delay_active = false;
         self.branch_delay_target = 0;
+        self.xgkick_stall = false;
         self.pipeline.reset();
     }
 
@@ -188,6 +193,7 @@ impl VuState {
         self.finish_after_slot = false;
         self.branch_delay_active = false;
         self.branch_delay_target = 0;
+        self.xgkick_stall = false;
         self.pipeline.on_start_micro(self.clip_flag);
     }
 }

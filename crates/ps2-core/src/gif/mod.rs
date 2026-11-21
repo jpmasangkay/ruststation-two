@@ -2,7 +2,7 @@
 //!
 //! Primary source references (`local/ps2tek/index.html`):
 //! - `#gif`, `#gifio`, `#giftags`, `#gifdataformats`, `#gifpath3masking`:
-//!   * `PATH1` (`VU1 XGKICK`, deferred to Phase 2b; queue slot + arbitration modeled now) >
+//!   * `PATH1` (`VU1 XGKICK`, live VU1 Data Memory streaming with modulo-1024 QWC wraparound) >
 //!     `PATH2` (`VIF1 DIRECT` / `DIRECTHL`) > `PATH3` (`DMAC D2` / `0x1000_6000` 16-QWC FIFO).
 //!   * `GIF_CTRL` (`0x1000_3000`, W): bit 0 `RST` (reset GIF), bit 3 `PSE` (pause).
 //!   * `GIF_MODE` (`0x1000_3010`, W): bit 0 `M3R` (mask PATH3; deferred until ongoing DMA ends), bit 2 `IMT` (intermittent mode).
@@ -23,11 +23,31 @@ pub const PATH3_FIFO_CAPACITY: usize = 16;
 /// Pre-allocated `PATH2` input/staging FIFO capacity (quadwords).
 const PATH2_QUEUE_CAPACITY: usize = 4096;
 
-/// Pre-allocated `PATH1` queue capacity (quadwords; `XGKICK` arrives in Phase 2b).
+/// Pre-allocated `PATH1` queue capacity (quadwords; legacy unit-test fallback when VU1 memory is not attached).
 const PATH1_QUEUE_CAPACITY: usize = 256;
+
+/// Size in bytes of `VU1` Data Memory (`16 KB` = `1024` quadwords; `ps2tek` `#memorymap`, `FETCHED`).
+pub const VU1_DATA_MEM_SIZE: usize = 0x4000;
+
+/// 10-bit quadword address mask for `VU1` Data Memory (`0..=1023`, wrapping modulo `16 KB`).
+pub const VU1_DATA_QWC_MASK: u16 = 0x03FF;
+
+/// Explicit safety cap on quadwords consumed by a single `VU1 XGKICK` `PATH1` transfer
+/// lacking `EOP == 1` (`G-035`).
+pub const MAX_PATH1_QWC_PER_KICK: u32 = 65_536;
 
 /// Fixed number of captured `PATH2` packet metadata records for Step 3 diagnostics.
 const CAPTURE_META_SLOTS: usize = 256;
+
+/// Result of stepping [`GifUnit`] by one BUSCLK beat (`1` GIFtag or payload QWC).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GifStepOutcome {
+    /// `true` when GIF consumed input or completed a state transition on this beat.
+    pub progressed: bool,
+    /// `true` when an active `PATH1 XGKICK` transfer finished and promoted a queued second `XGKICK`,
+    /// releasing any `VU1` second-`XGKICK` stall (`ps2tek` `#vupipelining`, `FETCHED`).
+    pub path1_stall_released: bool,
+}
 
 /// Active GIF arbitration path index (`GIF_STAT.APATH`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -167,7 +187,13 @@ pub struct GifUnit {
     last_tag_words: [u32; 4],
     /// Internal `Q` register initialized to `1.0f` (`0x3F80_0000`) on `NLOOP > 0` GIFtag (`#giftags`).
     internal_q: u32,
-    /// Pre-allocated input queues for `PATH1`, `PATH2`, and `PATH3` (`16` QWCs for `PATH3`).
+    /// Live `VU1 XGKICK` `PATH1` QWC read pointer (`0..=1023`, wraps modulo `16 KB`; `None` when idle).
+    path1_active_addr: Option<u16>,
+    /// 1-deep queued second `VU1 XGKICK` QWC starting address waiting behind `path1_active_addr`.
+    path1_queued_addr: Option<u16>,
+    /// Number of QWCs consumed by the current `XGKICK` stream (bounded by [`MAX_PATH1_QWC_PER_KICK`]).
+    path1_qwc_count: u32,
+    /// Pre-allocated input queues for `PATH1` (unit tests), `PATH2`, and `PATH3` (`16` QWCs for `PATH3`).
     path1_queue: QwcFifo,
     path2_queue: QwcFifo,
     path3_queue: QwcFifo,
@@ -202,6 +228,9 @@ impl GifUnit {
             cursors: [GifPathCursor::default(); 3],
             last_tag_words: [0; 4],
             internal_q: 0x3F80_0000,
+            path1_active_addr: None,
+            path1_queued_addr: None,
+            path1_qwc_count: 0,
             path1_queue: QwcFifo::with_capacity(PATH1_QUEUE_CAPACITY),
             path2_queue: QwcFifo::with_capacity(PATH2_QUEUE_CAPACITY),
             path3_queue: QwcFifo::with_capacity(PATH3_FIFO_CAPACITY),
@@ -230,6 +259,9 @@ impl GifUnit {
         }
         self.last_tag_words = [0; 4];
         self.internal_q = 0x3F80_0000;
+        self.path1_active_addr = None;
+        self.path1_queued_addr = None;
+        self.path1_qwc_count = 0;
         self.path1_queue.clear();
         self.path2_queue.clear();
         self.path3_queue.clear();
@@ -252,10 +284,43 @@ impl GifUnit {
             && self.cursors[GifPath::Path3.cursor_index()].tag.format == GifDataFormat::Image
     }
 
+    /// Return `true` if `PATH1` currently has an active live `VU1 XGKICK` transfer.
+    #[inline(always)]
+    pub const fn path1_stream_active(&self) -> bool {
+        self.path1_active_addr.is_some()
+    }
+
+    /// Initiate or queue a `VU1 XGKICK` `PATH1` transfer starting at `addr_qwc & 0x3FF`.
+    ///
+    /// Returns `false` if `PATH1` was idle and started immediately (VU1 continues concurrently), or
+    /// `true` if an earlier `PATH1` transfer was already active and this kick was queued (the
+    /// instruction after the second `XGKICK` must stall until the first finishes; `ps2tek`
+    /// `#vupipelining`, `FETCHED`).
+    pub fn kick_path1_xgkick(&mut self, addr_qwc: u16) -> bool {
+        let addr = addr_qwc & VU1_DATA_QWC_MASK;
+        if self.path1_active_addr.is_none() {
+            self.path1_active_addr = Some(addr);
+            self.path1_qwc_count = 0;
+            false
+        } else {
+            if let Some(prev_queued) = self.path1_queued_addr {
+                tracing::warn!(
+                    prev_queued,
+                    new_addr = addr,
+                    "GIF PATH1 second-XGKICK queue slot overwritten before prior handoff"
+                );
+            }
+            self.path1_queued_addr = Some(addr);
+            true
+        }
+    }
+
     /// Return `true` if `PATH1` or `PATH2` has active or queued work (`VIF1 FLUSH` / `MSCALF`).
     #[inline]
     pub fn is_path1_or_path2_busy(&self) -> bool {
-        !self.path1_queue.is_empty()
+        self.path1_active_addr.is_some()
+            || self.path1_queued_addr.is_some()
+            || !self.path1_queue.is_empty()
             || !self.path2_queue.is_empty()
             || matches!(self.active_path, Some(GifPath::Path1 | GifPath::Path2))
     }
@@ -407,30 +472,71 @@ impl GifUnit {
         }
     }
 
+    #[inline(always)]
+    fn has_path1_data(&self, has_vu1_mem: bool) -> bool {
+        (has_vu1_mem && self.path1_active_addr.is_some()) || !self.path1_queue.is_empty()
+    }
+
+    #[inline]
+    fn peek_path_qwc(&self, path: GifPath, vu1_data: Option<&[u8]>) -> Option<Reg128> {
+        if path == GifPath::Path1 {
+            if let Some(addr) = self.path1_active_addr {
+                let mem = vu1_data?;
+                debug_assert!(mem.len() >= VU1_DATA_MEM_SIZE);
+                if mem.len() < VU1_DATA_MEM_SIZE {
+                    return None;
+                }
+                let off = usize::from(addr & VU1_DATA_QWC_MASK) * 16;
+                let mut bytes = [0u8; 16];
+                bytes.copy_from_slice(&mem[off..off + 16]);
+                return Some(Reg128::from_u128(u128::from_le_bytes(bytes)));
+            }
+        }
+        self.queue_for_path(path).peek()
+    }
+
+    #[inline]
+    fn consume_path_qwc(&mut self, path: GifPath) {
+        if path == GifPath::Path1 {
+            if let Some(addr) = self.path1_active_addr {
+                self.path1_active_addr = Some(addr.wrapping_add(1) & VU1_DATA_QWC_MASK);
+                self.path1_qwc_count = self.path1_qwc_count.saturating_add(1);
+                return;
+            }
+        }
+        let _ = self.queue_for_path_mut(path).pop();
+    }
+
     /// Return `true` if `GIF` currently has unblocked work that [`Self::step`] can execute.
     pub fn can_step(&self, gs: &GsPrivilegedStub) -> bool {
+        self.can_step_with_vu1_mem(gs, None)
+    }
+
+    /// Return `true` if `GIF` currently has unblocked work (including live `VU1 XGKICK` `PATH1`).
+    pub fn can_step_with_vu1_mem(&self, gs: &GsPrivilegedStub, vu1_data: Option<&[u8]>) -> bool {
         if self.paused || gs.busdir_gs_to_ee() {
             return false;
         }
+        let has_vu1 = vu1_data.is_some();
         let candidate = match self.active_path {
             Some(GifPath::Path3)
                 if self.imt
                     && self.cursors[GifPath::Path3.cursor_index()].sub_qwc_half == 0
-                    && (!self.path1_queue.is_empty() || !self.path2_queue.is_empty()) =>
+                    && (self.has_path1_data(has_vu1) || !self.path2_queue.is_empty()) =>
             {
-                if !self.path1_queue.is_empty() {
+                if self.has_path1_data(has_vu1) {
                     Some(GifPath::Path1)
                 } else {
                     Some(GifPath::Path2)
                 }
             }
             Some(p) => Some(p),
-            None => self.select_next_path(),
+            None => self.select_next_path(has_vu1),
         };
         let Some(path) = candidate else {
             return false;
         };
-        let Some(qwc) = self.queue_for_path(path).peek() else {
+        let Some(qwc) = self.peek_path_qwc(path, vu1_data) else {
             return false;
         };
         if !gs.signal_stalled() {
@@ -465,7 +571,11 @@ impl GifUnit {
                 if !self.path2_queue.is_empty() || self.active_path == Some(GifPath::Path2) {
                     stat |= 1 << 7;
                 }
-                if !self.path1_queue.is_empty() || self.active_path == Some(GifPath::Path1) {
+                if self.path1_active_addr.is_some()
+                    || self.path1_queued_addr.is_some()
+                    || !self.path1_queue.is_empty()
+                    || self.active_path == Some(GifPath::Path1)
+                {
                     stat |= 1 << 8;
                 }
                 if self.active_path.is_some() {
@@ -526,8 +636,13 @@ impl GifUnit {
                 } else {
                     0
                 };
-                // TODO(verify): bits `20..=29` (`VU` data address for `PATH1 XGKICK`) arrive in Phase 2b.
-                nloop | (reg_desc << 16)
+                let vu_addr = if path == GifPath::Path1 {
+                    self.path1_active_addr
+                        .map_or(0, |addr| u32::from(addr & VU1_DATA_QWC_MASK))
+                } else {
+                    0
+                };
+                nloop | (reg_desc << 16) | (vu_addr << 20)
             }
             0x90 => {
                 if self.paused && self.ip3 {
@@ -580,35 +695,47 @@ impl GifUnit {
     /// Returns `true` if GIF consumed input/completed a state transition; returns `false` when idle,
     /// paused (`PSE`), masked, missing input, or stalled on `GS_CSR.SIGNAL`.
     pub fn step(&mut self, gs: &mut GsPrivilegedStub, intc: &mut EeIntc) -> bool {
+        self.step_with_vu1_mem(None, gs, intc).progressed
+    }
+
+    /// Execute at most one bounded BUSCLK beat (`1` GIFtag or payload QWC), reading `PATH1`
+    /// `XGKICK` quadwords live from `vu1_data` (`16 KB` wrapping modulo `1024` QWCs).
+    pub fn step_with_vu1_mem(
+        &mut self,
+        vu1_data: Option<&[u8]>,
+        gs: &mut GsPrivilegedStub,
+        intc: &mut EeIntc,
+    ) -> GifStepOutcome {
         if self.paused || gs.busdir_gs_to_ee() {
-            return false;
+            return GifStepOutcome::default();
         }
+        let has_vu1 = vu1_data.is_some();
 
         // In intermittent mode (`IMT=1`), `PATH3` yields cleanly at QWC boundaries to `PATH1`/`PATH2`.
         if self.active_path == Some(GifPath::Path3)
             && self.imt
             && self.cursors[GifPath::Path3.cursor_index()].sub_qwc_half == 0
-            && (!self.path1_queue.is_empty() || !self.path2_queue.is_empty())
+            && (self.has_path1_data(has_vu1) || !self.path2_queue.is_empty())
         {
             self.ip3 = true;
             self.active_path = None;
         }
 
         if self.active_path.is_none() {
-            self.active_path = self.select_next_path();
+            self.active_path = self.select_next_path(has_vu1);
             if self.active_path == Some(GifPath::Path3) {
                 self.ip3 = false;
             }
         }
 
         let Some(path) = self.active_path else {
-            return false;
+            return GifStepOutcome::default();
         };
-        let Some(qwc) = self.queue_for_path(path).peek() else {
-            return false;
+        let Some(qwc) = self.peek_path_qwc(path, vu1_data) else {
+            return GifStepOutcome::default();
         };
 
-        let progressed = if !self.cursors[path.cursor_index()].tag_loaded {
+        let mut outcome = if !self.cursors[path.cursor_index()].tag_loaded {
             self.process_giftag(path, qwc, gs, intc)
         } else {
             match self.cursors[path.cursor_index()].tag.format {
@@ -618,7 +745,21 @@ impl GifUnit {
             }
         };
 
-        if progressed
+        // Explicit upper bound (`G-035`): abort a malformed `PATH1` transfer lacking `EOP == 1`.
+        if path == GifPath::Path1
+            && self.path1_active_addr.is_some()
+            && self.path1_qwc_count >= MAX_PATH1_QWC_PER_KICK
+        {
+            tracing::warn!(
+                max_qwc = MAX_PATH1_QWC_PER_KICK,
+                vu_addr = self.path1_active_addr.unwrap_or(0),
+                "GIF PATH1 XGKICK hit safety QWC limit without EOP; aborting transfer"
+            );
+            self.cursors[GifPath::Path1.cursor_index()].reset();
+            outcome.path1_stall_released |= self.finish_path_packet(GifPath::Path1);
+        }
+
+        if outcome.progressed
             && self.pending_m3r
             && !self.path3_dma_ongoing
             && self.active_path != Some(GifPath::Path3)
@@ -627,11 +768,11 @@ impl GifUnit {
             self.pending_m3r = false;
         }
 
-        progressed
+        outcome
     }
 
-    fn select_next_path(&self) -> Option<GifPath> {
-        if !self.path1_queue.is_empty() {
+    fn select_next_path(&self, has_vu1_mem: bool) -> Option<GifPath> {
+        if self.has_path1_data(has_vu1_mem) {
             Some(GifPath::Path1)
         } else if !self.path2_queue.is_empty() {
             Some(GifPath::Path2)
@@ -663,9 +804,9 @@ impl GifUnit {
         qwc: Reg128,
         gs: &mut GsPrivilegedStub,
         intc: &mut EeIntc,
-    ) -> bool {
+    ) -> GifStepOutcome {
         let tag = GifTag::from_qwc(qwc);
-        self.queue_for_path_mut(path).pop();
+        self.consume_path_qwc(path);
         self.last_tag_words = tag.raw_words;
 
         let idx = path.cursor_index();
@@ -675,10 +816,15 @@ impl GifUnit {
             self.cursors[idx].cur_reg_idx = 0;
             self.cursors[idx].sub_qwc_half = 0;
             self.cursors[idx].tag_loaded = false;
-            if tag.eop {
-                self.finish_path_packet(path);
-            }
-            return true;
+            let path1_stall_released = if tag.eop {
+                self.finish_path_packet(path)
+            } else {
+                false
+            };
+            return GifStepOutcome {
+                progressed: true,
+                path1_stall_released,
+            };
         }
 
         self.internal_q = 0x3F80_0000;
@@ -692,7 +838,10 @@ impl GifUnit {
         if tag.pre {
             let _ = gs.write_internal_reg(gs_reg::PRIM, u64::from(tag.prim), intc);
         }
-        true
+        GifStepOutcome {
+            progressed: true,
+            path1_stall_released: false,
+        }
     }
 
     fn process_packed_qwc(
@@ -701,7 +850,7 @@ impl GifUnit {
         qwc: Reg128,
         gs: &mut GsPrivilegedStub,
         intc: &mut EeIntc,
-    ) -> bool {
+    ) -> GifStepOutcome {
         let idx = path.cursor_index();
         let reg_idx = self.cursors[idx].cur_reg_idx;
         let reg_desc = ((self.cursors[idx].tag.regs >> (u32::from(reg_idx) * 4)) & 0xF) as u8;
@@ -709,14 +858,17 @@ impl GifUnit {
         let outcome = decode_packed_qwc(reg_desc, qwc, self.internal_q);
         if let Some((gs_reg_addr, gs_data)) = outcome.reg_write {
             if !gs.write_internal_reg(gs_reg_addr, gs_data, intc) {
-                return false;
+                return GifStepOutcome::default();
             }
         }
         self.internal_q = outcome.next_internal_q;
 
-        self.queue_for_path_mut(path).pop();
-        self.advance_reg_loop(path);
-        true
+        self.consume_path_qwc(path);
+        let path1_stall_released = self.advance_reg_loop(path);
+        GifStepOutcome {
+            progressed: true,
+            path1_stall_released,
+        }
     }
 
     fn process_reglist_qwc(
@@ -725,10 +877,11 @@ impl GifUnit {
         qwc: Reg128,
         gs: &mut GsPrivilegedStub,
         intc: &mut EeIntc,
-    ) -> bool {
+    ) -> GifStepOutcome {
         let idx = path.cursor_index();
         let start_half = self.cursors[idx].sub_qwc_half;
         let words = [qwc.lo_u64(), qwc.hi_u64()];
+        let mut packet_finished = false;
 
         for (half, &data) in words.iter().enumerate().skip(usize::from(start_half)) {
             if !self.cursors[idx].tag_loaded {
@@ -739,14 +892,26 @@ impl GifUnit {
             let reg_desc = ((self.cursors[idx].tag.regs >> (u32::from(reg_idx) * 4)) & 0xF) as u8;
             if reg_desc != 0xF && !gs.write_internal_reg(reg_desc, data, intc) {
                 self.cursors[idx].sub_qwc_half = half as u8;
-                return false;
+                return GifStepOutcome::default();
             }
-            self.advance_reg_loop(path);
+            if self.advance_reg_cursor_only(path) {
+                packet_finished = true;
+            }
         }
 
+        // Consume this QWC before calling `finish_path_packet` so promoting a queued `PATH1`
+        // `XGKICK` never increments the queued transfer's starting VU1 address by `+1`.
         self.cursors[idx].sub_qwc_half = 0;
-        self.queue_for_path_mut(path).pop();
-        true
+        self.consume_path_qwc(path);
+        let path1_stall_released = if packet_finished {
+            self.finish_path_packet(path)
+        } else {
+            false
+        };
+        GifStepOutcome {
+            progressed: true,
+            path1_stall_released,
+        }
     }
 
     fn process_image_qwc(
@@ -755,24 +920,29 @@ impl GifUnit {
         qwc: Reg128,
         gs: &mut GsPrivilegedStub,
         intc: &mut EeIntc,
-    ) -> bool {
+    ) -> GifStepOutcome {
         let idx = path.cursor_index();
         let _ = gs.write_internal_reg(gs_reg::HWREG, qwc.lo_u64(), intc);
         let _ = gs.write_internal_reg(gs_reg::HWREG, qwc.hi_u64(), intc);
-        self.queue_for_path_mut(path).pop();
+        self.consume_path_qwc(path);
 
+        let mut path1_stall_released = false;
         self.cursors[idx].remaining_loops -= 1;
         if self.cursors[idx].remaining_loops == 0 {
             self.cursors[idx].tag_loaded = false;
             if self.cursors[idx].tag.eop {
-                self.finish_path_packet(path);
+                path1_stall_released = self.finish_path_packet(path);
             }
         }
-        true
+        GifStepOutcome {
+            progressed: true,
+            path1_stall_released,
+        }
     }
 
+    /// Advance `cur_reg_idx` / `remaining_loops`, returning `true` if `EOP == 1` packet finished.
     #[inline]
-    fn advance_reg_loop(&mut self, path: GifPath) {
+    fn advance_reg_cursor_only(&mut self, path: GifPath) -> bool {
         let idx = path.cursor_index();
         let cursor = &mut self.cursors[idx];
         cursor.cur_reg_idx += 1;
@@ -781,18 +951,39 @@ impl GifUnit {
             cursor.remaining_loops -= 1;
             if cursor.remaining_loops == 0 {
                 cursor.tag_loaded = false;
-                if cursor.tag.eop {
-                    self.finish_path_packet(path);
-                }
+                return cursor.tag.eop;
             }
+        }
+        false
+    }
+
+    #[inline]
+    fn advance_reg_loop(&mut self, path: GifPath) -> bool {
+        if self.advance_reg_cursor_only(path) {
+            self.finish_path_packet(path)
+        } else {
+            false
         }
     }
 
     #[inline]
-    fn finish_path_packet(&mut self, path: GifPath) {
+    fn finish_path_packet(&mut self, path: GifPath) -> bool {
         self.active_path = None;
-        if path == GifPath::Path3 {
-            self.ip3 = false;
+        match path {
+            GifPath::Path1 => {
+                self.path1_qwc_count = 0;
+                if let Some(next_addr) = self.path1_queued_addr.take() {
+                    self.path1_active_addr = Some(next_addr);
+                    return true;
+                }
+                self.path1_active_addr = None;
+                false
+            }
+            GifPath::Path2 => false,
+            GifPath::Path3 => {
+                self.ip3 = false;
+                false
+            }
         }
     }
 }
@@ -1219,5 +1410,133 @@ mod tests {
                 .read_pixel_raw(ps2_gs::PixelFormat::Psmct32, 0, 1, 3, 2),
             0xAABB_CC04
         );
+    }
+
+    fn write_vu1_qwc(vu1_data: &mut [u8], qwc_addr: u16, qwc: Reg128) {
+        let off = usize::from(qwc_addr & VU1_DATA_QWC_MASK) * 16;
+        vu1_data[off..off + 16].copy_from_slice(&qwc.0.to_le_bytes());
+    }
+
+    #[test]
+    fn gif_path1_xgkick_streams_vu1_mem_wraps_1024_and_updates_cnt_stat() {
+        let mut gif = GifUnit::new();
+        let mut gs = GsPrivilegedStub::new();
+        let mut intc = EeIntc::new();
+        let mut vu1_data = vec![0u8; VU1_DATA_MEM_SIZE];
+
+        // Kick 1 starts at QWC 0x3FF (wraps to 0x000, 0x001):
+        // REGLIST NLOOP=1, EOP=1, NREG=1, REG0=PRIM (odd count: 1x64-bit word -> finishes on QWC 0x000!).
+        // Also place a 2-QWC PACKED packet at 0x010 for Kick 2 (queued behind Kick 1).
+        write_vu1_qwc(
+            &mut vu1_data,
+            0x3FF,
+            make_giftag(1, true, false, 0, 1, 1, 0x0),
+        );
+        write_vu1_qwc(
+            &mut vu1_data,
+            0x000,
+            Reg128::from_u64_pair(0x0013, 0xDEAD_BEEF),
+        );
+
+        write_vu1_qwc(
+            &mut vu1_data,
+            0x010,
+            make_giftag(1, true, false, 0, 0, 1, 0xE),
+        );
+        write_vu1_qwc(
+            &mut vu1_data,
+            0x011,
+            Reg128::from_u64_pair(0x00AB_CDEF, u64::from(gs_reg::FOGCOL)),
+        );
+
+        // Pre-load PATH3 with IMT=1 and start it so PATH1 XGKICK preempts PATH3 cleanly.
+        gif.write32(0x1000_3010, 1 << 2, false); // IMT = 1
+        assert!(gif.push_path3_qwc(make_giftag(2, true, false, 0, 0, 1, 0xE)));
+        assert!(gif.push_path3_qwc(Reg128::from_u64_pair(0x11, u64::from(gs_reg::CLAMP_1))));
+        assert!(gif.push_path3_qwc(Reg128::from_u64_pair(0x22, u64::from(gs_reg::CLAMP_1))));
+        // Step 1 beat of PATH3 (loads tag -> APATH=3).
+        assert!(
+            gif.step_with_vu1_mem(Some(&vu1_data), &mut gs, &mut intc)
+                .progressed
+        );
+        assert_eq!((gif.read32(0x1000_3020, false) >> 10) & 3, 3);
+
+        // Kick 1 starts immediately (`false` = no VU1 stall), Kick 2 queues (`true` = stall VU1).
+        assert!(!gif.kick_path1_xgkick(0x3FF));
+        assert!(gif.kick_path1_xgkick(0x010));
+        assert!(gif.is_path1_or_path2_busy());
+
+        // Beat 1: PATH1 preempts PATH3 (IP3=1) and consumes Kick 1's GIFtag at 0x3FF -> wraps VU addr to 0x000.
+        let b1 = gif.step_with_vu1_mem(Some(&vu1_data), &mut gs, &mut intc);
+        assert!(b1.progressed);
+        assert!(!b1.path1_stall_released);
+
+        // Pause GIF and inspect GIF_STAT & GIF_CNT[20..=29].
+        gif.write32(0x1000_3000, 1 << 3, false); // PSE = 1
+        let stat = gif.read32(0x1000_3020, false);
+        assert_ne!(stat & (1 << 5), 0); // IP3 = 1
+        assert_ne!(stat & (1 << 8), 0); // P1Q = 1
+        assert_ne!(stat & (1 << 9), 0); // OPH = 1
+        assert_eq!((stat >> 10) & 3, 1); // APATH = 1 (PATH1)
+        let cnt = gif.read32(0x1000_3080, false);
+        assert_eq!(cnt & 0x7FFF, 1); // NLOOP remaining = 1
+        assert_eq!((cnt >> 16) & 0xF, 1); // REGCNT = 1
+        assert_eq!((cnt >> 20) & 0x3FF, 0x000); // VU addr wrapped 0x3FF -> 0x000!
+        gif.write32(0x1000_3000, 0, false); // PSE = 0
+
+        // Beat 2: REGLIST odd-count payload at 0x000 finishes Kick 1 (EOP=1) and promotes Kick 2 at exact 0x010!
+        let b2 = gif.step_with_vu1_mem(Some(&vu1_data), &mut gs, &mut intc);
+        assert!(b2.progressed);
+        assert!(b2.path1_stall_released);
+        assert_eq!(gs.internal_reg(gs_reg::PRIM), 0x0013);
+
+        // Beat 3: Kick 2 tag read from exact 0x010 -> VU addr advances to 0x011.
+        let b3 = gif.step_with_vu1_mem(Some(&vu1_data), &mut gs, &mut intc);
+        assert!(b3.progressed);
+        assert!(!b3.path1_stall_released);
+        gif.write32(0x1000_3000, 1 << 3, false);
+        assert_eq!((gif.read32(0x1000_3080, false) >> 20) & 0x3FF, 0x011);
+        gif.write32(0x1000_3000, 0, false);
+
+        // Beat 4: Kick 2 payload writes FOGCOL and finishes PATH1 completely.
+        let b4 = gif.step_with_vu1_mem(Some(&vu1_data), &mut gs, &mut intc);
+        assert!(b4.progressed);
+        assert!(!b4.path1_stall_released);
+        assert_eq!(gs.internal_reg(gs_reg::FOGCOL), 0x00AB_CDEF);
+        assert!(!gif.is_path1_or_path2_busy());
+
+        // Beats 5 & 6: interrupted PATH3 resumes and finishes cleanly.
+        assert!(
+            gif.step_with_vu1_mem(Some(&vu1_data), &mut gs, &mut intc)
+                .progressed
+        );
+        assert_eq!(gs.internal_reg(gs_reg::CLAMP_1), 0x11);
+        assert!(
+            gif.step_with_vu1_mem(Some(&vu1_data), &mut gs, &mut intc)
+                .progressed
+        );
+        assert_eq!(gs.internal_reg(gs_reg::CLAMP_1), 0x22);
+        assert!(!gif.is_any_path_busy());
+    }
+
+    #[test]
+    fn gif_path1_missing_eop_aborts_at_safety_cap() {
+        let mut gif = GifUnit::new();
+        let mut gs = GsPrivilegedStub::new();
+        let mut intc = EeIntc::new();
+        // Zeroed VU1 Data Memory has NLOOP=0, EOP=0 at every QWC (infinite empty tags without EOP).
+        let vu1_data = vec![0u8; VU1_DATA_MEM_SIZE];
+
+        assert!(!gif.kick_path1_xgkick(0));
+        let mut steps = 0u32;
+        while gif.can_step_with_vu1_mem(&gs, Some(&vu1_data)) && steps <= MAX_PATH1_QWC_PER_KICK + 4
+        {
+            let out = gif.step_with_vu1_mem(Some(&vu1_data), &mut gs, &mut intc);
+            assert!(out.progressed);
+            steps += 1;
+        }
+        assert_eq!(steps, MAX_PATH1_QWC_PER_KICK);
+        assert!(!gif.path1_stream_active());
+        assert!(!gif.is_any_path_busy());
     }
 }

@@ -29,6 +29,7 @@
 //!     - bits 24..31: `gs_id` (`ID`, `0x55`, `SEARCH-ONLY`/`GUESS`)
 
 use crate::bus::intc::{EeIntc, IntcFlags};
+use ps2_common::Reg128;
 pub use ps2_gs::gs_reg;
 
 /// Default read-only `REV` (`0x1B`) and `ID` (`0x55`) plus `FIFO = Empty` (`1 << 14`) in `GS_CSR`
@@ -107,6 +108,18 @@ impl GsPrivilegedStub {
     #[inline(always)]
     pub const fn busdir_gs_to_ee(&self) -> bool {
         (self.busdir & 1) != 0
+    }
+
+    /// Return `true` when `TRXDIR == 1` (`Local -> Host`) has unread VRAM data ready.
+    #[inline(always)]
+    pub const fn is_local_to_host_active(&self) -> bool {
+        self.core.is_local_to_host_active()
+    }
+
+    /// Read one 128-bit quadword from an active `Local -> Host` (`TRXDIR == 1`) VRAM transfer.
+    #[inline]
+    pub fn read_local_to_host_qwc(&mut self) -> Option<Reg128> {
+        self.core.read_local_to_host_qwc()
     }
 
     /// Return `true` when `GS_CSR.SIGNAL` (bit 0) is set (`SIGNAL` stall active until cleared).

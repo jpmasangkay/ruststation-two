@@ -9,7 +9,7 @@ This project includes reference constants and algorithmic attribution derived fr
 - **License**: BSD 2-Clause License
 - **Repository**: <https://github.com/jpd002/Play->
 - **Source files referenced**:
-  - `Source/ee/MA_VU_Lower.cpp` (commit `af025c07c86323fa2edaa3cba5b8a63b9a025563`, `2026-03-11`; `master` HEAD `1f27232772e484bfb79364b751b84f41f4c87481`, date read `2026-11-15`) -> `crates/ps2-core/src/vu/efu.rs` (`ESIN`, `EEXP`, and `EATAN*` polynomial approximation constants and evaluation formulas/sequences)
+  - `Source/ee/MA_VU_Lower.cpp`, `Source/ee/Vpu.cpp`, `Source/ee/Vif1.cpp`, `Source/ee/GIF.cpp`, `Source/ee/Dmac_Channel.cpp`, `Source/ee/DMAC.cpp` (commit `af025c07c86323fa2edaa3cba5b8a63b9a025563`, `2026-03-11`; `master` HEAD `1f27232772e484bfb79364b751b84f41f4c87481`, dates read `2026-11-15` & `2026-11-22`) -> `crates/ps2-core/src/vu/efu.rs` (`ESIN`, `EEXP`, and `EATAN*` polynomial approximation constants and evaluation formulas/sequences), `crates/ps2-core/src/vu/micro.rs` (`XTOP`/`XITOP`/`XGKICK` encodings), `crates/ps2-core/src/gif/mod.rs` (`PATH1` VU1 memory wraparound), and `crates/ps2-core/src/bus/dmac.rs` (`DMAC D1` `VIF1` `DIR == 0` hardware `GS -> EE` VRAM readback direction)
   - `Source/gs/GSHandler.h`, `Source/gs/GSHandler.cpp`, `Source/gs/GsPixelFormats.h`, `Source/gs/GsPixelFormats.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL_Shader.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp`, `Source/gs/GSH_Vulkan/GSH_Vulkan.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanDrawDesktop.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanDrawUtils.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanMemoryUtils.cpp` (`master` commit `1f27232772e484bfb79364b751b84f41f4c87481`, dates read `2026-11-15` & `2026-11-20`) -> `crates/ps2-gs/src/vram.rs` (GS VRAM page/block/column swizzle tables and dimensions), `crates/ps2-gs/src/regs.rs` (GS internal and privileged display register bit-field layouts), `crates/ps2-gs/src/texture.rs`, `crates/ps2-gs/src/fragment.rs`, and `crates/ps2-gs/src/raster.rs` (nearest texturing, CLUT swizzle, and Step 3b per-fragment pipeline stage order & 16-bit alpha/pixel conversions)
 
 ### Exact License Text (`License.txt`)
@@ -46,13 +46,14 @@ DAMAGE.
 
 - **License**: The Academic Free License v. 2.0 (`AFL-2.0`, per opened root `LICENSE`; permissive OSI-approved academic license, non-GPL/non-AGPL).
 - **Repository**: <https://github.com/ps2dev/ps2sdk>
-- **Commit / Date read**: `b04e8973c8a9839d0653d87a8d30cc67fd3c3f05`, date read `2026-11-15`.
+- **Commit / Date read**: `b04e8973c8a9839d0653d87a8d30cc67fd3c3f05`, dates read `2026-11-15` & `2026-11-22`.
 - **Files opened (`FETCHED`)**:
   - `LICENSE`
   - `common/include/gs_gp.h`
   - `common/include/gs_privileged.h`
   - `common/include/gs_psm.h`
   - `ee/libgs/include/libgs.h`
+  - `ee/libgs/src/dma.c`, `ee/dma/src/dma.c`, `ee/dma/include/dma.h`
 - **Permissive-license & non-code hardware-fact usage rationale**:
   - `ps2sdk`'s root `LICENSE` is `AFL-2.0` (a permissive, OSI-approved academic license compatible with this workspace's permissive-only rule).
   - Moreover, no C source code or macro text from `ps2sdk` was copied into the repository. Only factual hardware register bit offsets, masks, and `PSM` numeric opcodes were consulted (and cross-checked with `local/ps2tek/index.html` and BSD-2 `Play!`), re-expressed in independent Rust structs in `crates/ps2-gs/src/regs.rs` and `crates/ps2-gs/src/vram.rs`.

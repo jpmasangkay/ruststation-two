@@ -5,6 +5,7 @@ pub mod micro;
 pub mod pipeline;
 pub mod state;
 
+pub use micro::{VuMicroIo, VuMicroStepOutcome};
 pub use state::{VuState, DEST_W, DEST_X, DEST_Y, DEST_Z, VF00_VALUE, VU_REVISION_ID};
 
 /// `VU0` microprogram counter mask in 8-byte LIW units (`4 KB / 8 = 512` instructions, `0x01FF`).
@@ -178,5 +179,103 @@ mod tests {
         assert_eq!(vu.read_vi(3), 0x0000);
         assert_eq!(vu.read_vi(4), 0x0000);
         assert_eq!(vu.read_vi(5), 0x0015);
+    }
+
+    #[test]
+    fn vu1_xtop_xitop_xgkick_and_stall_pause_resume() {
+        let mut vu = VuState::new();
+        let mut code_mem = vec![0u8; 0x4000];
+        let mut data_mem = vec![0u8; 0x4000];
+
+        let nop_upper: u32 = 0x0000_02FF;
+        let nop_lower: u32 = 0x8000_033C;
+        let xtop = |it: u32| -> u32 { 0x8000_0000 | (it << 16) | 0x6BC };
+        let xitop = |it: u32| -> u32 { 0x8000_0000 | (it << 16) | 0x6BD };
+        let xgkick = |is: u32| -> u32 { 0x8000_0000 | (is << 11) | 0x6FC };
+        let iaddiu = |it: u32, is: u32, imm15: u32| -> u32 {
+            (0x08 << 25) | (((imm15 >> 11) & 0xF) << 21) | (it << 16) | (is << 11) | (imm15 & 0x7FF)
+        };
+
+        // Program:
+        // 0: XTOP vi01          (loads VIF1.TOP & 0x3FF -> 0x155)
+        // 1: XITOP vi02         (loads VIF1.ITOP & 0x3FF -> 0x2AA)
+        // 2: XTOP vi00          (must leave vi00 == 0)
+        // 3: XGKICK vi01        (kicks 0x155)
+        // 4: IADDIU vi03, vi00, 0x0077 (stalls if xgkick_stall set after LIW 3)
+        // 5: E-bit NOP / NOP
+        let liws = [
+            (nop_upper, xtop(1)),
+            (nop_upper, xitop(2)),
+            (nop_upper, xtop(0)),
+            (nop_upper, xgkick(1)),
+            (nop_upper, iaddiu(3, 0, 0x0077)),
+            (UPPER_BIT_E | nop_upper, nop_lower),
+            (nop_upper, nop_lower),
+        ];
+        for (i, &(u, l)) in liws.iter().enumerate() {
+            code_mem[i * 8..i * 8 + 4].copy_from_slice(&l.to_le_bytes());
+            code_mem[i * 8 + 4..i * 8 + 8].copy_from_slice(&u.to_le_bytes());
+        }
+
+        // First confirm VU0 (`is_vu1 = false`) ignores XTOP and XGKICK, while honoring XITOP.
+        let io_vu0 = VuMicroIo {
+            vif_top: 0x0D55,
+            vif_itop: 0x0EAA,
+            is_vu1: false,
+        };
+        vu.start_micro(0, VU0_TPC_MASK);
+        for _ in 0..4 {
+            let out =
+                step_micro_liw_with_io(&mut vu, &code_mem, &mut data_mem, VU0_TPC_MASK, io_vu0);
+            assert_eq!(out, VuMicroStepOutcome::NONE);
+        }
+        assert_eq!(vu.read_vi(1), 0); // XTOP ignored on VU0
+        assert_eq!(vu.read_vi(2), 0x02AA); // XITOP honored & masked to 10 bits on VU0
+
+        // Now run on VU1 (`is_vu1 = true`): verify XTOP, XITOP, XGKICK, and xgkick_stall.
+        let io_vu1 = VuMicroIo {
+            vif_top: 0x0D55,  // masks to 0x155
+            vif_itop: 0x0EAA, // masks to 0x2AA
+            is_vu1: true,
+        };
+        vu.reset_unit();
+        vu.start_micro(0, VU1_TPC_MASK);
+        assert_eq!(
+            step_micro_liw_with_io(&mut vu, &code_mem, &mut data_mem, VU1_TPC_MASK, io_vu1),
+            VuMicroStepOutcome::NONE
+        );
+        assert_eq!(vu.read_vi(1), 0x0155);
+        assert_eq!(
+            step_micro_liw_with_io(&mut vu, &code_mem, &mut data_mem, VU1_TPC_MASK, io_vu1),
+            VuMicroStepOutcome::NONE
+        );
+        assert_eq!(vu.read_vi(2), 0x02AA);
+        assert_eq!(
+            step_micro_liw_with_io(&mut vu, &code_mem, &mut data_mem, VU1_TPC_MASK, io_vu1),
+            VuMicroStepOutcome::NONE
+        );
+        assert_eq!(vu.read_vi(0), 0);
+
+        let kick_out =
+            step_micro_liw_with_io(&mut vu, &code_mem, &mut data_mem, VU1_TPC_MASK, io_vu1);
+        assert_eq!(kick_out.xgkick_addr, Some(0x0155));
+        assert_eq!(vu.tpc, 4);
+
+        // Simulate second-XGKICK stall: LIW 4 must NOT execute while `xgkick_stall == true`.
+        vu.xgkick_stall = true;
+        assert_eq!(
+            step_micro_liw_with_io(&mut vu, &code_mem, &mut data_mem, VU1_TPC_MASK, io_vu1),
+            VuMicroStepOutcome::NONE
+        );
+        assert_eq!(vu.tpc, 4);
+        assert_eq!(vu.read_vi(3), 0);
+
+        // Clearing stall resumes LIW 4 and finishes via E-bit delay slot.
+        vu.xgkick_stall = false;
+        while vu.running {
+            let _ = step_micro_liw_with_io(&mut vu, &code_mem, &mut data_mem, VU1_TPC_MASK, io_vu1);
+        }
+        assert_eq!(vu.read_vi(3), 0x0077);
+        assert_eq!(vu.tpc, 7);
     }
 }

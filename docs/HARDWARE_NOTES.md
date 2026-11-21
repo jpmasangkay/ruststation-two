@@ -740,6 +740,29 @@ Implemented strictly from clean-room primary sources (`local/ps2tek/index.html` 
   2. `22_tex_mipmap_lod.gsp`: `MIPTBP1` levels `0..=2` (`8x8` Red, `4x4` Green, `2x2` Blue, `MXL=2`) testing `LCM=1` fixed `K` (`0.0, 1.0, 2.0, 4.0` clamped), `LCM=1` trilinear (`K=0.5, 1.25`), `LCM=0` `ST/Q` (`Q=1.0..0.125`) discrete `LINEAR_MIPMAP_NEAREST`, and `LCM=0` `ST/Q` continuous `LINEAR_MIPMAP_LINEAR`.
 - **PCSX2 / real hardware status**: Blind pre-registered Step 3c probes `23..24` (`5160f1d`) were compared against PCSX2 `v2.8.2` Software (`Texture Filtering: Bilinear (PS2)`, with Probe `24` recaptured under **`[✓] Mipmapping`**; see §15 & `docs/GS_GUESSES.md` `G-030`..`G-034`): Probe `23` remains `67161/76800` (`pm1=9639, gt1=0` `KNOWN-DIFF`, `G-030` not adopted); Probe `24` reached `73184/76800` (`95.29%`) after adopting `G-031` Option B (`LOD <= 0.0 -> MMAG`), with `3,616` `G-032` diffs kept as `KNOWN-DIFF`; `MTBA` (`G-033`), `AA1` (`G-034`), and real PS2 hardware remain untested.
 
+---
+
+## 19. End-to-End 3D Pipeline (`VU1 XGKICK -> GIF PATH1` & `DMAC D1` `GS -> EE` VRAM Readback) — Phase 2b Step 4
+
+### 19.1 `VU1` `XTOP` / `XITOP` / `XGKICK` -> `GIF PATH1` (`crates/ps2-core/src/vu/`, `gif/`, `bus/`)
+- **Lower Type 3 opcodes (`FETCHED`: `local/ps2autotests/tests/vu/assemble/ops.cpp:104-106,748-758`, `Play! Source/ee/MA_VU_Lower.cpp:623-641,765-777`, `ps2tek` `#vifcommands:2534`, `#vu`)**:
+  - `0x6BC` `XTOP it`: loads `VIF1.TOP & 0x3FF` into `vi[it]` (`VU1` only; `VU0` ignores).
+  - `0x6BD` `XITOP it`: loads `VIFn.ITOP & 0x3FF` into `vi[it]` (`VU0` and `VU1`).
+  - `0x6FC` `XGKICK is`: initiates `GIF PATH1` live VU1 Data Memory streaming at QWC `vi[is] & 0x3FF` (`VU1` only).
+- **`GIF PATH1` streaming & priority (`FETCHED`: `local/ps2tek/index.html` `#gif:1250`, `#gifio:1293-1338`, `#gifpath3masking:1508`, `#vupipelining:2930-2932`; `Play! Source/ee/Vpu.cpp:230-249`)**:
+  - `PATH1` has highest priority (`PATH1 > PATH2 > PATH3`), preempts `PATH3` at QWC boundaries when `GIF_MODE.IMT == 1`, reads live `VU1` Data Memory (`16 KB`, wrapping modulo `1024` QWCs `addr = (addr + 1) & 0x3FF`) at `1 QWC / BUSCLK` (`2` EE cycles), and continues draining cleanly to `EOP == 1` even after `VU1` halts via the `E`-bit.
+  - Exposes `GIF_STAT` (`APATH = 1`, `P1Q`, `OPH`), `GIF_CNT[20..=29]` (`PSE`-gated 10-bit VU1 QWC address), and `is_path1_or_path2_busy()` (blocking `VIF1` `FLUSH`/`FLUSHA`/`MSCALF` until `PATH1` completes).
+  - Second-`XGKICK` stall: if a second `XGKICK` executes while an earlier `PATH1` transfer is active, it queues 1-deep (`path1_queued_addr`) and sets `VuState.xgkick_stall = true` so the instruction *after* the second `XGKICK` stalls until the first `PATH1` finishes (`EOP == 1`) and promotes the queued kick.
+  - `REGLIST` odd-count `EOP == 1` consumes the current QWC before calling `finish_path_packet` so promoting a queued `PATH1` kick preserves its exact start address.
+  - Registered unconfirmed timing/cap details in `docs/GS_GUESSES.md` (`G-035`: zero startup FMAC delay, `P1Q`/`GIF_CNT[20..=29]` exact boundaries, `MAX_PATH1_QWC_PER_KICK = 65_536` safety cap).
+
+### 19.2 `GS -> EE` Local-to-Host VRAM Readback (`DMAC D1` `VIF1` `DIR == 0`, closing `G-002`)
+- **Primary-source resolution (`FETCHED`: `local/ps2tek/index.html` `#dmacio:1555`, `Play! Source/ee/Vif1.cpp:70-96` & `GIF.cpp:471`, `ps2sdk ee/libgs/src/dma.c`)**:
+  - On real PS2 silicon, `DMAC D2` (`GIF`) is unidirectional (`EE -> GS` only; `CHCR.DIR` is *"Only effective for VIF1 and SIF2"*).
+  - Hardware `GS -> EE` Local-to-Host VRAM readback runs on **`DMAC D1` (`VIF1`, `0x1000_9000`, `CHCR.DIR == 0`, `MOD == 0`)** when `VIF1_STAT.FDR == 1` (`0x1000_3C00` bit 23), `GS_BUSDIR == 1` (`0x1200_1040` bit 0), and GS `TransferState` is in `LocalToHost` (`TRXDIR == 1`).
+  - Pulls `1 QWC / BUSCLK` (`2` EE cycles) from `ps2_gs::GsState::read_local_to_host_qwc()` into EE RDRAM or 16 KB Scratchpad (`MADR` bit 31 preserved across `+16` increments), clears `CHCR.STR`, and asserts `D_STAT.CIS1` on `QWC == 0`.
+  - Writing `VIF1_STAT.FDR` (`0x1000_3C00`) or `GS_BUSDIR` (`0x1200_1040`) schedules `DmacTick` immediately so a `D1 DIR == 0` transfer armed before toggling `FDR`/`BUSDIR` wakes cleanly. `D2 DIR == 0` remains explicitly rejected via `unimplemented_transfer`.
+
 
 
 

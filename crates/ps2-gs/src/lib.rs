@@ -112,6 +112,12 @@ impl GsState {
         self.regs.write_privileged_display(offset, data);
     }
 
+    /// Return `true` when a `Local -> Host` (`TRXDIR == 1`) VRAM readback transfer is active.
+    #[inline(always)]
+    pub const fn is_local_to_host_active(&self) -> bool {
+        self.transfer.is_local_to_host_active()
+    }
+
     /// Read one 64-bit word from an active `Local -> Host` (`TRXDIR=1`) transfer.
     pub fn read_local_to_host_u64(&mut self) -> Option<u64> {
         self.transfer.read_local_to_host_u64(&self.vram)

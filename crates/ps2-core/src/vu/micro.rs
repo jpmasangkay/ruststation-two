@@ -23,6 +23,36 @@ pub const UPPER_BIT_I: u32 = 1 << 31;
 /// Upper instruction bit 30: `E` (end microprogram after 1 delay-slot instruction).
 pub const UPPER_BIT_E: u32 = 1 << 30;
 
+/// External VIF/unit register inputs visible to a VU micro-mode LIW step (`XTOP`, `XITOP`, `XGKICK`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VuMicroIo {
+    /// Current `VIF1.TOP` (10-bit QWC double-buffer base; `VU1` only).
+    pub vif_top: u16,
+    /// Current `VIFn.ITOP` (10-bit integer value latched by `MSCAL`/`MSCNT`).
+    pub vif_itop: u16,
+    /// `true` when stepping `VU1` (`XTOP` and `XGKICK` enabled); `false` for `VU0`.
+    pub is_vu1: bool,
+}
+
+impl VuMicroIo {
+    pub const NONE: Self = Self {
+        vif_top: 0,
+        vif_itop: 0,
+        is_vu1: false,
+    };
+}
+
+/// Side-effect outcome emitted by a single VU micro-mode LIW step.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VuMicroStepOutcome {
+    /// Starting 10-bit QWC address in VU1 Data Memory when `VU1` executes `XGKICK is`.
+    pub xgkick_addr: Option<u16>,
+}
+
+impl VuMicroStepOutcome {
+    pub const NONE: Self = Self { xgkick_addr: None };
+}
+
 /// Check whether `lane` (`0 = X, 1 = Y, 2 = Z, 3 = W`) is enabled in the 4-bit `dest` mask.
 #[inline(always)]
 pub const fn lane_enabled(dest: u8, lane: usize) -> bool {
@@ -776,6 +806,17 @@ pub fn exec_upper_op_with_sources(
 
 /// Execute a single 32-bit Lower Type 1/3/4/5 instruction (`bit 31 == 1` in micro mode, or COP2 macro mode).
 pub fn exec_shared_lower_op(vu: &mut VuState, data_mem: &mut [u8], instr: u32) {
+    let _ = exec_shared_lower_op_with_io(vu, data_mem, instr, VuMicroIo::NONE);
+}
+
+/// Execute a single 32-bit Lower Type 1/3/4/5 instruction with VIF/GIF micro-mode I/O (`XTOP`, `XITOP`, `XGKICK`).
+pub fn exec_shared_lower_op_with_io(
+    vu: &mut VuState,
+    data_mem: &mut [u8],
+    instr: u32,
+    io: VuMicroIo,
+) -> VuMicroStepOutcome {
+    let mut outcome = VuMicroStepOutcome::NONE;
     let dest = ((instr >> 21) & 0xF) as u8;
     let fsf = ((instr >> 21) & 0x3) as usize;
     let ftf = ((instr >> 23) & 0x3) as usize;
@@ -911,6 +952,22 @@ pub fn exec_shared_lower_op(vu: &mut VuState, data_mem: &mut [u8], instr: u32) {
                         }
                     }
                 }
+                // XTOP it (`VU1` only: loads `VIF1.TOP & 0x3FF`; `ps2autotests` `ops.cpp:104,748`, `FETCHED`)
+                0x6BC => {
+                    if io.is_vu1 {
+                        vu.write_vi(it, io.vif_top & 0x03FF);
+                    }
+                }
+                // XITOP it (`VU0`/`VU1`: loads `VIFn.ITOP & 0x3FF`; `ps2autotests` `ops.cpp:105,752`, `FETCHED`)
+                0x6BD => {
+                    vu.write_vi(it, io.vif_itop & 0x03FF);
+                }
+                // XGKICK is (`VU1` only: kicks `GIF PATH1` from `vi[is] & 0x3FF`; `ps2autotests` `ops.cpp:106,756`, `FETCHED`)
+                0x6FC => {
+                    if io.is_vu1 {
+                        outcome.xgkick_addr = Some(vu.read_vi(is) & 0x03FF);
+                    }
+                }
                 // WAITP
                 0x7BF => {}
                 _ => {}
@@ -918,6 +975,7 @@ pub fn exec_shared_lower_op(vu: &mut VuState, data_mem: &mut [u8], instr: u32) {
         }
         _ => {}
     }
+    outcome
 }
 
 /// Execute a 32-bit Lower Type 7/8/9 micro instruction (`bit 31 == 0`).
@@ -1105,8 +1163,19 @@ pub fn exec_macro_op(vu: &mut VuState, data_mem: &mut [u8], instr: u32) {
 
 /// Step one 64-bit LIW instruction on `vu` in micro mode.
 pub fn step_micro_liw(vu: &mut VuState, code_mem: &[u8], data_mem: &mut [u8], tpc_mask: u16) {
-    if !vu.running {
-        return;
+    let _ = step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, VuMicroIo::NONE);
+}
+
+/// Step one 64-bit LIW instruction on `vu` in micro mode with VIF/GIF I/O (`XTOP`/`XITOP`/`XGKICK`).
+pub fn step_micro_liw_with_io(
+    vu: &mut VuState,
+    code_mem: &[u8],
+    data_mem: &mut [u8],
+    tpc_mask: u16,
+    io: VuMicroIo,
+) -> VuMicroStepOutcome {
+    if !vu.running || vu.xgkick_stall {
+        return VuMicroStepOutcome::NONE;
     }
 
     let pc_index = usize::from(vu.tpc & tpc_mask);
@@ -1137,6 +1206,7 @@ pub fn step_micro_liw(vu: &mut VuState, code_mem: &[u8], data_mem: &mut [u8], tp
     }
 
     let pre = pipeline::before_liw(vu, upper, lower, has_i_bit);
+    let mut outcome = VuMicroStepOutcome::NONE;
 
     if has_i_bit {
         // Upper instruction reads the previous `I` register before `LOI` updates `I`
@@ -1156,7 +1226,7 @@ pub fn step_micro_liw(vu: &mut VuState, code_mem: &[u8], data_mem: &mut [u8], tp
 
         if (lower & 0x8000_0000) != 0 {
             if tpc_mask != super::VU1_TPC_MASK || !super::efu::exec_efu_op(vu, lower) {
-                exec_shared_lower_op(vu, data_mem, lower);
+                outcome = exec_shared_lower_op_with_io(vu, data_mem, lower, io);
             }
         } else {
             exec_micro_lower_type789(vu, data_mem, lower, delay_slot_tpc, tpc_mask);
@@ -1174,4 +1244,6 @@ pub fn step_micro_liw(vu: &mut VuState, code_mem: &[u8], data_mem: &mut [u8], tp
     } else if has_e_bit {
         vu.finish_after_slot = true;
     }
+
+    outcome
 }
