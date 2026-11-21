@@ -90,6 +90,16 @@ impl PixelFormat {
             Self::Psmt4 => (128, 128),
         }
     }
+
+    /// Storage bits per pixel in 4 MB GS eDRAM (derived from 8192-byte page dimensions).
+    ///
+    /// Differs from [`Self::bpp`] for 24-bit and upper-byte shared formats (`PSMCT24`, `PSMZ24`,
+    /// `PSMT8H`, `PSMT4HL`, `PSMT4HH`) that occupy 32-bit storage words inside `64x32` pages.
+    #[inline]
+    pub const fn storage_bpp(self) -> u32 {
+        let (pw, ph) = self.page_size();
+        (8192 * 8) / (pw * ph)
+    }
 }
 
 /// Physical location of a single pixel inside [`GsVram::words`].

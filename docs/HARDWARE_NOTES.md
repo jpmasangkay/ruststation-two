@@ -692,6 +692,34 @@ Implemented strictly from clean-room primary sources (`local/ps2tek/index.html`,
   4. `20_tex_blend_fog_combo.gsp`: full pipeline ordering (`TME` + `TFX` -> `FGE` -> `ATE` -> `ABE` -> `COLCLAMP` -> `FBA`) across textured sprite and textured Gouraud triangle.
 - **PCSX2 / real hardware status**: All Step 3b stages remain untested against PCSX2 `v2.8.2` Software and real PS2 hardware (scheduled for Step 4 probes `21`/`22`; `G-023`..`G-029`).
 
+---
+
+## 18. Graphics Synthesizer (`crates/ps2-gs`) — Phase 2b Step 3c (Bilinear Filtering, Mipmapping & `AA1`)
+
+### 18.1 Sampling, LOD & `AA1` Rules (`crates/ps2-gs/src/texture.rs`, `raster.rs`, `regs.rs`, `vram.rs`)
+Implemented strictly from clean-room primary sources (`local/ps2tek/index.html` `#gstextures`/`#gsprimitives`, `ps2sdk` `AFL-2.0` commit `b04e8973` `gs_gp.h`/`libgs.h`, `Play!` `BSD-2` commit `1f272327` `GSHandler.h`/`GSHandler.cpp`/`GSH_OpenGL_Shader.cpp`/`GSH_Vulkan.cpp`/`GSH_VulkanDrawDesktop.cpp`, all `FETCHED`; plus Sony GS User's Manual & Themaister `paraLLEl-GS` blog summaries `SEARCH-ONLY`):
+
+1. **Bilinear Texture Filtering (`TEX1_1/2` `MMAG`, `MMIN`, `FETCHED` `Play!`; `SEARCH-ONLY` Themaister / GS manual)**:
+   - Shifts level-space `12.4` coordinates (`UV` shifted right by `level.min(tw_log2/th_log2)`, or `ST/Q` quantized via `floor(u_tex * 16.0)`) by `-8` (`-0.5` texel), extracting base tap `(u0, v0)` (`div_euclid(16)`) and 4-bit fractional weights `uf, vf in 0..=15` (`rem_euclid(16)`).
+   - Clamps each of the 4 taps `(u0,v0)`, `(u1,v0)`, `(u0,v1)`, `(u1,v1)` independently via `CLAMP_1/2` (`REPEAT`, `CLAMP`, `REGION_CLAMP`, `REGION_REPEAT`, shifting region bounds `>> level` for `level > 0`) against level dimensions `(max(1, w >> level), max(1, h >> level))`.
+   - For paletted textures (`PSMT8`, `PSMT4`, `PSMT8H`, `PSMT4HL`, `PSMT4HH`), resolves CLUT RGBA (and `TEXA`/`AEM`) for all 4 taps **before** blending RGBA (`FETCHED` `Play! GSH_OpenGL_Shader.cpp:271-297`, `GSH_VulkanDrawDesktop.cpp:606-620`).
+   - Blends with combined 4-bit integer weights (`w00 + w10 + w01 + w11 = 256`) and `>> 8` floor (`G-030`).
+   - Fast path when `MMAG == 0 && MMIN == 0` bypasses `log2` and remains 100% bit-identical to Step 3a (`20/20` prior Render Gate suites + `10` PCSX2-observed probe suites unchanged).
+2. **Mipmapping & Trilinear (`TEX1_1/2` `LCM`, `MXL`, `MMAG`, `MMIN`, `MTBA`, `L`, `K`, and `MIPTBP1/2`, `FETCHED` `ps2tek`/`ps2sdk`/`Play!`)**:
+   - `LCM = 1`: `LOD = K` (signed 12-bit `7.4` fixed-point `k_raw / 16.0`).
+   - `LCM = 0`: `LOD = (log2(1 / |Q|) * 2^L) + K` (`Q == 0` / non-finite sanitized to `1.0`; `UV` `FST=1` uses `Q = 1.0`, `Sprite` `FST=0` uses `v1.q`, `G-031`).
+   - Threshold (**Option A**, `FETCHED` `ps2tek` `#gstextures`): `LOD < 0.0` uses `MMAG` on level `0`; `LOD >= 0.0` clamps `LOD` to `[0.0, MXL.min(6)]` and dispatches all 6 `MMIN` modes (`0=NEAREST`, `1=LINEAR`, `2=NEAREST_MIPMAP_NEAREST`, `3=NEAREST_MIPMAP_LINEAR`, `4=LINEAR_MIPMAP_NEAREST`, `5=LINEAR_MIPMAP_LINEAR`; `G-031`, `G-032`).
+   - Selects `(TBP, TBW)` from `TEX0` (level `0`), `MIPTBP1` (levels `1..=3`), and `MIPTBP2` (levels `4..=6`), with `floor(lod_clamped)` for `*_MIPMAP_NEAREST` (`FETCHED` `Play!`) and 4-bit fractional weight `lf = floor(lod_clamped * 16.0) & 0xF` (`>> 4`) for `*_MIPMAP_LINEAR` (`G-032`).
+   - `TEX1.MTBA == 1`: auto-populates `MIPTBP1_1/2` levels 1–3 on `TEX0_1/2` writes using `PixelFormat::storage_bpp()` (`FETCHED` `Play! GSHandler.cpp:766-787`; non-square/write-order caveats in `G-033`).
+3. **Edge Antialiasing (`PRIM.AA1`, `PRIM.FIX`)**:
+   - Neither `ps2tek` nor `Play!` (`FETCHED`) specifies `AA1` edge coverage or `PRIM.FIX` bit 10. Implements the documented `SEARCH-ONLY` GS manual invariant that `AA1 = 1` on `Line`/`LineStrip` suppresses Z-buffer writes (`Cov < 0x80`) while keeping Z-test active, removes the obsolete Step 3b warning, closes `G-014`'s deferred list, and registers all remaining `AA1`/`FIX` gaps under `G-034` (`GUESS`).
+
+### 18.2 Step 3c Deterministic Gate & ELF Self-Check Suites
+- Added 2 deterministic `320x240` `.gsp` fixtures to `tests/gs_render/`, verified in both `crates/ps2-autotest/src/gs_gate.rs` (`GS_RENDER_GATE_SUITES`, `22/22`) and `crates/ps2-autotest/src/gs_elf_gate.rs` (`STEP3C_GS_ELF_SUITES`, `22/22` `EE -> GIF -> GS` bit-identical round-trip):
+  1. `21_tex_bilinear_clamp.gsp`: `MMAG=LINEAR` (`LCM=1, K=-1.0`) 4-panel magnification across `PSMCT32` and `PSMT8` CLUT textures with `CLAMP` and `REPEAT` edges (non-monotonic CLUT palette proving RGBA-after-CLUT blending).
+  2. `22_tex_mipmap_lod.gsp`: `MIPTBP1` levels `0..=2` (`8x8` Red, `4x4` Green, `2x2` Blue, `MXL=2`) testing `LCM=1` fixed `K` (`0.0, 1.0, 2.0, 4.0` clamped), `LCM=1` trilinear (`K=0.5, 1.25`), `LCM=0` `ST/Q` (`Q=1.0..0.125`) discrete `LINEAR_MIPMAP_NEAREST`, and `LCM=0` `ST/Q` continuous `LINEAR_MIPMAP_LINEAR`.
+- **PCSX2 / real hardware status**: All Step 3c stages remain untested against PCSX2 `v2.8.2` Software and real PS2 hardware (scheduled for Step 4, including Probe `24` testing `LOD == 0.0` with `MMAG != MMIN`; `G-030`..`G-034`).
+
 
 
 

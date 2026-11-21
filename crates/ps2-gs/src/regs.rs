@@ -5,6 +5,8 @@
 //! `common/include/gs_privileged.h`, `ee/libgs/include/libgs.h`, AFL-2.0) — see `THIRD_PARTY_NOTICES.md`
 //! and `docs/HARDWARE_NOTES.md`.
 
+use crate::vram::PixelFormat;
+
 /// Internal GS register addresses (`0x00..=0x62`, accessible via GIF).
 pub mod gs_reg {
     pub const PRIM: u8 = 0x00;
@@ -1034,8 +1036,14 @@ impl GsRegs {
                 // while leaving `raw[FOG]` untouched for raw-register inspection helpers.
                 self.fog = FogReg(data);
             }
-            gs_reg::TEX0_1 => self.ctx[0].tex0 = Tex0Reg(data),
-            gs_reg::TEX0_2 => self.ctx[1].tex0 = Tex0Reg(data),
+            gs_reg::TEX0_1 => {
+                self.ctx[0].tex0 = Tex0Reg(data);
+                self.auto_update_miptbp1(0);
+            }
+            gs_reg::TEX0_2 => {
+                self.ctx[1].tex0 = Tex0Reg(data);
+                self.auto_update_miptbp1(1);
+            }
             gs_reg::CLAMP_1 => self.ctx[0].clamp = ClampReg(data),
             gs_reg::CLAMP_2 => self.ctx[1].clamp = ClampReg(data),
             gs_reg::FOG => self.fog = FogReg(data),
@@ -1089,6 +1097,42 @@ impl GsRegs {
             gs_reg::TRXDIR => self.trxdir = (data & 0x3) as u8,
             _ => {}
         }
+    }
+
+    /// Automatically populate `MIPTBP1_{1,2}` levels 1–3 on `TEX0_{1,2}` writes when `TEX1.MTBA == 1`
+    /// (`Play! GSHandler.cpp:766-787`, BSD-2, `FETCHED`; non-square/trigger edge cases in `G-033`).
+    fn auto_update_miptbp1(&mut self, ctxt: usize) {
+        if !self.ctx[ctxt].tex1.mtba() {
+            return;
+        }
+        let tex0 = self.ctx[ctxt].tex0;
+        let Some(fmt) = PixelFormat::from_raw(tex0.psm_raw()) else {
+            return;
+        };
+        let storage_bpp = fmt.storage_bpp();
+        let mut buf_addr_bytes = tex0.tbp0_bytes();
+        let mut buf_width = tex0.tbw();
+        let mut width = tex0.width();
+        let mut height = tex0.height();
+        let mut packed = 0u64;
+        for level in 0..3u32 {
+            let level_size_bytes = (width * height * storage_bpp) / 8;
+            buf_addr_bytes = buf_addr_bytes.wrapping_add(level_size_bytes);
+            buf_width = (buf_width >> 1).max(1);
+            width = (width >> 1).max(1);
+            height = (height >> 1).max(1);
+            let tbp = u64::from((buf_addr_bytes / 256) & 0x3FFF);
+            let tbw = u64::from(buf_width & 0x3F);
+            let entry = tbp | (tbw << 14);
+            packed |= entry << (level * 20);
+        }
+        self.ctx[ctxt].miptbp1 = MipTbpReg(packed);
+        let reg = if ctxt == 0 {
+            gs_reg::MIPTBP1_1
+        } else {
+            gs_reg::MIPTBP1_2
+        };
+        self.raw[usize::from(reg)] = packed;
     }
 
     /// Update PCRTC privileged display registers (`0x1200_0000..=0x1200_00E0`).

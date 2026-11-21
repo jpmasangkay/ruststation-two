@@ -12,7 +12,7 @@ pub struct GsGateSuite {
     verify: fn(&GsState) -> Result<(), String>,
 }
 
-pub static GS_RENDER_GATE_SUITES: [GsGateSuite; 20] = [
+pub static GS_RENDER_GATE_SUITES: [GsGateSuite; 22] = [
     GsGateSuite {
         name: "gs_render/01_host_to_local_psmct32",
         rel_path: "01_host_to_local_psmct32.gsp",
@@ -112,6 +112,16 @@ pub static GS_RENDER_GATE_SUITES: [GsGateSuite; 20] = [
         name: "gs_render/20_tex_blend_fog_combo",
         rel_path: "20_tex_blend_fog_combo.gsp",
         verify: verify_20_tex_blend_fog_combo,
+    },
+    GsGateSuite {
+        name: "gs_render/21_tex_bilinear_clamp",
+        rel_path: "21_tex_bilinear_clamp.gsp",
+        verify: verify_21_tex_bilinear_clamp,
+    },
+    GsGateSuite {
+        name: "gs_render/22_tex_mipmap_lod",
+        rel_path: "22_tex_mipmap_lod.gsp",
+        verify: verify_22_tex_mipmap_lod,
     },
 ];
 
@@ -1707,6 +1717,338 @@ fn verify_10_subpixel_probe(gs: &GsState) -> Result<(), String> {
         (79, 149, 86, 155),
         0x80FF_A0C0,
         &rect_coords(81, 150, 84, 153),
+    )?;
+    Ok(())
+}
+
+/// Step 3c Render Gate #21: `MMAG=LINEAR` bilinear magnification (`LCM=1, K=-1.0`) across `PSMCT32`
+/// and `PSMT8` CLUT textures with `CLAMP` and `REPEAT` edges (`G-030`).
+fn verify_21_tex_bilinear_clamp(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    // Background outside panels:
+    expect_pixel(gs, f, 0, 5, (5, 5), 0x801C_1410, "background")?;
+
+    // Panel 1 (Top-Left, origin (20,20)): PSMCT32 + CLAMP, 16 px/texel (u_fp=dx, v_fp=dy)
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (20, 20),
+        0x8000_00F0,
+        "P1 (0,0) CLAMP corner clamps (-1,-1)->(0,0) Red",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (20, 28),
+        0x8000_00F0,
+        "P1 (0,8) CLAMP left edge clamps u0=-1->0 Red",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (28, 28),
+        0x8000_00F0,
+        "P1 (8,8) texel (0,0) center pure Red",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (32, 28),
+        0x8000_3CB4,
+        "P1 (12,8) uf=4,vf=0: 12/16 Red + 4/16 Green = (180,60,0)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (36, 28),
+        0x8000_7878,
+        "P1 (16,8) uf=8,vf=0: 50/50 Red + Green = (120,120,0)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (36, 36),
+        0x8078_7878,
+        "P1 (16,16) uf=8,vf=8: 2x2 avg Red/Green/Blue/White = (120,120,120)",
+    )?;
+
+    // Panel 2 (Top-Right, origin (104,20)): PSMCT32 + REPEAT
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (104, 28),
+        0x8078_78F0,
+        "P2 (0,8) REPEAT left edge wraps u0=-1->3: 50/50 White+Red = (240,120,120)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (112, 20),
+        0x8000_0078,
+        "P2 (8,0) REPEAT top edge wraps v0=-1->3: 50/50 Black+Red = (120,0,0)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (104, 20),
+        0x803C_78B4,
+        "P2 (0,0) REPEAT 4-corner wrap avg Yellow/Black/White/Red = (180,120,60)",
+    )?;
+
+    // Panel 3 (Bottom-Left, origin (20,104)): PSMT8 CLUT + CLAMP (idx 0=Red, 1=Green trap, 2=Blue, 3=White)
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (20, 112),
+        0x8000_00F0,
+        "P3 (0,8) PSMT8 CLAMP left edge pure Red",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (36, 112),
+        0x8078_0078,
+        "P3 (16,8) PSMT8 CLUT RGBA blended: 50/50 Red(0)+Blue(2) = Purple, not Green(1)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (36, 120),
+        0x8078_0078,
+        "P3 (16,16) PSMT8 2x2 Red/Blue checker avg = Purple",
+    )?;
+
+    // Panel 4 (Bottom-Right, origin (104,104)): PSMT8 CLUT + REPEAT
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (104, 112),
+        0x8078_78F0,
+        "P4 (0,8) PSMT8 REPEAT left edge blends White(3)+Red(0) = (240,120,120)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (112, 104),
+        0x8078_78F0,
+        "P4 (8,0) PSMT8 REPEAT top edge blends White(3)+Red(0) = (240,120,120)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (120, 112),
+        0x8078_0078,
+        "P4 (16,8) PSMT8 REPEAT midpoint Red(0)+Blue(2) = Purple",
+    )?;
+    Ok(())
+}
+
+/// Step 3c Render Gate #22: Mipmapping (`MIPTBP1` L0 Red / L1 Green / L2 Blue, `MXL=2`) testing
+/// `LCM=1` fixed `K`, `LCM=0` `ST/Q` discrete LOD switching, and `LINEAR_MIPMAP_LINEAR` trilinear blending.
+fn verify_22_tex_mipmap_lod(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    let l0_red = 0x8020_20F0;
+    let l1_green = 0x8020_F020;
+    let l2_blue = 0x80F0_2020;
+
+    // Row 1: LCM=1 fixed K, MMIN=2 (NEAREST_MIPMAP_NEAREST), MXL=2
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (36, 36),
+        l0_red,
+        "Box A: LCM=1 K=0.0 -> L0 Red",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (76, 36),
+        l1_green,
+        "Box B: LCM=1 K=1.0 -> L1 Green",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (116, 36),
+        l2_blue,
+        "Box C: LCM=1 K=2.0 -> L2 Blue",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (156, 36),
+        l2_blue,
+        "Box D: LCM=1 K=4.0 clamped to MXL=2 -> L2 Blue",
+    )?;
+
+    // Row 1 Right: LCM=1 fixed K, MMIN=5 (LINEAR_MIPMAP_LINEAR)
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (216, 36),
+        0x8020_8888,
+        "Box E: LCM=1 K=0.5 trilinear 50/50 L0 Red + L1 Green = (136,136,32)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (256, 36),
+        0x8054_BC20,
+        "Box F: LCM=1 K=1.25 trilinear 12/16 L1 Green + 4/16 L2 Blue = (32,188,84)",
+    )?;
+
+    // Row 2 (y=72..136): LCM=0 ST/Q formula LOD discrete (MMIN=4 LINEAR_MIPMAP_NEAREST), Q(dx)=(256-dx)/256
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (20, 72),
+        l0_red,
+        "Tri1 dx=0 Q=1.0 LOD=0 -> L0 Red",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (84, 72),
+        l0_red,
+        "Tri1 dx=64 Q=0.75 LOD=0.415 -> floor=0 L0 Red",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (148, 72),
+        l1_green,
+        "Tri1 dx=128 Q=0.5 LOD=1.0 -> L1 Green",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (180, 72),
+        l1_green,
+        "Tri1 dx=160 Q=0.375 LOD=1.415 -> floor=1 L1 Green",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (212, 72),
+        l2_blue,
+        "Tri1 dx=192 Q=0.25 LOD=2.0 -> L2 Blue",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (236, 72),
+        l2_blue,
+        "Tri1 dx=216 Q=0.15625 LOD=2.678 clamped MXL=2 -> L2 Blue",
+    )?;
+
+    // Row 3 (y=152..216): LCM=0 ST/Q formula LOD trilinear (MMIN=5 LINEAR_MIPMAP_LINEAR)
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (20, 152),
+        l0_red,
+        "Tri2 dx=0 Q=1.0 LOD=0.0 -> pure L0 Red",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (84, 152),
+        0x8020_6EA2,
+        "Tri2 dx=64 Q=0.75 LOD=0.415 (lf=6): 10/16 Red + 6/16 Green = (162,110,32)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (148, 152),
+        l1_green,
+        "Tri2 dx=128 Q=0.5 LOD=1.0 -> pure L1 Green",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (180, 152),
+        0x806E_A220,
+        "Tri2 dx=160 Q=0.375 LOD=1.415 (lf=6): 10/16 Green + 6/16 Blue = (32,162,110)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (212, 152),
+        l2_blue,
+        "Tri2 dx=192 Q=0.25 LOD=2.0 -> pure L2 Blue",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (236, 152),
+        l2_blue,
+        "Tri2 dx=216 Q=0.15625 clamped MXL=2 -> pure L2 Blue",
     )?;
     Ok(())
 }

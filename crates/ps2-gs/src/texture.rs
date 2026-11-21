@@ -1,12 +1,14 @@
-//! Nearest texture sampling, CLUT cache (`CSM1`/`CSM2`), coordinate clamping,
-//! `TEXA` expansion, and `TFX` color combination (`Phase 2b Step 3a`).
+//! Texture sampling (nearest, bilinear, mipmapping, trilinear), CLUT cache (`CSM1`/`CSM2`),
+//! coordinate clamping, `TEXA` expansion, and `TFX` color combination (`Phase 2b Step 3a + 3c`).
 //!
-//! Register semantics follow `local/ps2tek/index.html` (`#gstextures`, `FETCHED`) and
-//! `Play!` (`Source/gs/GSHandler.cpp`, `GSH_OpenGL.cpp`, `GSH_OpenGL_Shader.cpp`,
+//! Register semantics follow `local/ps2tek/index.html` (`#gstextures`, `FETCHED`),
+//! `ps2sdk` (`AFL-2.0`, commit `b04e8973`, `FETCHED`), and `Play!` (`Source/gs/GSHandler.cpp`,
+//! `GSH_OpenGL.cpp`, `GSH_OpenGL_Shader.cpp`, `GSH_Vulkan.cpp`, `GSH_VulkanDrawDesktop.cpp`,
 //! BSD-2-Clause, commit `1f27232772e484bfb79364b751b84f41f4c87481`, `FETCHED`).
-//! Unspecified hardware edge cases are catalogued under `G-017`..`G-021` in `docs/GS_GUESSES.md`.
+//! Unspecified hardware edge cases are catalogued under `G-017`..`G-021` and `G-030`..`G-033`
+//! in `docs/GS_GUESSES.md`.
 
-use crate::regs::{ContextRegs, Tex0Reg, TexAReg, TexClutReg};
+use crate::regs::{ContextRegs, Tex0Reg, Tex1Reg, TexAReg, TexClutReg};
 use crate::vram::{GsVram, PixelFormat};
 
 /// 1 KiB hardware GS Color Look-Up Table cache (`512` x 16-bit slots) and `CBP0`/`CBP1` tags.
@@ -273,23 +275,171 @@ pub const fn apply_clamp_coord(
     wrapped as u32
 }
 
-/// Sample one nearest texel `[r, g, b, a]` at integer texel `(iu, iv)` after `CLAMP`.
-pub fn sample_nearest_texel(
+/// Per-fragment texture sampling coordinates (`PRIM.FST = 1` `UV` or `PRIM.FST = 0` `ST/Q`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum TexSampleCoord {
+    /// Non-perspective `12.4` fixed-point texel coordinates in level-0 units (`1/16` texel).
+    Uv { u_fp: i32, v_fp: i32 },
+    /// Perspective-divided normalized `(S/Q, T/Q)` and `Q` for `TEX1.LCM = 0` formula `LOD`.
+    Stq { u_norm: f64, v_norm: f64, q: f64 },
+}
+
+impl TexSampleCoord {
+    /// Return the `Q` value driving `TEX1.LCM == 0` formula `LOD` (`1.0` for `UV` per `G-031`).
+    #[inline]
+    pub const fn q_for_lod(self) -> f64 {
+        match self {
+            Self::Uv { .. } => 1.0,
+            Self::Stq { q, .. } => q,
+        }
+    }
+}
+
+/// Resolved VRAM address, buffer width, and shifted dimensions for one mipmap level (`0..=6`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MipLevelInfo {
+    pub level: u8,
+    pub tbp: u32,
+    pub tbw: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Resolve `(tbp, tbw, width, height)` for mip level `0..=6` (`TEX0`, `MIPTBP1`, `MIPTBP2`).
+#[inline]
+pub const fn mip_level_info(ctx: &ContextRegs, level: u8) -> MipLevelInfo {
+    let lvl = if level > 6 { 6 } else { level };
+    let tex0 = ctx.tex0;
+    let (tbp, tbw) = match lvl {
+        0 => (tex0.tbp0(), tex0.tbw()),
+        1 => (ctx.miptbp1.tbp(0), ctx.miptbp1.tbw(0)),
+        2 => (ctx.miptbp1.tbp(1), ctx.miptbp1.tbw(1)),
+        3 => (ctx.miptbp1.tbp(2), ctx.miptbp1.tbw(2)),
+        4 => (ctx.miptbp2.tbp(0), ctx.miptbp2.tbw(0)),
+        5 => (ctx.miptbp2.tbp(1), ctx.miptbp2.tbw(1)),
+        _ => (ctx.miptbp2.tbp(2), ctx.miptbp2.tbw(2)),
+    };
+    let raw_w = tex0.width() >> lvl;
+    let raw_h = tex0.height() >> lvl;
+    let width = if raw_w == 0 { 1 } else { raw_w };
+    let height = if raw_h == 0 { 1 } else { raw_h };
+    MipLevelInfo {
+        level: lvl,
+        tbp,
+        tbw,
+        width,
+        height,
+    }
+}
+
+/// Evaluate GS texture Level-of-Detail (`TEX1.LCM`, `L`, `K`; `ps2tek` `#gstextures`, `FETCHED`).
+///
+/// - `LCM = 1`: `LOD = K` (signed `7.4` fixed-point `k_raw / 16.0`).
+/// - `LCM = 0`: `LOD = (log2(1 / |Q|) * 2^L) + K` (`Q == 0` or non-finite sanitized to `1.0`).
+#[inline]
+pub fn compute_lod(tex1: Tex1Reg, q: f64) -> f64 {
+    let k = f64::from(tex1.k_raw()) / 16.0;
+    if tex1.lcm() != 0 {
+        k
+    } else {
+        let q_abs = sanitize_q(q).abs();
+        let inv_q = 1.0 / q_abs;
+        let log_term = if inv_q.is_finite() {
+            inv_q.log2()
+        } else {
+            -q_abs.log2()
+        };
+        let scale = f64::from(1u32 << tex1.l());
+        log_term * scale + k
+    }
+}
+
+/// Blend 4 bilinear RGBA taps with 4-bit sub-texel weights `uf, vf in 0..=15` (`>> 8` floor, `G-030`).
+#[inline]
+pub const fn bilinear_blend_4bit(
+    c00: [u8; 4],
+    c10: [u8; 4],
+    c01: [u8; 4],
+    c11: [u8; 4],
+    uf: u32,
+    vf: u32,
+) -> [u8; 4] {
+    let u1 = uf & 0xF;
+    let u0 = 16 - u1;
+    let v1 = vf & 0xF;
+    let v0 = 16 - v1;
+    let w00 = u0 * v0;
+    let w10 = u1 * v0;
+    let w01 = u0 * v1;
+    let w11 = u1 * v1;
+    let mut out = [0u8; 4];
+    let mut ch = 0usize;
+    while ch < 4 {
+        let acc = w00 * (c00[ch] as u32)
+            + w10 * (c10[ch] as u32)
+            + w01 * (c01[ch] as u32)
+            + w11 * (c11[ch] as u32);
+        out[ch] = (acc >> 8) as u8;
+        ch += 1;
+    }
+    out
+}
+
+/// Linearly blend two adjacent mipmap RGBA samples with 4-bit fractional `LOD` weight `lf in 0..=15` (`>> 4`, `G-032`).
+#[inline]
+pub const fn trilinear_blend_4bit(c0: [u8; 4], c1: [u8; 4], lf: u32) -> [u8; 4] {
+    let w1 = lf & 0xF;
+    let w0 = 16 - w1;
+    let mut out = [0u8; 4];
+    let mut ch = 0usize;
+    while ch < 4 {
+        out[ch] = ((w0 * (c0[ch] as u32) + w1 * (c1[ch] as u32)) >> 4) as u8;
+        ch += 1;
+    }
+    out
+}
+
+#[inline]
+fn to_fp4_clamped(tex_coord: f64) -> i32 {
+    if !tex_coord.is_finite() {
+        return 0;
+    }
+    // Keep a +/-16 margin inside `i32` so `-8` bilinear shift and `+1` tap cannot overflow.
+    const MIN_FP: f64 = (i32::MIN + 16) as f64;
+    const MAX_FP: f64 = (i32::MAX - 16) as f64;
+    (tex_coord * 16.0).floor().clamp(MIN_FP, MAX_FP) as i32
+}
+
+fn fetch_clamped_level_texel(
     vram: &GsVram,
     clut: &ClutCache,
     ctx: &ContextRegs,
     texa: TexAReg,
+    mip: MipLevelInfo,
     iu: i32,
     iv: i32,
 ) -> [u8; 4] {
     let tex0 = ctx.tex0;
     let clamp = ctx.clamp;
-    let u = apply_clamp_coord(iu, tex0.width(), clamp.wms(), clamp.minu(), clamp.maxu());
-    let v = apply_clamp_coord(iv, tex0.height(), clamp.wmt(), clamp.minv(), clamp.maxv());
+    let shift = u32::from(mip.level);
+    let u = apply_clamp_coord(
+        iu,
+        mip.width,
+        clamp.wms(),
+        clamp.minu() >> shift,
+        clamp.maxu() >> shift,
+    );
+    let v = apply_clamp_coord(
+        iv,
+        mip.height,
+        clamp.wmt(),
+        clamp.minv() >> shift,
+        clamp.maxv() >> shift,
+    );
     let Some(tex_fmt) = PixelFormat::from_raw(tex0.psm_raw()) else {
         return [0, 0, 0, 0x80];
     };
-    let raw = vram.read_pixel_raw(tex_fmt, tex0.tbp0(), tex0.tbw(), u, v);
+    let raw = vram.read_pixel_raw(tex_fmt, mip.tbp, mip.tbw, u, v);
 
     match tex_fmt {
         PixelFormat::Psmct32 | PixelFormat::Psmz32 => unpack_rgba32(raw),
@@ -302,6 +452,161 @@ pub fn sample_nearest_texel(
         PixelFormat::Psmt4 | PixelFormat::Psmt4hl | PixelFormat::Psmt4hh => {
             clut.lookup(tex0, texa, true, raw as u8)
         }
+    }
+}
+
+/// Sample one nearest texel `[r, g, b, a]` at level-0 integer texel `(iu, iv)` after `CLAMP`.
+pub fn sample_nearest_texel(
+    vram: &GsVram,
+    clut: &ClutCache,
+    ctx: &ContextRegs,
+    texa: TexAReg,
+    iu: i32,
+    iv: i32,
+) -> [u8; 4] {
+    fetch_clamped_level_texel(vram, clut, ctx, texa, mip_level_info(ctx, 0), iu, iv)
+}
+
+/// Sample one mip level (`0..=6`) with nearest filtering.
+pub fn sample_level_nearest(
+    vram: &GsVram,
+    clut: &ClutCache,
+    ctx: &ContextRegs,
+    texa: TexAReg,
+    coord: TexSampleCoord,
+    level: u8,
+) -> [u8; 4] {
+    let mip = mip_level_info(ctx, level);
+    let (iu, iv) = match coord {
+        TexSampleCoord::Uv { u_fp, v_fp } => {
+            let u_shift = u32::from(mip.level).min(ctx.tex0.tw_log2());
+            let v_shift = u32::from(mip.level).min(ctx.tex0.th_log2());
+            (
+                (u_fp >> u_shift).div_euclid(16),
+                (v_fp >> v_shift).div_euclid(16),
+            )
+        }
+        TexSampleCoord::Stq { u_norm, v_norm, .. } => (
+            (u_norm * f64::from(mip.width)).floor() as i32,
+            (v_norm * f64::from(mip.height)).floor() as i32,
+        ),
+    };
+    fetch_clamped_level_texel(vram, clut, ctx, texa, mip, iu, iv)
+}
+
+/// Sample one mip level (`0..=6`) with GS `0.5`-shifted 4-tap bilinear filtering (`G-030`).
+///
+/// Applies `CLAMP_1/2` and resolves CLUT RGBA (`PSMT8`/`4`/`8H`/`4HL`/`4HH`) independently for
+/// each of the 4 taps before blending RGBA (`Play! GSH_OpenGL_Shader.cpp` / `GSH_VulkanDrawDesktop.cpp`, `FETCHED`).
+pub fn sample_level_bilinear(
+    vram: &GsVram,
+    clut: &ClutCache,
+    ctx: &ContextRegs,
+    texa: TexAReg,
+    coord: TexSampleCoord,
+    level: u8,
+) -> [u8; 4] {
+    let mip = mip_level_info(ctx, level);
+    let (u_fp_l, v_fp_l) = match coord {
+        TexSampleCoord::Uv { u_fp, v_fp } => {
+            let u_shift = u32::from(mip.level).min(ctx.tex0.tw_log2());
+            let v_shift = u32::from(mip.level).min(ctx.tex0.th_log2());
+            (u_fp >> u_shift, v_fp >> v_shift)
+        }
+        TexSampleCoord::Stq { u_norm, v_norm, .. } => (
+            to_fp4_clamped(u_norm * f64::from(mip.width)),
+            to_fp4_clamped(v_norm * f64::from(mip.height)),
+        ),
+    };
+
+    let u_sh = u_fp_l.saturating_sub(8);
+    let v_sh = v_fp_l.saturating_sub(8);
+    let u0 = u_sh.div_euclid(16);
+    let v0 = v_sh.div_euclid(16);
+    let u1 = u0.saturating_add(1);
+    let v1 = v0.saturating_add(1);
+    let uf = u_sh.rem_euclid(16) as u32;
+    let vf = v_sh.rem_euclid(16) as u32;
+
+    let c00 = fetch_clamped_level_texel(vram, clut, ctx, texa, mip, u0, v0);
+    let c10 = fetch_clamped_level_texel(vram, clut, ctx, texa, mip, u1, v0);
+    let c01 = fetch_clamped_level_texel(vram, clut, ctx, texa, mip, u0, v1);
+    let c11 = fetch_clamped_level_texel(vram, clut, ctx, texa, mip, u1, v1);
+    bilinear_blend_4bit(c00, c10, c01, c11, uf, vf)
+}
+
+/// Sample texture according to `TEX1_1/2` (`LCM`, `MXL`, `MMAG`, `MMIN`, `L`, `K`) and `MIPTBP1/2`.
+///
+/// Uses `MMAG` when `LOD < 0.0` and `MMIN` when `LOD >= 0.0` (`ps2tek` `#gstextures`, `FETCHED`; `G-031`).
+pub fn sample_texture(
+    vram: &GsVram,
+    clut: &ClutCache,
+    ctx: &ContextRegs,
+    texa: TexAReg,
+    coord: TexSampleCoord,
+) -> [u8; 4] {
+    let tex1 = ctx.tex1;
+    let mmag = tex1.mmag();
+    let mmin = tex1.mmin();
+
+    // Fast path: nearest-only (both MMAG and MMIN are NEAREST) skips `log2` and matches Step 3a bit-for-bit.
+    if mmag == 0 && mmin == 0 {
+        return sample_level_nearest(vram, clut, ctx, texa, coord, 0);
+    }
+
+    let lod = compute_lod(tex1, coord.q_for_lod());
+    if lod < 0.0 {
+        return if mmag != 0 {
+            sample_level_bilinear(vram, clut, ctx, texa, coord, 0)
+        } else {
+            sample_level_nearest(vram, clut, ctx, texa, coord, 0)
+        };
+    }
+
+    let mxl = tex1.mxl().min(6);
+    let lod_clamped = lod.clamp(0.0, f64::from(mxl));
+    match mmin {
+        0 => sample_level_nearest(vram, clut, ctx, texa, coord, 0),
+        1 => sample_level_bilinear(vram, clut, ctx, texa, coord, 0),
+        2 => {
+            // NEAREST_MIPMAP_NEAREST (`floor(lod_clamped)` per `Play!`, `G-032`).
+            let lvl = (lod_clamped.floor() as u8).min(mxl);
+            sample_level_nearest(vram, clut, ctx, texa, coord, lvl)
+        }
+        3 => {
+            // NEAREST_MIPMAP_LINEAR (4-bit fractional LOD blend, `G-032`).
+            let lod_fp = (lod_clamped * 16.0).floor() as u32;
+            let l0 = ((lod_fp >> 4) as u8).min(mxl);
+            let l1 = l0.saturating_add(1).min(mxl);
+            let lf = lod_fp & 0xF;
+            let c0 = sample_level_nearest(vram, clut, ctx, texa, coord, l0);
+            if l0 == l1 || lf == 0 {
+                c0
+            } else {
+                let c1 = sample_level_nearest(vram, clut, ctx, texa, coord, l1);
+                trilinear_blend_4bit(c0, c1, lf)
+            }
+        }
+        4 => {
+            // LINEAR_MIPMAP_NEAREST (`floor(lod_clamped)` per `Play!`, `G-032`).
+            let lvl = (lod_clamped.floor() as u8).min(mxl);
+            sample_level_bilinear(vram, clut, ctx, texa, coord, lvl)
+        }
+        5 => {
+            // LINEAR_MIPMAP_LINEAR (trilinear, `G-032`).
+            let lod_fp = (lod_clamped * 16.0).floor() as u32;
+            let l0 = ((lod_fp >> 4) as u8).min(mxl);
+            let l1 = l0.saturating_add(1).min(mxl);
+            let lf = lod_fp & 0xF;
+            let c0 = sample_level_bilinear(vram, clut, ctx, texa, coord, l0);
+            if l0 == l1 || lf == 0 {
+                c0
+            } else {
+                let c1 = sample_level_bilinear(vram, clut, ctx, texa, coord, l1);
+                trilinear_blend_4bit(c0, c1, lf)
+            }
+        }
+        _ => sample_level_nearest(vram, clut, ctx, texa, coord, 0),
     }
 }
 
@@ -664,5 +969,521 @@ mod tests {
         // Highlight2 (3): same RGB as Highlight; A: 96 vs 60
         assert_eq!(apply_tfx(t0(false, 3), v, t), 0x609C_88C4);
         assert_eq!(apply_tfx(t0(true, 3), v, t), 0x3C9C_88C4);
+    }
+
+    fn make_tex1(
+        lcm: u64,
+        mxl: u64,
+        mmag: u64,
+        mmin: u64,
+        mtba: bool,
+        l: u64,
+        k_raw: i16,
+    ) -> Tex1Reg {
+        let k12 = u64::from((k_raw as u16) & 0x0FFF);
+        Tex1Reg(
+            (lcm & 1)
+                | ((mxl & 7) << 2)
+                | ((mmag & 1) << 5)
+                | ((mmin & 7) << 6)
+                | (u64::from(mtba) << 9)
+                | ((l & 3) << 19)
+                | (k12 << 32),
+        )
+    }
+
+    fn make_miptbp(
+        tbp0: u64,
+        tbw0: u64,
+        tbp1: u64,
+        tbw1: u64,
+        tbp2: u64,
+        tbw2: u64,
+    ) -> crate::regs::MipTbpReg {
+        let e0 = (tbp0 & 0x3FFF) | ((tbw0 & 0x3F) << 14);
+        let e1 = (tbp1 & 0x3FFF) | ((tbw1 & 0x3F) << 14);
+        let e2 = (tbp2 & 0x3FFF) | ((tbw2 & 0x3F) << 14);
+        crate::regs::MipTbpReg(e0 | (e1 << 20) | (e2 << 40))
+    }
+
+    #[test]
+    fn bilinear_4bit_weights_and_clamp_boundaries_repeat_clamp_region() {
+        let mut vram = GsVram::new();
+        let clut = ClutCache::new();
+        // 4x4 PSMCT32 at TBP0=32, TBW=1.
+        let row0 = [0x8000_0000u32, 0x8000_00F0, 0x8000_F000, 0x80F0_0000];
+        let row1 = [0x0000_0000u32, 0xFF00_F0F0, 0x80F0_F000, 0x80F0_00F0];
+        for x in 0..4u32 {
+            vram.write_pixel_raw(PixelFormat::Psmct32, 32, 1, x, 0, row0[x as usize]);
+            vram.write_pixel_raw(PixelFormat::Psmct32, 32, 1, x, 1, row1[x as usize]);
+        }
+
+        let tex0 = make_tex0(Tex0Spec {
+            tbp0: 32,
+            tbw: 1,
+            psm: 0,
+            tw: 2,
+            th: 2,
+            tcc: true,
+            tfx: 1,
+            cbp: 0,
+            cpsm: 0,
+            csm2: false,
+            csa: 0,
+            cld: 0,
+        });
+        let texa = TexAReg(0);
+
+        // CLAMP (WMS=1, WMT=1)
+        let ctx_clamp = ContextRegs {
+            tex0,
+            clamp: crate::regs::ClampReg(0x05),
+            ..ContextRegs::default()
+        };
+        // Exact texel center u=0.5, v=0.5 (`u_fp=8, v_fp=8`) -> uf=0, vf=0 -> pure (0,0).
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_clamp,
+                texa,
+                TexSampleCoord::Uv { u_fp: 8, v_fp: 8 },
+                0
+            ),
+            [0, 0, 0, 0x80]
+        );
+        // Boundary midpoint u=1.0, v=0.5 (`u_fp=16, v_fp=8`) -> 50/50 of (0,0) and (1,0).
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_clamp,
+                texa,
+                TexSampleCoord::Uv { u_fp: 16, v_fp: 8 },
+                0
+            ),
+            [120, 0, 0, 0x80]
+        );
+        // ST/Q equivalent at u_norm=0.25 (u=1.0), v_norm=0.125 (v=0.5) matches UV bit-for-bit.
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_clamp,
+                texa,
+                TexSampleCoord::Stq {
+                    u_norm: 0.25,
+                    v_norm: 0.125,
+                    q: 1.0
+                },
+                0
+            ),
+            [120, 0, 0, 0x80]
+        );
+        // Asymmetric 2D 4-bit weights u=0.75 (uf=4), v=1.25 (vf=12): w00=48, w10=16, w01=144, w11=48.
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_clamp,
+                texa,
+                TexSampleCoord::Uv { u_fp: 12, v_fp: 20 },
+                0
+            ),
+            [60, 45, 0, 79]
+        );
+        // Edge u=0.0 (`u0=-1, u1=0, uf=8`): CLAMP clamps -1 -> 0 -> pure (0,0).
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_clamp,
+                texa,
+                TexSampleCoord::Uv { u_fp: 0, v_fp: 8 },
+                0
+            ),
+            [0, 0, 0, 0x80]
+        );
+
+        // REPEAT (WMS=0, WMT=0): edge u=0.0 wraps -1 -> 3 -> 50/50 of (3,0) B=240 and (0,0) B=0.
+        let ctx_repeat = ContextRegs {
+            tex0,
+            clamp: crate::regs::ClampReg(0x00),
+            ..ContextRegs::default()
+        };
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_repeat,
+                texa,
+                TexSampleCoord::Uv { u_fp: 0, v_fp: 8 },
+                0
+            ),
+            [0, 0, 120, 0x80]
+        );
+
+        // REGION_CLAMP (WMS=2, MINU=1, MAXU=2, WMT=1): u=1.0 clamps u0=0->1 -> pure (1,0); u=3.0 clamps u1=3->2 -> pure (2,0).
+        let ctx_reg_clamp = ContextRegs {
+            tex0,
+            clamp: crate::regs::ClampReg(2 | (1 << 2) | (1 << 4) | (2 << 14)),
+            ..ContextRegs::default()
+        };
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_reg_clamp,
+                texa,
+                TexSampleCoord::Uv { u_fp: 16, v_fp: 8 },
+                0
+            ),
+            [240, 0, 0, 0x80]
+        );
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_reg_clamp,
+                texa,
+                TexSampleCoord::Uv { u_fp: 48, v_fp: 8 },
+                0
+            ),
+            [0, 240, 0, 0x80]
+        );
+
+        // REGION_REPEAT (WMS=3, UMSK=1, UFIX=2 -> cols 2..=3): u=2.0 has u0=1->3, u1=2->2, uf=8 -> 50/50 of (3,0) & (2,0).
+        let ctx_reg_repeat = ContextRegs {
+            tex0,
+            clamp: crate::regs::ClampReg(3 | (1 << 2) | (1 << 4) | (2 << 14)),
+            ..ContextRegs::default()
+        };
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_reg_repeat,
+                texa,
+                TexSampleCoord::Uv { u_fp: 32, v_fp: 8 },
+                0
+            ),
+            [0, 120, 120, 0x80]
+        );
+    }
+
+    #[test]
+    fn bilinear_paletted_psmt8_and_psmt4_fetches_clut_rgba_before_blending() {
+        let mut vram = GsVram::new();
+        let mut clut = ClutCache::new();
+        // CSM1 PSMCT32 palette at CBP=128: index 0=Red, 1=Green, 2=Blue, 3=White.
+        vram.write_pixel_raw(PixelFormat::Psmct32, 128, 1, 0, 0, 0x8000_00F0);
+        vram.write_pixel_raw(PixelFormat::Psmct32, 128, 1, 1, 0, 0x8000_F000);
+        vram.write_pixel_raw(PixelFormat::Psmct32, 128, 1, 2, 0, 0x80F0_0000);
+        vram.write_pixel_raw(PixelFormat::Psmct32, 128, 1, 3, 0, 0x80F0_F0F0);
+
+        // PSMT8 4x4 at TBP0=32: (0,0)=idx 0 (Red), (1,0)=idx 2 (Blue), (3,0)=idx 3 (White).
+        vram.write_pixel_raw(PixelFormat::Psmt8, 32, 1, 0, 0, 0);
+        vram.write_pixel_raw(PixelFormat::Psmt8, 32, 1, 1, 0, 2);
+        vram.write_pixel_raw(PixelFormat::Psmt8, 32, 1, 3, 0, 3);
+        let tex0_t8 = make_tex0(Tex0Spec {
+            tbp0: 32,
+            tbw: 1,
+            psm: 0x13,
+            tw: 2,
+            th: 2,
+            tcc: true,
+            tfx: 1,
+            cbp: 128,
+            cpsm: 0,
+            csm2: false,
+            csa: 0,
+            cld: 1,
+        });
+        clut.sync_clut(tex0_t8, TexClutReg(0), &vram);
+        let ctx_t8 = ContextRegs {
+            tex0: tex0_t8,
+            clamp: crate::regs::ClampReg(0x05), // CLAMP
+            ..ContextRegs::default()
+        };
+        // Halfway between index 0 (Red) and index 2 (Blue) MUST produce Purple [120,0,120], NOT index 1 (Green)!
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_t8,
+                TexAReg(0),
+                TexSampleCoord::Uv { u_fp: 16, v_fp: 8 },
+                0
+            ),
+            [120, 0, 120, 0x80]
+        );
+
+        // PSMT4 4x4 at TBP0=64: (0,0)=idx 0 (Red), (1,0)=idx 2 (Blue), (3,0)=idx 3 (White).
+        vram.write_pixel_raw(PixelFormat::Psmt4, 64, 1, 0, 0, 0);
+        vram.write_pixel_raw(PixelFormat::Psmt4, 64, 1, 1, 0, 2);
+        vram.write_pixel_raw(PixelFormat::Psmt4, 64, 1, 3, 0, 3);
+        let tex0_t4 = make_tex0(Tex0Spec {
+            tbp0: 64,
+            tbw: 1,
+            psm: 0x14,
+            tw: 2,
+            th: 2,
+            tcc: true,
+            tfx: 1,
+            cbp: 128,
+            cpsm: 0,
+            csm2: false,
+            csa: 0,
+            cld: 1,
+        });
+        clut.sync_clut(tex0_t4, TexClutReg(0), &vram);
+        let ctx_t4_repeat = ContextRegs {
+            tex0: tex0_t4,
+            clamp: crate::regs::ClampReg(0x00), // REPEAT
+            ..ContextRegs::default()
+        };
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_t4_repeat,
+                TexAReg(0),
+                TexSampleCoord::Uv { u_fp: 16, v_fp: 8 },
+                0
+            ),
+            [120, 0, 120, 0x80]
+        );
+        // REPEAT at u=0.0 blends (3,0) White [240,240,240] and (0,0) Red [240,0,0] -> [240,120,120].
+        assert_eq!(
+            sample_level_bilinear(
+                &vram,
+                &clut,
+                &ctx_t4_repeat,
+                TexAReg(0),
+                TexSampleCoord::Uv { u_fp: 0, v_fp: 8 },
+                0
+            ),
+            [240, 120, 120, 0x80]
+        );
+    }
+
+    #[test]
+    fn mip_lod_fixed_k_and_q_derived_l_k_select_levels_and_mxl_clamp() {
+        // Fixed LOD (LCM=1): K=-1.0 (-16), K=+1.5 (+24) independent of Q.
+        assert_eq!(
+            compute_lod(make_tex1(1, 2, 1, 2, false, 3, -16), 0.125),
+            -1.0
+        );
+        assert_eq!(compute_lod(make_tex1(1, 2, 1, 2, false, 3, 24), 4.0), 1.5);
+
+        // Formula LOD (LCM=0): (log2(1/|Q|) * 2^L) + K.
+        let t_l0 = make_tex1(0, 6, 0, 2, false, 0, 0);
+        assert!((compute_lod(t_l0, 2.0) - (-1.0)).abs() < 1e-12);
+        assert!((compute_lod(t_l0, 1.0) - 0.0).abs() < 1e-12);
+        assert!((compute_lod(t_l0, 0.5) - 1.0).abs() < 1e-12);
+        assert!((compute_lod(t_l0, 0.25) - 2.0).abs() < 1e-12);
+        assert!((compute_lod(t_l0, -0.25) - 2.0).abs() < 1e-12);
+        assert!((compute_lod(t_l0, 0.0) - 0.0).abs() < 1e-12);
+
+        let t_l1_k = make_tex1(0, 6, 0, 2, false, 1, -8); // L=1 (*2), K=-0.5
+        assert!((compute_lod(t_l1_k, 0.5) - 1.5).abs() < 1e-12);
+
+        // MIPTBP1 + MIPTBP2 level info & shifted dimensions (max(1, dim >> level)).
+        let ctx = ContextRegs {
+            tex0: make_tex0(Tex0Spec {
+                tbp0: 0x100,
+                tbw: 2,
+                psm: 0,
+                tw: 4, // 16
+                th: 3, // 8
+                tcc: true,
+                tfx: 1,
+                cbp: 0,
+                cpsm: 0,
+                csm2: false,
+                csa: 0,
+                cld: 0,
+            }),
+            miptbp1: make_miptbp(0x200, 1, 0x220, 1, 0x230, 1),
+            miptbp2: make_miptbp(0x240, 1, 0x250, 1, 0x260, 1),
+            ..ContextRegs::default()
+        };
+        assert_eq!(
+            mip_level_info(&ctx, 0),
+            MipLevelInfo {
+                level: 0,
+                tbp: 0x100,
+                tbw: 2,
+                width: 16,
+                height: 8
+            }
+        );
+        assert_eq!(
+            mip_level_info(&ctx, 3),
+            MipLevelInfo {
+                level: 3,
+                tbp: 0x230,
+                tbw: 1,
+                width: 2,
+                height: 1
+            }
+        );
+        assert_eq!(
+            mip_level_info(&ctx, 4),
+            MipLevelInfo {
+                level: 4,
+                tbp: 0x240,
+                tbw: 1,
+                width: 1,
+                height: 1
+            }
+        );
+        assert_eq!(
+            mip_level_info(&ctx, 6),
+            MipLevelInfo {
+                level: 6,
+                tbp: 0x260,
+                tbw: 1,
+                width: 1,
+                height: 1
+            }
+        );
+
+        // MTBA = 1 on TEX0_1 write auto-populates MIPTBP1_1 (`G-033`).
+        let mut regs = crate::regs::GsRegs::new();
+        regs.write_internal(
+            crate::regs::gs_reg::TEX1_1,
+            make_tex1(0, 3, 0, 2, true, 0, 0).0,
+        );
+        // 64x64 PSMCT32 at TBP0=0x0640, TBW=1 -> L0=64 blocks, L1=16 blocks, L2=4 blocks.
+        let tex0_64 = make_tex0(Tex0Spec {
+            tbp0: 0x0640,
+            tbw: 1,
+            psm: 0,
+            tw: 6,
+            th: 6,
+            tcc: true,
+            tfx: 1,
+            cbp: 0,
+            cpsm: 0,
+            csm2: false,
+            csa: 0,
+            cld: 0,
+        });
+        regs.write_internal(crate::regs::gs_reg::TEX0_1, tex0_64.0);
+        assert_eq!(regs.ctx[0].miptbp1.tbp(0), 0x0680);
+        assert_eq!(regs.ctx[0].miptbp1.tbw(0), 1);
+        assert_eq!(regs.ctx[0].miptbp1.tbp(1), 0x0690);
+        assert_eq!(regs.ctx[0].miptbp1.tbw(1), 1);
+        assert_eq!(regs.ctx[0].miptbp1.tbp(2), 0x0694);
+        assert_eq!(regs.ctx[0].miptbp1.tbw(2), 1);
+    }
+
+    #[test]
+    fn trilinear_and_all_six_mmin_modes_blend_adjacent_mip_levels() {
+        let mut vram = GsVram::new();
+        let clut = ClutCache::new();
+        // Level 0 (8x8 at TBP0=0x40): col 0 = Red [240,0,0,128], col 1 = Blue [0,0,240,128] (separates nearest vs linear!).
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let c = if (x & 1) == 0 {
+                    0x8000_00F0
+                } else {
+                    0x80F0_0000
+                };
+                vram.write_pixel_raw(PixelFormat::Psmct32, 0x40, 1, x, y, c);
+            }
+        }
+        // Level 1 (4x4 at TBP1=0x80): solid Green [0,240,0,128].
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                vram.write_pixel_raw(PixelFormat::Psmct32, 0x80, 1, x, y, 0x8000_F000);
+            }
+        }
+        // Level 2 (2x2 at TBP2=0xC0): solid White [240,240,240,128].
+        for y in 0..2u32 {
+            for x in 0..2u32 {
+                vram.write_pixel_raw(PixelFormat::Psmct32, 0xC0, 1, x, y, 0x80F0_F0F0);
+            }
+        }
+
+        let base_ctx = ContextRegs {
+            tex0: make_tex0(Tex0Spec {
+                tbp0: 0x40,
+                tbw: 1,
+                psm: 0,
+                tw: 3, // 8
+                th: 3, // 8
+                tcc: true,
+                tfx: 1,
+                cbp: 0,
+                cpsm: 0,
+                csm2: false,
+                csa: 0,
+                cld: 0,
+            }),
+            miptbp1: make_miptbp(0x80, 1, 0xC0, 1, 0, 1),
+            clamp: crate::regs::ClampReg(0x05),
+            ..ContextRegs::default()
+        };
+        // Sample at u_tex = 1.0 (u_norm = 0.125), v_tex = 0.5 (v_norm = 0.0625):
+        // Level 0 nearest = (1,0) Blue [0,0,240]; Level 0 bilinear = 50/50 Red+Blue = [120,0,120].
+        let sample_at = |tex1: Tex1Reg, q: f64| {
+            let ctx = ContextRegs { tex1, ..base_ctx };
+            sample_texture(
+                &vram,
+                &clut,
+                &ctx,
+                TexAReg(0),
+                TexSampleCoord::Stq {
+                    u_norm: 0.125,
+                    v_norm: 0.0625,
+                    q,
+                },
+            )
+        };
+
+        // Option A (`G-031`): LOD = -0.5 (< 0) uses MMAG=1 (bilinear L0); LOD = 0.0 (>= 0) uses MMIN=0 (nearest L0).
+        let mmag1_mmin0 = make_tex1(0, 2, 1, 0, false, 0, 0);
+        assert_eq!(sample_at(mmag1_mmin0, 2.0), [120, 0, 120, 0x80]); // LOD = -1.0 -> MMAG=LINEAR
+        assert_eq!(sample_at(mmag1_mmin0, 1.0), [0, 0, 240, 0x80]); // LOD =  0.0 -> MMIN=NEAREST
+
+        // All 6 MMIN modes at fixed LOD = 0.5 (K = +8, MXL = 2):
+        assert_eq!(
+            sample_at(make_tex1(1, 2, 0, 0, false, 0, 8), 1.0),
+            [0, 0, 240, 0x80]
+        ); // NEAREST (L0)
+        assert_eq!(
+            sample_at(make_tex1(1, 2, 0, 1, false, 0, 8), 1.0),
+            [120, 0, 120, 0x80]
+        ); // LINEAR (L0)
+        assert_eq!(
+            sample_at(make_tex1(1, 2, 0, 2, false, 0, 8), 1.0),
+            [0, 0, 240, 0x80]
+        ); // NEAREST_MIPMAP_NEAREST (floor(0.5)=L0)
+        assert_eq!(
+            sample_at(make_tex1(1, 2, 0, 3, false, 0, 8), 1.0),
+            [0, 120, 120, 0x80]
+        ); // NEAREST_MIPMAP_LINEAR (50% L0 nearest Blue + 50% L1 Green)
+        assert_eq!(
+            sample_at(make_tex1(1, 2, 0, 4, false, 0, 8), 1.0),
+            [120, 0, 120, 0x80]
+        ); // LINEAR_MIPMAP_NEAREST (floor(0.5)=L0 bilinear)
+        assert_eq!(
+            sample_at(make_tex1(1, 2, 0, 5, false, 0, 8), 1.0),
+            [60, 120, 60, 0x80]
+        ); // LINEAR_MIPMAP_LINEAR (50% L0 Purple + 50% L1 Green)
+
+        // Trilinear at LOD = 1.25 (K = +20 -> l0=1 Green, l1=2 White, lf=4 => 12/16 Green + 4/16 White = [60, 240, 60]).
+        assert_eq!(
+            sample_at(make_tex1(1, 2, 0, 5, false, 0, 20), 1.0),
+            [60, 240, 60, 0x80]
+        );
+
+        // LOD = 5.0 clamped to MXL = 2 -> pure L2 White (does not touch uninitialized L3).
+        assert_eq!(
+            sample_at(make_tex1(1, 2, 0, 5, false, 0, 80), 1.0),
+            [240, 240, 240, 0x80]
+        );
     }
 }

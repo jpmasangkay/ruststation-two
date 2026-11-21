@@ -1,13 +1,15 @@
-//! GS software rasterizer (`Phase 2b Step 2` + `Step 3a` nearest texturing + `Step 3b` per-fragment pipeline).
+//! GS software rasterizer (`Phase 2b Step 2` + `Step 3a` nearest texturing + `Step 3b` per-fragment
+//! pipeline + `Step 3c` bilinear filtering, mipmapping, and `AA1`).
 //!
 //! Implements vertex assembly (`XYZ2`/`XYZF2` draw kick, `XYZ3`/`XYZF3` vertex-only / ADC),
-//! flat & Gouraud shading (`PRIM.IIP` / `PRMODECONT`), nearest-sampled textures (`PRIM.TME`,
-//! `PRIM.FST` `UV`/`STQ`, `TEX0`/`TEX2`/`TEXFLUSH`, `CLUT` `CSM1`/`CSM2`/`TEXCLUT`/`CLD`/`CSA`,
-//! `CLAMP`, `TEXA`, `TCC`/`TFX`), fog (`PRIM.FGE`, `FOG`/`XYZF2`/`XYZF3`, `FOGCOL`), alpha test
-//! (`TEST.ATE`/`ATST`/`AREF`/`AFAIL`), destination alpha test (`TEST.DATE`/`DATM`), depth test
-//! (`ZBUF`, `TEST.ZTE`/`ZTST`/`ZMSK`), alpha blending (`PRIM.ABE`, `ALPHA_1/2`, `PABE`),
-//! dithering (`DTHE`/`DIMX`), color clamping (`COLCLAMP`), alpha correction (`FBA_1/2`), scanline
-//! masking (`SCANMSK`), `XYOFFSET`, `SCISSOR`, and `FRAME` (`FBMSK` + 32/24/16-bit formats).
+//! flat & Gouraud shading (`PRIM.IIP` / `PRMODECONT`), nearest/bilinear/mipmapped/trilinear textures
+//! (`PRIM.TME`, `PRIM.FST` `UV`/`STQ`, `TEX0`/`TEX1`/`TEX2`/`MIPTBP1`/`MIPTBP2`/`TEXFLUSH`, `CLUT`
+//! `CSM1`/`CSM2`/`TEXCLUT`/`CLD`/`CSA`, `CLAMP`, `TEXA`, `TCC`/`TFX`), fog (`PRIM.FGE`,
+//! `FOG`/`XYZF2`/`XYZF3`, `FOGCOL`), alpha test (`TEST.ATE`/`ATST`/`AREF`/`AFAIL`), destination
+//! alpha test (`TEST.DATE`/`DATM`), depth test (`ZBUF`, `TEST.ZTE`/`ZTST`/`ZMSK`), `PRIM.AA1` line
+//! Z-write suppression (`G-034`), alpha blending (`PRIM.ABE`, `ALPHA_1/2`, `PABE`), dithering
+//! (`DTHE`/`DIMX`), color clamping (`COLCLAMP`), alpha correction (`FBA_1/2`), scanline masking
+//! (`SCANMSK`), `XYOFFSET`, `SCISSOR`, and `FRAME` (`FBMSK` + 32/24/16-bit formats).
 //! All pixel coverage tests delegate exclusively to [`crate::coverage::is_pixel_covered_active`].
 
 use tracing::warn;
@@ -23,7 +25,7 @@ use crate::fragment::{
 use crate::regs::{
     ContextRegs, DimxReg, FogColReg, GsRegs, PrimReg, PrimitiveType, ScanMskReg, TexAReg, XyzReg,
 };
-use crate::texture::{apply_tfx, sample_nearest_texel, sanitize_q, ClutCache};
+use crate::texture::{apply_tfx, sample_texture, sanitize_q, ClutCache, TexSampleCoord};
 use crate::vram::{GsVram, PixelFormat};
 
 /// Latched per-vertex attributes captured on a GS vertex kick (`XYZ2/3` or `XYZF2/3`).
@@ -75,7 +77,6 @@ pub struct RasterizerState {
     prim_type: PrimitiveType,
     queue: [GsVertex; 3],
     queue_len: u8,
-    warned_unsupported_features: bool,
     clut: ClutCache,
 }
 
@@ -105,7 +106,6 @@ impl RasterizerState {
                 v_raw: 0,
             }; 3],
             queue_len: 0,
-            warned_unsupported_features: false,
             clut: ClutCache::new(),
         }
     }
@@ -161,13 +161,6 @@ impl RasterizerState {
 
         if drawing_kick {
             let eff_prim = regs.effective_prim();
-            if eff_prim.aa1() && !self.warned_unsupported_features {
-                self.warned_unsupported_features = true;
-                warn!(
-                    prim = eff_prim.0,
-                    "Step 3b rasterizer ignoring AA1 until Step 3c"
-                );
-            }
             self.draw_assembled(regs, vram, eff_prim);
         }
 
@@ -233,6 +226,7 @@ impl RasterizerState {
             fst: eff_prim.fst(),
             fge: eff_prim.fge(),
             abe: eff_prim.abe(),
+            aa1: eff_prim.aa1(),
             dthe: regs.dthe,
             colclamp: regs.colclamp,
             pabe: regs.pabe,
@@ -352,11 +346,13 @@ fn bilerp_u8(a0: u8, a1: u8, a2: u8, w0: u128, w1: u128, w2: u128, denom: u128) 
 }
 
 #[inline]
-fn stq_to_texel(s: f64, t: f64, q: f64, tw: u32, th: u32) -> (i32, i32) {
+fn stq_to_coord(s: f64, t: f64, q: f64) -> TexSampleCoord {
     let q_eff = sanitize_q(q);
-    let iu = ((s / q_eff) * f64::from(tw)).floor() as i32;
-    let iv = ((t / q_eff) * f64::from(th)).floor() as i32;
-    (iu, iv)
+    TexSampleCoord::Stq {
+        u_norm: s / q_eff,
+        v_norm: t / q_eff,
+        q: q_eff,
+    }
 }
 
 #[inline]
@@ -449,6 +445,7 @@ struct RenderTarget<'a> {
     fst: bool,
     fge: bool,
     abe: bool,
+    aa1: bool,
     dthe: bool,
     colclamp: bool,
     pabe: bool,
@@ -459,9 +456,10 @@ struct FragmentInput {
     px: u32,
     py: u32,
     vert_rgba: [u8; 4],
-    texel_uv: Option<(i32, i32)>,
+    tex_coord: Option<TexSampleCoord>,
     fog: u8,
     z: u32,
+    suppress_z_write: bool,
 }
 
 fn shade_fragment(target: RenderTarget<'_>, vram: &mut GsVram, frag: FragmentInput) {
@@ -475,10 +473,10 @@ fn shade_fragment(target: RenderTarget<'_>, vram: &mut GsVram, frag: FragmentInp
     let fbw = ctx.frame.fbw();
     let zbp = ctx.zbuf.zbp();
 
-    // 2. Texture mapping & TFX (`PRIM.TME`).
-    let src_rgba = match frag.texel_uv {
-        Some((iu, iv)) => {
-            let texel = sample_nearest_texel(vram, target.clut, ctx, target.texa, iu, iv);
+    // 2. Texture mapping & TFX (`PRIM.TME`, nearest/bilinear/mipmapping/trilinear).
+    let src_rgba = match frag.tex_coord {
+        Some(coord) => {
+            let texel = sample_texture(vram, target.clut, ctx, target.texa, coord);
             let packed = apply_tfx(ctx.tex0, frag.vert_rgba, texel);
             [
                 packed as u8,
@@ -548,7 +546,7 @@ fn shade_fragment(target: RenderTarget<'_>, vram: &mut GsVram, frag: FragmentInp
             }
             _ => {}
         }
-        if ctx.zbuf.zmsk() {
+        if ctx.zbuf.zmsk() || frag.suppress_z_write {
             mask.depth = false;
         }
     }
@@ -612,18 +610,15 @@ fn raster_point(target: RenderTarget<'_>, vram: &mut GsVram, v: GsVertex) {
     let prim = CoveragePrimitive::Point { x_fp, y_fp };
     let (min_x, max_x, min_y, max_y) = clipped_bbox(x_fp, x_fp, y_fp, y_fp, target.scissor);
     let vert_rgba = [v.r, v.g, v.b, v.a];
-    let texel_uv = if target.tme {
+    let tex_coord = if target.tme {
         if target.fst {
-            Some((i32::from(v.u_raw) >> 4, i32::from(v.v_raw) >> 4))
+            Some(TexSampleCoord::Uv {
+                u_fp: i32::from(v.u_raw),
+                v_fp: i32::from(v.v_raw),
+            })
         } else {
             let (s, t, q) = vertex_stq_f64(v);
-            Some(stq_to_texel(
-                s,
-                t,
-                q,
-                target.ctx.tex0.width(),
-                target.ctx.tex0.height(),
-            ))
+            Some(stq_to_coord(s, t, q))
         }
     } else {
         None
@@ -642,9 +637,10 @@ fn raster_point(target: RenderTarget<'_>, vram: &mut GsVram, v: GsVertex) {
                         px: px as u32,
                         py: py as u32,
                         vert_rgba,
-                        texel_uv,
+                        tex_coord,
                         fog: v.fog,
                         z: v.z,
+                        suppress_z_write: false,
                     },
                 );
             }
@@ -678,8 +674,6 @@ fn raster_line(
     let flat_rgba = [v1.r, v1.g, v1.b, v1.a];
     let (s0, t0, q0) = vertex_stq_f64(v0);
     let (s1, t1, q1) = vertex_stq_f64(v1);
-    let tw = target.ctx.tex0.width();
-    let th = target.ctx.tex0.height();
 
     let (min_x, max_x, min_y, max_y) = clipped_bbox(
         x0_fp.min(x1_fp),
@@ -689,6 +683,10 @@ fn raster_line(
         target.scissor,
     );
 
+    // Documented GS manual invariant (`SEARCH-ONLY`, `G-034`): `AA1 = 1` on `Line`/`LineStrip`
+    // has coverage `< 0x80`, suppressing Z-buffer writes while keeping Z-test active.
+    let suppress_z_write = target.aa1;
+
     for py in min_y..=max_y {
         if !scanmsk_allows_y(target.scanmsk, py as u32) {
             continue;
@@ -697,12 +695,15 @@ fn raster_line(
             if !is_pixel_covered_active(&prim, px, py) {
                 continue;
             }
-            let (vert_rgba, z, fog, texel_uv) = if steps == 0 {
+            let (vert_rgba, z, fog, tex_coord) = if steps == 0 {
                 let uv = if target.tme {
                     if target.fst {
-                        Some((i32::from(v1.u_raw) >> 4, i32::from(v1.v_raw) >> 4))
+                        Some(TexSampleCoord::Uv {
+                            u_fp: i32::from(v1.u_raw),
+                            v_fp: i32::from(v1.v_raw),
+                        })
                     } else {
-                        Some(stq_to_texel(s1, t1, q1, tw, th))
+                        Some(stq_to_coord(s1, t1, q1))
                     }
                 } else {
                     None
@@ -735,13 +736,13 @@ fn raster_line(
                             .div_euclid(s_den) as i32;
                         let v_fp = ((s_den - st) * i128::from(v0.v_raw) + st * i128::from(v1.v_raw))
                             .div_euclid(s_den) as i32;
-                        Some((u_fp.div_euclid(16), v_fp.div_euclid(16)))
+                        Some(TexSampleCoord::Uv { u_fp, v_fp })
                     } else {
                         let frac = (t as f64) / (steps as f64);
                         let s = (1.0 - frac) * s0 + frac * s1;
                         let tc = (1.0 - frac) * t0 + frac * t1;
                         let q = (1.0 - frac) * q0 + frac * q1;
-                        Some(stq_to_texel(s, tc, q, tw, th))
+                        Some(stq_to_coord(s, tc, q))
                     }
                 } else {
                     None
@@ -755,9 +756,10 @@ fn raster_line(
                     px: px as u32,
                     py: py as u32,
                     vert_rgba,
-                    texel_uv,
+                    tex_coord,
                     fog,
                     z,
+                    suppress_z_write,
                 },
             );
         }
@@ -793,16 +795,15 @@ fn raster_sprite(target: RenderTarget<'_>, vram: &mut GsVram, v0: GsVertex, v1: 
     let fog = v1.fog;
     let dx_fp = i64::from(max_x_fp) - i64::from(min_x_fp);
     let dy_fp = i64::from(max_y_fp) - i64::from(min_y_fp);
-    let tw = f64::from(target.ctx.tex0.width());
-    let th = f64::from(target.ctx.tex0.height());
     let (sl, _, ql) = vertex_stq_f64(left_v);
     let (sr, _, qr) = vertex_stq_f64(right_v);
     let (_, tt, qt) = vertex_stq_f64(top_v);
     let (_, tb, qb) = vertex_stq_f64(bot_v);
-    let u_left = (sl / sanitize_q(ql)) * tw;
-    let u_right = (sr / sanitize_q(qr)) * tw;
-    let v_top = (tt / sanitize_q(qt)) * th;
-    let v_bot = (tb / sanitize_q(qb)) * th;
+    let u_left_norm = sl / sanitize_q(ql);
+    let u_right_norm = sr / sanitize_q(qr);
+    let v_top_norm = tt / sanitize_q(qt);
+    let v_bot_norm = tb / sanitize_q(qb);
+    let q_sprite = sanitize_q(f64::from(f32::from_bits(v1.q_bits)));
 
     for py in min_y..=max_y {
         if !scanmsk_allows_y(target.scanmsk, py as u32) {
@@ -812,7 +813,7 @@ fn raster_sprite(target: RenderTarget<'_>, vram: &mut GsVram, v0: GsVertex, v1: 
             if !is_pixel_covered_active(&prim, px, py) {
                 continue;
             }
-            let texel_uv = if target.tme {
+            let tex_coord = if target.tme {
                 let (cx_fp, cy_fp) = pixel_sample_fp(px, py, ACTIVE_COVERAGE);
                 if target.fst {
                     let u_fp = i64::from(left_v.u_raw)
@@ -823,13 +824,18 @@ fn raster_sprite(target: RenderTarget<'_>, vram: &mut GsVram, v0: GsVertex, v1: 
                         + ((cy_fp - i64::from(min_y_fp))
                             * (i64::from(bot_v.v_raw) - i64::from(top_v.v_raw)))
                         .div_euclid(dy_fp);
-                    Some(((u_fp as i32).div_euclid(16), (v_fp as i32).div_euclid(16)))
+                    Some(TexSampleCoord::Uv {
+                        u_fp: u_fp as i32,
+                        v_fp: v_fp as i32,
+                    })
                 } else {
                     let fx = ((cx_fp - i64::from(min_x_fp)) as f64) / (dx_fp as f64);
                     let fy = ((cy_fp - i64::from(min_y_fp)) as f64) / (dy_fp as f64);
-                    let iu = (u_left + fx * (u_right - u_left)).floor() as i32;
-                    let iv = (v_top + fy * (v_bot - v_top)).floor() as i32;
-                    Some((iu, iv))
+                    Some(TexSampleCoord::Stq {
+                        u_norm: u_left_norm + fx * (u_right_norm - u_left_norm),
+                        v_norm: v_top_norm + fy * (v_bot_norm - v_top_norm),
+                        q: q_sprite,
+                    })
                 }
             } else {
                 None
@@ -841,9 +847,10 @@ fn raster_sprite(target: RenderTarget<'_>, vram: &mut GsVram, v0: GsVertex, v1: 
                     px: px as u32,
                     py: py as u32,
                     vert_rgba,
-                    texel_uv,
+                    tex_coord,
                     fog,
                     z,
+                    suppress_z_write: false,
                 },
             );
         }
@@ -890,8 +897,6 @@ fn raster_triangle(
     let (s0, t0, q0) = vertex_stq_f64(verts[0]);
     let (s1, t1, q1) = vertex_stq_f64(verts[1]);
     let (s2, t2, q2) = vertex_stq_f64(verts[2]);
-    let tw = target.ctx.tex0.width();
-    let th = target.ctx.tex0.height();
 
     let (min_x, max_x, min_y, max_y) = clipped_bbox(
         x0_fp.min(x1_fp).min(x2_fp),
@@ -933,7 +938,7 @@ fn raster_triangle(
                 flat_rgba
             };
 
-            let texel_uv = if target.tme {
+            let tex_coord = if target.tme {
                 if target.fst {
                     let s_den = denom as i128;
                     let u_fp = (w0 as i128 * i128::from(verts[0].u_raw)
@@ -944,7 +949,7 @@ fn raster_triangle(
                         + w1 as i128 * i128::from(verts[1].v_raw)
                         + w2 as i128 * i128::from(verts[2].v_raw))
                     .div_euclid(s_den) as i32;
-                    Some((u_fp.div_euclid(16), v_fp.div_euclid(16)))
+                    Some(TexSampleCoord::Uv { u_fp, v_fp })
                 } else {
                     let inv = 1.0 / (denom as f64);
                     let l0 = (w0 as f64) * inv;
@@ -953,7 +958,7 @@ fn raster_triangle(
                     let s = l0 * s0 + l1 * s1 + l2 * s2;
                     let t = l0 * t0 + l1 * t1 + l2 * t2;
                     let q = l0 * q0 + l1 * q1 + l2 * q2;
-                    Some(stq_to_texel(s, t, q, tw, th))
+                    Some(stq_to_coord(s, t, q))
                 }
             } else {
                 None
@@ -966,9 +971,10 @@ fn raster_triangle(
                     px: px as u32,
                     py: py as u32,
                     vert_rgba,
-                    texel_uv,
+                    tex_coord,
                     fog,
                     z,
+                    suppress_z_write: false,
                 },
             );
         }
@@ -1991,6 +1997,164 @@ mod tests {
             gs.vram
                 .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 9, 1),
             500
+        );
+    }
+
+    #[test]
+    fn bilinear_mipmap_and_aa1_line_z_suppress() {
+        let mut gs = GsState::new();
+        setup_basic_32(&mut gs, 64, 64);
+
+        // 1. Magnified bilinear sprite (`MMAG=1`, `MMIN=0`, `LCM=1`, `K=-1.0` -> `LOD=-1.0 < 0`).
+        // 2x2 PSMCT32 texture at TBP0=32: (0,0)=Red [240,0,0,128], (1,0)=Blue [0,0,240,128],
+        // (0,1)=Green [0,240,0,128], (1,1)=White [240,240,240,128].
+        gs.vram
+            .write_pixel_raw(PixelFormat::Psmct32, 32, 1, 0, 0, 0x8000_00F0);
+        gs.vram
+            .write_pixel_raw(PixelFormat::Psmct32, 32, 1, 1, 0, 0x80F0_0000);
+        gs.vram
+            .write_pixel_raw(PixelFormat::Psmct32, 32, 1, 0, 1, 0x8000_F000);
+        gs.vram
+            .write_pixel_raw(PixelFormat::Psmct32, 32, 1, 1, 1, 0x80F0_F0F0);
+        // TEX0_1: TBP0=32, TBW=1, PSM=0, TW=1 (2), TH=1 (2), TCC=1, TFX=1 (Decal).
+        let tex0_bilin: u64 = 32 | (1 << 14) | (1 << 26) | (1 << 30) | (1 << 34) | (1 << 35);
+        gs.write_internal_reg(gs_reg::TEX0_1, tex0_bilin);
+        // TEX1_1: LCM=1, MXL=0, MMAG=1, MMIN=0, K=-16 (`0xFF0` in 12-bit signed 7.4).
+        let tex1_mag: u64 = 1 | (1 << 5) | (0xFF0u64 << 32);
+        gs.write_internal_reg(gs_reg::TEX1_1, tex1_mag);
+        gs.write_internal_reg(gs_reg::CLAMP_1, 0x05); // CLAMP
+        gs.write_internal_reg(gs_reg::PRIM, 0x0116); // Sprite | TME | FST
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(128, 128, 128, 128));
+        gs.write_internal_reg(gs_reg::UV, 0);
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 10));
+        gs.write_internal_reg(gs_reg::UV, (32u64 << 16) | 32); // (2.0, 2.0)
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(16, 16, 10));
+        // At (px=8, py=4): u_fp = 16 (u=1.0 -> uf=8), v_fp = 8 (v=0.5 -> vf=0) -> 50/50 Red+Blue = [120,0,120,128].
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 8, 4),
+            0x8078_0078
+        );
+        // At (px=8, py=8): u_fp = 16 (uf=8), v_fp = 16 (vf=8) -> average of all 4 corners = [120,120,120,128].
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 8, 8),
+            0x8078_7878
+        );
+
+        // 2. Perspective ST/Q trilinear mipmapped triangle (`LCM=0, MXL=2, MMIN=5`, `Q=1.0..0.25`).
+        // L0 (4x4 at TBP0=64)=Red, L1 (2x2 at TBP1=80)=Green, L2 (1x1 at TBP2=96)=Blue.
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                gs.vram
+                    .write_pixel_raw(PixelFormat::Psmct32, 64, 1, x, y, 0x8000_00F0);
+            }
+        }
+        for y in 0..2u32 {
+            for x in 0..2u32 {
+                gs.vram
+                    .write_pixel_raw(PixelFormat::Psmct32, 80, 1, x, y, 0x8000_F000);
+            }
+        }
+        gs.vram
+            .write_pixel_raw(PixelFormat::Psmct32, 96, 1, 0, 0, 0x80F0_0000);
+        let tex0_mip: u64 = 64 | (1 << 14) | (2 << 26) | (2 << 30) | (1 << 34) | (1 << 35);
+        gs.write_internal_reg(gs_reg::TEX0_1, tex0_mip);
+        gs.write_internal_reg(
+            gs_reg::MIPTBP1_1,
+            80 | (1 << 14) | (96u64 << 20) | (1u64 << 34),
+        );
+        // TEX1_1: LCM=0, MXL=2, MMAG=0, MMIN=5 (LINEAR_MIPMAP_LINEAR), L=0, K=0.
+        gs.write_internal_reg(gs_reg::TEX1_1, (2 << 2) | (5 << 6));
+        gs.write_internal_reg(gs_reg::PRIM, 0x0013); // Triangle | TME | STQ
+                                                     // Right triangle spanning x in [0..48], Q linearly from 1.0 at x=0 to 0.25 at x=48:
+                                                     // Q(0)=1.0 (LOD=0 Red), Q(32)=0.5 (LOD=1 Green), Q(48)=0.25 (LOD=2 Blue).
+        let pack_rgbaq = |q: f32| 0x8080_8080u64 | (u64::from(q.to_bits()) << 32);
+        let pack_st = |s: f32, t: f32| u64::from(s.to_bits()) | (u64::from(t.to_bits()) << 32);
+        gs.write_internal_reg(gs_reg::ST, pack_st(0.5, 0.5));
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgbaq(1.0));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 20, 10));
+        gs.write_internal_reg(gs_reg::ST, pack_st(0.125, 0.125));
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgbaq(0.25));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(48, 20, 10));
+        gs.write_internal_reg(gs_reg::ST, pack_st(0.5, 0.5));
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgbaq(1.0));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 44, 10));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 0, 20),
+            0x8000_00F0
+        ); // Q=1.0 -> LOD=0 -> Red
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 32, 20),
+            0x8000_F000
+        ); // Q=0.5 -> LOD=1 -> Green
+           // Midpoint x=16: Q = 0.75 -> LOD = log2(4/3) ≈ 0.4150 -> lf = floor(6.64) = 6 -> 10/16 Red + 6/16 Green = [150, 90, 0].
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 16, 20),
+            0x8000_5A96
+        );
+
+        // 3. `PRIM.AA1 = 1` on Line suppresses Z-buffer writes while keeping Z-test active (`G-034`).
+        // Pre-fill Z=500 across row y=50..54 with TEST ZTE=1, ZTST=GEQUAL (2).
+        gs.write_internal_reg(gs_reg::TEST_1, (1 << 16) | (2 << 17));
+        gs.write_internal_reg(gs_reg::PRIM, 6); // Sprite
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(10, 20, 30, 0x80));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 50, 500));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(20, 54, 500));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 5, 50),
+            500
+        );
+
+        // AA1=1 Line at y=50 with Z=600 >= 500: passes Z-test (writes FB), suppresses Z-write (Z stays 500!).
+        gs.write_internal_reg(gs_reg::PRIM, 1 | (1 << 7)); // Line | AA1
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(200, 100, 50, 0x80));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(2, 50, 600));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(12, 50, 600));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 5, 50),
+            0x8032_64C8
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 5, 50),
+            500
+        );
+
+        // AA1=1 Line at y=51 with Z=400 < 500: fails Z-test (writes neither FB nor Z).
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(255, 255, 255, 0x80));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(2, 51, 400));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(12, 51, 400));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 5, 51),
+            0x801E_140A
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 5, 51),
+            500
+        );
+
+        // Control: AA1=0 Line at y=52 with Z=600 >= 500 writes both FB and Z=600.
+        gs.write_internal_reg(gs_reg::PRIM, 1); // Line (AA1=0)
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(200, 100, 50, 0x80));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(2, 52, 600));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(12, 52, 600));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 5, 52),
+            0x8032_64C8
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 5, 52),
+            600
         );
     }
 }

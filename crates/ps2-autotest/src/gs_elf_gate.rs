@@ -81,6 +81,15 @@ pub const STEP3B_GS_ELF_SUITES: [(&str, &str); 4] = [
     ),
 ];
 
+/// Step 3c bilinear, mipmapping, and `AA1` GS Render Gate fixtures (`21..=22`).
+pub const STEP3C_GS_ELF_SUITES: [(&str, &str); 2] = [
+    (
+        "gs_render/21_tex_bilinear_clamp",
+        "21_tex_bilinear_clamp.gsp",
+    ),
+    ("gs_render/22_tex_mipmap_lod", "22_tex_mipmap_lod.gsp"),
+];
+
 const MAX_ELF_IDLE_CYCLES: u64 = 5_000_000;
 
 fn gs_render_dir() -> PathBuf {
@@ -265,11 +274,13 @@ pub fn verify_gsp_elf_roundtrip(name: &str, gsp_path: &Path) -> Result<u64, Stri
     Ok(cycles)
 }
 
-/// Run EE -> GIF -> GS ELF self-check across Step 2 (`01..=09`), Step 3a (`10..=16`), and Step 3b (`17..=20`) GS gate suites.
+/// Run EE -> GIF -> GS ELF self-check across Step 2 (`01..=09`), Step 3a (`10..=16`), Step 3b (`17..=20`), and Step 3c (`21..=22`) GS gate suites.
 pub fn run_gs_elf_gate() -> (usize, Vec<(&'static str, String)>) {
     let base_dir = gs_render_dir();
-    let total =
-        FROZEN_GS_ELF_SUITES.len() + STEP3A_GS_ELF_SUITES.len() + STEP3B_GS_ELF_SUITES.len();
+    let total = FROZEN_GS_ELF_SUITES.len()
+        + STEP3A_GS_ELF_SUITES.len()
+        + STEP3B_GS_ELF_SUITES.len()
+        + STEP3C_GS_ELF_SUITES.len();
     let mut passed = 0usize;
     let mut failures = Vec::new();
 
@@ -279,6 +290,7 @@ pub fn run_gs_elf_gate() -> (usize, Vec<(&'static str, String)>) {
         .iter()
         .chain(STEP3A_GS_ELF_SUITES.iter())
         .chain(STEP3B_GS_ELF_SUITES.iter())
+        .chain(STEP3C_GS_ELF_SUITES.iter())
         .enumerate()
     {
         let path = base_dir.join(rel_path);
@@ -571,6 +583,17 @@ mod tests {
     fn step3b_fragment_elf_roundtrip_matches_direct_replay() {
         let base_dir = gs_render_dir();
         for &(name, rel_path) in &STEP3B_GS_ELF_SUITES {
+            let path = base_dir.join(rel_path);
+            let cycles = verify_gsp_elf_roundtrip(name, &path)
+                .unwrap_or_else(|e| panic!("ELF self-check failed for {name}: {e}"));
+            assert!(cycles > 0, "{name} executed zero cycles");
+        }
+    }
+
+    #[test]
+    fn step3c_bilinear_mipmap_elf_roundtrip_matches_direct_replay() {
+        let base_dir = gs_render_dir();
+        for &(name, rel_path) in &STEP3C_GS_ELF_SUITES {
             let path = base_dir.join(rel_path);
             let cycles = verify_gsp_elf_roundtrip(name, &path)
                 .unwrap_or_else(|e| panic!("ELF self-check failed for {name}: {e}"));
