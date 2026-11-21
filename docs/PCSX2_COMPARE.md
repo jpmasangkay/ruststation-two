@@ -143,12 +143,53 @@ cargo run -p ps2-gs-runner -- tests/gs_probes/18_tex_tri_non_dyadic_uv.gsp --com
 cargo run -p ps2-gs-runner -- tests/gs_probes/19_tex_tri_dyadic.gsp        --compare-png local/pcsx2/19_tex_tri_dyadic_pcsx2.png        --diff-out local/pcsx2/19_tex_tri_dyadic_diff.png        --max-mismatches 32
 ```
 
+### Pre-Registered Step 3b/3c Diagnostic Probes (`20`–`24`, `G-023`..`G-032`)
+
+> [!IMPORTANT]
+> **Required PCSX2 `v2.8.2` Software Settings for Probes `23` and `24`**:
+> - **`Rendering > Texture Filtering`**: **`Bilinear (PS2)`** (PS2-native — **not** forced `Nearest`, otherwise bilinear filtering and `LOD == 0.0` `MMAG=LINEAR` controls will be overridden).
+> - **`Rendering > Mipmapping`**: **enabled** (PS2-native — **not** `off`, otherwise mip levels `1`/`2` and trilinear `LOD` will collapse to level `0`).
+> - Keep **`Display > Bilinear Filtering: None`**, **`Deinterlacing: No Deinterlacing`**, **`Anti-Blur: off`**, **`Auto Flush: on`**, **`Software Rendering Threads: 3`**, **`Post-Processing`: all off**, and **`Media Capture > Screenshot Capture Setup > Resolution: Internal Resolution (No Aspect Correction)`** (`PNG`).
+> - *(Probes `20`–`22` explicitly write `TEX1_1 = 0` `NEAREST` on their `PSMCT16` blit sprites, so they produce identical output under either `Nearest` or `Bilinear (PS2)`.)*
+
+Emit ELFs and `*_ours.png` for Probes `20`–`24`:
+
+```powershell
+cargo run -p ps2-gs-runner -- --emit-elf tests/gs_probes/20_probe_abe_colclamp.gsp -o local/pcsx2/20_probe_abe_colclamp.elf
+cargo run -p ps2-gs-runner -- tests/gs_probes/20_probe_abe_colclamp.gsp            -o local/pcsx2/20_probe_abe_colclamp_ours.png
+cargo run -p ps2-gs-runner -- --emit-elf tests/gs_probes/21_probe_ate_date_fba.gsp -o local/pcsx2/21_probe_ate_date_fba.elf
+cargo run -p ps2-gs-runner -- tests/gs_probes/21_probe_ate_date_fba.gsp            -o local/pcsx2/21_probe_ate_date_fba_ours.png
+cargo run -p ps2-gs-runner -- --emit-elf tests/gs_probes/22_probe_fog_dither.gsp   -o local/pcsx2/22_probe_fog_dither.elf
+cargo run -p ps2-gs-runner -- tests/gs_probes/22_probe_fog_dither.gsp              -o local/pcsx2/22_probe_fog_dither_ours.png
+cargo run -p ps2-gs-runner -- --emit-elf tests/gs_probes/23_probe_bilinear_uv.gsp  -o local/pcsx2/23_probe_bilinear_uv.elf
+cargo run -p ps2-gs-runner -- tests/gs_probes/23_probe_bilinear_uv.gsp             -o local/pcsx2/23_probe_bilinear_uv_ours.png
+cargo run -p ps2-gs-runner -- --emit-elf tests/gs_probes/24_probe_mipmap_lod.gsp   -o local/pcsx2/24_probe_mipmap_lod.elf
+cargo run -p ps2-gs-runner -- tests/gs_probes/24_probe_mipmap_lod.gsp              -o local/pcsx2/24_probe_mipmap_lod_ours.png
+```
+
+Expected PCSX2 screenshot filenames under `local/pcsx2/`:
+- `local/pcsx2/20_probe_abe_colclamp_pcsx2.png` (from `local/pcsx2/20_probe_abe_colclamp.elf`)
+- `local/pcsx2/21_probe_ate_date_fba_pcsx2.png` (from `local/pcsx2/21_probe_ate_date_fba.elf`)
+- `local/pcsx2/22_probe_fog_dither_pcsx2.png` (from `local/pcsx2/22_probe_fog_dither.elf`)
+- `local/pcsx2/23_probe_bilinear_uv_pcsx2.png` (from `local/pcsx2/23_probe_bilinear_uv.elf`)
+- `local/pcsx2/24_probe_mipmap_lod_pcsx2.png` (from `local/pcsx2/24_probe_mipmap_lod.elf`)
+
+Compare commands once screenshots are saved:
+
+```powershell
+cargo run -p ps2-gs-runner -- tests/gs_probes/20_probe_abe_colclamp.gsp --compare-png local/pcsx2/20_probe_abe_colclamp_pcsx2.png --diff-out local/pcsx2/20_probe_abe_colclamp_diff.png --max-mismatches 32
+cargo run -p ps2-gs-runner -- tests/gs_probes/21_probe_ate_date_fba.gsp --compare-png local/pcsx2/21_probe_ate_date_fba_pcsx2.png --diff-out local/pcsx2/21_probe_ate_date_fba_diff.png --max-mismatches 32
+cargo run -p ps2-gs-runner -- tests/gs_probes/22_probe_fog_dither.gsp   --compare-png local/pcsx2/22_probe_fog_dither_pcsx2.png   --diff-out local/pcsx2/22_probe_fog_dither_diff.png   --max-mismatches 32
+cargo run -p ps2-gs-runner -- tests/gs_probes/23_probe_bilinear_uv.gsp  --compare-png local/pcsx2/23_probe_bilinear_uv_pcsx2.png  --diff-out local/pcsx2/23_probe_bilinear_uv_diff.png  --max-mismatches 32
+cargo run -p ps2-gs-runner -- tests/gs_probes/24_probe_mipmap_lod.gsp   --compare-png local/pcsx2/24_probe_mipmap_lod_pcsx2.png   --diff-out local/pcsx2/24_probe_mipmap_lod_diff.png   --max-mismatches 32
+```
+
 Add `--tolerance 1` to permit `±1` channel LSB differences (`PMODE.ALP` scaling or fixed-point rounding) while still catching `>1` coverage/color errors.
 
 ### Output & Diff Color Legend
 - **Console output**: matched size, reference PNG dimensions, detected uniform `(sx, sy)` integer upscale and black-border `(crop_x, crop_y)` alignment, exact pixel `%`, `±1` count, `>1` count, max `|ΔR|, |ΔG|, |ΔB|`, `MAE` / `RMSE`, up to `16` sample mismatches (`ours=#RRGGBB pcsx2=#RRGGBB`), and a `shift_hint` if shifting by `(dx, dy)` reduces mismatches.
 - **Diff PNG (`--diff-out`)**: `0.25x` darkened reference pixels where exact; **yellow (`#FFE040`)** for `max(|ΔR|, |ΔG|, |ΔB|) == 1`; **bright magenta (`#FF2080`)** for `> 1`.
-- **Non-uniform scaling error**: aborts cleanly if PCSX2 captured display-scaled / bilinear-filtered output; verify **`Display` > `Bilinear Filtering: None`**, **`Rendering` > `Texture Filtering: Nearest`**, and **`Media Capture` > `Screenshot Capture Setup` > `Resolution: Internal Resolution (No Aspect Correction)`**.
+- **Non-uniform scaling error**: aborts cleanly if PCSX2 captured display-scaled / bilinear-filtered output; verify **`Display` > `Bilinear Filtering: None`**, **`Rendering` > `Texture Filtering: Nearest`** (or **`Bilinear (PS2)`** for Probes `23`–`24`), and **`Media Capture` > `Screenshot Capture Setup` > `Resolution: Internal Resolution (No Aspect Correction)`**.
 
 ### How to Read Diagnostic Outcomes Against `docs/GS_GUESSES.md`
 1. **Whole-image uniform `-1` LSB (yellow across all colored pixels in `04_sprite_flat`)**: points to `G-016` CRTC `PMODE.ALP = 0xFF` (`255/256`) scaling, not Gouraud interpolation. (~50% brightness indicates `MMOD=0` or `ALP=0x80` regression.)

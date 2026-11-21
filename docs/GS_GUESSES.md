@@ -202,3 +202,188 @@ Surviving candidate models from `{14, 15, 16, 10, 11, 12}` (each fit labeled *"f
   | `(40, 31)` | `(0, 1)` | `(0, 1)` | `(0,1)` `0x80E3_EC19` (`#19ECE3`) | `(0,0)` `0x8018_1414` (`#141418`) |
   | `(45, 34)` | `(5, 4)` | `(5, 4)` | `(5,4)` `0x80BB_2DD8` (`#D82DBB`) | `(4,3)` `0x80C5_D823` (`#23D8C5`) |
   | `(47, 37)` | `(7, 7)` | `(7, 7)` | `(7,7)` `0x805E_C9C9` (`#C9C95E`) | `(6,6)` `0x8054_3232` (`#323254`) |
+
+## Pre-Registered Step 3b/3c Diagnostic Probe Predictions (`tests/gs_probes/20..24_*.gsp`, frozen pre-measurement)
+
+Written and committed **alone** before creating `tests/gs_probes/20..24_*.gsp`, emitting `*.elf` / `*_ours.png`, or capturing any PCSX2 screenshots (`320x240` `PSMCT32`, `FBP=0, FBW=5`, `PRMODECONT = 1`, `FRAME_1 = 0x0000_0000_0005_0000`, `XYOFFSET_1 = 0x0000_8000_0000_8000` `(2048.0, 2048.0)`, `SCISSOR_1 = 0x00EF_0000_013F_0000`). All `ZBUF_1` targets sit at page `ZBP = 0x96` (`150`, `PSMZ32`, `ZMSK = 1` on Probes `20`/`23`/`24`, `ZMSK = 0` on Probes `21`/`22`); all offscreen `PSMCT16` sub-targets and textures sit at pages `>= 50` (`TBP >= 0x0640`), disjoint from both `FRAME_1` (pages `0..39`) and `ZBUF_1` (pages `150..189`).
+
+*(Note on `PSMCT16` 5-to-8 expansion in Probes `21` and `22`: `ps2-gs` unpacks 5-bit `RGB5551` channels via `c5 << 3` zero-fill per `G-014`; if an alternative renderer uses top-bit replication `(c5 << 3) | (c5 >> 2)`, every `PSMCT16`-sourced RGB byte shifts by `+(c5 >> 2)` (`<= +7` LSB), which never overlaps the `>= 24`–`248` LSB separations designed below.)*
+
+### 1. Probe `20` (`tests/gs_probes/20_probe_abe_colclamp.gsp`) — Alpha Blending, `COLCLAMP`, Negative `>> 7`, `PABE`, Reserved `ALPHA=3` (`G-026`, `G-027`)
+- **Setup**:
+  - Primary backdrop `[0..320, 0..240)`: `Cd = (200, 100, 60), Ad = 0x40` (`RGBAQ = 0x3F800000_403C64C8`, `#C8643C`).
+  - Bright sub-backdrop `[96..196, 16..72)` (under Patches `B` & `C`): `Cd2 = (250, 200, 100), Ad = 0x80` (`RGBAQ = 0x3F800000_8064C8FA`, `#FAC864`).
+  - Baseline: `TEST_1 = 0x0003_0000`, `ZBUF_1 = 0x0000_0001_0000_0096`, `DTHE = 0`, `FBA_1 = 0`, `SCANMSK = 0`.
+- **Patches (`40x40` `Sprite`s)**:
+  - **Patch A `[24..64, 24..64)`**: `PRIM = 0x46` (`ABE=1`), `PABE = 0`, `COLCLAMP = 1`, `ALPHA_1 = 0x0000_0000_0000_0044` (`A=0(Cs), B=1(Cd), C=0(As), D=1(Cd)`), `RGBAQ = 0x3F800000_40B4DC28` (`Cs=(40,220,180), As=0x40`).
+  - **Patch B `[104..144, 24..64)`** (on `Cd2`): `PRIM = 0x46`, `PABE = 0`, `COLCLAMP = 1`, `ALPHA_1 = 0x0000_00C0_0000_0068` (`A=0(Cs), B=2(0), C=2(FIX=0xC0), D=1(Cd)`), `RGBAQ = 0x3F800000_805AB4F0` (`Cs=(240,180,90), As=0x80`). Unclamped `i32` sum = `(610, 470, 235)` (`R > 511`, `256 <= G <= 511`, `B <= 255`).
+  - **Patch C `[152..192, 24..64)`** (on `Cd2`): identical to Patch `B` with `COLCLAMP = 0`.
+  - **Patch D1 `[216..256, 24..64)`** (on `Cd`): `PRIM = 0x46`, `PABE = 0`, `COLCLAMP = 1`, `ALPHA_1 = 0x0000_0003_0000_0064` (`A=0(Cs), B=1(Cd), C=2(FIX=3), D=1(Cd)`), `RGBAQ = 0x3F800000_80114BC7` (`Cs=(199,75,17), As=0x80`). Exact odd negative numerators `(Cs - Cd) * 3 = (-3, -75, -129)`.
+  - **Patch D2 `[264..304, 24..64)`** (on `Cd`): identical to `D1` except `D = 2(0)` (`ALPHA_1 = 0x0000_0003_0000_00A4`) and `COLCLAMP = 0` (amplifies `-1` vs `0` to `0xFF` vs `0x00`).
+  - **Patch E `[24..64, 104..144)`** (on `Cd`): `PRIM = 0x46` (`ABE=1`), `PABE = 1`, `COLCLAMP = 1`, `ALPHA_1 = 0x0000_0080_0000_0068` (`Cs + Cd`), `RGBAQ = 0x3F800000_7FC87828` (`Cs=(40,120,200), As=0x7F`).
+  - **Patch F `[88..128, 104..144)`** (on `Cd`): identical to `E` except `As = 0x80` (`RGBAQ = 0x3F800000_80C87828`).
+  - **Patch G `[152..192, 104..144)`** (on `Cd`): identical to `F` (`PABE = 1, As = 0x80`) except `PRIM = 0x06` (`ABE = 0`).
+  - **Patch H `[216..256, 104..144)`** (on `Cd`): `PRIM = 0x46`, `PABE = 0`, `COLCLAMP = 1`, `ALPHA_1 = 0x0000_0080_0000_00AB` (`A=3(reserved), B=2(0), C=2(FIX=0x80), D=2(0)`), `RGBAQ = 0x3F800000_802850A0` (`Cs=(160,80,40), As=0x80`).
+- **Frozen hand-derived pixel predictions (`9` pixels)**:
+  | Pixel `(x, y)` | Patch / Case | `ps2-gs` Expected (`0xAABBGGRR` / `#RRGGBB`) | Alternative Models |
+  |---|---|---|---|
+  | `(40, 40)` | A: Std `(Cs-Cd)*As>>7+Cd` | `0x4078_A078` (`#78A078`) | Unblended `Cs`: `#28DCB4` |
+  | `(120, 40)` | B: Overbright `FIX=0xC0`, `COLCLAMP=1` (`R=610>511`) | `0x80EB_FFFF` (`#FFFFEB`) | 10-bit signed wrap (`[-512,511]`) before clamp: `#00FFEB`; 9-bit unsigned wrap (`&0x1FF`): `#62FFEB` |
+  | `(170, 40)` | C: Overbright `FIX=0xC0`, `COLCLAMP=0` | `0x80EB_D662` (`#62D6EB`) | If `COLCLAMP=0` ignored (clamped): `#FFFFEB` |
+  | `(230, 40)` | D1: Odd neg `(-3,-75,-129) >> 7 + Cd` (`COLCLAMP=1`) | `0x803A_63C7` (`#C7633A`) | Trunc-toward-zero (`/128`): `#C8643B`; Round-nearest: `#C8633B` |
+  | `(280, 40)` | D2: Odd neg `(-3,-75,-129) >> 7 + 0` (`COLCLAMP=0`) | `0x80FE_FFFF` (`#FFFFFE`) | Trunc-toward-zero (`/128 & 0xFF`): `#0000FF`; Round-nearest: `#00FFFF` |
+  | `(40, 120)` | E: `PABE=1, ABE=1, As=0x7F` | `0x7FC8_7828` (`#2878C8`) | If `PABE` ignored: `#F0DCFF` |
+  | `(104, 120)` | F: `PABE=1, ABE=1, As=0x80` | `0x80FF_DCF0` (`#F0DCFF`) | If `PABE` required `As > 0x80`: `#2878C8` |
+  | `(170, 120)` | G: `PABE=1, ABE=0, As=0x80` (`G-026`) | `0x80C8_7828` (`#2878C8`) | If `PABE=1` forces blend with `PRIM.ABE=0`: `#F0DCFF` |
+  | `(230, 120)` | H: Reserved `ALPHA.A=3` (`G-026`) | `0x8000_0000` (`#000000`) | If `3 -> Cd`: `#C8643C`; if `3 -> Cs`: `#A05028` |
+
+### 2. Probe `21` (`tests/gs_probes/21_probe_ate_date_fba.gsp`) — `ATE`/`AFAIL`, `DATE`, `FBA`, `PSMCT16` & `PSMCT24` (`G-024`, `G-025`, `G-026`, `G-027`)
+- **Setup**:
+  - Clear `[0..320, 0..240)` with `ZBUF_1 = 0x0000_0000_0000_0096` (`ZMSK=0`), `TEST_1 = 0x0003_0000`, `RGBAQ = 0x3F800000_20504030` (`#304050`, `Ad = 0x20` bit 7 = `0`), `Z = 100` (`0x64`).
+- **Sections**:
+  1. **Section 1a (`AFAIL` 4 columns `[16..48)`, `[56..88)`, `[96..128)`, `[136..168)` x `y=[16..76)`)**:
+     - Draw failing alpha test (`ATST=GREATER(6), AREF=0x80, ZTE=1, ZTST=GEQUAL(2)`) with `Cs=(220,60,40), As=0x80` (`#DC3C28`), `Z=200` (`0xC8`):
+       - Col 0 `KEEP`: `TEST_1 = 0x0005_080D`, `FBA_1=0`.
+       - Col 1 `FB_ONLY`: `TEST_1 = 0x0005_180D`, `FBA_1=0`.
+       - Col 2 `ZB_ONLY`: `TEST_1 = 0x0005_280D`, `FBA_1=0`.
+       - Col 3 `RGB_ONLY` + `FBA_1=1`: `TEST_1 = 0x0005_380D`, `FBA_1=1` (then reset `FBA_1=0`).
+     - Middle band `[16..168, 36..56)`: Z-probe `TEST_1 = 0x0005_0000` (`ZTST=GEQUAL`), `Z=150` (`0x96`), `#20E040` (passes iff `Z <= 150`).
+     - Bottom band `[16..168, 56..76)`: Alpha bit-7 probe `TEST_1 = 0x0003_C000` (`DATE=1, DATM=1`), `Z=100`, `#20C8F0` (passes iff dst bit 7 == `1`).
+  2. **Section 1b (`ATE` `LESS`/`EQUAL`/`GREATER`, `AREF=0x80`, `AFAIL=KEEP`, `x=[184..300), y=[16..72)`)**:
+     - Row `y=[16..32)` (`LESS`, `TEST_1 = 0x0003_0805`), Row `y=[36..52)` (`EQUAL`, `TEST_1 = 0x0003_0809`), Row `y=[56..72)` (`GREATER`, `TEST_1 = 0x0003_080D`); 3 boxes per row (`x=[184..220)` `As=0x7F`, `[224..260)` `As=0x80`, `[264..300)` `As=0x81`), pass color `#F0C020`.
+  3. **Section 2 (`FBA=1` & `DATE` on `PSMCT32`, `[16..168, 96..136)`)**:
+     - Left `[16..92, 96..136)`: `FBA_1=1`, `RGBA=(80,80,180,0x30)` (`#5050B4`, stored `Ad=0xB0`); reset `FBA_1=0`.
+     - Right `[92..168, 96..136)`: `FBA_1=0`, `RGBA=(80,80,180,0x30)` (`#5050B4`, stored `Ad=0x30`).
+     - Upper `[16..168, 96..116)`: `DATE=1, DATM=1` (`TEST_1 = 0x0003_C000`), `#F050C8`.
+     - Lower `[16..168, 116..136)`: `DATE=1, DATM=0` (`TEST_1 = 0x0003_4000`), `#50DCA0`.
+  4. **Section 3 (`PSMCT16` sub-pass at `FBP=50 (0x32), FBW=1`, `FRAME_1 = 0x0000_0000_0201_0032`, `SCISSOR_1 = 0x003F_0000_003F_0000`)**:
+     - Clear `[0..64, 0..64)` to `RGBA=(0x20,0x30,0x40,0x00)` (`a1=0`), `Z=100`.
+     - **TL `[0..32, 0..32)`** (`AFAIL=RGB_ONLY`, `FBA=0`): draw `TEST_1 = 0x0005_380D`, `Cs=(0xE0,0x40,0x20), As=0x80, Z=200`; then `DATE=1, DATM=1` (`TEST_1 = 0x0003_C000`) Cyan `(0x00,0xF8,0xF8)` on lower half `[0..32, 16..32)`.
+     - **TR `[32..64, 0..32)`** (`AFAIL=RGB_ONLY` + `FBA=1`): draw `TEST_1 = 0x0005_380D`, `FBA_1=1`, `Cs=(0xE0,0x40,0x20), As=0x40, Z=200`, reset `FBA_1=0`; then `DATE=1, DATM=1` Cyan `(0x00,0xF8,0xF8)` on lower half `[32..64, 16..32)`.
+     - **BL `[0..32, 32..64)`** (`FBA=1` on `PSMCT16`): draw `TEST_1 = 0x0003_0000`, `FBA_1=1`, `Cs=(0x40,0x40,0xC0), As=0x00`, reset `FBA_1=0`; then `DATE=1, DATM=1` Yellow `(0xF8,0xE0,0x00)` on lower half `[0..32, 48..64)`.
+     - **BR `[32..64, 32..64)`** (`ALPHA` `C=Ad` on `PSMCT16`): upper `[32..64, 32..48)` seeded `a1=1` (`0x8040_3020`), lower `[32..64, 48..64)` seeded `a1=0` (`0x0040_3020`); then draw `PRIM=0x46`, `ALPHA_1 = 0x0000_0000_0000_0098` (`Cs * Ad >> 7`), `Cs=(0x60,0x40,0x20), As=0x00`.
+     - Restore `PSMCT32` `FRAME_1`/`SCISSOR_1`, issue `TEXFLUSH 0`, `TEX1_1 = 0`, `CLAMP_1 = 0x0005`, `TEXA = 0x0000_0080_0000_0000`, `TEX0_1 = 0x0000_000D_9820_4640` (`TBP0=0x0640, TBW=1, PSMCT16, 64x64, TCC=1, TFX=1` Decal), and blit `1:1` via `PRIM=0x0116` `Sprite` to screen `[16..80, 152..216)`.
+  5. **Section 4 (`PSMCT24` sub-pass on main FB `FRAME_1 = 0x0000_0000_0105_0000` at `[216..296, 152..192)`, `G-025`)**:
+     - Pre-seeded in `PSMCT32` with `0xC078_5028` (`#285078`, shared eDRAM upper byte `0xC0`, bit 31 = `1`).
+     - Left `[216..256, 152..192)`: `DATE=1, DATM=0` (`TEST_1 = 0x0003_4000`), `Cs=(220,60,40)` (`#DC3C28`).
+     - Right `[256..296, 152..192)`: `DATE=0`, `PRIM=0x46`, `ALPHA_1 = 0x0000_0000_0000_0098` (`Cs * Ad >> 7`), `Cs=(200,160,80)`.
+     - Restore `FRAME_1 = 0x0000_0000_0005_0000`.
+- **Frozen hand-derived pixel predictions (`11` pixels)**:
+  | Pixel `(x, y)` | Section / Case | `ps2-gs` Expected (`#RRGGBB`) | Alternative Models |
+  |---|---|---|---|
+  | `(112, 44)` | 1a Col 2 `ZB_ONLY` + Z-probe `Z=150` | `#304050` (`Z=200` rejected probe) | If `ZB_ONLY` failed to write `Z`: `#20E040` |
+  | `(72, 64)` | 1a Col 1 `FB_ONLY` + `DATE DATM=1` | `#20C8F0` (`Ad` became `0x80`) | If `FB_ONLY` preserved `Ad`: `#DC3C28` |
+  | `(152, 64)` | 1a Col 3 `RGB_ONLY` + `FBA=1` + `DATE DATM=1` (`G-024`) | `#DC3C28` (`Ad` stayed `0x20`) | If `FBA=1` overrides `RGB_ONLY` (sets bit 7): `#20C8F0` |
+  | `(200, 24)` / `(240, 44)` / `(280, 64)` | 1b `ATE` `LESS(0x7F)` / `EQUAL(0x80)` / `GREATER(0x81)` | `#F0C020` (all 3 pass; off-diag boxes `#304050`) | Off-by-one `ATST` swaps pass/fail boxes (`#304050` vs `#F0C020`) |
+  | `(50, 104)` | 2 `PSMCT32` `FBA=1` + `DATE DATM=1` | `#F050C8` (bit 7 forced to `1`) | If `FBA=1` inactive: `#5050B4` |
+  | `(130, 124)` | 2 `PSMCT32` `FBA=0` + `DATE DATM=0` | `#50DCA0` (bit 7 stayed `0`) | If `DATM=0` inverted: `#5050B4` |
+  | `(32, 176)` | 3 TL `PSMCT16` `AFAIL=RGB_ONLY` (`FBA=0`) + `DATE DATM=1` (`G-024`) | `#E04020` (bit 15 preserved `0`) | GS manual §3.7.3 (`RGB_ONLY == FB_ONLY` on 16-bit, bit 15=`1`): `#00F8F8` |
+  | `(64, 176)` | 3 TR `PSMCT16` `AFAIL=RGB_ONLY` (`FBA=1`) + `DATE DATM=1` (`G-024`, `G-027`) | `#E04020` (bit 15 preserved `0`) | If `RGB_ONLY == FB_ONLY` or `FBA=1` overrides: `#00F8F8` |
+  | `(32, 208)` | 3 BL `PSMCT16` `FBA=1` + `DATE DATM=1` (`G-027`) | `#F8E000` (bit 15 set to `1`) | If `FBA=1` ignored on 16-bit: `#4040C0` |
+  | `(64, 192)` | 3 BR `PSMCT16` `C=Ad` with `a1=1` (`G-026`) | `#604020` (`Ad = 0x80`) | If `a1=1` unpacks to `0xFF`: `#B87838`; if `Ad=0`: `#000000` |
+  | `(236, 172)` / `(276, 172)` | 4 `PSMCT24` `DATE DATM=0` / `C=Ad` (`G-025`) | `#DC3C28` / `#000000` (`DATE` always passes, `Ad=0`) | If shared upper byte `0xC0` read: `#285078` / `#FFF078`; if `Ad=0x80`: `#C8A050` |
+
+### 3. Probe `22` (`tests/gs_probes/22_probe_fog_dither.gsp`) — Fog Rounding & Flat `F`, `DTHE`/`DIMX` (`32`-bit vs `16`-bit & `COLCLAMP`), `SCANMSK` (`G-023`, `G-028`, `G-029`)
+- **Setup**:
+  - Clear `[0..320, 0..240)` to `0x801C_1410` (`#10141C`), `Z = 100` (`0x64`), `ZBUF_1 = 0x0000_0000_0000_0096` (`ZMSK = 0`), `TEST_1 = 0x0003_0000`.
+  - `FOGCOL = 0x0000_0000_00F1_67C9` (`R=201, G=103, B=241`).
+  - `DIMX = 0x6071_2435_7160_3524` (`y&3=0: [-4,+2,-3,+3]`, `y&3=1: [0,-2,+1,-1]`, `y&3=2: [-3,+3,-4,+2]`, `y&3=3: [+1,-1,0,-2]`).
+- **Sections**:
+  1. **Section 1 (Fog Sprites `y=[16..48)`, `PRIM = 0x26 = Sprite | FGE`, `Cs = (255, 203, 41), As = 0x80` = `0x3F800000_8029CBFF`)**:
+     - `F0 [16..48, 16..48)` (`XYZF2` `F=0x00`), `F1 [56..88, 16..48)` (`F=0x40`), `F2 [96..128, 16..48)` (`F=0x80`), `F3 [136..168, 16..48)` (`F=0xFF`).
+  2. **Section 2 (Flat `IIP=0` Fogged Triangle, `PRIM = 0x23 = Triangle | FGE`, constant `RGBA = 0x3F800000_8029CBFF`)**:
+     - `v0 = (16, 72), F = 0xF0 (240)`; `v1 = (144, 72), F = 0x10 (16)` (`W = 128`); `v2 = (16, 136), F = 0xF0 (240, provoking)` (`H = 64`).
+     - At `(80, 88)` (`dx=64, dy=16`): exact barycentric `F = 128 (0x80)`. At `(112, 76)` (`dx=96, dy=4`): exact `F = 72 (0x48)`.
+  3. **Section 3a (`DTHE=1` on `PSMCT32`, `[16..80, 152..216)`, `G-028`)**:
+     - `DTHE = 1, COLCLAMP = 1, PRIM = 0x06`, `RGBA = (101, 101, 101, 0x80)` (`#656565`).
+  4. **Section 3b (`DTHE=1` on `PSMCT16` at `FBP=50, FBW=1`, blitted `1:1` to screen `[160..224, 152..216)` where `160%4 == 0, 152%4 == 0`, `G-028`)**:
+     - Sub-box A `[0..32, 0..32)` (`screen [160..192, 152..184)`): `DTHE=1, COLCLAMP=1`, `RGBA=(101,101,101,0x80)`.
+     - Sub-box B `[32..64, 0..32)` (`screen [192..224, 152..184)`): `DTHE=1, COLCLAMP=1`, `RGBA=(0,0,0,0x80)` (black `0 + (-4)` with clamp).
+     - Sub-box C `[0..32, 32..64)` (`screen [160..192, 184..216)`): `DTHE=1, COLCLAMP=0`, `RGBA=(0,0,0,0x80)` (black `0 + (-4)` with wrap).
+     - Sub-box D `[32..64, 32..64)` (`screen [192..224, 184..216)`): `DTHE=0, COLCLAMP=1`, `RGBA=(101,101,101,0x80)` (control).
+     - Restore `PSMCT32` (`DTHE=0, COLCLAMP=1`), `TEXFLUSH 0`, `TEX1_1=0`, `CLAMP_1=0x0005`, `TEX0_1 = 0x0000_000D_9820_4640`, blit `1:1` to `[160..224, 152..216)`.
+  5. **Section 4 (`SCANMSK = 2, 3, 1` & ZB inhibit, `x=[240..304)`, `G-029`)**:
+     - `[240..304, 72..136)`: `SCANMSK=2` (prohibit even `Y`), `#E63232`, `Z=200`.
+     - `[240..272, 72..136)`: `SCANMSK=3` (prohibit odd `Y`), `#32DC46`, `Z=200`.
+     - `[272..304, 72..136)`: `SCANMSK=0`, Z-probe `TEST_1 = 0x0005_0000` (`ZTST=GEQUAL`), `Z=150`, `#3C8CF0`.
+     - `[240..304, 152..184)`: `SCANMSK=1` (reserved), `TEST_1 = 0x0003_0000`, `#DCB428`. Reset `SCANMSK=0`.
+- **Frozen hand-derived pixel predictions (`11` pixels)**:
+  | Pixel `(x, y)` | Section / Case | `ps2-gs` Expected (`#RRGGBB`) | Alternative Models |
+  |---|---|---|---|
+  | `(32, 32)` | 1 Fog `F=0x00` | `#C866F0` | `((F*C + (256-F)*FC)>>8)` or exact `mix /255`: `#C967F1` |
+  | `(72, 32)` | 1 Fog `F=0x40` | `#D47EBD` | Single-shift `(F*C+(255-F)*FC)>>8`: `#D57FBE`; `(256-F)>>8`: `#D680BF`; `mix /255`: `#D780BF` |
+  | `(112, 32)` | 1 Fog `F=0x80` | `#E2988B` | Single-shift `255-F`: `#E3988C`; `(256-F)>>8` or `mix /255`: `#E4998D` |
+  | `(152, 32)` | 1 Fog `F=0xFF` (`G-023` `254` vs `255`) | `#FECA28` (`R=254`) | `(256-F)>>8` (`((F*(C-FC))>>8)+FC`): `#FECA29`; exact `mix /255`: `#FFCB29` (`R=255`) |
+  | `(80, 88)` | 2 Flat `IIP=0` tri (`F=0x80` interp vs `v2.F=0xF0`) | `#E2988B` | Provoking vertex `v2.F=0xF0` (no `IIP=0` interp): `#FAC434` |
+  | `(16, 152)` / `(19, 152)` | 3a `DTHE=1` on `PSMCT32` (`off=-4` / `+3`, `G-028`) | `#656565` / `#656565` | If `DTHE=1` applied to 32-bit FB: `#616161` / `#686868` |
+  | `(160, 152)` / `(163, 152)` | 3b-A `PSMCT16` `DTHE=1, COLCLAMP=1`, `C=101` (`-4`/`+3`) | `#606060` / `#686868` | If `DTHE` ignored on 16-bit: `#606060` / `#606060` |
+  | `(192, 152)` | 3b-B `PSMCT16` `DTHE=1, COLCLAMP=1`, `0 + (-4)` (`G-028`) | `#000000` | If `DTHE` applied after `COLCLAMP` (wraps to `252`): `#F8F8F8` |
+  | `(160, 184)` / `(161, 184)` | 3b-C `PSMCT16` `DTHE=1, COLCLAMP=0`, `0 + (-4)` / `0 + (+2)` | `#F8F8F8` / `#000000` | If `DTHE` always saturates ignoring `COLCLAMP=0`: `#000000` / `#000000` |
+  | `(256, 72)` / `(256, 73)` | 4 `SCANMSK=2` (odd) + `SCANMSK=3` (even) | `#32DC46` / `#E63232` | Swapped even/odd polarity: `#E63232` / `#32DC46` |
+  | `(280, 72)` / `(250, 152)` | 4 `SCANMSK=2` ZB inhibit (`Z=150`) / `SCANMSK=1` (`G-029`) | `#3C8CF0` / `#DCB428` | If `SCANMSK=2` leaked `Z=200`: `#10141C`; if `SCANMSK=1` masks lines: `#10141C` |
+
+### 4. Probe `23` (`tests/gs_probes/23_probe_bilinear_uv.gsp`) — Bilinear Filtering, 4-Bit Rounding, `PSMT8` CLUT, `CLAMP`/`REPEAT`, `ST/Q` Quantization (`G-030`)
+- **Textures**:
+  - **`4x4` `PSMCT32` (`TBP0=0x0640, TBW=1`, `TEX0_1 = 0x0000_000C_8800_4640`, `TFX=1` Decal, `TCC=1`, `A=0x80`)**:
+    - `v=0`: `(255,11,247) #FF0BF7`, `(14,251,15) #0EFB0F`, `(23,239,235) #17EFEB`, `(241,29,19) #F11D13`
+    - `v=1`: `(14,255,15) #0EFF0F`, `(251,14,247) #FB0EF7`, `(247,19,29) #F7131D`, `(19,241,235) #13F1EB`
+    - `v=2`: `(235,23,241) #EB17F1`, `(19,247,29) #13F71D`, `(251,15,14) #FB0F0E`, `(14,251,247) #0EFBF7`
+    - `v=3`: `(29,241,19) #1DF113`, `(247,19,235) #F713EB`, `(15,247,251) #0FF7FB`, `(247,23,14) #F7170E`
+  - **`4x4` `PSMT8` (`TBP0=0x0680, TBW=1`, `CBP=0x06C0` `CSM1` `PSMCT32` `CLD=1`, `TEX0_1 = 0x2000_D80C_8930_4680`)**:
+    - CLUT entries: `0 = (253,15,31) #FD0F1F`, `1 = (0,255,0) #00FF00` *(index-interpolation trap!)*, `2 = (13,21,247) #0D15F7`, `3 = (243,245,19) #F3F513`.
+    - Index rows: `v=0: [0,2,0,3]`, `v=1: [2,0,3,0]`, `v=2: [0,3,2,0]`, `v=3: [3,2,0,2]`.
+- **Setup & Panels**:
+  - Clear `[0..320, 0..240)` to `#10141C`. `TEXFLUSH 0`, `TEX1_1 = 0x0000_0FF0_0000_0021` (`LCM=1, MXL=0, MMAG=1(LINEAR), MMIN=0(NEAREST), K=-1.0`).
+  - **Panel 1 `[16..80, 16..80)`**: `PSMCT32` + `CLAMP_1 = 0x0005` (`CLAMP`), `PRIM=0x0116`, `UV (0.0,0.0)->(4.0,4.0)` (`16 px/texel`, `u_fp = dx, v_fp = dy`).
+  - **Panel 2 `[104..168, 16..80)`**: `PSMCT32` + `CLAMP_1 = 0x0000` (`REPEAT`), `PRIM=0x0116`, `UV (0.0,0.0)->(4.0,4.0)`.
+  - **Panel 3 `[16..80, 104..168)`**: `PSMT8` CLUT + `CLAMP_1 = 0x0005` (`CLAMP`), `PRIM=0x0116`, `UV (0.0,0.0)->(4.0,4.0)`.
+  - **Panel 4 `[104..168, 104..168)`**: `PSMT8` CLUT + `CLAMP_1 = 0x0000` (`REPEAT`), `PRIM=0x0116`, `UV (0.0,0.0)->(4.0,4.0)`.
+  - **Panel 5 `[200..264, 16..80)`**: `PSMCT32` + `CLAMP_1 = 0x0005`, `PRIM=0x0016` (`ST/Q` `FST=0`), `S: 0.125 (0x3E000000) -> 0.625 (0x3F200000)`, `T: 0.125 -> 0.625`, `Q = 1.0` (`u_tex: 0.5 -> 2.5` over `64` px = `32 px/texel`, advancing `1/32` texel/px).
+- **Frozen hand-derived pixel predictions (`9` pixels)**:
+  | Pixel `(x, y)` | Panel / `(u, v)` / `(uf, vf)` | `ps2-gs` Combined `>> 8` Floor (`#RRGGBB`) | Combined `+128 >> 8` Round | Separable `>> 4` Floor | Separable `+8 >> 4` Round / Other Alt |
+  |---|---|---|---|---|---|
+  | `(24, 24)` | P1 `PSMCT32` center `(0.5, 0.5)` `(0,0)` | `#FF0BF7` | `#FF0BF7` | `#FF0BF7` | No `-0.5` texel shift: `#858483` (4-tap `50/50`) |
+  | `(26, 24)` | P1 `(0.625, 0.5)` `(2, 0)` | `#E029DA` | `#E129DA` | `#E029DA` | `#E129DA` |
+  | `(28, 24)` | P1 `(0.75, 0.5)` `(4, 0)` | `#C247BD` | `#C347BD` | `#C247BD` | `#C347BD` |
+  | `(28, 28)` | P1 `(0.75, 0.75)` `(4, 4)` | `#A465A0` | `#A466A0` | `#A365A0` | `#A566A0` *(all 4 models distinct!)* |
+  | `(26, 28)` | P1 `(0.625, 0.75)` `(2, 4)` | `#B356AE` | `#B457AF` | `#B256AE` | `#B457AF` |
+  | `(16, 24)` / `(104, 24)` | P1 `CLAMP` vs P2 `REPEAT` edge `(0.0, 0.5)` (`u0=-1,u1=0,uf=8`) | `#FF0BF7` / `#F81485` | `#FF0BF7` / `#F81485` | `#FF0BF7` / `#F81485` | `CLAMP`/`REPEAT` swapped or unshifted |
+  | `(32, 112)` | P3 `PSMT8` `(1.0, 0.5)` `(8,0)` idx `0`+`2` | `#85128B` | `#85128B` | `#85128B` | Index-interp trap (idx `1`): `#00FF00`! |
+  | `(26, 116)` / `(104, 112)` | P3 `PSMT8` `(0.625,0.75)` / P4 `REPEAT` `(0.0,0.5)` | `#B21062` / `#F88219` | `#B21163` / `#F88219` | `#B21062` / `#F88219` | Sep `+8>>4`: `#B21163`; P4 `CLAMP`: `#FD0F1F` |
+  | `(201, 16)` | P5 `ST/Q` `dx=1` `(0.53125, 0.5)` (`G-030` `12.4` quant) | `#FF0BF7` (`floor(u*16) -> uf=0`) | `#FF0BF7` | `#FF0BF7` | Float/8-bit `ST/Q` (`alpha=1/32`): `#F712EF` / `#F712F0` |
+
+### 5. Probe `24` (`tests/gs_probes/24_probe_mipmap_lod.gsp`) — `LOD == 0.0` Boundary, `LCM=1` `K` Selection/Blending, `LCM=0` `ST/Q` (`G-031`, `G-032`)
+- **Textures**:
+  - **Texture A (Mip Chain, `PSMCT32`, `TBW=1`, `TEX0_1 = 0x0000_000C_CC00_4640`, `MIPTBP1_1 = 0x0000_0004_6C00_4680`, `CLAMP_1 = 0x0005`)**:
+    - Level `0` (`8x8`, `TBP0=0x0640`): solid Red `(243, 19, 17, 0x80)` = `0x8011_13F3` (`#F31311`).
+    - Level `1` (`4x4`, `TBP1=0x0680`): solid Green `(18, 244, 18, 0x80)` = `0x8012_F412` (`#12F412`).
+    - Level `2` (`2x2`, `TBP2=0x06C0`): solid Blue `(17, 19, 243, 0x80)` = `0x80F3_1311` (`#1113F3`).
+  - **Texture B (`4x4` Checkerboard, `PSMCT32`, `TBP0=0x0700, TBW=1`, `TEX0_1 = 0x0000_000C_8800_4700`, `CLAMP_1 = 0x0005`)**:
+    - `(u+v)` even = Red `0x8020_20F0` (`#F02020`), `(u+v)` odd = Cyan `0x80F0_F020` (`#20F0F0`).
+- **Setup & Rows** (background `#10141C`, `TEXFLUSH 0`):
+  - **Row 1 (`y=[16..64)`, `LOD == 0.0` & `FST=1` `LCM=0` tests, `G-031`)**:
+    - **Box 1A `[16..64, 16..64)`** (Tex B, `PRIM=0x0116`, `UV (0,0)->(3.0,3.0)` `16 px/texel`): `TEX1_1 = 0x0000_0000_0000_0021` (`LCM=1, MXL=0, MMAG=LINEAR(1), MMIN=NEAREST(0), K=0.0`).
+    - **Box 1B `[72..120, 16..64)`** (Tex B, same `UV`): `TEX1_1 = 0x0000_0000_0000_00A9` (`LCM=1, MXL=2, MMAG=LINEAR(1), MMIN=NEAREST_MIPMAP_NEAREST(2), K=0.0`).
+    - **Box 1C `[128..176, 16..64)`** *(Control proving `Bilinear (PS2)` is active!)* (Tex B, same `UV`): `TEX1_1 = 0x0000_0FFF_0000_0021` (`LCM=1, MXL=0, MMAG=LINEAR(1), MMIN=NEAREST(0), K=-0.0625`).
+    - **Box 1D `[184..232, 16..64)`** (Tex A, `PRIM=0x0116`, `UV (0,0)->(8,8)`, `RGBAQ = 0x3F000000_80808080` `Q=0.5`): `TEX1_1 = 0x0000_0000_0000_0088` (`LCM=0, MXL=2, MMAG=0, MMIN=2, L=0, K=0.0`).
+  - **Row 2 (`y=[80..112)`, Tex A, `LCM=1`, `MMIN=2 NEAREST_MIPMAP_NEAREST`, `MXL=2`, `PRIM=0x0116`, `UV (0,0)->(8,8)`)**:
+    - **2A `[16..48)`** `K=0.5` (`TEX1_1 = 0x0000_0008_0000_0089`), **2B `[56..88)`** `K=1.0` (`0x0000_0010_0000_0089`), **2C `[96..128)`** `K=1.5` (`0x0000_0018_0000_0089`), **2D `[136..168)`** `K=2.0` (`0x0000_0020_0000_0089`).
+  - **Row 3 (`y=[128..160)`, Tex A, `LCM=1`, `MMIN=3 NEAREST_MIPMAP_LINEAR`, `MXL=2`, `PRIM=0x0116`, `UV (0,0)->(8,8)`)**:
+    - **3A `[16..48)`** `K=0.5` (`TEX1_1 = 0x0000_0008_0000_00C9`), **3B `[56..88)`** `K=1.0` (`0x0000_0010_0000_00C9`), **3C `[96..128)`** `K=1.5` (`0x0000_0018_0000_00C9`), **3D `[136..168)`** `K=2.0` (`0x0000_0020_0000_00C9`).
+  - **Row 4 (`y=[176..208)`, Tex A, `LCM=0`, `MMIN=3 NEAREST_MIPMAP_LINEAR`, `MXL=2, L=0, K=0.0`, `TEX1_1 = 0x0000_0000_0000_00C8`)**:
+    - Four `32x32` right triangles (`PRIM=0x0013`, `v0=(x,176), v1=(x+32,176), v2=(x,208)`, constant `Q`, `S=T=0.5*Q`): **4A `[16..48)`** `Q=1.0` (`0x3F800000`), **4B `[56..88)`** `Q=0.75` (`0x3F400000`, `LOD=log2(4/3)=0.415037`), **4C `[96..128)`** `Q=0.5` (`0x3F000000`), **4D `[136..168)`** `Q=0.25` (`0x3E800000`).
+    - **4E `[176..208, 176..208)`** (`Sprite` `PRIM=0x0016`, `v0=(176,176)` `ST=(0,0) Q=1.0`, `v1=(208,208)` `ST=(0.5,0.5) Q=0.5`).
+- **Frozen hand-derived pixel predictions (`11` pixels)**:
+  | Pixel `(x, y)` | Box / Mode / `LOD` | `ps2-gs` Expected (`#RRGGBB`) | Alternative Models |
+  |---|---|---|---|
+  | `(30, 24)` | 1A `LOD == 0.0`, `MMAG=1, MMIN=0`, `(u=0.875, v=0.5)` (`G-031`) | `#F02020` (Option A: `LOD < 0 -> MMAG`, uses `MMIN=NEAREST`) | Option B (`LOD <= 0 -> MMAG`, uses `LINEAR` `uf=6`): `#A26E6E` |
+  | `(86, 24)` | 1B `LOD == 0.0`, `MMAG=1, MMIN=2, MXL=2`, `(u=0.875, v=0.5)` | `#F02020` (Option A: `MMIN`) | Option B (`MMAG=LINEAR`): `#A26E6E` |
+  | `(142, 24)` | 1C Control `K=-0.0625` (`LOD=-1/16 < 0`), `(u=0.875, v=0.5)` | `#A26E6E` (`MMAG=LINEAR`) | If PCSX2 `Texture Filtering` left on `Nearest`: `#F02020`! |
+  | `(200, 32)` | 1D `FST=1 (UV)` + `LCM=0` with `RGBAQ.Q=0.5` (`G-031`) | `#F31311` (L0; `UV` uses `Q=1.0`) | If `UV` reads stale `RGBAQ.Q=0.5` (`LOD=1.0`): `#12F412` (L1) |
+  | `(32, 96)` | 2A `LCM=1, K=0.5`, `MMIN=2` (`G-032` `floor` vs `round`) | `#F31311` (L0 `floor(0.5)=0`) | `round(0.5)=1`: `#12F412` (L1) |
+  | `(112, 96)` | 2C `LCM=1, K=1.5`, `MMIN=2` (`G-032`) | `#12F412` (L1 `floor(1.5)=1`) | `round(1.5)=2`: `#1113F3` (L2) |
+  | `(32, 144)` / `(112, 144)` | 3A `K=0.5` / 3C `K=1.5`, `MMIN=3` (`lf=8/16`, `>>4` floor) | `#828311` / `#118382` | `+8 >> 4` half-up round: `#838412` / `#128483` |
+  | `(24, 184)` / `(104, 184)` / `(144, 184)` | 4A `Q=1.0` / 4C `Q=0.5` / 4D `Q=0.25` (`LCM=0`) | `#F31311` / `#12F412` / `#1113F3` | If mipmapping `off` in PCSX2: all `#F31311`! |
+  | `(64, 184)` | 4B `LCM=0, Q=0.75` (`LOD=0.415037`), `MMIN=3` (`G-032` 4-bit `lf`) | `#9E6711` (4-bit floor `lf=6/16`) | 4-bit round `lf=7/16`: `#907511`; 8-bit `106/256` or float floor: `#957011`; float round: `#967011` |
+  | `(192, 192)` | 4E `Sprite` `ST/Q` `LCM=0` (`Q0=1.0, Q1=0.5`, `G-031`) | `#12F412` (L1 from `v1.q=0.5`) | `v0.q=1.0` or fixed `Q=1.0`: `#F31311`; interpolated `Q=0.75`: `#9E6711`/`#957011` |
+  | `(72, 96)` / `(152, 96)` | 2B `K=1.0` / 2D `K=2.0`, `MMIN=2` (exact integer anchors) | `#12F412` / `#1113F3` | If mipmapping disabled or `MIPTBP1` misread: `#F31311` |
