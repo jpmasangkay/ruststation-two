@@ -368,7 +368,96 @@ pub static PROBE_18_KNOWN_DIFF_PIXELS: [KnownDiffPixel; 18] = [
     },
 ];
 
-pub static PCSX2_OBSERVED_SUITES: [Pcsx2ObservedSuite; 10] = [
+/// Representative frozen diff pixels in `gs_probes/22_probe_fog_dither` (640 total px differ:
+/// `PSMCT16` flat-sprite `DTHE` pixels; all 8256 fog pixels now match PCSX2 after `G-023` adoption).
+pub static PROBE_22_KNOWN_DIFF_PIXELS: [KnownDiffPixel; 2] = [
+    KnownDiffPixel {
+        x: 163,
+        y: 152,
+        our_texel: (0, 0),
+        pcsx2_texel: (0, 0),
+        our_color: 0x8068_6868,
+        pcsx2_color: 0x8060_6060,
+    },
+    KnownDiffPixel {
+        x: 160,
+        y: 184,
+        our_texel: (0, 0),
+        pcsx2_texel: (0, 0),
+        our_color: 0x80F8_F8F8,
+        pcsx2_color: 0x8000_0000,
+    },
+];
+
+/// Representative frozen diff pixels in `gs_probes/23_probe_bilinear_uv` (9639 total `±1` LSB px,
+/// `gt1=0`: PCSX2 matches horizontal-first separable `>> 4` floor `0/76800` vs combined `>> 8` floor).
+pub static PROBE_23_KNOWN_DIFF_PIXELS: [KnownDiffPixel; 2] = [
+    KnownDiffPixel {
+        x: 28,
+        y: 28,
+        our_texel: (0, 0),
+        pcsx2_texel: (0, 0),
+        our_color: 0x80A0_65A4,
+        pcsx2_color: 0x80A0_65A3,
+    },
+    KnownDiffPixel {
+        x: 26,
+        y: 28,
+        our_texel: (0, 0),
+        pcsx2_texel: (0, 0),
+        our_color: 0x80AE_56B3,
+        pcsx2_color: 0x80AE_56B2,
+    },
+];
+
+/// Representative diff pixels in `gs_probes/24_probe_mipmap_lod` with `[✓] Mipmapping` enabled
+/// (3616 total px differ after `G-031` Option B adoption: `2A`/`2C` `MMIN=2` `floor` vs `round`
+/// [2048 px], `3C` `x%4 in {2,3}` PCSX2 SW B-lane quirk [512 px], `4B` 4-bit vs 8-bit `lf`
+/// [528 px], and `4D` `-1` LSB B [528 px]; `G-032`).
+pub static PROBE_24_KNOWN_DIFF_PIXELS: [KnownDiffPixel; 5] = [
+    KnownDiffPixel {
+        x: 32,
+        y: 96,
+        our_texel: (0, 0),
+        pcsx2_texel: (0, 0),
+        our_color: 0x8011_13F3,
+        pcsx2_color: 0x8012_F412,
+    },
+    KnownDiffPixel {
+        x: 112,
+        y: 96,
+        our_texel: (0, 0),
+        pcsx2_texel: (0, 0),
+        our_color: 0x8012_F412,
+        pcsx2_color: 0x80F3_1311,
+    },
+    KnownDiffPixel {
+        x: 98,
+        y: 144,
+        our_texel: (0, 0),
+        pcsx2_texel: (0, 0),
+        our_color: 0x8082_8311,
+        pcsx2_color: 0x8012_8311,
+    },
+    KnownDiffPixel {
+        x: 64,
+        y: 184,
+        our_texel: (0, 0),
+        pcsx2_texel: (0, 0),
+        our_color: 0x8011_679E,
+        pcsx2_color: 0x8011_7095,
+    },
+    KnownDiffPixel {
+        x: 144,
+        y: 184,
+        our_texel: (0, 0),
+        pcsx2_texel: (0, 0),
+        our_color: 0x80F3_1311,
+        pcsx2_color: 0x80F2_1311,
+    },
+];
+
+pub static PCSX2_OBSERVED_SUITES: [Pcsx2ObservedSuite; 15] = [
     Pcsx2ObservedSuite {
         suite: GsGateSuite {
             name: "gs_probes/10_subpixel_probe",
@@ -462,6 +551,57 @@ pub static PCSX2_OBSERVED_SUITES: [Pcsx2ObservedSuite; 10] = [
         },
         known_difference_reason: None,
         known_diff_pixels: &[],
+    },
+    Pcsx2ObservedSuite {
+        suite: GsGateSuite {
+            name: "gs_probes/20_probe_abe_colclamp",
+            rel_path: "20_probe_abe_colclamp.gsp",
+            verify: verify_20_probe_abe_colclamp,
+        },
+        known_difference_reason: None,
+        known_diff_pixels: &[],
+    },
+    Pcsx2ObservedSuite {
+        suite: GsGateSuite {
+            name: "gs_probes/21_probe_ate_date_fba",
+            rel_path: "21_probe_ate_date_fba.gsp",
+            verify: verify_21_probe_ate_date_fba,
+        },
+        known_difference_reason: None,
+        known_diff_pixels: &[],
+    },
+    Pcsx2ObservedSuite {
+        suite: GsGateSuite {
+            name: "gs_probes/22_probe_fog_dither",
+            rel_path: "22_probe_fog_dither.gsp",
+            verify: verify_22_probe_fog_dither,
+        },
+        known_difference_reason: Some(
+            "640 total px differ vs PCSX2 v2.8.2 (PSMCT16 flat-sprite DTHE; all 8256 fog px match after G-023; G-028); sampled",
+        ),
+        known_diff_pixels: &PROBE_22_KNOWN_DIFF_PIXELS,
+    },
+    Pcsx2ObservedSuite {
+        suite: GsGateSuite {
+            name: "gs_probes/23_probe_bilinear_uv",
+            rel_path: "23_probe_bilinear_uv.gsp",
+            verify: verify_23_probe_bilinear_uv,
+        },
+        known_difference_reason: Some(
+            "9639 total +-1 LSB px (gt1=0) vs PCSX2 v2.8.2 (Sep_HV >>4 floor vs Comb >>8 floor; G-030); sampled",
+        ),
+        known_diff_pixels: &PROBE_23_KNOWN_DIFF_PIXELS,
+    },
+    Pcsx2ObservedSuite {
+        suite: GsGateSuite {
+            name: "gs_probes/24_probe_mipmap_lod",
+            rel_path: "24_probe_mipmap_lod.gsp",
+            verify: verify_24_probe_mipmap_lod,
+        },
+        known_difference_reason: Some(
+            "3616 total px differ vs PCSX2 v2.8.2 [Mipmapping ON] (2A/2C floor vs round [2048], 3C B-lane [512], 4B/4D lf [1056]; G-032); sampled",
+        ),
+        known_diff_pixels: &PROBE_24_KNOWN_DIFF_PIXELS,
     },
 ];
 
@@ -1432,11 +1572,19 @@ fn verify_19_fog_dither_scanmsk(gs: &GsState) -> Result<(), String> {
     let f = PixelFormat::Psmct32;
     let zf = PixelFormat::Psmz32;
     let f16 = PixelFormat::Psmct16;
-    // Gouraud fogged triangle (`FOGCOL=(200,100,50)`):
-    expect_pixel(gs, f, 0, 1, (0, 0), 0x80EF_27C7, "fog tri v0 F=255")?;
-    expect_pixel(gs, f, 0, 1, (16, 0), 0x8068_6D9F, "fog tri mid F=127")?;
-    expect_pixel(gs, f, 0, 1, (0, 16), 0x80BF_36C7, "fog tri left mid F=191")?;
-    expect_pixel(gs, f, 0, 1, (28, 0), 0x8037_6CB6, "fog tri far F=31")?;
+    // Gouraud fogged triangle (`FOGCOL=(200,100,50)`, `G-023` `(256-F)` + Q8 sub-integer F):
+    expect_pixel(gs, f, 0, 1, (0, 0), 0x80EF_28C8, "fog tri v0 F=255")?;
+    expect_pixel(gs, f, 0, 1, (16, 0), 0x8068_6DA0, "fog tri mid F=127.5")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        1,
+        (0, 16),
+        0x80C0_37C8,
+        "fog tri left mid F=191.5",
+    )?;
+    expect_pixel(gs, f, 0, 1, (28, 0), 0x8038_6DB6, "fog tri far F=31.875")?;
     // SCANMSK=2 (odd rows only, Z=500) followed by SCANMSK=3 (even rows only, Z=900):
     expect_pixel(gs, f, 0, 1, (40, 0), 0x8044_EE22, "scanmsk even row fb")?;
     expect_pixel(gs, zf, 0x30, 1, (40, 0), 900, "scanmsk even row zb")?;
@@ -1465,14 +1613,14 @@ fn verify_20_tex_blend_fog_combo(gs: &GsState) -> Result<(), String> {
     let f = PixelFormat::Psmct32;
     // Backdrop corner
     expect_pixel(gs, f, 0, 1, (60, 60), 0x20B4_3C14, "combo backdrop")?;
-    // Combo 1: Modulate -> Fog(F=128) -> ATE(>=0x40) -> ABE(src-over) -> FBA=1
+    // Combo 1: Modulate -> Fog(F=128, G-023) -> ATE(>=0x40) -> ABE(src-over) -> FBA=1
     expect_pixel(
         gs,
         f,
         0,
         1,
         (2, 2),
-        0xC083_565B,
+        0xC084_575C,
         "combo1 left half (As=0x40->FBA 0xC0)",
     )?;
     expect_pixel(
@@ -1481,7 +1629,7 @@ fn verify_20_tex_blend_fog_combo(gs: &GsState) -> Result<(), String> {
         0,
         1,
         (10, 2),
-        0x808F_A367,
+        0x8090_A468,
         "combo1 right half (As=0x80)",
     )?;
     // Combo 2: AREF=0x60 rejects left half even with FBA=1; right half passes
@@ -1500,19 +1648,19 @@ fn verify_20_tex_blend_fog_combo(gs: &GsState) -> Result<(), String> {
         0,
         1,
         (30, 2),
-        0x808F_A367,
+        0x8090_A468,
         "combo2 right half ATE pass",
     )?;
     // Combo 3: Textured Gouraud + Fog + half-strength Additive Blend Triangle
-    expect_pixel(gs, f, 0, 1, (0, 24), 0x40C7_6D77, "combo3 tri v0 u=0 F=255")?;
+    expect_pixel(gs, f, 0, 1, (0, 24), 0x40C8_6E77, "combo3 tri v0 u=0 F=255")?;
     expect_pixel(
         gs,
         f,
         0,
         1,
         (16, 24),
-        0x80FB_8D47,
-        "combo3 tri mid u=2 F=127",
+        0x80FB_8D48,
+        "combo3 tri mid u=2 F=127.5",
     )?;
     Ok(())
 }
@@ -2337,6 +2485,314 @@ fn verify_19_tex_tri_dyadic(gs: &GsState) -> Result<(), String> {
     expect_pixel(gs, f, 0, 5, (40, 31), 0x80E3_EC19, "dx=0,dy=1 -> (0,1)")?;
     expect_pixel(gs, f, 0, 5, (45, 34), 0x80BB_2DD8, "dx=5,dy=4 -> (5,4)")?;
     expect_pixel(gs, f, 0, 5, (47, 37), 0x805E_C9C9, "dx=7,dy=7 -> (7,7)")?;
+    Ok(())
+}
+
+/// Frozen hand-derived predictions from `docs/GS_GUESSES.md` (commit `5160f1d`; `76800/76800` vs PCSX2 v2.8.2).
+fn verify_20_probe_abe_colclamp(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    expect_pixel(gs, f, 0, 5, (40, 40), 0x4078_A078, "A std src-over")?;
+    expect_pixel(gs, f, 0, 5, (120, 40), 0x80EB_FFFF, "B overbright clamp")?;
+    expect_pixel(gs, f, 0, 5, (170, 40), 0x80EB_D662, "C overbright wrap")?;
+    expect_pixel(gs, f, 0, 5, (230, 40), 0x803A_63C7, "D1 odd neg D=Cd")?;
+    expect_pixel(gs, f, 0, 5, (280, 40), 0x80FE_FFFF, "D2 odd neg D=0 wrap")?;
+    expect_pixel(gs, f, 0, 5, (40, 120), 0x7FC8_7828, "E PABE=1 As=0x7F")?;
+    expect_pixel(gs, f, 0, 5, (104, 120), 0x80FF_DCF0, "F PABE=1 As=0x80")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (170, 120),
+        0x80C8_7828,
+        "G PABE=1 ABE=0 As=0x80",
+    )?;
+    expect_pixel(gs, f, 0, 5, (230, 120), 0x8000_0000, "H resv ALPHA.A=3")?;
+    Ok(())
+}
+
+/// Probe `21` (`76800/76800` exact vs PCSX2 v2.8.2 after adopting `G-024` and `G-025`).
+fn verify_21_probe_ate_date_fba(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (112, 44),
+        0x2050_4030,
+        "1a Col2 ZB_ONLY Z-probe",
+    )?;
+    expect_pixel(gs, f, 0, 5, (72, 64), 0x80F0_C820, "1a Col1 FB_ONLY DATE")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (152, 64),
+        0x2028_3CDC,
+        "1a Col3 RGB_ONLY+FBA DATE",
+    )?;
+    expect_pixel(gs, f, 0, 5, (200, 24), 0x7F20_C0F0, "1b ATE LESS 0x7F")?;
+    expect_pixel(gs, f, 0, 5, (240, 44), 0x8020_C0F0, "1b ATE EQUAL 0x80")?;
+    expect_pixel(gs, f, 0, 5, (280, 64), 0x8120_C0F0, "1b ATE GREATER 0x81")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (50, 104),
+        0x80C8_50F0,
+        "2 PSMCT32 FBA=1 DATE=1",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (130, 124),
+        0x80A0_DC50,
+        "2 PSMCT32 FBA=0 DATE=0",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (32, 176),
+        0x80F8_F800,
+        "3 TL PSMCT16 AFAIL=RGB_ONLY FBA=0 -> FB_ONLY (G-024)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (64, 176),
+        0x80F8_F800,
+        "3 TR PSMCT16 AFAIL=RGB_ONLY FBA=1 -> FB_ONLY (G-024)",
+    )?;
+    expect_pixel(gs, f, 0, 5, (32, 208), 0x8000_E0F8, "3 BL PSMCT16 FBA=1")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (64, 192),
+        0x0020_4060,
+        "3 BR PSMCT16 C=Ad a1=1",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (236, 172),
+        0xC078_5028,
+        "4 Left PSMCT24 DATE DATM=0 rejects shared bit31=1 (G-025)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (276, 172),
+        0xC050_A0C8,
+        "4 Right PSMCT24 ALPHA C=Ad=0x80 (G-025)",
+    )?;
+    Ok(())
+}
+
+/// Probe `22` (all 8256 fog pixels match PCSX2 after adopting `G-023`; 640 `PSMCT16` flat-sprite
+/// `DTHE` pixels remain `KNOWN-DIFF` under `G-028`).
+fn verify_22_probe_fog_dither(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    // Adopted `G-023` fog sprites + flat `IIP=0` triangle (exact match vs PCSX2 v2.8.2):
+    expect_pixel(gs, f, 0, 5, (32, 32), 0x80F1_67C9, "1 F=0x00 FOGCOL exact")?;
+    expect_pixel(gs, f, 0, 5, (72, 32), 0x80BF_80D6, "1 F=0x40 (256-F)>>8")?;
+    expect_pixel(gs, f, 0, 5, (112, 32), 0x808D_99E4, "1 F=0x80 (256-F)>>8")?;
+    expect_pixel(gs, f, 0, 5, (152, 32), 0x8029_CAFE, "1 F=0xFF (256-F)>>8")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (23, 88),
+        0x803F_BFF9,
+        "2 flat tri dx=7 F=227.75 Q8 sub-integer",
+    )?;
+    expect_pixel(gs, f, 0, 5, (80, 88), 0x808D_99E4, "2 flat tri mid F=128.0")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (16, 152),
+        0x8065_6565,
+        "3a PSMCT32 DTHE=1 off=-4",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (19, 152),
+        0x8065_6565,
+        "3a PSMCT32 DTHE=1 off=+3",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (160, 152),
+        0x8060_6060,
+        "3b-A PSMCT16 DTHE off=-4",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (192, 152),
+        0x8000_0000,
+        "3b-B PSMCT16 0-4 clamp",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (161, 184),
+        0x8000_0000,
+        "3b-C PSMCT16 0+2 wrap",
+    )?;
+    expect_pixel(gs, f, 0, 5, (256, 72), 0x8046_DC32, "4 SCANMSK=3 even Y")?;
+    expect_pixel(gs, f, 0, 5, (256, 73), 0x8032_32E6, "4 SCANMSK=2 odd Y")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (280, 72),
+        0x80F0_8C3C,
+        "4 SCANMSK=2 ZB inhibit",
+    )?;
+    expect_pixel(gs, f, 0, 5, (250, 152), 0x8028_B4DC, "4 SCANMSK=1 resv")?;
+    for p in &PROBE_22_KNOWN_DIFF_PIXELS {
+        expect_pixel(
+            gs,
+            f,
+            0,
+            5,
+            (p.x, p.y),
+            p.our_color,
+            "22 KNOWN-DIFF pixel (PSMCT16 flat-sprite DTHE, G-028)",
+        )?;
+    }
+    Ok(())
+}
+
+/// Frozen hand-derived predictions from `docs/GS_GUESSES.md` (commit `5160f1d`) plus `KNOWN-DIFF` checks.
+fn verify_23_probe_bilinear_uv(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    expect_pixel(gs, f, 0, 5, (24, 24), 0x80F7_0BFF, "P1 center (0.5,0.5)")?;
+    expect_pixel(gs, f, 0, 5, (26, 24), 0x80DA_29E0, "P1 (0.625,0.5)")?;
+    expect_pixel(gs, f, 0, 5, (28, 24), 0x80BD_47C2, "P1 (0.75,0.5)")?;
+    expect_pixel(gs, f, 0, 5, (16, 24), 0x80F7_0BFF, "P1 CLAMP edge")?;
+    expect_pixel(gs, f, 0, 5, (104, 24), 0x8085_14F8, "P2 REPEAT edge")?;
+    expect_pixel(gs, f, 0, 5, (32, 112), 0x808B_1285, "P3 PSMT8 idx0+2")?;
+    expect_pixel(gs, f, 0, 5, (26, 116), 0x8062_10B2, "P3 PSMT8 (0.625,0.75)")?;
+    expect_pixel(gs, f, 0, 5, (104, 112), 0x8019_82F8, "P4 PSMT8 REPEAT")?;
+    expect_pixel(gs, f, 0, 5, (201, 16), 0x80F7_0BFF, "P5 ST/Q 12.4 quant")?;
+    for p in &PROBE_23_KNOWN_DIFF_PIXELS {
+        expect_pixel(
+            gs,
+            f,
+            0,
+            5,
+            (p.x, p.y),
+            p.our_color,
+            "23 KNOWN-DIFF pixel (our current Comb >>8 model)",
+        )?;
+    }
+    Ok(())
+}
+
+/// Probe `24` (`G-031` Option B adopted -> `1A`/`1B`/`1C`/`1D`/`2B`/`2D`/`3A`/`3B`/`3D`/`4A`/`4C`/`4E`
+/// match PCSX2 v2.8.2 with `[✓] Mipmapping` enabled; `G-032` remains `KNOWN-DIFF`).
+fn verify_24_probe_mipmap_lod(gs: &GsState) -> Result<(), String> {
+    let f = PixelFormat::Psmct32;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (30, 24),
+        0x806E_6EA2,
+        "1A LOD==0.0 MXL=0 -> MMAG LINEAR (G-031 Option B)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (86, 24),
+        0x806E_6EA2,
+        "1B LOD==0.0 MXL=2 -> MMAG LINEAR (G-031 Option B)",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (142, 24),
+        0x806E_6EA2,
+        "1C ctrl K=-0.0625 LINEAR",
+    )?;
+    expect_pixel(gs, f, 0, 5, (200, 32), 0x8011_13F3, "1D FST=1 LCM=0 Q=0.5")?;
+    expect_pixel(gs, f, 0, 5, (72, 96), 0x8012_F412, "2B K=1.0 MMIN=2 L1")?;
+    expect_pixel(gs, f, 0, 5, (152, 96), 0x80F3_1311, "2D K=2.0 MMIN=2 L2")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (32, 144),
+        0x8011_8382,
+        "3A K=0.5 MMIN=3 >>4 floor",
+    )?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (112, 144),
+        0x8082_8311,
+        "3C K=1.5 MMIN=3 x%4==0 match",
+    )?;
+    expect_pixel(gs, f, 0, 5, (24, 184), 0x8011_13F3, "4A Q=1.0")?;
+    expect_pixel(gs, f, 0, 5, (104, 184), 0x8012_F412, "4C Q=0.5")?;
+    expect_pixel(
+        gs,
+        f,
+        0,
+        5,
+        (192, 192),
+        0x8012_F412,
+        "4E Sprite ST/Q v1.q=0.5 L1",
+    )?;
+    for p in &PROBE_24_KNOWN_DIFF_PIXELS {
+        expect_pixel(
+            gs,
+            f,
+            0,
+            5,
+            (p.x, p.y),
+            p.our_color,
+            "24 KNOWN-DIFF pixel (G-032)",
+        )?;
+    }
     Ok(())
 }
 

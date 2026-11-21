@@ -46,25 +46,36 @@ pub const fn scanmsk_allows_y(scanmsk: ScanMskReg, py: u32) -> bool {
     }
 }
 
-/// Blend incoming RGB with `FOGCOL` using interpolated/vertex fog `F` (`0..=255`).
+/// Blend incoming RGB with `FOGCOL` using fixed-point `8.8` fog factor `fog_q8` (`0..=0xFF00`).
 ///
-/// Follows `local/ps2tek/index.html` (`#gsfog`, `FETCHED`):
-/// `Output = ((F * input) >> 8) + (((255 - F) * FOGCOL) >> 8)`.
-/// Alpha is unaffected. Rounding edge cases at `F=0x00`/`0xFF` are tracked under `G-023`.
+/// Adopted from Probe `22` vs PCSX2 `v2.8.2` (`G-023`, hardware unconfirmed): evaluates
+/// `((fog_q8 * C + (0x1_0000 - fog_q8) * FOGCOL) >> 16)` (which simplifies to
+/// `((F * C + (256 - F) * FOGCOL) >> 8)` for integer `F = fog_q8 >> 8`), preserving sub-integer
+/// interpolated fog precision across lines and triangles without premature `u8` quantization.
+/// Alpha is unaffected.
 #[inline]
-pub const fn apply_fog(rgb: [u8; 3], fog_f: u8, fogcol: FogColReg) -> [u8; 3] {
+pub const fn apply_fog_q8(rgb: [u8; 3], fog_q8: u32, fogcol: FogColReg) -> [u8; 3] {
     #[inline]
-    const fn fog_ch(c: u8, fc: u8, f: u32, inv_f: u32) -> u8 {
-        (((f * (c as u32)) >> 8) + ((inv_f * (fc as u32)) >> 8)) as u8
+    const fn fog_ch(c: u8, fc: u8, f_q8: u32, inv_f_q8: u32) -> u8 {
+        ((f_q8 * (c as u32) + inv_f_q8 * (fc as u32)) >> 16) as u8
     }
 
-    let f = fog_f as u32;
-    let inv_f = 255 - f;
+    debug_assert!(fog_q8 <= 0xFF00);
+    let f_q8 = if fog_q8 <= 0xFF00 { fog_q8 } else { 0xFF00 };
+    let inv_f_q8 = 0x1_0000 - f_q8;
     [
-        fog_ch(rgb[0], fogcol.fcr(), f, inv_f),
-        fog_ch(rgb[1], fogcol.fcg(), f, inv_f),
-        fog_ch(rgb[2], fogcol.fcb(), f, inv_f),
+        fog_ch(rgb[0], fogcol.fcr(), f_q8, inv_f_q8),
+        fog_ch(rgb[1], fogcol.fcg(), f_q8, inv_f_q8),
+        fog_ch(rgb[2], fogcol.fcb(), f_q8, inv_f_q8),
     ]
+}
+
+/// Blend incoming RGB with `FOGCOL` using integer vertex fog `F` (`0..=255`).
+///
+/// Equivalent to `((F * C + (256 - F) * FOGCOL) >> 8)` via [`apply_fog_q8`] (`G-023`).
+#[inline]
+pub const fn apply_fog(rgb: [u8; 3], fog_f: u8, fogcol: FogColReg) -> [u8; 3] {
+    apply_fog_q8(rgb, (fog_f as u32) << 8, fogcol)
 }
 
 /// Evaluate `TEST.ATE`/`ATST`/`AREF`/`AFAIL` against post-`TFX` fragment alpha `src_a`.
@@ -117,22 +128,22 @@ pub const fn eval_alpha_test(test: TestReg, src_a: u8) -> FragmentWriteMask {
 
 /// Evaluate `TEST.DATE`/`DATM` against the raw destination pixel currently in VRAM.
 ///
-/// Tests bit 7 of destination alpha on 32-bit targets (`dst_raw & 0x8000_0000`), bit 15 on 16-bit
-/// targets (`dst_raw & 0x8000`), and passes unconditionally on 24-bit targets (`PSMCT24`/`PSMZ24`)
-/// per `local/ps2tek/index.html` (`#gstestsandpixelcontrol`, `FETCHED`) and `Play!`
-/// (`GSH_VulkanDrawUtils.cpp:313-351`, `FETCHED`; see `G-025`).
+/// Tests bit 31 (`dst_raw & 0x8000_0000`) on 32-bit targets and on `PSMCT24`/`PSMZ24` (evaluating
+/// bit 31 of the shared 32-bit eDRAM word; adopted from Probe `21` vs PCSX2 `v2.8.2`, `G-025`,
+/// hardware unconfirmed), and bit 15 (`dst_raw & 0x8000`) on 16-bit targets.
 #[inline]
 pub const fn eval_dest_alpha_test(test: TestReg, fb_fmt: PixelFormat, dst_raw: u32) -> bool {
     if !test.date() {
         return true;
     }
     let bit_set = match fb_fmt {
-        PixelFormat::Psmct32 | PixelFormat::Psmz32 => (dst_raw & 0x8000_0000) != 0,
+        PixelFormat::Psmct32 | PixelFormat::Psmz32 | PixelFormat::Psmct24 | PixelFormat::Psmz24 => {
+            (dst_raw & 0x8000_0000) != 0
+        }
         PixelFormat::Psmct16
         | PixelFormat::Psmct16s
         | PixelFormat::Psmz16
         | PixelFormat::Psmz16s => (dst_raw & 0x8000) != 0,
-        // `ps2tek` (`FETCHED`): PSMCT24 has no alpha channel, so all pixels pass (`G-025`).
         _ => return true,
     };
     if test.datm() == 0 {
@@ -303,37 +314,33 @@ mod tests {
     }
 
     #[test]
-    fn fog_blends_rgb_using_ps2tek_integer_formula() {
+    fn fog_blends_rgb_using_combined_256_minus_f_and_q8_precision() {
         let fogcol = FogColReg(200 | (100 << 8) | (50 << 16));
         let src = [40, 220, 160];
 
-        // F = 0: ((0*c)>>8) + ((255*fc)>>8)
-        assert_eq!(
-            apply_fog(src, 0, fogcol),
-            [
-                ((255 * 200u32) >> 8) as u8,
-                ((255 * 100u32) >> 8) as u8,
-                ((255 * 50u32) >> 8) as u8,
-            ]
-        );
-        // F = 128: ((128*c)>>8) + ((127*fc)>>8)
+        // F = 0: ((0*c + 256*fc) >> 8) == FOGCOL exact.
+        assert_eq!(apply_fog(src, 0, fogcol), [200, 100, 50]);
+        // F = 128: ((128*c + 128*fc) >> 8)
         assert_eq!(
             apply_fog(src, 128, fogcol),
             [
-                (((128 * 40u32) >> 8) + ((127 * 200u32) >> 8)) as u8,
-                (((128 * 220u32) >> 8) + ((127 * 100u32) >> 8)) as u8,
-                (((128 * 160u32) >> 8) + ((127 * 50u32) >> 8)) as u8,
+                ((128 * 40u32 + 128 * 200u32) >> 8) as u8,
+                ((128 * 220u32 + 128 * 100u32) >> 8) as u8,
+                ((128 * 160u32 + 128 * 50u32) >> 8) as u8,
             ]
         );
-        // F = 255: ((255*c)>>8) + 0
+        // F = 255: ((255*c + 1*fc) >> 8)
         assert_eq!(
             apply_fog(src, 255, fogcol),
             [
-                ((255 * 40u32) >> 8) as u8,
-                ((255 * 220u32) >> 8) as u8,
-                ((255 * 160u32) >> 8) as u8,
+                ((255 * 40u32 + 200u32) >> 8) as u8,
+                ((255 * 220u32 + 100u32) >> 8) as u8,
+                ((255 * 160u32 + 50u32) >> 8) as u8,
             ]
         );
+        // Probe 22 sub-integer Q8 check: C=(255,203,41), FOGCOL=(201,103,241), F=227.75 (58304).
+        let p22_fc = FogColReg(201 | (103 << 8) | (241 << 16));
+        assert_eq!(apply_fog_q8([255, 203, 41], 58304, p22_fc), [249, 191, 63]);
     }
 
     #[test]
@@ -444,17 +451,13 @@ mod tests {
             assert!(eval_dest_alpha_test(datm1, fmt, 0x8000));
         }
 
-        // PSMCT24: all pixels pass per ps2tek.
-        assert!(eval_dest_alpha_test(
-            datm0,
-            PixelFormat::Psmct24,
-            0xFFFF_FFFF
-        ));
-        assert!(eval_dest_alpha_test(
-            datm1,
-            PixelFormat::Psmct24,
-            0x0000_0000
-        ));
+        // PSMCT24 / PSMZ24: tests bit 31 of the shared 32-bit eDRAM word (`G-025`).
+        for fmt in [PixelFormat::Psmct24, PixelFormat::Psmz24] {
+            assert!(eval_dest_alpha_test(datm0, fmt, 0x7FFF_FFFF));
+            assert!(!eval_dest_alpha_test(datm0, fmt, 0x8000_0000));
+            assert!(!eval_dest_alpha_test(datm1, fmt, 0x7FFF_FFFF));
+            assert!(eval_dest_alpha_test(datm1, fmt, 0x8000_0000));
+        }
     }
 
     #[test]

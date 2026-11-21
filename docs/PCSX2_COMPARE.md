@@ -52,24 +52,26 @@ What each generated ELF does (`G-016`):
 
 1. Launch PCSX2 from the directory configured in `local/PCSX2_PATH.txt` and ensure a valid PS2 BIOS is configured (`Settings > BIOS` — `unverified` exact menu label).
 2. Open **`Settings > Graphics`** (tabs: **`Display`**, **`Rendering`**, **`Post-Processing`**, **`Media Capture`**) and configure **Software** GS rendering before booting the ELF:
-   - **`Graphics API`**: **`Software Renderer`**.
+   - Header: **`Graphics API`**: **`Software Renderer`**, **`Adapter`**: `(Default)` (grayed out in SW).
    - **`Display` tab**:
+     - `Fullscreen Mode`: **`Borderless Fullscreen`**
+     - `Aspect Ratio`: **`Auto Standard (4:3 Interlaced / 3:2 Progressive)`**
+     - `FMV Aspect Ratio Override`: **`Off (Default)`**
      - `Deinterlacing`: **`No Deinterlacing`**
      - `Bilinear Filtering`: **`None`**
-     - `Anti-Blur`: **off**
-     - `Integer Scaling`: **off**
-     - `Screen Offsets`: **off**
-     - `Show Overscan`: **off**
-     - Crop: **`0`**
+     - `Vertical Stretch`: **`100%`**
+     - `Crop`: `Left: 0px`, `Top: 0px`, `Right: 0px`, `Bottom: 0px`
+     - Unchecked: `Apply Widescreen Patches`, `Apply No-Interlacing Patches`, `Anti-Blur`, `Integer Scaling`, `Screen Offsets`, `Disable Interlace Offset`, `Show Overscan`
    - **`Rendering` tab**:
-     - `Texture Filtering`: **`Nearest`**
-     - `Software Rendering Threads`: **`3`**
-     - `Auto Flush`: **on**
-     - `Mipmapping`: **off**
-   - **`Post-Processing` tab**: all **off**.
+     - `Texture Filtering`: **`Nearest`** (for Probes `04`–`19`), or **`Bilinear (PS2)`** (required for Probes `23`–`24`; also safe for `20`–`22`)
+     - `Software Rendering Threads`: **`3 threads`**
+     - `[✓] Auto Flush` (checked)
+     - `[ ] Mipmapping` (unchecked for Probes `04`–`23`; **must be checked `[✓] Mipmapping`** to exercise mip levels `1`/`2` in Probe `24`)
+   - **`Post-Processing` tab**:
+     - `Contrast Adaptive Sharpening`: **`None (Default)`** (`Sharpness: 50%`), `[ ] FXAA` (unchecked)
+     - `TV Shader`: **`None (Default)`**, `[ ] Shade Boost` (unchecked; `Brightness/Contrast/Gamma/Saturation: 50`)
    - **`Media Capture` tab**:
-     - `Screenshot Capture Setup` -> `Resolution`: **`Internal Resolution (No Aspect Correction)`**
-     - Format: **`PNG`**
+     - `Screenshot Capture Setup` -> `Resolution`: **`Internal Resolution (No Aspect Correction)`**, Format: **`PNG`** (`Quality: 90%`)
 3. Boot each generated ELF via **`Start File`** (CLI `--elf="<path>"` — `unverified`). Wait ~1 second for the static frame to settle.
 4. Capture a screenshot and copy the resulting PNG into `local/pcsx2/<name>_pcsx2.png`:
    - Screenshot hotkey: `<owner to fill in>` (`unverified`).
@@ -143,13 +145,14 @@ cargo run -p ps2-gs-runner -- tests/gs_probes/18_tex_tri_non_dyadic_uv.gsp --com
 cargo run -p ps2-gs-runner -- tests/gs_probes/19_tex_tri_dyadic.gsp        --compare-png local/pcsx2/19_tex_tri_dyadic_pcsx2.png        --diff-out local/pcsx2/19_tex_tri_dyadic_diff.png        --max-mismatches 32
 ```
 
-### Pre-Registered Step 3b/3c Diagnostic Probes (`20`–`24`, `G-023`..`G-032`)
+### Pre-Registered Step 3b/3c Diagnostic Probes (`20`–`24`, `G-023`..`G-032`, predictions frozen in `docs/GS_GUESSES.md` commit `5160f1d`)
 
 > [!IMPORTANT]
-> **Required PCSX2 `v2.8.2` Software Settings for Probes `23` and `24`**:
-> - **`Rendering > Texture Filtering`**: **`Bilinear (PS2)`** (PS2-native — **not** forced `Nearest`, otherwise bilinear filtering and `LOD == 0.0` `MMAG=LINEAR` controls will be overridden).
-> - **`Rendering > Mipmapping`**: **enabled** (PS2-native — **not** `off`, otherwise mip levels `1`/`2` and trilinear `LOD` will collapse to level `0`).
-> - Keep **`Display > Bilinear Filtering: None`**, **`Deinterlacing: No Deinterlacing`**, **`Anti-Blur: off`**, **`Auto Flush: on`**, **`Software Rendering Threads: 3`**, **`Post-Processing`: all off**, and **`Media Capture > Screenshot Capture Setup > Resolution: Internal Resolution (No Aspect Correction)`** (`PNG`).
+> **Verified PCSX2 `v2.8.2` Software `Rendering` Tab Labels & Capture Notes for Probes `20`–`24`**:
+> - **`Texture Filtering`**: **`Bilinear (PS2)`** (PS2-native — **not** `Nearest`; verified in 2026-11-22 capture).
+> - **`Software Rendering Threads`**: **`3 threads`**, **`[✓] Auto Flush`**.
+> - **`Mipmapping` checkbox**: **must be checked (`[✓] Mipmapping`)** for Probe `24` to evaluate mip levels `1`/`2` and trilinear `LOD` (verified in the 2026-11-22 Probe `24` recapture; see `docs/HARDWARE_NOTES.md` §15).
+> - Keep **`Display > Bilinear Filtering: None`**, **`Deinterlacing: No Deinterlacing`**, **`Anti-Blur`** unchecked, **`Post-Processing`** all `None (Default)` / unchecked, and **`Media Capture > Screenshot Capture Setup > Resolution: Internal Resolution (No Aspect Correction)`** (`PNG`).
 > - *(Probes `20`–`22` explicitly write `TEX1_1 = 0` `NEAREST` on their `PSMCT16` blit sprites, so they produce identical output under either `Nearest` or `Bilinear (PS2)`.)*
 
 Emit ELFs and `*_ours.png` for Probes `20`–`24`:

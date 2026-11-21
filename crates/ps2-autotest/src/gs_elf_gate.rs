@@ -600,4 +600,35 @@ mod tests {
             assert!(cycles > 0, "{name} executed zero cycles");
         }
     }
+
+    #[test]
+    fn step3bc_probes_20_to_24_elf_roundtrip_matches_direct_replay() {
+        for (name, rel) in [
+            (
+                "gs_probes/20_probe_abe_colclamp",
+                "../../tests/gs_probes/20_probe_abe_colclamp.gsp",
+            ),
+            (
+                "gs_probes/21_probe_ate_date_fba",
+                "../../tests/gs_probes/21_probe_ate_date_fba.gsp",
+            ),
+            (
+                "gs_probes/22_probe_fog_dither",
+                "../../tests/gs_probes/22_probe_fog_dither.gsp",
+            ),
+            (
+                "gs_probes/23_probe_bilinear_uv",
+                "../../tests/gs_probes/23_probe_bilinear_uv.gsp",
+            ),
+            (
+                "gs_probes/24_probe_mipmap_lod",
+                "../../tests/gs_probes/24_probe_mipmap_lod.gsp",
+            ),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+            let cycles = verify_gsp_elf_roundtrip(name, &path)
+                .unwrap_or_else(|e| panic!("ELF self-check failed for {name}: {e}"));
+            assert!(cycles > 0, "{name} executed zero cycles");
+        }
+    }
 }

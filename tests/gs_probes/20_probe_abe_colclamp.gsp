@@ -1,0 +1,100 @@
+# Pre-registered Step 3b PCSX2 Probe #20 (`G-026`, `G-027`, predictions frozen in docs/GS_GUESSES.md commit 5160f1d):
+# Alpha blending (`PRIM.ABE`, `ALPHA_1`), overbright `FIX=0xC0` with `COLCLAMP=1` vs `0` (incl. R=610 > 511),
+# odd negative `(A-B)*C` numerator separating arithmetic `>> 7` from trunc-zero & round-nearest,
+# `PABE=1` with `As=0x7F` vs `0x80` (`ABE=1` and `ABE=0`), and reserved `ALPHA.A=3`.
+surface 0 5 PSMCT32 320 240
+
+reg PRMODECONT 1
+reg FRAME_1 0x0000_0000_0005_0000
+reg ZBUF_1 0x0000_0001_0000_0096
+reg XYOFFSET_1 0x0000_8000_0000_8000
+reg SCISSOR_1 0x00EF_0000_013F_0000
+reg TEST_1 0x0003_0000
+reg COLCLAMP 1
+reg DTHE 0
+reg PABE 0
+reg FBA_1 0
+reg SCANMSK 0
+
+# 1. Primary backdrop [0..320, 0..240): Cd=(200,100,60), Ad=0x40 (`#C8643C`)
+reg PRIM 6
+reg RGBAQ 0x3F800000_403C64C8
+reg XYZ2 0x0000_0000_8000_8000
+reg XYZ2 0x0000_0000_8F00_9400
+
+# 2. Bright sub-backdrop [96..196, 16..72) for Patches B & C: Cd2=(250,200,100), Ad=0x80 (`#FAC864`)
+reg RGBAQ 0x3F800000_8064C8FA
+reg XYZ2 0x0000_0000_8100_8600
+reg XYZ2 0x0000_0000_8480_8C40
+
+# --- Row 1 (y=[24..64)) ---
+
+# Patch A [24..64, 24..64): Std src-over (Cs - Cd) * As >> 7 + Cd, COLCLAMP=1
+# ALPHA_1: A=0(Cs), B=1(Cd), C=0(As), D=1(Cd) -> 0x44
+reg PRIM 0x46
+reg PABE 0
+reg COLCLAMP 1
+reg ALPHA_1 0x0000_0000_0000_0044
+reg RGBAQ 0x3F800000_40B4DC28
+reg XYZ2 0x0000_0000_8180_8180
+reg XYZ2 0x0000_0000_8400_8400
+
+# Patch B [104..144, 24..64) on Cd2: Overbright FIX=0xC0, COLCLAMP=1 (raw 610, 470, 235)
+# ALPHA_1: A=0(Cs), B=2(0), C=2(FIX=0xC0), D=1(Cd) -> 0x0000_00C0_0000_0068
+reg ALPHA_1 0x0000_00C0_0000_0068
+reg COLCLAMP 1
+reg RGBAQ 0x3F800000_805AB4F0
+reg XYZ2 0x0000_0000_8180_8680
+reg XYZ2 0x0000_0000_8400_8900
+
+# Patch C [152..192, 24..64) on Cd2: Overbright FIX=0xC0, COLCLAMP=0 (& 0xFF wrap -> #62D6EB)
+reg COLCLAMP 0
+reg XYZ2 0x0000_0000_8180_8980
+reg XYZ2 0x0000_0000_8400_8C00
+
+# Patch D1 [216..256, 24..64) on Cd: Odd negative (-3,-75,-129) >> 7 + Cd, COLCLAMP=1
+# ALPHA_1: A=0(Cs), B=1(Cd), C=2(FIX=3), D=1(Cd) -> 0x0000_0003_0000_0064
+reg ALPHA_1 0x0000_0003_0000_0064
+reg COLCLAMP 1
+reg RGBAQ 0x3F800000_80114BC7
+reg XYZ2 0x0000_0000_8180_8D80
+reg XYZ2 0x0000_0000_8400_9000
+
+# Patch D2 [264..304, 24..64) on Cd: Same odd negative (-3,-75,-129) >> 7 + 0, COLCLAMP=0
+# ALPHA_1: A=0(Cs), B=1(Cd), C=2(FIX=3), D=2(0) -> 0x0000_0003_0000_00A4
+reg ALPHA_1 0x0000_0003_0000_00A4
+reg COLCLAMP 0
+reg XYZ2 0x0000_0000_8180_9080
+reg XYZ2 0x0000_0000_8400_9300
+
+# --- Row 2 (y=[104..144)) ---
+
+# Patch E [24..64, 104..144) on Cd: PABE=1, ABE=1, As=0x7F (blend skipped -> #2878C8)
+reg PRIM 0x46
+reg PABE 1
+reg COLCLAMP 1
+reg ALPHA_1 0x0000_0080_0000_0068
+reg RGBAQ 0x3F800000_7FC87828
+reg XYZ2 0x0000_0000_8680_8180
+reg XYZ2 0x0000_0000_8900_8400
+
+# Patch F [88..128, 104..144) on Cd: PABE=1, ABE=1, As=0x80 (blend active -> #F0DCFF)
+reg RGBAQ 0x3F800000_80C87828
+reg XYZ2 0x0000_0000_8680_8580
+reg XYZ2 0x0000_0000_8900_8800
+
+# Patch G [152..192, 104..144) on Cd: PABE=1, PRIM.ABE=0, As=0x80 (`G-026` -> #2878C8)
+reg PRIM 0x06
+reg XYZ2 0x0000_0000_8680_8980
+reg XYZ2 0x0000_0000_8900_8C00
+
+# Patch H [216..256, 104..144) on Cd: Reserved ALPHA.A=3 (`G-026` -> #000000)
+# ALPHA_1: A=3(resv), B=2(0), C=2(FIX=0x80), D=2(0) -> 0x0000_0080_0000_00AB
+reg PRIM 0x46
+reg PABE 0
+reg COLCLAMP 1
+reg ALPHA_1 0x0000_0080_0000_00AB
+reg RGBAQ 0x3F800000_802850A0
+reg XYZ2 0x0000_0000_8680_8D80
+reg XYZ2 0x0000_0000_8900_9000
+

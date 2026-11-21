@@ -537,7 +537,8 @@ pub fn sample_level_bilinear(
 
 /// Sample texture according to `TEX1_1/2` (`LCM`, `MXL`, `MMAG`, `MMIN`, `L`, `K`) and `MIPTBP1/2`.
 ///
-/// Uses `MMAG` when `LOD < 0.0` and `MMIN` when `LOD >= 0.0` (`ps2tek` `#gstextures`, `FETCHED`; `G-031`).
+/// Uses `MMAG` when `LOD <= 0.0` and `MMIN` when `LOD > 0.0` (Option B, adopted from Probe `24` vs
+/// PCSX2 `v2.8.2` with `[✓] Mipmapping` enabled; hardware unconfirmed, `G-031`).
 pub fn sample_texture(
     vram: &GsVram,
     clut: &ClutCache,
@@ -555,7 +556,7 @@ pub fn sample_texture(
     }
 
     let lod = compute_lod(tex1, coord.q_for_lod());
-    if lod < 0.0 {
+    if lod <= 0.0 {
         return if mmag != 0 {
             sample_level_bilinear(vram, clut, ctx, texa, coord, 0)
         } else {
@@ -1443,10 +1444,12 @@ mod tests {
             )
         };
 
-        // Option A (`G-031`): LOD = -0.5 (< 0) uses MMAG=1 (bilinear L0); LOD = 0.0 (>= 0) uses MMIN=0 (nearest L0).
+        // Option B (`G-031`, adopted from Probe 24 vs PCSX2 v2.8.2):
+        // LOD <= 0.0 uses MMAG=1 (bilinear L0); LOD > 0.0 uses MMIN=0 (nearest L0).
         let mmag1_mmin0 = make_tex1(0, 2, 1, 0, false, 0, 0);
         assert_eq!(sample_at(mmag1_mmin0, 2.0), [120, 0, 120, 0x80]); // LOD = -1.0 -> MMAG=LINEAR
-        assert_eq!(sample_at(mmag1_mmin0, 1.0), [0, 0, 240, 0x80]); // LOD =  0.0 -> MMIN=NEAREST
+        assert_eq!(sample_at(mmag1_mmin0, 1.0), [120, 0, 120, 0x80]); // LOD =  0.0 -> MMAG=LINEAR
+        assert_eq!(sample_at(mmag1_mmin0, 0.5), [0, 0, 240, 0x80]); // LOD = +1.0 -> MMIN=NEAREST
 
         // All 6 MMIN modes at fixed LOD = 0.5 (K = +8, MXL = 2):
         assert_eq!(

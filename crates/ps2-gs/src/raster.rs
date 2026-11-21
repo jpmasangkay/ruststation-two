@@ -19,7 +19,7 @@ use crate::coverage::{
     ACTIVE_COVERAGE,
 };
 use crate::fragment::{
-    apply_alpha_blend, apply_dither_and_colclamp, apply_fba, apply_fog, eval_alpha_test,
+    apply_alpha_blend, apply_dither_and_colclamp, apply_fba, apply_fog_q8, eval_alpha_test,
     eval_dest_alpha_test, scanmsk_allows_y, should_alpha_blend,
 };
 use crate::regs::{
@@ -381,17 +381,31 @@ fn read_fb_dst(
     px: u32,
     py: u32,
 ) -> (u32, u32) {
-    let raw = vram.read_page_pixel_raw(fb_fmt, fbp, fbw, px, py);
-    let rgba32 = match fb_fmt {
-        PixelFormat::Psmct32 | PixelFormat::Psmz32 => raw,
-        PixelFormat::Psmct24 | PixelFormat::Psmz24 => raw & 0x00FF_FFFF,
+    match fb_fmt {
+        PixelFormat::Psmct32 | PixelFormat::Psmz32 => {
+            let raw = vram.read_page_pixel_raw(fb_fmt, fbp, fbw, px, py);
+            (raw, raw)
+        }
+        // `G-025` (adopted: matches PCSX2 v2.8.2 on Probe 21; hardware unconfirmed):
+        // `PSMCT24`/`PSMZ24` share the 32-bit eDRAM word with `PSMCT32`/`PSMZ32`; `DATE`
+        // evaluates bit 31 of that shared word (`raw32`), while `ALPHA C=Ad` resolves to `0x80`.
+        PixelFormat::Psmct24 => {
+            let raw32 = vram.read_page_pixel_raw(PixelFormat::Psmct32, fbp, fbw, px, py);
+            (raw32, (raw32 & 0x00FF_FFFF) | 0x8000_0000)
+        }
+        PixelFormat::Psmz24 => {
+            let raw32 = vram.read_page_pixel_raw(PixelFormat::Psmz32, fbp, fbw, px, py);
+            (raw32, (raw32 & 0x00FF_FFFF) | 0x8000_0000)
+        }
         PixelFormat::Psmct16
         | PixelFormat::Psmct16s
         | PixelFormat::Psmz16
-        | PixelFormat::Psmz16s => expand_rgb5551_to_rgba32(raw as u16),
-        _ => 0,
-    };
-    (raw, rgba32)
+        | PixelFormat::Psmz16s => {
+            let raw = vram.read_page_pixel_raw(fb_fmt, fbp, fbw, px, py);
+            (raw, expand_rgb5551_to_rgba32(raw as u16))
+        }
+        _ => (0, 0),
+    }
 }
 
 #[inline]
@@ -457,7 +471,7 @@ struct FragmentInput {
     py: u32,
     vert_rgba: [u8; 4],
     tex_coord: Option<TexSampleCoord>,
-    fog: u8,
+    fog_q8: u32,
     z: u32,
     suppress_z_write: bool,
 }
@@ -488,11 +502,11 @@ fn shade_fragment(target: RenderTarget<'_>, vram: &mut GsVram, frag: FragmentInp
         None => frag.vert_rgba,
     };
 
-    // 3. Fogging (`PRIM.FGE`, RGB only; alpha untouched).
+    // 3. Fogging (`PRIM.FGE`, RGB only; alpha untouched, `G-023`).
     let src_rgb = if target.fge {
-        apply_fog(
+        apply_fog_q8(
             [src_rgba[0], src_rgba[1], src_rgba[2]],
-            frag.fog,
+            frag.fog_q8,
             target.fogcol,
         )
     } else {
@@ -504,6 +518,13 @@ fn shade_fragment(target: RenderTarget<'_>, vram: &mut GsVram, frag: FragmentInp
     let mut mask = eval_alpha_test(ctx.test, src_a);
     if !mask.rgb && !mask.depth {
         return;
+    }
+    let is_16bit = is_16bit_frame_format(target.fb_fmt);
+    // Sony GS User's Manual §3.7.3 (`SEARCH-ONLY`) & PCSX2 v2.8.2 (`G-024`): on 16-bit frame
+    // targets (`PSMCT16`/`PSMCT16S`), `AFAIL=RGB_ONLY` behaves as `FB_ONLY` (writing bit 15
+    // instead of preserving destination alpha), while 32-bit targets preserve destination alpha.
+    if is_16bit && mask.rgb && !mask.alpha {
+        mask.alpha = true;
     }
 
     // Read existing destination pixel once if needed by DATE, ABE, AFAIL=RGB_ONLY, or FBMSK.
@@ -568,7 +589,6 @@ fn shade_fragment(target: RenderTarget<'_>, vram: &mut GsVram, frag: FragmentInp
                 i32::from(src_rgb[2]),
             ]
         };
-        let is_16bit = is_16bit_frame_format(target.fb_fmt);
         let final_rgb = apply_dither_and_colclamp(
             blended_rgb,
             target.dthe,
@@ -638,7 +658,7 @@ fn raster_point(target: RenderTarget<'_>, vram: &mut GsVram, v: GsVertex) {
                         py: py as u32,
                         vert_rgba,
                         tex_coord,
-                        fog: v.fog,
+                        fog_q8: u32::from(v.fog) << 8,
                         z: v.z,
                         suppress_z_write: false,
                     },
@@ -695,7 +715,7 @@ fn raster_line(
             if !is_pixel_covered_active(&prim, px, py) {
                 continue;
             }
-            let (vert_rgba, z, fog, tex_coord) = if steps == 0 {
+            let (vert_rgba, z, fog_q8, tex_coord) = if steps == 0 {
                 let uv = if target.tme {
                     if target.fst {
                         Some(TexSampleCoord::Uv {
@@ -708,7 +728,7 @@ fn raster_line(
                 } else {
                     None
                 };
-                (flat_rgba, v1.z, v1.fog, uv)
+                (flat_rgba, v1.z, u32::from(v1.fog) << 8, uv)
             } else {
                 let t = if adx >= ady {
                     px.abs_diff(ix0) as u128
@@ -716,8 +736,10 @@ fn raster_line(
                     py.abs_diff(iy0) as u128
                 };
                 let z = lerp_u32(v0.z, v1.z, t, steps);
-                // Always linearly interpolate fog across lines regardless of `PRIM.IIP` (`G-023`).
-                let fog = lerp_u8(v0.fog, v1.fog, t, steps);
+                // Always linearly interpolate fog across lines in Q8 fixed-point regardless of `PRIM.IIP` (`G-023`).
+                let fog_q8 = (((steps - t) * (u128::from(v0.fog) << 8)
+                    + t * (u128::from(v1.fog) << 8))
+                    / steps) as u32;
                 let vert_rgba = if gouraud {
                     [
                         lerp_u8(v0.r, v1.r, t, steps),
@@ -747,7 +769,7 @@ fn raster_line(
                 } else {
                     None
                 };
-                (vert_rgba, z, fog, uv)
+                (vert_rgba, z, fog_q8, uv)
             };
             shade_fragment(
                 target,
@@ -757,7 +779,7 @@ fn raster_line(
                     py: py as u32,
                     vert_rgba,
                     tex_coord,
-                    fog,
+                    fog_q8,
                     z,
                     suppress_z_write,
                 },
@@ -792,7 +814,7 @@ fn raster_sprite(target: RenderTarget<'_>, vram: &mut GsVram, v0: GsVertex, v1: 
     // `Play! GSH_OpenGL.cpp` / `GSH_Vulkan.cpp` (`BSD-2`, `FETCHED`): sprite uses final vertex `v1`'s color, Z & fog.
     let vert_rgba = [v1.r, v1.g, v1.b, v1.a];
     let z = v1.z;
-    let fog = v1.fog;
+    let fog_q8 = u32::from(v1.fog) << 8;
     let dx_fp = i64::from(max_x_fp) - i64::from(min_x_fp);
     let dy_fp = i64::from(max_y_fp) - i64::from(min_y_fp);
     let (sl, _, ql) = vertex_stq_f64(left_v);
@@ -848,7 +870,7 @@ fn raster_sprite(target: RenderTarget<'_>, vram: &mut GsVram, v0: GsVertex, v1: 
                     py: py as u32,
                     vert_rgba,
                     tex_coord,
-                    fog,
+                    fog_q8,
                     z,
                     suppress_z_write: false,
                 },
@@ -924,8 +946,11 @@ fn raster_triangle(
                 + w2 * u128::from(verts[2].z))
                 / denom) as u32;
 
-            // Always linearly interpolate fog across triangles regardless of `PRIM.IIP` (`G-023`).
-            let fog = bilerp_u8(verts[0].fog, verts[1].fog, verts[2].fog, w0, w1, w2, denom);
+            // Always linearly interpolate fog across triangles in Q8 fixed-point regardless of `PRIM.IIP` (`G-023`).
+            let fog_q8 = ((w0 * (u128::from(verts[0].fog) << 8)
+                + w1 * (u128::from(verts[1].fog) << 8)
+                + w2 * (u128::from(verts[2].fog) << 8))
+                / denom) as u32;
 
             let vert_rgba = if gouraud {
                 [
@@ -972,7 +997,7 @@ fn raster_triangle(
                     py: py as u32,
                     vert_rgba,
                     tex_coord,
-                    fog,
+                    fog_q8,
                     z,
                     suppress_z_write: false,
                 },
@@ -1720,7 +1745,7 @@ mod tests {
             400
         );
 
-        // 6. AFAIL=RGB_ONLY on PSMCT16 preserves destination alpha bit 15 (`G-024`, `FETCHED` Play!).
+        // 6. AFAIL=RGB_ONLY on PSMCT16 behaves as FB_ONLY (overwriting bit 15, matching GS Manual §3.7.3 + PCSX2 v2.8.2; `G-024`).
         gs.write_internal_reg(gs_reg::FRAME_1, pack_frame(16, 1, 0x02, 0)); // PSMCT16 page 16
         gs.write_internal_reg(
             gs_reg::TEST_1,
@@ -1738,19 +1763,75 @@ mod tests {
             gs_reg::TEST_1,
             pack_test_full(true, 0, 0, 3, false, 0, true, 1), // NEVER + RGB_ONLY
         );
+        gs.write_internal_reg(gs_reg::FBA_1, 0);
         gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0x00, 0xF8, 0x00, 0x00)); // G5=31, A1=0
         gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 200));
         gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 4, 200));
-        // Preserves bit 15 = 1 (`0x83E0`) and leaves Z at 100.
+        // Overwrites bit 15 -> 0 (`0x03E0`) and leaves Z at 100.
         assert_eq!(
             gs.vram
                 .read_page_pixel_raw(PixelFormat::Psmct16, 16, 1, 1, 1),
-            0x83E0
+            0x03E0
         );
         assert_eq!(
             gs.vram
                 .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 1, 1),
             100
+        );
+        // With FBA=1 and AFAIL=RGB_ONLY on PSMCT16, bit 15 is forced to 1 (`0x801F`) while Z stays 100.
+        gs.write_internal_reg(gs_reg::FBA_1, 1);
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0xF8, 0x00, 0x00, 0x00)); // R5=31, A1=0 -> FBA=1 sets bit 15
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 0, 250));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 4, 250));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct16, 16, 1, 1, 1),
+            0x801F
+        );
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmz32, 64, 1, 1, 1),
+            100
+        );
+
+        // 7. PSMCT24 `DATE` evaluates bit 31 of the shared 32-bit eDRAM word and `ALPHA C=Ad` resolves to `0x80` (`G-025`).
+        gs.write_internal_reg(gs_reg::FBA_1, 0);
+        gs.write_internal_reg(gs_reg::FRAME_1, pack_frame(0, 1, 0x00, 0)); // seed PSMCT32 word
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(false, 1, 0, 0, false, 0, true, 1),
+        );
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(40, 80, 120, 0xC0)); // shared upper byte 0xC0 (bit31=1)
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 8, 100));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 12, 100));
+        gs.write_internal_reg(gs_reg::FRAME_1, pack_frame(0, 1, 0x01, 0)); // switch to PSMCT24
+                                                                           // DATE DATM=0 rejects because shared bit 31 == 1:
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(false, 1, 0, 0, true, 0, true, 1),
+        );
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(220, 60, 40, 0x10));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(0, 8, 200));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 12, 200));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 1, 9),
+            0xC078_5028
+        );
+        // ALPHA C=Ad (`(Cs - 0) * Ad >> 7`) uses Ad=0x80 (unity) while preserving shared upper byte 0xC0:
+        gs.write_internal_reg(
+            gs_reg::TEST_1,
+            pack_test_full(false, 1, 0, 0, false, 0, true, 1),
+        );
+        gs.write_internal_reg(gs_reg::ALPHA_1, pack_alpha_reg(0, 2, 1, 2, 0));
+        gs.write_internal_reg(gs_reg::PRIM, 6 | (1 << 6)); // Sprite | ABE
+        gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(200, 160, 80, 0x10));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(4, 8, 200));
+        gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 12, 200));
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 5, 9),
+            0xC050_A0C8
         );
     }
 
@@ -1856,13 +1937,20 @@ mod tests {
         gs.write_internal_reg(gs_reg::XYZF2, pack_xyzf(16, 0, 1, 255));
         gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0, 200, 200, 0x77));
         gs.write_internal_reg(gs_reg::XYZF2, pack_xyzf(0, 16, 1, 0));
-        // At (0, 0): F=0 -> R=(255*200)>>8=199, G=(255*100)>>8=99, B=0, A=0x77 (preserved!).
+        // At (0, 0): F=0 -> R=200, G=100, B=0, A=0x77 (preserved!).
         assert_eq!(
             gs.vram
                 .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 0, 0),
-            0x7700_63C7
+            0x7700_64C8
         );
-        // At (8, 0): w1 = 0.5 -> F = 127 -> R=(128*200)>>8=100, G=((127*200)>>8)+((128*100)>>8)=99+50=149, B=(127*200)>>8=99, A=0x77.
+        // At (1, 0): w1 = 1/16 -> sub-integer F = 15.9375 (fog_q8 = 4080, inv = 61456):
+        // R=187, G=106, B=12 (proving Q8 sub-integer F; integer F=15 would give B=11).
+        assert_eq!(
+            gs.vram
+                .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 1, 0),
+            0x770C_6ABB
+        );
+        // At (8, 0): w1 = 0.5 -> F = 127.5 (fog_q8 = 32640, inv = 32896): R=100, G=149, B=99, A=0x77.
         assert_eq!(
             gs.vram
                 .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 8, 0),
@@ -1877,11 +1965,11 @@ mod tests {
         gs.write_internal_reg(gs_reg::FOG, 255u64 << 56);
         gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(0, 200, 200, 0x66));
         gs.write_internal_reg(gs_reg::XYZ2, pack_xyz(8, 20, 1));
-        // At (0, 20): F=0 -> (199, 99, 0, 0x66); at (4, 20): F=127 -> (100, 149, 99, 0x66).
+        // At (0, 20): F=0 -> (200, 100, 0, 0x66); at (4, 20): F=127.5 -> (100, 149, 99, 0x66).
         assert_eq!(
             gs.vram
                 .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 0, 20),
-            0x6600_63C7
+            0x6600_64C8
         );
         assert_eq!(
             gs.vram
@@ -1895,11 +1983,11 @@ mod tests {
         gs.write_internal_reg(gs_reg::XYZF2, pack_xyzf(16, 20, 1, 0));
         gs.write_internal_reg(gs_reg::RGBAQ, pack_rgba(40, 200, 160, 0x80));
         gs.write_internal_reg(gs_reg::XYZF2, pack_xyzf(24, 24, 1, 128));
-        // F=128: R=((128*40)>>8)+((127*200)>>8)=20+99=119, G=((128*200)>>8)+((127*100)>>8)=100+49=149, B=((128*160)>>8)+0=80.
+        // F=128: R=(128*40+128*200)>>8=120, G=(128*200+128*100)>>8=150, B=(128*160)>>8=80.
         assert_eq!(
             gs.vram
                 .read_page_pixel_raw(PixelFormat::Psmct32, 0, 1, 17, 21),
-            0x8050_9577
+            0x8050_9678
         );
     }
 
