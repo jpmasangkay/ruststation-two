@@ -19,18 +19,20 @@
 
 ## `ps2-gs-runner` CLI
 
-`ps2-gs-runner` (`crates/ps2-gs-runner`) replays one or more `<INPUTS>...` `.gsp` scripts in three modes: PNG dump (default), standalone PS2 ELF32 emission (`--emit-elf`), or reference PNG comparison (`--compare-png`). `--emit-elf` and `--compare-png` are mutually exclusive and each requires a single input script.
+`ps2-gs-runner` (`crates/ps2-gs-runner`) runs in four mutually exclusive modes: `.gsp` PNG dump (default), standalone PS2 ELF32 emission (`--emit-elf`), reference PNG comparison (`--compare-png`), or binary `.gs` / `.gs.zst` dump replay (`--replay-gs`).
 
 | Flag | Value / Default | Effect |
 | --- | --- | --- |
 | `--rect <FBP,FBW,PSM,W,H>` | optional | Overrides the `.gsp` `surface` directive (or inferred `FRAME_1`/`SCISSOR_1` rect). `FBP` is in pages (`bp_blocks = FBP * 32`), `FBW` in 64-px units (`FBW`, `W`, `H` non-zero), `PSM` is a format name (`PSMCT32`, `PSMCT24`, `PSMCT16`, `PSMCT16S`, `PSMT8`, `PSMT4`, `PSMZ32`, `PSMZ24`, `PSMZ16`, `PSMZ16S`) or numeric code. |
-| `-o, --out <OUT>` | optional | Explicit output file path (PNG in render mode, ELF in `--emit-elf` mode). Cannot be combined with multiple inputs. |
-| `--out-dir <OUT_DIR>` | `local/gs_out` | Output directory when `--out` is omitted (`<stem>.png` or `<stem>.elf`). |
+| `-o, --out <OUT>` | optional | Explicit output file path (PNG in render mode or single-frame `--replay-gs`, ELF in `--emit-elf` mode). Cannot be combined with multiple inputs or multiple exported frames. |
+| `--out-dir <OUT_DIR>` | `local/gs_out` | Output directory when `--out` is omitted (`<stem>.png`, `<stem>.elf`, or `<stem>_frame_NNNN.png` in `--replay-gs` mode). |
 | `--rgba` | bool (`false`) | Export 4-channel RGBA PNG instead of opaque RGB in render mode. |
-| `--scale <N>` | `1` (`N >= 1`) | Integer nearest-neighbor upscale factor applied to exported PNG dimensions in render mode. |
+| `--scale <N>` | `1` (`N >= 1`) | Integer nearest-neighbor upscale factor applied to exported PNG dimensions in render and `--replay-gs` modes. |
 | `--emit-elf` | bool (`false`) | Emit a standalone R5900 ELF32 (`.elf`) containing PCRTC display setup and the script's GIF quadwords instead of dumping a PNG. Single input only. |
 | `--disasm-stub` | bool (`false`) | Print R5900 disassembly of the generated ELF stub (used with `--emit-elf`). |
 | `--compare-png <REF_PNG>` | optional | Replay one `.gsp` script and compare its extracted RGB image against an external reference PNG (e.g., a PCSX2 screenshot). Exits non-zero if `max(|dR|,|dG|,|dB|) > --tolerance`. Single input only. |
 | `--diff-out <DIFF_PNG>` | optional | Optional diff PNG path in `--compare-png` mode (0.25x darkened reference, yellow `#FFE040` for `±1` deltas, bright magenta `#FF2080` for `>1` deltas). |
 | `--tolerance <N>` | `0` (`u8`) | Maximum allowed absolute per-channel difference `max(|dR|,|dG|,|dB|)` in `--compare-png` mode. |
 | `--max-mismatches <N>` | `16` | Maximum number of mismatched coordinates printed in `--compare-png` summary output. |
+| `--replay-gs <GS_FILE>` | optional | Replay a clean-room Blueprint §7 binary `.gs` or Zstd-compressed `.gs.zst` dump (`Header` + `0x00` Transfer / `0x01` VSync / `0x02` ReadFIFO2 / `0x03` Registers), resolving PCRTC frames to PNGs on VSync. Cannot be combined with `.gsp` positional inputs, `--emit-elf`, or `--compare-png`. |
+| `--frame-range <RANGE>` | optional (all frames) | Filter 0-based VSync frame indices exported in `--replay-gs` mode (`N`, `A-B`, `A..=B`, or `A..B`). |

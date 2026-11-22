@@ -10,33 +10,33 @@ This project includes reference constants and algorithmic attribution derived fr
 - **Repository**: <https://github.com/jpd002/Play->
 - **Source files referenced**:
   - `Source/ee/MA_VU_Lower.cpp`, `Source/ee/Vpu.cpp`, `Source/ee/Vif1.cpp`, `Source/ee/GIF.cpp`, `Source/ee/Dmac_Channel.cpp`, `Source/ee/DMAC.cpp` (commit `af025c07c86323fa2edaa3cba5b8a63b9a025563`, `2026-03-11`; `master` HEAD `1f27232772e484bfb79364b751b84f41f4c87481`, dates read `2026-11-15` & `2026-11-22`) -> `crates/ps2-core/src/vu/efu.rs` (`ESIN`, `EEXP`, and `EATAN*` polynomial approximation constants and evaluation formulas/sequences), `crates/ps2-core/src/vu/micro.rs` (`XTOP`/`XITOP`/`XGKICK` encodings), `crates/ps2-core/src/gif/mod.rs` (`PATH1` VU1 memory wraparound), and `crates/ps2-core/src/bus/dmac.rs` (`DMAC D1` `VIF1` `DIR == 0` hardware `GS -> EE` VRAM readback direction)
-  - `Source/gs/GSHandler.h`, `Source/gs/GSHandler.cpp`, `Source/gs/GsPixelFormats.h`, `Source/gs/GsPixelFormats.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL_Shader.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp`, `Source/gs/GSH_Vulkan/GSH_Vulkan.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanDrawDesktop.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanDrawUtils.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanMemoryUtils.cpp` (`master` commit `1f27232772e484bfb79364b751b84f41f4c87481`, dates read `2026-11-15` & `2026-11-20`) -> `crates/ps2-gs/src/vram.rs` (GS VRAM page/block/column swizzle tables and dimensions), `crates/ps2-gs/src/regs.rs` (GS internal and privileged display register bit-field layouts), `crates/ps2-gs/src/texture.rs`, `crates/ps2-gs/src/fragment.rs`, and `crates/ps2-gs/src/raster.rs` (nearest texturing, CLUT swizzle, and Step 3b per-fragment pipeline stage order & 16-bit alpha/pixel conversions)
+  - `Source/gs/GSHandler.h`, `Source/gs/GSHandler.cpp`, `Source/gs/GsPixelFormats.h`, `Source/gs/GsPixelFormats.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL_Shader.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp`, `Source/gs/GSH_Vulkan/GSH_Vulkan.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanDrawDesktop.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanDrawUtils.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanMemoryUtils.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanPresent.cpp` (`master` commit `1f27232772e484bfb79364b751b84f41f4c87481`, dates read `2026-11-15`, `2026-11-20`, & `2026-11-22`) -> `crates/ps2-gs/src/vram.rs` (GS VRAM page/block/column swizzle tables and dimensions), `crates/ps2-gs/src/regs.rs` (GS internal and privileged display register bit-field layouts), `crates/ps2-gs/src/texture.rs`, `crates/ps2-gs/src/fragment.rs`, `crates/ps2-gs/src/raster.rs` (nearest/bilinear/mipmapped texturing, CLUT swizzle, Step 3b per-fragment pipeline stage order, and 16-bit alpha/pixel conversions), and `crates/ps2-gs/src/pcrtc.rs` (PCRTC display rectangle derivation, interlaced frame-mode half-height, and `0x80 = 1.0` layer merge alpha saturation)
 
 ### Exact License Text (`License.txt`)
 
 ```text
-Copyright (c) 2006-2026, Jean-Philip Desjardins 
-All rights reserved. 
+Copyright (c) 2006-2026, Jean-Philip Desjardins
+All rights reserved.
 
-Redistribution and use in source and binary forms, with or without 
-modification, are permitted provided that the following conditions are met: 
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
 
- * Redistributions of source code must retain the above copyright notice, 
-   this list of conditions and the following disclaimer. 
- * Redistributions in binary form must reproduce the above copyright 
-   notice, this list of conditions and the following disclaimer in the 
-   documentation and/or other materials provided with the distribution. 
+ * Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+ * Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
 
-THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND ANY 
-EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED 
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE 
-DISCLAIMED. IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE FOR ANY 
-DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES 
-(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR 
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER 
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT 
-LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY 
-OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH 
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
 DAMAGE.
 ```
 
@@ -60,7 +60,7 @@ DAMAGE.
 
 ### Source Attribution & Copyright Notice (`ps2dev/ps2sdk` / `ee/libgs/include/libgs.h`)
 
-Per Section 6 (*Attribution Rights*) of `AFL-2.0`, this repository retains the copyright and licensing notices from the consulted `ps2sdk` headers (`common/include/gs_gp.h`, `common/include/gs_privileged.h`, `common/include/gs_psm.h`, `ee/libgs/include/libgs.h`) and notes that hardware register bit layouts and constants were re-expressed in independent Rust definitions rather than distributing modified copies of `ps2sdk` C headers:
+Per Section 6 (_Attribution Rights_) of `AFL-2.0`, this repository retains the copyright and licensing notices from the consulted `ps2sdk` headers (`common/include/gs_gp.h`, `common/include/gs_privileged.h`, `common/include/gs_psm.h`, `ee/libgs/include/libgs.h`) and notes that hardware register bit layouts and constants were re-expressed in independent Rust definitions rather than distributing modified copies of `ps2sdk` C headers:
 
 ```text
 /*
@@ -242,3 +242,10 @@ reserved. Permission is hereby granted to copy and distribute this
 license without modification. This license may not be modified without
 the express written permission of its copyright owner.
 ```
+
+---
+
+## `zstd` Rust Crate (`gyscos/zstd-rs` & `facebook/zstd`)
+
+- **Usage**: Scoped strictly to `crates/ps2-gs-runner` (`Cargo.toml` dependency `zstd = "0.13"`, resolved `0.13.5` wrapping `zstd-sys` + `zstd 1.5.7`) for streaming RFC 8878 `.gs.zst` dump decompression and test compression (`ps2-gs` and `ps2-core` have zero compression dependencies).
+- **Licenses**: `zstd` (`BSD-3-Clause`; `0.13.3` `MIT`), `zstd-safe` / `zstd-sys` (`MIT OR Apache-2.0`), upstream `facebook/zstd` (`BSD-3-Clause` dual-licensed `BSD-3-Clause OR GPL-2.0` — used under the permissive `BSD-3-Clause` option).

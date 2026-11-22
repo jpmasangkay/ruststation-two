@@ -7,6 +7,7 @@
 pub mod coverage;
 pub mod fragment;
 pub mod packet;
+pub mod pcrtc;
 pub mod raster;
 pub mod regs;
 pub mod texture;
@@ -21,13 +22,14 @@ pub use packet::{
     decode_packed_qwc, execute_gsp_script, parse_gsp_script, GifDataFormat, GifStreamDecoder,
     GifTag, GspCommand, GspParseError, GspSurfaceHint, PackedDecodeOutcome,
 };
+pub use pcrtc::{PcrtCircuitRect, PcrtFrame, VsyncField, MAX_PCRTC_HEIGHT, MAX_PCRTC_WIDTH};
 pub use raster::{GsVertex, RasterizerState};
-pub use regs::{gs_reg, GsRegs};
+pub use regs::{gs_reg, GsRegs, PRIVILEGED_REGS_SNAPSHOT_BYTES};
 pub use texture::ClutCache;
 pub use transfer::{TransferMode, TransferState};
 pub use vram::{GsVram, PixelFormat, PixelLocation};
 
-use ps2_common::Reg128;
+pub use ps2_common::Reg128;
 
 /// Top-level GS device state (registers, 4 MB VRAM, transfers, rasterizer, display).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +112,24 @@ impl GsState {
     /// Update PCRTC privileged display registers (`0x1200_0000..=0x1200_00E0`).
     pub fn write_privileged_display(&mut self, offset: u32, data: u64) {
         self.regs.write_privileged_display(offset, data);
+    }
+
+    /// Hydrate internal registers from a `128`-entry raw register snapshot without side-effect kicks.
+    pub fn hydrate_internal_regs_from_raw(&mut self, raw: &[u64; 128]) {
+        self.regs.hydrate_from_raw(raw);
+        self.rasterizer.on_prim_write(self.regs.prim);
+    }
+
+    /// Load an `8,192`-byte privileged GS register snapshot (`0x1200_0000..=0x1200_1FFF`).
+    ///
+    /// Returns `false` without mutating state if `regs_8k.len() != PRIVILEGED_REGS_SNAPSHOT_BYTES`.
+    pub fn load_privileged_snapshot(&mut self, regs_8k: &[u8]) -> bool {
+        self.regs.load_privileged_snapshot(regs_8k)
+    }
+
+    /// Resolve the displayed RGB888 PCRTC frame from `PMODE`/`SMODE2`/`DISPFB`/`DISPLAY`/`BGCOLOR`.
+    pub fn readout_pcrtc_frame(&self, field: VsyncField) -> Option<PcrtFrame> {
+        pcrtc::readout_frame(&self.regs.priv_display, &self.vram, field)
     }
 
     /// Return `true` when a `Local -> Host` (`TRXDIR == 1`) VRAM readback transfer is active.

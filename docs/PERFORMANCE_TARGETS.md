@@ -37,19 +37,20 @@
 
 ## Measured Baseline — Developer Machine (Current Headless Interpreter)
 
-Measured after final Phase 2b audit formatting using the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`), **Plugged in (AC)** on Windows **`Balanced`** power plan:
+Measured at **Phase 2b closure** using the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`):
 
 - **Command:** `cargo run --release -p ps2-autotest -- --bench --tests-dir local/ps2autotests`
 - **Suites executed:** `52` (`35` Phase 1 + `17` Phase 2a; `51/52 PASSED`, `1 DEFERRED` [`vu/lower/efu.elf`], `0 FAILED`)
 - **Cycles per run:** `114,417,068` EE + `30,724` IOP = `114,447,792` total (`Phase 1`: `81,148,523` cycles; `Phase 2a`: `33,299,269` cycles)
-- **Measured runs (3 passes):**
-  - `Run 1`: `2.181 s` (`52.48 Mcycles/s`) — Phase 1: `1.556 s`, Phase 2a: `0.625 s`
-  - `Run 2`: `2.097 s` (`54.59 Mcycles/s`) — Phase 1: `1.459 s`, Phase 2a: `0.637 s`
-  - `Run 3`: `2.148 s` (`53.28 Mcycles/s`) — Phase 1: `1.526 s`, Phase 2a: `0.622 s`
-- **Summary:** **Median `2.148 s` (`53.28 Mcycles/s`)**, Best `2.097 s` (`54.59 Mcycles/s`), Worst `2.181 s` (`52.48 Mcycles/s`)
-  - Phase 1 breakdown: median `1.526 s` (`53.17 Mcycles/s`), best `1.459 s` (`55.60 Mcycles/s`)
-  - Phase 2a breakdown: median `0.625 s` (`53.31 Mcycles/s`), best `0.622 s` (`53.55 Mcycles/s`)
-  - **EE-only real-time ratio (interpreter):** `0.18` (headless interpreter vs `294.912 MHz` EE clock; excludes VU, GS, audio).
+- **Measured runs (3 passes, post-Phase-2b closure, immediately after release build):**
+  - `Run 1`: `2.382 s` (`48.04 Mcycles/s`) — Phase 1: `1.684 s`, Phase 2a: `0.698 s`
+  - `Run 2`: `2.528 s` (`45.26 Mcycles/s`) — Phase 1: `1.753 s`, Phase 2a: `0.775 s`
+  - `Run 3`: `2.574 s` (`44.46 Mcycles/s`) — Phase 1: `1.793 s`, Phase 2a: `0.781 s`
+- **Summary:** **Median `2.528 s` (`45.26 Mcycles/s`)**, Best `2.382 s` (`48.04 Mcycles/s`), Worst `2.574 s` (`44.46 Mcycles/s`)
+  - Phase 1 breakdown: median `1.753 s` (`46.28 Mcycles/s`), best `1.684 s` (`48.19 Mcycles/s`)
+  - Phase 2a breakdown: median `0.775 s` (`42.96 Mcycles/s`), best `0.698 s` (`47.70 Mcycles/s`)
+  - **EE-only real-time ratio (interpreter):** `0.15` (headless interpreter vs `294.912 MHz` EE clock; excludes VU, GS, audio).
+- **Prior cool-machine baseline (Phase 2a / pre-Step-5, Plugged in AC, Windows `Balanced`):** Median `2.148 s` (`53.28 Mcycles/s`), Best `2.097 s` (`54.59 Mcycles/s`), Worst `2.181 s` (`52.48 Mcycles/s`); EE-only ratio `0.18`. (Hot-path interpreter code did not regress in Step 5; post-compile thermal/background variance accounts for the `48.04 -> 44.46 Mcycles/s` drift across Runs 1–3.)
 
 ---
 

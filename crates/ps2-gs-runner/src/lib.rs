@@ -1,9 +1,11 @@
 //! Reusable library interface for `ps2-gs-runner`: `.gsp` PNG dumping, standalone
-//! R5900 ELF32 emission (`--emit-elf`), and PCSX2 PNG diff comparison (`--compare-png`).
+//! R5900 ELF32 emission (`--emit-elf`), PCSX2 PNG diff comparison (`--compare-png`),
+//! and clean-room binary `.gs` / `.gs.zst` dump replay (`--replay-gs`).
 
 #![forbid(unsafe_code)]
 
 pub mod elf_emit;
+pub mod gs_dump;
 pub mod png_diff;
 
 use std::fs::{self, File};
@@ -13,11 +15,13 @@ use std::str::FromStr;
 
 use clap::Parser;
 use ps2_gs::{
-    execute_gsp_script, parse_gsp_script, GsState, GspParseError, GspSurfaceHint, PixelFormat,
+    execute_gsp_script, parse_gsp_script, GsState, GspParseError, GspSurfaceHint, PcrtFrame,
+    PixelFormat,
 };
 use thiserror::Error;
 
 use crate::elf_emit::{build_elf_from_gsp, disassemble_stub, ElfEmitError};
+use crate::gs_dump::{replay_gs_reader, FrameRange, GsDumpError};
 use crate::png_diff::{
     compare_rgb_images_with_limit, decode_png_rgb, write_rgb_png, PngDiffError, RgbImage,
     DEFAULT_MAX_MISMATCHES,
@@ -74,8 +78,16 @@ pub struct Cli {
     #[arg(long, default_value_t = DEFAULT_MAX_MISMATCHES, value_name = "N")]
     pub max_mismatches: usize,
 
-    /// One or more `.gsp` packet-stream script paths.
-    #[arg(required = true)]
+    /// Replay a binary `.gs` or Zstd-compressed `.gs.zst` dump and export PCRTC VSync frames.
+    #[arg(long, value_name = "GS_FILE")]
+    pub replay_gs: Option<PathBuf>,
+
+    /// Optional 0-based VSync frame index or range (`N`, `A-B`, `A..=B`, `A..B`) for `--replay-gs`.
+    #[arg(long, value_name = "RANGE")]
+    pub frame_range: Option<FrameRange>,
+
+    /// One or more `.gsp` packet-stream script paths (omit when using `--replay-gs`).
+    #[arg(required_unless_present = "replay_gs")]
     pub inputs: Vec<PathBuf>,
 }
 
@@ -160,8 +172,10 @@ pub enum RunnerError {
     CompareWithMultipleInputs,
     #[error("`--emit-elf` requires exactly one input `.gsp` script")]
     EmitWithMultipleInputs,
-    #[error("`--emit-elf` and `--compare-png` cannot be used together")]
+    #[error("`--emit-elf`, `--compare-png`, and `--replay-gs` cannot be combined")]
     ConflictingModes,
+    #[error("`--out` cannot be combined with multiple exported frames ({0} frames)")]
+    OutWithMultipleFrames(usize),
     #[error("no `--rect` supplied and '{0}' contains neither a valid `surface` directive nor an active FRAME_1/SCISSOR_1 rect")]
     MissingSurface(String),
     #[error("unsupported PNG dump pixel format {0:?} (expected 32/24/16-bit color/Z format)")]
@@ -182,6 +196,8 @@ pub enum RunnerError {
     },
     #[error("ELF emission error: {0}")]
     ElfEmit(#[from] ElfEmitError),
+    #[error("GS dump replay error: {0}")]
+    GsDump(#[from] GsDumpError),
     #[error("PNG comparison error: {0}")]
     PngCompare(#[from] PngDiffError),
     #[error(
@@ -558,12 +574,149 @@ fn run_render_pngs(cli: &Cli) -> Result<(), RunnerError> {
     Ok(())
 }
 
-/// Dispatch CLI execution in render, `--emit-elf`, or `--compare-png` mode.
+/// Encode a resolved [`PcrtFrame`] as an RGB888 PNG with integer nearest-neighbor `scale`.
+pub fn encode_pcrtc_frame_png<W: Write>(
+    frame: &PcrtFrame,
+    scale: u32,
+    writer: W,
+    label: &str,
+) -> Result<(), RunnerError> {
+    if scale == 0 {
+        return Err(RunnerError::InvalidScale(scale));
+    }
+    let out_w = frame
+        .width
+        .checked_mul(scale)
+        .ok_or(RunnerError::InvalidScale(scale))?;
+    let out_h = frame
+        .height
+        .checked_mul(scale)
+        .ok_or(RunnerError::InvalidScale(scale))?;
+
+    let total = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or(RunnerError::InvalidScale(scale))?;
+    let mut pixels = Vec::with_capacity(total);
+    let mut scaled_row = Vec::with_capacity((out_w as usize) * 3);
+
+    for y in 0..(frame.height as usize) {
+        scaled_row.clear();
+        let row_start = y * (frame.width as usize) * 3;
+        for x in 0..(frame.width as usize) {
+            let idx = row_start + x * 3;
+            let r = frame.rgb[idx];
+            let g = frame.rgb[idx + 1];
+            let b = frame.rgb[idx + 2];
+            for _ in 0..scale {
+                scaled_row.push(r);
+                scaled_row.push(g);
+                scaled_row.push(b);
+            }
+        }
+        for _ in 0..scale {
+            pixels.extend_from_slice(&scaled_row);
+        }
+    }
+
+    let mut encoder = png::Encoder::new(writer, out_w, out_h);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut png_writer = encoder
+        .write_header()
+        .map_err(|source| RunnerError::PngEncode {
+            path: label.to_string(),
+            source,
+        })?;
+    png_writer
+        .write_image_data(&pixels)
+        .map_err(|source| RunnerError::PngEncode {
+            path: label.to_string(),
+            source,
+        })?;
+    Ok(())
+}
+
+fn gs_dump_stem(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("gs_dump");
+    if let Some(s) = name.strip_suffix(".gs.zst") {
+        s.to_string()
+    } else if let Some(s) = name.strip_suffix(".gs") {
+        s.to_string()
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("gs_dump")
+            .to_string()
+    }
+}
+
+fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError> {
+    let path_str = gs_path.display().to_string();
+    let file = File::open(gs_path).map_err(|source| RunnerError::ReadFile {
+        path: path_str,
+        source,
+    })?;
+    let summary = replay_gs_reader(BufReader::new(file), cli.frame_range)?;
+    if cli.out.is_some() && summary.frames.len() > 1 {
+        return Err(RunnerError::OutWithMultipleFrames(summary.frames.len()));
+    }
+
+    let stem = gs_dump_stem(gs_path);
+    for entry in &summary.frames {
+        let out_path = if let Some(explicit_out) = &cli.out {
+            explicit_out.clone()
+        } else {
+            cli.out_dir
+                .join(format!("{stem}_frame_{:04}.png", entry.frame_index))
+        };
+        ensure_parent_dir(&out_path)?;
+        let out_str = out_path.display().to_string();
+        let out_file = File::create(&out_path).map_err(|source| RunnerError::WriteIo {
+            path: out_str.clone(),
+            source,
+        })?;
+        encode_pcrtc_frame_png(&entry.frame, cli.scale, BufWriter::new(out_file), &out_str)?;
+        println!(
+            "wrote {} ({}x{}, frame {}, field {:?})",
+            out_path.display(),
+            entry.frame.width,
+            entry.frame.height,
+            entry.frame_index,
+            entry.field
+        );
+    }
+
+    println!(
+        "replayed {} (crc=0x{:08X}, v{}, zstd={}, transfers={}, vsyncs={}, readfifo2={} [{} QWC], regs={}, exported={})",
+        gs_path.display(),
+        summary.crc,
+        summary.state_version,
+        summary.compressed_zstd,
+        summary.transfer_count,
+        summary.vsync_count,
+        summary.read_fifo2_count,
+        summary.read_fifo2_qwc_drained,
+        summary.registers_count,
+        summary.frames.len()
+    );
+    Ok(())
+}
+
+/// Dispatch CLI execution in render, `--emit-elf`, `--compare-png`, or `--replay-gs` mode.
 pub fn run_cli(cli: Cli) -> Result<(), RunnerError> {
-    if cli.emit_elf && cli.compare_png.is_some() {
+    let mode_count = usize::from(cli.emit_elf)
+        + usize::from(cli.compare_png.is_some())
+        + usize::from(cli.replay_gs.is_some());
+    if mode_count > 1 || (cli.replay_gs.is_some() && !cli.inputs.is_empty()) {
         return Err(RunnerError::ConflictingModes);
     }
-    if cli.emit_elf {
+    if let Some(gs_path) = &cli.replay_gs {
+        run_replay_gs(&cli, gs_path)
+    } else if cli.emit_elf {
         run_emit_elf(&cli)
     } else if let Some(ref_path) = &cli.compare_png {
         run_compare_png(&cli, ref_path)
@@ -732,5 +885,28 @@ mod tests {
         ])
         .expect("compare-png max-mismatches cli");
         assert_eq!(parsed_cmp.max_mismatches, 64);
+
+        let parsed_gs = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--replay-gs",
+            "local/sample.gs.zst",
+            "--frame-range",
+            "0-2",
+            "--out-dir",
+            "local/frames",
+        ])
+        .expect("replay-gs cli");
+        assert_eq!(
+            parsed_gs.replay_gs,
+            Some(PathBuf::from("local/sample.gs.zst"))
+        );
+        assert_eq!(
+            parsed_gs.frame_range,
+            Some(FrameRange {
+                start: 0,
+                end_inclusive: 2,
+            })
+        );
+        assert!(parsed_gs.inputs.is_empty());
     }
 }

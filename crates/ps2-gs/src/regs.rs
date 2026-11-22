@@ -913,6 +913,9 @@ impl BgColorReg {
     }
 }
 
+/// Size in bytes of the GS privileged register MMIO snapshot (`0x1200_0000..=0x1200_1FFF`).
+pub const PRIVILEGED_REGS_SNAPSHOT_BYTES: usize = 8192;
+
 /// Privileged PCRTC / display register snapshot (`0x1200_0000..=0x1200_00E0`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrivilegedDisplayRegs {
@@ -1155,5 +1158,118 @@ impl GsRegs {
             0x00E0 => self.priv_display.bgcolor = BgColorReg(data),
             _ => {}
         }
+    }
+
+    /// Hydrate all decoded internal register fields directly from a `128`-entry raw register dump
+    /// without triggering `MTBA` auto-mutation, vertex kicks, or transfers.
+    pub fn hydrate_from_raw(&mut self, raw: &[u64; 128]) {
+        self.raw = *raw;
+        self.prim = PrimReg(raw[usize::from(gs_reg::PRIM)]);
+        self.prmodecont = (raw[usize::from(gs_reg::PRMODECONT)] & 1) != 0;
+        self.prmode = raw[usize::from(gs_reg::PRMODE)];
+        self.rgbaq = RgbaqReg(raw[usize::from(gs_reg::RGBAQ)]);
+        self.st = StReg(raw[usize::from(gs_reg::ST)]);
+        self.uv = UvReg(raw[usize::from(gs_reg::UV)]);
+        self.fog = FogReg(raw[usize::from(gs_reg::FOG)]);
+        self.texclut = TexClutReg(raw[usize::from(gs_reg::TEXCLUT)]);
+        self.scanmsk = ScanMskReg(raw[usize::from(gs_reg::SCANMSK)]);
+        self.texa = TexAReg(raw[usize::from(gs_reg::TEXA)]);
+        self.fogcol = FogColReg(raw[usize::from(gs_reg::FOGCOL)]);
+        self.dimx = DimxReg(raw[usize::from(gs_reg::DIMX)]);
+        self.dthe = (raw[usize::from(gs_reg::DTHE)] & 1) != 0;
+        self.colclamp = (raw[usize::from(gs_reg::COLCLAMP)] & 1) != 0;
+        self.pabe = (raw[usize::from(gs_reg::PABE)] & 1) != 0;
+        self.bitbltbuf = BitbltBufReg(raw[usize::from(gs_reg::BITBLTBUF)]);
+        self.trxpos = TrxPosReg(raw[usize::from(gs_reg::TRXPOS)]);
+        self.trxreg = TrxRegReg(raw[usize::from(gs_reg::TRXREG)]);
+        self.trxdir = (raw[usize::from(gs_reg::TRXDIR)] & 0x3) as u8;
+
+        self.ctx[0] = ContextRegs {
+            tex0: Tex0Reg(raw[usize::from(gs_reg::TEX0_1)]),
+            clamp: ClampReg(raw[usize::from(gs_reg::CLAMP_1)]),
+            tex1: Tex1Reg(raw[usize::from(gs_reg::TEX1_1)]),
+            tex2: raw[usize::from(gs_reg::TEX2_1)],
+            xyoffset: XyOffsetReg(raw[usize::from(gs_reg::XYOFFSET_1)]),
+            miptbp1: MipTbpReg(raw[usize::from(gs_reg::MIPTBP1_1)]),
+            miptbp2: MipTbpReg(raw[usize::from(gs_reg::MIPTBP2_1)]),
+            scissor: ScissorReg(raw[usize::from(gs_reg::SCISSOR_1)]),
+            alpha: AlphaReg(raw[usize::from(gs_reg::ALPHA_1)]),
+            test: TestReg(raw[usize::from(gs_reg::TEST_1)]),
+            fba: (raw[usize::from(gs_reg::FBA_1)] & 1) != 0,
+            frame: FrameReg(raw[usize::from(gs_reg::FRAME_1)]),
+            zbuf: ZbufReg(raw[usize::from(gs_reg::ZBUF_1)]),
+        };
+        self.ctx[1] = ContextRegs {
+            tex0: Tex0Reg(raw[usize::from(gs_reg::TEX0_2)]),
+            clamp: ClampReg(raw[usize::from(gs_reg::CLAMP_2)]),
+            tex1: Tex1Reg(raw[usize::from(gs_reg::TEX1_2)]),
+            tex2: raw[usize::from(gs_reg::TEX2_2)],
+            xyoffset: XyOffsetReg(raw[usize::from(gs_reg::XYOFFSET_2)]),
+            miptbp1: MipTbpReg(raw[usize::from(gs_reg::MIPTBP1_2)]),
+            miptbp2: MipTbpReg(raw[usize::from(gs_reg::MIPTBP2_2)]),
+            scissor: ScissorReg(raw[usize::from(gs_reg::SCISSOR_2)]),
+            alpha: AlphaReg(raw[usize::from(gs_reg::ALPHA_2)]),
+            test: TestReg(raw[usize::from(gs_reg::TEST_2)]),
+            fba: (raw[usize::from(gs_reg::FBA_2)] & 1) != 0,
+            frame: FrameReg(raw[usize::from(gs_reg::FRAME_2)]),
+            zbuf: ZbufReg(raw[usize::from(gs_reg::ZBUF_2)]),
+        };
+    }
+
+    /// Load an `8,192`-byte GS privileged register MMIO snapshot (`0x1200_0000..=0x1200_1FFF`).
+    ///
+    /// Explicitly validates `regs_8k.len() == PRIVILEGED_REGS_SNAPSHOT_BYTES` and returns `false`
+    /// without mutating display registers on any invalid length.
+    pub fn load_privileged_snapshot(&mut self, regs_8k: &[u8]) -> bool {
+        if regs_8k.len() != PRIVILEGED_REGS_SNAPSHOT_BYTES {
+            return false;
+        }
+        let mut offset = 0usize;
+        while offset <= 0x00E0 {
+            let val = u64::from_le_bytes([
+                regs_8k[offset],
+                regs_8k[offset + 1],
+                regs_8k[offset + 2],
+                regs_8k[offset + 3],
+                regs_8k[offset + 4],
+                regs_8k[offset + 5],
+                regs_8k[offset + 6],
+                regs_8k[offset + 7],
+            ]);
+            self.write_privileged_display(offset as u32, val);
+            offset += 0x10;
+        }
+        true
+    }
+
+    /// Serialize privileged PCRTC display registers into an `8,192`-byte MMIO snapshot buffer.
+    ///
+    /// Returns `false` without mutating `dst` if `dst.len() != PRIVILEGED_REGS_SNAPSHOT_BYTES`.
+    pub fn write_privileged_snapshot_to(&self, dst: &mut [u8]) -> bool {
+        if dst.len() != PRIVILEGED_REGS_SNAPSHOT_BYTES {
+            return false;
+        }
+        dst.fill(0);
+        let entries: [(usize, u64); 15] = [
+            (0x0000, self.priv_display.pmode.0),
+            (0x0010, self.priv_display.smode1),
+            (0x0020, self.priv_display.smode2.0),
+            (0x0030, self.priv_display.srfsh),
+            (0x0040, self.priv_display.synch1),
+            (0x0050, self.priv_display.synch2),
+            (0x0060, self.priv_display.syncv),
+            (0x0070, self.priv_display.dispfb1.0),
+            (0x0080, self.priv_display.display1.0),
+            (0x0090, self.priv_display.dispfb2.0),
+            (0x00A0, self.priv_display.display2.0),
+            (0x00B0, self.priv_display.extbuf),
+            (0x00C0, self.priv_display.extdata),
+            (0x00D0, self.priv_display.extwrite),
+            (0x00E0, self.priv_display.bgcolor.0),
+        ];
+        for (off, val) in entries {
+            dst[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        true
     }
 }

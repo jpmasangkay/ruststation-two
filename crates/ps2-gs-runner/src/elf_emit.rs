@@ -411,11 +411,19 @@ fn flush_ad_batch(pending: &mut Vec<(u8, u64)>, out_qwcs: &mut Vec<[u64; 2]>) {
     pending.clear();
 }
 
-/// Build an R5900 MIPS ELF32 binary replaying `commands` using PCRTC defaults for `surface`.
-pub fn build_elf_from_gsp(
+/// Normalized PCRTC display writes and 128-bit GIF quadwords extracted from a `.gsp` script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalizedGspStream {
+    pub priv_writes: Vec<(u32, u64)>,
+    pub qwc_stream: Vec<[u64; 2]>,
+}
+
+/// Normalize a parsed `.gsp` command sequence into PCRTC privileged register writes (prepended with
+/// [`DisplaySetupRegs::from_surface`] defaults) and a contiguous 128-bit GIF quadword stream.
+pub fn normalize_gsp_to_priv_and_qwcs(
     commands: &[GspCommand],
     surface: &GspSurfaceHint,
-) -> Result<EmittedElf, ElfEmitError> {
+) -> Result<NormalizedGspStream, ElfEmitError> {
     let display = DisplaySetupRegs::from_surface(surface);
     let mut priv_writes = Vec::with_capacity(6 + commands.len());
     priv_writes.extend_from_slice(&display.to_priv_writes());
@@ -442,6 +450,21 @@ pub fn build_elf_from_gsp(
         }
     }
     flush_ad_batch(&mut pending_ad, &mut qwc_stream);
+    Ok(NormalizedGspStream {
+        priv_writes,
+        qwc_stream,
+    })
+}
+
+/// Build an R5900 MIPS ELF32 binary replaying `commands` using PCRTC defaults for `surface`.
+pub fn build_elf_from_gsp(
+    commands: &[GspCommand],
+    surface: &GspSurfaceHint,
+) -> Result<EmittedElf, ElfEmitError> {
+    let NormalizedGspStream {
+        priv_writes,
+        qwc_stream,
+    } = normalize_gsp_to_priv_and_qwcs(commands, surface)?;
 
     let priv_table_vaddr = PRIV_TABLE_VADDR;
     let priv_bytes = priv_writes.len() * 16;

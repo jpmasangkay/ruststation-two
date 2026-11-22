@@ -763,6 +763,22 @@ Implemented strictly from clean-room primary sources (`local/ps2tek/index.html` 
   - Pulls `1 QWC / BUSCLK` (`2` EE cycles) from `ps2_gs::GsState::read_local_to_host_qwc()` into EE RDRAM or 16 KB Scratchpad (`MADR` bit 31 preserved across `+16` increments), clears `CHCR.STR`, and asserts `D_STAT.CIS1` on `QWC == 0`.
   - Writing `VIF1_STAT.FDR` (`0x1000_3C00`) or `GS_BUSDIR` (`0x1200_1040`) schedules `DmacTick` immediately so a `D1 DIR == 0` transfer armed before toggling `FDR`/`BUSDIR` wakes cleanly. `D2 DIR == 0` remains explicitly rejected via `unimplemented_transfer`.
 
+---
+
+## 20. PCRTC Display Scanout & Binary `.gs` / `.gs.zst` Dump Replay — Phase 2b Step 5
+
+### 20.1 Clean-Room PCRTC Frame Readout (`crates/ps2-gs/src/pcrtc.rs`)
+- **Primary sources (`FETCHED` / `SEARCH-ONLY`)**: `local/ps2tek/index.html` (`#iomaps`/`#gsregisterlist`), `ps2sdk` (`AFL-2.0`, `common/include/gs_privileged.h`, `ee/libgs/include/libgs.h`), `Play!` (`BSD-2`, commit `1f272327`, `Source/gs/GSHandler.cpp:1341-1481`, `Source/gs/GSH_Vulkan/GSH_VulkanPresent.cpp:171-215`), and Sony GS User's Manual / `paraLLEl-GS` merge formula summaries (`SEARCH-ONLY`).
+- Resolves per-circuit rectangles `x = DX / (MAGH + 1)`, `y = DY / (MAGV + 1)`, `width = (DW + 1) / (MAGH + 1)`, `height = (DH + 1) / (MAGV + 1)` clamped to `MAX_PCRTC_WIDTH/HEIGHT = 2048`, halving `y`/`height` with `ly * 2 + field` VRAM row stride when `SMODE2.INT && SMODE2.FFMD`.
+- Samples `DISPFB1`/`DISPFB2` from 4 MB swizzled eDRAM (`PSMCT32`, `PSMCT24`, `PSMCT16`/`16S`) honoring `(DBX, DBY)` offsets, and merges active circuits via `PMODE` (`EN1`, `EN2`, `MMOD`, `SLBG`, `ALP`) and `BGCOLOR` using `w = min(alpha, 0x80)` (`(RC1 * w + Secondary * (128 - w)) >> 7`, matching `04..06` `320x240` fixtures bit-for-bit at `MMOD=1, SLBG=1, ALP=0xFF, BGCOLOR=0`; unconfirmed partial-alpha/16-bit/interlace edge cases registered under `G-036`).
+- Zero `unsafe` code (`#![forbid(unsafe_code)]`) and zero new dependencies in `crates/ps2-gs`.
+
+### 20.2 Binary `.gs` / `.gs.zst` Dump Replay (`crates/ps2-gs-runner/src/gs_dump.rs`)
+- Implements the clean-room `docs/PS2_BLUEPRINT.md` §7 binary dump format (`BLUEPRINT_GS_STATE_VERSION_V1 = 1`: `u32 crc`, `u32 state_size = 4_195_332`, `u32 state_version`, `[u64; 128]` raw internal registers, `4 MiB` swizzled eDRAM, `8 KB` privileged register snapshot, and opcodes `0x00` Transfer [`PATH1`/`PATH2`/`PATH3`], `0x01` VSync [`Even`/`Odd`], `0x02` ReadFIFO2 [`TRXDIR=1` drain], and `0x03` Registers [`8 KB` snapshot]).
+- Auto-detects RFC 8878 Zstandard frames (`0x28 0xB5 0x2F 0xFD`) using `zstd = "0.13"` scoped strictly to `crates/ps2-gs-runner/Cargo.toml` (never `ps2-gs` or `ps2-core`), enforcing `MAX_GS_DUMP_BYTES = 256 MiB` and `MAX_GS_DUMP_OPCODES = 10_000_000`.
+- Rejects external PCSX2 `0xFFFF_FFFF` extended headers and unknown `state_version` / `state_size` fail-fast (`G-037`) rather than guessing unverified PCSX2 `FreezeData` internals.
+- Verified with synthetic clean-room `.gsp -> .gs` and `.gsp -> .gs.zst` encode/replay round-trips matching direct `.gsp` renders bit-for-bit across `04`, `05`, `06`, `10`, and `20`, plus multi-frame `--frame-range`, `ReadFIFO2`, and mid-stream `Registers` page flips.
+
 
 
 

@@ -316,6 +316,32 @@ impl GsVram {
         self.words.fill(0);
     }
 
+    /// Serialize the full 4 MB swizzled eDRAM into `dst` (little-endian).
+    ///
+    /// Returns `false` without mutating `dst` if `dst.len() != VRAM_SIZE_BYTES`.
+    pub fn write_bytes_to(&self, dst: &mut [u8]) -> bool {
+        if dst.len() != VRAM_SIZE_BYTES {
+            return false;
+        }
+        for (&word, chunk) in self.words.iter().zip(dst.chunks_exact_mut(4)) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        true
+    }
+
+    /// Load a full 4 MB swizzled eDRAM snapshot from `src` (little-endian).
+    ///
+    /// Returns `false` without mutating VRAM if `src.len() != VRAM_SIZE_BYTES`.
+    pub fn load_bytes(&mut self, src: &[u8]) -> bool {
+        if src.len() != VRAM_SIZE_BYTES {
+            return false;
+        }
+        for (dst_word, chunk) in self.words.iter_mut().zip(src.chunks_exact(4)) {
+            *dst_word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        true
+    }
+
     /// Compute the word address, bit shift, and field mask for pixel `(x, y)` in a buffer at
     /// `bp_blocks` (`256`-byte / `64`-word blocks) with buffer width `bw` (`64`-pixel units).
     ///
