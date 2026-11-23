@@ -14,30 +14,36 @@
 //!   * `0x1FC0_0000..=0x1FFF_FFFF`: 4 MB System BIOS ROM (Read-Only).
 //!   * `0x7000_0000..=0x7000_3FFF`: 16 KB Scratchpad SRAM (`8`/`16`/`32`/`64`/`128`-bit).
 
+pub mod dev9;
 pub mod dmac;
 pub mod gs_stub;
 pub mod intc;
 pub mod iop_timers;
+pub mod ipu;
 pub mod rdram_mch;
 pub mod sif;
 pub mod sio2;
 pub mod timers;
 
-use ps2_cdvd::bios::{EROM_EARLY_PHYS_BASE, ROM1_PHYS_BASE, ROM2_PHYS_BASE};
+use ps2_cdvd::bios::{BiosGeneration, EROM_EARLY_PHYS_BASE, ROM1_PHYS_BASE, ROM2_PHYS_BASE};
 use ps2_cdvd::{BiosCompanions, BiosInfo, CdvdController, VideoMode};
 use ps2_common::Reg128;
+use ps2_spu2::core::ADMA_BLOCK_HALFWORDS;
+use ps2_spu2::Spu2;
 
 use crate::gif::GifUnit;
 use crate::mmu::{Tlb, TlbEntry, TranslatedAddr, Vtlb, VtlbTarget};
-use crate::scheduler::{HardwareEventKind, Scheduler};
+use crate::scheduler::{HardwareEventKind, Scheduler, SPU2_BATCH_EE_CYCLES, SPU2_SAMPLE_EE_CYCLES};
 use crate::vif::{VifKind, VifUnit};
 use crate::vu::micro::{exec_macro_op, step_micro_liw_with_io, VuMicroIo};
 use crate::vu::{VuState, VU0_TPC_MASK, VU1_TPC_MASK, VU_REVISION_ID};
 
+pub use dev9::{Dev9Controller, EarlyDveI2c};
 pub use dmac::{DmaChannel, EeDmac, UnimplementedDmaTransfer};
 pub use gs_stub::GsPrivilegedStub;
 pub use intc::{EeIntc, IntcFlags, IopIntc, IopIrqFlags};
 pub use iop_timers::IopTimers;
+pub use ipu::{IpuCmdOutcome, IpuUnit};
 pub use rdram_mch::RdramMch;
 pub use sif::SifRegs;
 pub use sio2::{DualShock2State, Sio2Controller, Sio2MemCardSlot};
@@ -192,6 +198,8 @@ pub struct IopDmacControl {
     pub sif0_state: IopSifDmaState,
     /// Incremental chain/normal transfer cursor for IOP DMA Ch 10 (`SIF1`).
     pub sif1_state: IopSifDmaState,
+    /// Remaining 32-bit words in active IOP DMA Ch 4 (`[0]`, SPU2 Core 0) and Ch 7 (`[1]`, SPU2 Core 1).
+    pub spu2_words_left: [u32; 2],
 }
 
 impl Default for IopDmacControl {
@@ -233,6 +241,7 @@ impl IopDmacControl {
                 tag_irq: false,
                 tag_end: false,
             },
+            spu2_words_left: [0; 2],
         }
     }
 
@@ -324,6 +333,22 @@ impl IopDmacControl {
                         self.sif0_state = init_state;
                     } else {
                         self.sif1_state = init_state;
+                    }
+                } else if ch == 4 || ch == 7 {
+                    let spu_core = usize::from(ch == 7);
+                    if !started {
+                        self.spu2_words_left[spu_core] = 0;
+                    } else {
+                        let bcr = self.channels[ch].bcr;
+                        let mode = (val >> 9) & 3;
+                        let raw_blk_size = bcr & 0xFFFF;
+                        let blk_size = if raw_blk_size == 0 {
+                            0x1_0000
+                        } else {
+                            raw_blk_size
+                        };
+                        let blk_count = if mode == 0 { 1 } else { (bcr >> 16) & 0xFFFF };
+                        self.spu2_words_left[spu_core] = blk_size.saturating_mul(blk_count);
                     }
                 }
                 started
@@ -474,6 +499,8 @@ pub struct Bus {
     pub vtlb: Vtlb,
     /// EE 16-bit Hardware Timers (`TIM0..TIM3`, `0x1000_0000..=0x1000_1FFF`).
     pub timers: EeTimers,
+    /// EE Image Processing Unit core control/init registers (`IPU`, `0x1000_2000..=0x1000_203F`).
+    pub ipu: IpuUnit,
     /// EE Interrupt Controller (`0x1000_F000` / `0x1000_F010`).
     pub intc: EeIntc,
     /// EE Serial I/O (`EE_SIO`, `0x1000_F100..=0x1000_F1C0`).
@@ -494,6 +521,14 @@ pub struct Bus {
     pub iop_timers: IopTimers,
     /// IOP Serial I/O 2 controller (`0x1F80_8200..=0x1F80_8283`, DualShock 2 + Memory Card slots).
     pub sio2: Sio2Controller,
+    /// Expansion Bay controller (`DEV9`, `0x1F80_1460..=0x1F80_147F`, no HDD/Net Adapter attached).
+    pub dev9: Dev9Controller,
+    /// Launch-model `SCPH-10000` early DVE I2C bridge (`0x1A00_0000..=0x1A00_001F`, `H-DVE-01`).
+    pub early_dve: EarlyDveI2c,
+    /// Dual-core Sound Processing Unit 2 (`SPU2`, `0x1F90_0000..=0x1F90_07FF`, 48 voices, 2 MiB RAM).
+    pub spu2: Spu2,
+    /// Last EE scheduler cycle up to which [`Self::spu2`] was synchronized (`6,144`-cycle quanta).
+    spu2_last_ee_cycle: u64,
     /// IOP DMA Controller global priority and interrupt registers (`0x1F80_10F0..=0x1F80_10F4`, `0x1F80_1570..=0x1F80_157C`).
     pub iop_dmac: IopDmacControl,
     /// IOP `0x1F80_1450` (`GM_IF` in `ps2sdk` `common/include/iop_regs.h` & `iop/system/intrman/src/intrman.c`, `FETCHED`):
@@ -571,6 +606,7 @@ impl Bus {
             tlb: Tlb::new(),
             vtlb: Vtlb::new(),
             timers: EeTimers::new(),
+            ipu: IpuUnit::new(),
             intc: EeIntc::new(),
             sio: EeSio::default(),
             rdram_mch: RdramMch::new(),
@@ -581,6 +617,10 @@ impl Bus {
             iop_intc: IopIntc::new(),
             iop_timers: IopTimers::new(),
             sio2: Sio2Controller::new(),
+            dev9: Dev9Controller::new(),
+            early_dve: EarlyDveI2c::new(),
+            spu2: Spu2::new(),
+            spu2_last_ee_cycle: 0,
             iop_dmac: IopDmacControl::new(),
             iop_gm_if: 0,
             iop_sbus_ctrl1: 0,
@@ -616,6 +656,8 @@ impl Bus {
         self.bios_info = ps2_cdvd::parse_bios_info(bios_bytes).ok();
         if let Some(ref info) = self.bios_info {
             self.cdvd.configure_for_bios(info, None);
+            self.dev9
+                .set_proto_kernel(info.generation == BiosGeneration::ProtoKernel);
             self.scheduler
                 .set_video_pal(info.video_mode == VideoMode::Pal);
         }
@@ -1145,6 +1187,12 @@ impl Bus {
                 HardwareEventKind::CdvdNcmdComplete if self.cdvd.complete_pending_ncmd() => {
                     self.iop_intc.raise_irq(IopIrqFlags::CDVD);
                 }
+                HardwareEventKind::Spu2Batch => {
+                    self.sync_spu2();
+                    let next = event.trigger_cycle.saturating_add(SPU2_BATCH_EE_CYCLES);
+                    self.scheduler
+                        .schedule_at(next, HardwareEventKind::Spu2Batch);
+                }
                 HardwareEventKind::HBlank => {
                     self.timers.on_hblank(&mut self.intc);
                     self.iop_timers
@@ -1525,6 +1573,140 @@ impl Bus {
         }
     }
 
+    /// Advance [`Self::spu2`] up to `self.scheduler.current_ee_cycle` in exact `6,144`-EE-cycle
+    /// (`48 kHz`) quanta, servicing pending ADMA double-buffer refills and propagating `IRQ9`.
+    ///
+    /// Invariant: NEVER invoked from MMIO read handlers (reads stay strictly pure `&self`);
+    /// called only from `HardwareEventKind::Spu2Batch`, SPU2 MMIO writes, and IOP DMA Ch 4/7 starts.
+    fn sync_spu2(&mut self) {
+        let now = self.scheduler.current_ee_cycle;
+        let elapsed = now.saturating_sub(self.spu2_last_ee_cycle);
+        let samples = elapsed / SPU2_SAMPLE_EE_CYCLES;
+        if samples == 0 {
+            return;
+        }
+        self.spu2_last_ee_cycle = self
+            .spu2_last_ee_cycle
+            .saturating_add(samples.saturating_mul(SPU2_SAMPLE_EE_CYCLES));
+        let mut remaining = samples.min(u64::from(ps2_spu2::MAX_STEP_SAMPLES));
+        while remaining > 0 {
+            let chunk = remaining.min(128) as u32;
+            if self.spu2.step_samples(chunk) {
+                self.iop_intc.raise_irq(IopIrqFlags::SPU2);
+            }
+            self.try_run_spu2_dma(0);
+            self.try_run_spu2_dma(1);
+            remaining -= u64::from(chunk);
+        }
+    }
+
+    /// Execute or advance IOP DMA Ch 4 (`core_idx = 0`, Core 0) or Ch 7 (`core_idx = 1`, Core 1)
+    /// when globally enabled, channel-enabled in `DPCR`/`DPCR2`, and armed (`CHCR.24 == 1`).
+    fn try_run_spu2_dma(&mut self, core_idx: usize) {
+        if core_idx >= 2 {
+            return;
+        }
+        let ch = if core_idx == 0 { 4 } else { 7 };
+        if (self.iop_dmac.dmacen & 1) == 0 || !self.iop_dmac.is_channel_enabled(ch) {
+            return;
+        }
+        let chcr = self.iop_dmac.channels[ch].chcr;
+        if (chcr & (1 << 24)) == 0 {
+            return;
+        }
+        let dir_iop_to_spu = (chcr & 1) != 0;
+
+        // AutoDMA streaming write (`ADMAS` bit `core_idx`): pace 1024-byte blocks into MEMIN double buffers.
+        if dir_iop_to_spu && self.spu2.cores[core_idx].is_adma_write_active() {
+            let mut madr = self.iop_dmac.channels[ch].madr;
+            let mut words_left = self.iop_dmac.spu2_words_left[core_idx];
+            // Bounded to at most 2 double-buffer slots per refill pass.
+            for _ in 0..2 {
+                if words_left == 0 || !self.spu2.adma_needs_block(core_idx) {
+                    break;
+                }
+                let mut block = [0u16; ADMA_BLOCK_HALFWORDS];
+                let block_words = words_left.min((ADMA_BLOCK_HALFWORDS / 2) as u32) as usize;
+                for w_idx in 0..block_words {
+                    let off = (madr as usize) & (IOP_RAM_SIZE - 4);
+                    let w = read_le_u32(&self.iop_ram, off);
+                    block[w_idx * 2] = (w & 0xFFFF) as u16;
+                    block[w_idx * 2 + 1] = (w >> 16) as u16;
+                    madr = madr.wrapping_add(4) & 0x00FF_FFFF;
+                }
+                if self.spu2.adma_push_block(core_idx, &block) {
+                    self.iop_intc.raise_irq(IopIrqFlags::SPU2);
+                }
+                words_left -= block_words as u32;
+            }
+            self.iop_dmac.channels[ch].madr = madr;
+            self.iop_dmac.spu2_words_left[core_idx] = words_left;
+            if words_left == 0 {
+                self.iop_dmac.channels[ch].bcr &= 0xFFFF;
+                self.iop_dmac.channels[ch].chcr &= !(1 << 24);
+                if self.iop_dmac.raise_channel_irq(ch, false) {
+                    self.iop_intc.raise_irq(IopIrqFlags::DMA);
+                }
+            }
+            return;
+        }
+
+        // Normal / Slice Voice DMA (`IOP <-> SPU2 RAM` via `TSA`) or ADMA read.
+        let total_words = self.iop_dmac.spu2_words_left[core_idx].min((IOP_RAM_SIZE / 4) as u32);
+        let mut madr = self.iop_dmac.channels[ch].madr;
+        let mut irq_edge = false;
+        if dir_iop_to_spu {
+            for _ in 0..total_words {
+                let off = (madr as usize) & (IOP_RAM_SIZE - 4);
+                let w = read_le_u32(&self.iop_ram, off);
+                irq_edge |= self.spu2.dma_write_halfword(core_idx, (w & 0xFFFF) as u16);
+                irq_edge |= self.spu2.dma_write_halfword(core_idx, (w >> 16) as u16);
+                madr = madr.wrapping_add(4) & 0x00FF_FFFF;
+            }
+        } else {
+            for _ in 0..total_words {
+                let (lo, e0) = self.spu2.dma_read_halfword(core_idx);
+                let (hi, e1) = self.spu2.dma_read_halfword(core_idx);
+                irq_edge |= e0 || e1;
+                let w = u32::from(lo) | (u32::from(hi) << 16);
+                let off = (madr as usize) & (IOP_RAM_SIZE - 4);
+                write_le_u32(&mut self.iop_ram, off, w);
+                madr = madr.wrapping_add(4) & 0x00FF_FFFF;
+            }
+        }
+        if irq_edge {
+            self.iop_intc.raise_irq(IopIrqFlags::SPU2);
+        }
+        self.iop_dmac.channels[ch].madr = madr;
+        self.iop_dmac.spu2_words_left[core_idx] = 0;
+        self.iop_dmac.channels[ch].bcr &= 0xFFFF;
+        self.iop_dmac.channels[ch].chcr &= !(1 << 24);
+        self.spu2.mark_voice_dma_complete(core_idx);
+        if self.iop_dmac.raise_channel_irq(ch, false) {
+            self.iop_intc.raise_irq(IopIrqFlags::DMA);
+        }
+    }
+
+    /// Check if IOP DMA Ch 4 or Ch 7 is armed & enabled, syncing SPU2 before starting if so.
+    fn maybe_wake_spu2_dmas(&mut self) {
+        if (self.iop_dmac.dmacen & 1) == 0 {
+            return;
+        }
+        let c0_ready = self.iop_dmac.is_channel_enabled(4)
+            && (self.iop_dmac.channels[4].chcr & (1 << 24)) != 0;
+        let c1_ready = self.iop_dmac.is_channel_enabled(7)
+            && (self.iop_dmac.channels[7].chcr & (1 << 24)) != 0;
+        if c0_ready || c1_ready {
+            self.sync_spu2();
+            if c0_ready {
+                self.try_run_spu2_dma(0);
+            }
+            if c1_ready {
+                self.try_run_spu2_dma(1);
+            }
+        }
+    }
+
     /// Advance scheduler-driven peripheral DMAC channels (`VIF0`, `VIF1`, `GIF`, `SIF0`, `SIF1`) by 1 BUSCLK beat.
     #[inline]
     fn tick_dmac_once(&mut self) -> bool {
@@ -1729,8 +1911,15 @@ impl Bus {
         if (0x1E00_0000..=0x1E7F_FFFF).contains(&paddr) {
             return self.read_ext_rom_byte(paddr);
         }
+        if (0x1A00_0000..=0x1A00_001F).contains(&paddr) {
+            return self.early_dve.read8(paddr - 0x1A00_0000);
+        }
+        if (0x1F80_1460..=0x1F80_147F).contains(&paddr) {
+            return self.dev9.read8(paddr - 0x1F80_1460);
+        }
         match paddr & !3 {
             0x1000_0000..=0x1000_1FFF
+            | 0x1000_2000..=0x1000_203F
             | 0x1000_3000..=0x1000_30FF
             | 0x1000_3800..=0x1000_39FF
             | 0x1000_3C00..=0x1000_3DFF
@@ -1770,8 +1959,15 @@ impl Bus {
         if (0x1E00_0000..=0x1E7F_FFFF).contains(&paddr) {
             return self.read_ext_rom16(paddr);
         }
+        if (0x1A00_0000..=0x1A00_001F).contains(&paddr) {
+            return self.early_dve.read16(paddr - 0x1A00_0000);
+        }
+        if (0x1F80_1460..=0x1F80_147F).contains(&paddr) {
+            return self.dev9.read16(paddr - 0x1F80_1460);
+        }
         match paddr & !3 {
             0x1000_0000..=0x1000_1FFF
+            | 0x1000_2000..=0x1000_203F
             | 0x1000_3000..=0x1000_30FF
             | 0x1000_3800..=0x1000_39FF
             | 0x1000_3C00..=0x1000_3DFF
@@ -1813,6 +2009,7 @@ impl Bus {
         }
         match paddr {
             0x1000_0000..=0x1000_1FFF => self.timers.read32(paddr),
+            0x1000_2000..=0x1000_203F => self.ipu.read32(paddr),
             0x1000_3000..=0x1000_30FF => self.gif.read32(paddr, self.gs.busdir_gs_to_ee()),
             0x1000_3800..=0x1000_39FF => self.vif0.read32(paddr),
             0x1000_3C00..=0x1000_3DFF => self.vif1.read32(paddr),
@@ -1839,9 +2036,11 @@ impl Bus {
             0x1000_F200..=0x1000_F260 => self.sif.read32_ee(paddr),
             0x1000_F400..=0x1000_F4F0 if (paddr & 0xF) == 0 => self.rdram_mch.read32(paddr),
             0x1200_0000..=0x1200_1FFF => self.gs.read32(paddr),
+            0x1A00_0000..=0x1A00_001F => self.early_dve.read32(paddr - 0x1A00_0000),
             0x1F80_1400..=0x1F80_1423 => {
                 self.iop_ssbusc.ssbus_ext[((paddr - 0x1F80_1400) >> 2) as usize]
             }
+            0x1F80_1460..=0x1F80_147F => self.dev9.read32(paddr - 0x1F80_1460),
             0x1F80_3204 => u32::from(self.board_info),
             0x1F80_3218 => u32::from(self.dve_latch),
             _ => {
@@ -1854,6 +2053,7 @@ impl Bus {
     #[cold]
     fn read_mmio64(&mut self, paddr: u32) -> u64 {
         match paddr {
+            0x1000_2000..=0x1000_203F => self.ipu.read64(paddr),
             0x1200_0000..=0x1200_1FFF => self.gs.read64(paddr),
             _ => {
                 let lo = u64::from(self.read_mmio32(paddr));
@@ -1878,8 +2078,17 @@ impl Bus {
             self.stdout_buffer.push(val);
             return;
         }
+        if (0x1A00_0000..=0x1A00_001F).contains(&paddr) {
+            self.early_dve.write8(paddr - 0x1A00_0000, val);
+            return;
+        }
+        if (0x1F80_1460..=0x1F80_147F).contains(&paddr) {
+            self.dev9.write8(paddr - 0x1F80_1460, val);
+            return;
+        }
         match paddr & !3 {
             0x1000_0000..=0x1000_1FFF
+            | 0x1000_2000..=0x1000_203F
             | 0x1000_3000..=0x1000_30FF
             | 0x1000_3800..=0x1000_39FF
             | 0x1000_3C00..=0x1000_3DFF
@@ -1915,8 +2124,17 @@ impl Bus {
             );
             return;
         }
+        if (0x1A00_0000..=0x1A00_001F).contains(&paddr) {
+            self.early_dve.write16(paddr - 0x1A00_0000, val);
+            return;
+        }
+        if (0x1F80_1460..=0x1F80_147F).contains(&paddr) {
+            self.dev9.write16(paddr - 0x1F80_1460, val);
+            return;
+        }
         match paddr & !3 {
             0x1000_0000..=0x1000_1FFF
+            | 0x1000_2000..=0x1000_203F
             | 0x1000_3000..=0x1000_30FF
             | 0x1000_3800..=0x1000_39FF
             | 0x1000_3C00..=0x1000_3DFF
@@ -1955,6 +2173,17 @@ impl Bus {
         }
         match paddr {
             0x1000_0000..=0x1000_1FFF => self.timers.write32(paddr, val),
+            0x1000_2000..=0x1000_203F => match paddr & 0x3C {
+                0x00 => {
+                    if let IpuCmdOutcome::UnimplementedOpcode(_) = self.ipu.write_cmd(val) {
+                        self.record_unimplemented_ee_reg(paddr, 4, true, val);
+                    }
+                }
+                0x10 if self.ipu.write_ctrl(val) => {
+                    self.intc.raise_irq(IntcFlags::IPU);
+                }
+                _ => {}
+            },
             0x1000_3000..=0x1000_30FF => {
                 if (paddr & 0xFF) == 0 && (val & 1) != 0 {
                     self.vu1.xgkick_stall = false;
@@ -2032,8 +2261,14 @@ impl Bus {
                 self.schedule_gif_tick_if_needed();
                 self.schedule_dmac_tick_if_needed();
             }
+            0x1A00_0000..=0x1A00_001F => {
+                self.early_dve.write32(paddr - 0x1A00_0000, val);
+            }
             0x1F80_1400..=0x1F80_1423 => {
                 self.iop_ssbusc.ssbus_ext[((paddr - 0x1F80_1400) >> 2) as usize] = val;
+            }
+            0x1F80_1460..=0x1F80_147F => {
+                self.dev9.write32(paddr - 0x1F80_1460, val);
             }
             0x1F80_3218 => {
                 self.dve_latch = (val & 0xFF) as u8;
@@ -2047,6 +2282,17 @@ impl Bus {
     #[cold]
     fn write_mmio64(&mut self, paddr: u32, val: u64) {
         match paddr {
+            0x1000_2000..=0x1000_203F => match paddr & 0x38 {
+                0x00 => {
+                    if let IpuCmdOutcome::UnimplementedOpcode(_) = self.ipu.write_cmd(val as u32) {
+                        self.record_unimplemented_ee_reg(paddr, 8, true, val as u32);
+                    }
+                }
+                0x10 if self.ipu.write_ctrl(val as u32) => {
+                    self.intc.raise_irq(IntcFlags::IPU);
+                }
+                _ => {}
+            },
             0x1200_0000..=0x1200_1FFF => {
                 self.gs.write64(paddr, val);
                 self.schedule_gif_tick_if_needed();
@@ -2365,6 +2611,13 @@ impl Bus {
                 self.iop_scratchpad[(paddr as usize) & (IOP_SCRATCHPAD_SIZE - 1)]
             }
             0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => self.iop_read_timer8(paddr),
+            0x1F80_1460..=0x1F80_147F => self.dev9.read8(paddr - 0x1F80_1460),
+            0x1F90_0000..=0x1F90_07FF => {
+                // Strictly pure `&self` read (never calls `sync_spu2()`).
+                let hw = self.spu2.read16(((paddr - 0x1F90_0000) & !1) as u16);
+                let shift = (paddr & 1) * 8;
+                ((hw >> shift) & 0xFF) as u8
+            }
             0x1F80_8260 => 0,
             0x1F80_8264 => self.sio2.pop_rx_byte(),
             0x1F80_8200..=0x1F80_8283 => {
@@ -2419,6 +2672,11 @@ impl Bus {
                 (paddr as usize) & (IOP_SCRATCHPAD_SIZE - 2),
             ),
             0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => self.iop_read_timer16(paddr),
+            0x1F80_1460..=0x1F80_147F => self.dev9.read16(paddr - 0x1F80_1460),
+            0x1F90_0000..=0x1F90_07FF => {
+                // Strictly pure `&self` read (never calls `sync_spu2()`).
+                self.spu2.read16((paddr - 0x1F90_0000) as u16)
+            }
             0x1F80_8200..=0x1F80_8283 => {
                 let shift = (paddr & 2) * 8;
                 ((self.sio2.read32(paddr & !3) >> shift) & 0xFFFF) as u16
@@ -2490,6 +2748,7 @@ impl Bus {
             }
             0x1F80_1450 => self.iop_gm_if,
             0x1F80_1454 => self.iop_sbus_ctrl1,
+            0x1F80_1460..=0x1F80_147F => self.dev9.read32(paddr - 0x1F80_1460),
             0x1F80_14B0..=0x1F80_14BF => {
                 self.iop_timers.hold_regs[((paddr - 0x1F80_14B0) >> 2) as usize]
             }
@@ -2510,6 +2769,10 @@ impl Bus {
             0x1F80_3204 => u32::from(self.board_info),
             0x1F80_3218 => u32::from(self.dve_latch),
             0x1F80_8200..=0x1F80_8283 => self.sio2.read32(paddr),
+            0x1F90_0000..=0x1F90_07FF => {
+                // Strictly pure `&self` read (never calls `sync_spu2()`).
+                self.spu2.read32((paddr - 0x1F90_0000) as u16)
+            }
             0xFFFE_0130..=0xFFFE_014F => self.iop_cache_ctrl[((paddr - 0xFFFE_0130) >> 2) as usize],
             0x1FC0_0000..=0x1FFF_FFFF => {
                 read_le_u32(&self.bios, (paddr as usize) & (BIOS_SIZE - 4))
@@ -2570,6 +2833,22 @@ impl Bus {
             }
             0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => {
                 self.iop_write_timer8(paddr, val);
+            }
+            0x1F80_1460..=0x1F80_147F => {
+                self.dev9.write8(paddr - 0x1F80_1460, val);
+            }
+            0x1F90_0000..=0x1F90_07FF => {
+                self.sync_spu2();
+                let off = ((paddr - 0x1F90_0000) & !1) as u16;
+                let cur = self.spu2.read16(off);
+                let shift = (paddr & 1) * 8;
+                let next = (cur & !(0xFFu16 << shift)) | (u16::from(val) << shift);
+                if self.spu2.write16(off, next) {
+                    self.iop_intc.raise_irq(IopIrqFlags::SPU2);
+                }
+                if off == 0x01B0 || off == 0x05B0 {
+                    self.try_run_spu2_dma(usize::from(off == 0x05B0));
+                }
             }
             0x1F80_3218 => {
                 self.dve_latch = val;
@@ -2683,6 +2962,19 @@ impl Bus {
             0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => {
                 self.iop_write_timer16(paddr, val);
             }
+            0x1F80_1460..=0x1F80_147F => {
+                self.dev9.write16(paddr - 0x1F80_1460, val);
+            }
+            0x1F90_0000..=0x1F90_07FF => {
+                self.sync_spu2();
+                let off = (paddr - 0x1F90_0000) as u16;
+                if self.spu2.write16(off, val) {
+                    self.iop_intc.raise_irq(IopIrqFlags::SPU2);
+                }
+                if (off & 0x07FE) == 0x01B0 || (off & 0x07FE) == 0x05B0 {
+                    self.try_run_spu2_dma(usize::from((off & 0x07FE) == 0x05B0));
+                }
+            }
             0x1F80_3218 => {
                 self.dve_latch = (val & 0xFF) as u8;
             }
@@ -2791,11 +3083,17 @@ impl Bus {
             0x1F80_1080..=0x1F80_10EC => {
                 let ch = ((paddr - 0x1F80_1080) >> 4) as usize;
                 if self.iop_dmac.write_channel_reg(ch, paddr & 0xF, val) {
-                    self.record_unimplemented_iop_reg(paddr, 4, true, val);
+                    if ch == 4 {
+                        self.sync_spu2();
+                        self.try_run_spu2_dma(0);
+                    } else {
+                        self.record_unimplemented_iop_reg(paddr, 4, true, val);
+                    }
                 }
             }
             0x1F80_10F0 => {
                 self.iop_dmac.dpcr = val;
+                self.maybe_wake_spu2_dmas();
             }
             0x1F80_10F4 => {
                 self.iop_dmac.write_dicr(val);
@@ -2819,6 +3117,9 @@ impl Bus {
             0x1F80_1454 => {
                 self.iop_sbus_ctrl1 = val;
             }
+            0x1F80_1460..=0x1F80_147F => {
+                self.dev9.write32(paddr - 0x1F80_1460, val);
+            }
             0x1F80_14B0..=0x1F80_14BF => {
                 self.iop_timers.hold_regs[((paddr - 0x1F80_14B0) >> 2) as usize] = val;
             }
@@ -2829,6 +3130,10 @@ impl Bus {
                 let ch = 7 + (((paddr - 0x1F80_1500) >> 4) as usize);
                 if self.iop_dmac.write_channel_reg(ch, paddr & 0xF, val) {
                     match ch {
+                        7 => {
+                            self.sync_spu2();
+                            self.try_run_spu2_dma(1);
+                        }
                         9 | 10 => {
                             self.schedule_dmac_tick_if_needed();
                         }
@@ -2849,6 +3154,7 @@ impl Bus {
             }
             0x1F80_1570 => {
                 self.iop_dmac.dpcr2 = val;
+                self.maybe_wake_spu2_dmas();
                 self.try_run_sio2_dma_in();
                 self.try_run_sio2_dma_out(false);
                 self.schedule_dmac_tick_if_needed();
@@ -2861,6 +3167,7 @@ impl Bus {
             }
             0x1F80_1578 => {
                 self.iop_dmac.dmacen = val & 1;
+                self.maybe_wake_spu2_dmas();
                 self.try_run_sio2_dma_in();
                 self.try_run_sio2_dma_out(false);
                 self.schedule_dmac_tick_if_needed();
@@ -2883,6 +3190,17 @@ impl Bus {
             }
             0x1F80_8200..=0x1F80_8283 => {
                 self.iop_write_sio2_32(paddr, val);
+            }
+            0x1F90_0000..=0x1F90_07FF => {
+                self.sync_spu2();
+                let off = (paddr - 0x1F90_0000) as u16;
+                if self.spu2.write32(off, val) {
+                    self.iop_intc.raise_irq(IopIrqFlags::SPU2);
+                }
+                let base = off & 0x07FC;
+                if base == 0x01B0 || base == 0x05B0 {
+                    self.try_run_spu2_dma(usize::from(base == 0x05B0));
+                }
             }
             0xFFFE_0130..=0xFFFE_014F => {
                 self.iop_cache_ctrl[((paddr - 0xFFFE_0130) >> 2) as usize] = val;
@@ -4312,6 +4630,139 @@ mod tests {
         assert_eq!(
             &bus.iop_ram[0x0003_0100..0x0003_0105],
             &[0xFF, 0x41, 0x5A, 0xFF, 0xFF]
+        );
+        assert_eq!(bus.pending_iop_mmio_error, None);
+    }
+
+    #[test]
+    fn bus_dev9_early_dve_and_ipu_mmio_plus_fail_fast_boundaries() {
+        let mut bus = Bus::new();
+
+        // DEV9 `0x1F80_1460..=0x1F80_147F` accessible from both EE and IOP; reports no device attached.
+        assert_eq!(bus.read16(0xBF80_146E), dev9::DEV9_REV_CXD9611_EXPBAY);
+        assert_eq!(bus.iop_read16(0xBF80_1462) & 0x0003, 0x0003);
+        bus.write16(0xBF80_1472, 1);
+        bus.write16(0xBF80_1470, 0);
+        assert_eq!(bus.iop_read16(0xBF80_1472), 1);
+
+        // Early DVE I2C `0x1A00_0000..=0x1A00_001F` unblocks `0x1A00_0008` and I2C status polling.
+        bus.write16(0xBA00_0008, 0x0003);
+        assert_eq!(bus.read16(0xBA00_0008), 0x0003);
+        bus.write16(0xBA00_0006, 0x0003);
+        bus.write16(0xBA00_0002, 0x0042);
+        bus.write16(0xBA00_0010, 0x0012);
+        bus.write16(0xBA00_0012, 0x00CD);
+        bus.write16(0xBA00_0000, 0x0082);
+        assert_ne!(bus.read16(0xBA00_0006), 0);
+
+        // IPU init registers `0x1000_2000..=0x1000_203F`: `RST`, `BCLR`, `IPU_BP`, `IPU_TOP`.
+        bus.write64(0xB000_2000, 0x0000_0014); // BCLR BP=0x14
+        assert_eq!(bus.read32(0xB000_2020), 0x14);
+        assert_ne!(bus.read64(0xB000_2030) & (1u64 << 63), 0); // TOP busy when empty
+        bus.ipu.busy = true;
+        bus.write32(0xB000_2010, 1 << 30); // RST while busy raises EE IntcFlags::IPU
+        assert_eq!(bus.read32(0xB000_2020), 0);
+        assert_ne!(bus.intc.read_stat() & IntcFlags::IPU.bits(), 0);
+        assert_eq!(bus.pending_ee_mmio_error, None);
+
+        // `0x1A00_0020` outside the 32-byte EarlyDveI2c window remains strictly fail-fast.
+        let _ = bus.read16(0xBA00_0020);
+        assert_eq!(
+            bus.pending_ee_mmio_error,
+            Some(UnimplementedEeRegister {
+                paddr: 0x1A00_0020,
+                width: 2,
+                is_write: false,
+                value: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn spu2_pure_reads_voice_dma_ch4_ch7_and_timed_adma_streaming() {
+        let mut bus = Bus::new();
+
+        // Advance scheduler by 10 samples WITHOUT hitting a Spu2Batch (61,440 < 98,304 EE cycles):
+        // reading SPU2 MMIO MUST NOT mutate state or advance `samples_generated`!
+        bus.step_timers(61_440);
+        assert_eq!(bus.spu2.samples_generated, 0);
+        let _ = bus.iop_read16(0xBF90_0344);
+        let _ = bus.iop_read32(0xBF90_07C0);
+        assert_eq!(
+            bus.spu2.samples_generated, 0,
+            "SPU2 MMIO reads must stay strictly pure &self"
+        );
+
+        // Advance past first `Spu2Batch` (98,304 EE cycles = 16 samples).
+        bus.step_timers(40_000);
+        assert_eq!(bus.spu2.samples_generated, 16);
+
+        // Enable IOP DMAC globally + Ch 4 (Core 0) & Ch 7 (Core 1) + IRQ masks.
+        bus.iop_write32(0xBF80_1578, 1);
+        bus.iop_write32(0xBF80_157C, 1);
+        bus.iop_write32(0xBF80_10F0, 0x0777_7777 | (1 << 19)); // DPCR Ch 4 enable
+        bus.iop_write32(0xBF80_10F4, (1 << 23) | (1 << 20)); // DICR master + Ch 4 mask
+        bus.iop_write32(0xBF80_1570, 1 << 3); // DPCR2 Ch 7 enable
+        bus.iop_write32(0xBF80_1574, 1 << 16); // DICR2 Ch 7 mask
+
+        // Voice DMA Ch 4 (IOP -> SPU2 RAM at halfword 0x2800, 16 words = 64 bytes).
+        for i in 0..16u32 {
+            let w = 0x1000_0000 | (i * 0x0101);
+            write_le_u32(&mut bus.iop_ram, 0x0004_0000 + (i as usize) * 4, w);
+        }
+        bus.iop_write16(0xBF90_01A8, 0x0000); // TSA_HI
+        bus.iop_write16(0xBF90_01AA, 0x2800); // TSA_LO
+        bus.iop_write16(0xBF90_019A, 0xC020); // CORE_ENABLE | UNMUTE | DMA_WRITE
+        bus.iop_write32(0xBF80_10C0, 0x0004_0000); // Ch 4 MADR
+        bus.iop_write32(0xBF80_10C4, (1 << 16) | 16); // 1 block x 16 words
+        bus.iop_write32(0xBF80_10C8, 0x0100_0201); // Start, Slice, IOP->SPU2
+
+        assert_eq!(bus.iop_read32(0xBF80_10C8) & (1 << 24), 0);
+        assert_ne!(bus.iop_read16(0xBF90_0344) & 0x0080, 0); // STATX.7 DMA_READY
+        assert_ne!(bus.iop_read32(0xBF80_10F4) & (1 << 28), 0); // DICR Ch 4 flag
+        assert_ne!(bus.iop_intc.read_stat() & IopIrqFlags::DMA.bits(), 0);
+
+        // Voice DMA Ch 7 (SPU2 RAM -> IOP RAM round-trip from halfword 0x2800).
+        bus.iop_write16(0xBF90_05A8, 0x0000);
+        bus.iop_write16(0xBF90_05AA, 0x2800);
+        bus.iop_write16(0xBF90_059A, 0xC030); // CORE_ENABLE | UNMUTE | DMA_READ
+        bus.iop_write32(0xBF80_1500, 0x0004_1000); // Ch 7 MADR
+        bus.iop_write32(0xBF80_1504, (1 << 16) | 16);
+        bus.iop_write32(0xBF80_1508, 0x0100_0200); // Start, Slice, SPU2->IOP
+        assert_eq!(bus.iop_read32(0xBF80_1508) & (1 << 24), 0);
+        assert_ne!(bus.iop_read32(0xBF80_1574) & (1 << 24), 0); // DICR2 Ch 7 flag
+        for i in 0..16u32 {
+            assert_eq!(
+                bus.iop_read32(0x0004_1000 + i * 4),
+                0x1000_0000 | (i * 0x0101)
+            );
+        }
+
+        // Timed ADMA Streaming on Core 0 (3 blocks = 3,072 bytes = 768 words):
+        // Starting Ch 4 fills 2 double buffers immediately and stays busy until 256 samples drain!
+        bus.iop_write16(0xBF90_019A, 0xC000); // Core 0 ON + UNMUTE
+        bus.iop_write16(0xBF90_0198, 0x00C0); // MMIX ADMA dry L/R
+        bus.iop_write16(0xBF90_0760, 0x3FFF); // MVOLL
+        bus.iop_write16(0xBF90_0762, 0x3FFF); // MVOLR
+        bus.iop_write16(0xBF90_076C, 0x3FFF); // BVOLL
+        bus.iop_write16(0xBF90_076E, 0x3FFF); // BVOLR
+        bus.iop_write16(0xBF90_01B0, 0x0001); // ADMAS Core 0 start
+        bus.iop_write32(0xBF80_10C0, 0x0005_0000);
+        bus.iop_write32(0xBF80_10C4, (48 << 16) | 16); // 48 * 16 = 768 words = 3 ADMA blocks
+        bus.iop_write32(0xBF80_10C8, 0x0100_0201);
+        assert_ne!(
+            bus.iop_read32(0xBF80_10C8) & (1 << 24),
+            0,
+            "3-block ADMA must stay active after filling the 2 initial double buffers"
+        );
+        // Step 256 samples (`256 * 6,144 = 1,572,864` EE cycles) -> buffer 0 empties, block 3 fills & completes DMA!
+        for _ in 0..17 {
+            bus.step_timers(98_304);
+        }
+        assert_eq!(
+            bus.iop_read32(0xBF80_10C8) & (1 << 24),
+            0,
+            "3-block ADMA must complete cleanly after 256 samples drain buffer 0"
         );
         assert_eq!(bus.pending_iop_mmio_error, None);
     }

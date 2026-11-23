@@ -60,6 +60,10 @@ struct Args {
     #[arg(long)]
     no_companions: bool,
 
+    /// Optional PNG output path to dump the final PCRTC display frame at the end of `--boot-bios` (keep under gitignored `local/`).
+    #[arg(long, value_name = "PNG_PATH")]
+    dump_frame: Option<PathBuf>,
+
     /// Path to the `ps2autotests` repository root or its `tests/` directory.
     #[arg(
         long = "tests-dir",
@@ -1189,20 +1193,6 @@ fn run_bios_boot_with_options(
 
         for _ in 0..8 {
             let ee_pc_before = ee.pc;
-            let ee_instr = peek_ee_word(&bus, ee_pc_before);
-            let opcode = ee_instr >> 26;
-            if matches!(opcode, 0x12 | 0x32 | 0x3A) {
-                break 'outer (
-                    "EE",
-                    ee_pc_before,
-                    RunStopReason::UnimplementedInstruction {
-                        pc: ee_pc_before,
-                        instr: ee_instr,
-                        category: "COP2 / VU0 Macro (Phase 2)",
-                    },
-                );
-            }
-
             ee.step(&mut bus);
             ee_cycles += 1;
 
@@ -1267,10 +1257,32 @@ fn run_bios_boot_with_options(
     })
 }
 
+fn write_rgb_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        }
+    }
+    let file = fs::File::create(path)
+        .map_err(|e| format!("failed to create PNG {}: {e}", path.display()))?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("failed to write PNG header {}: {e}", path.display()))?;
+    writer
+        .write_image_data(rgb)
+        .map_err(|e| format!("failed to write PNG pixels {}: {e}", path.display()))?;
+    Ok(())
+}
+
 fn run_bios_boot(
     bios_path: &Path,
     disc_path: Option<&Path>,
     no_companions: bool,
+    dump_frame: Option<&Path>,
     max_ee_cycles: u64,
 ) -> ExitCode {
     let resolved_path = if bios_path.is_dir() {
@@ -1414,6 +1426,42 @@ fn run_bios_boot(
         println!("IOP Disassembly around 0x{:08X}:", pc_to_show);
         print_disasm_window(&report.bus, true, pc_to_show);
     }
+    let field = ps2_gs::VsyncField::from_raw(((report.bus.gs.csr >> 13) & 1) as u8);
+    let pmode = report.bus.gs.pmode;
+    let en1 = (pmode & 1) != 0;
+    let en2 = (pmode & 2) != 0;
+    if let Some(frame) = report.bus.gs.core.readout_pcrtc_frame(field) {
+        let non_black = frame
+            .rgb
+            .chunks_exact(3)
+            .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+            .count();
+        println!(
+            "PCRTC: ACTIVE (EN1={}, EN2={}, {}x{}, non_black_px={}, gs_writes={})",
+            en1, en2, frame.width, frame.height, non_black, report.bus.gs.internal_write_count
+        );
+        if let Some(out_path) = dump_frame {
+            match write_rgb_png(out_path, frame.width, frame.height, &frame.rgb) {
+                Ok(()) => println!("Dumped PCRTC frame to {}", out_path.display()),
+                Err(err) => {
+                    eprintln!("ERROR: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    } else {
+        println!(
+            "PCRTC: inactive (EN1={}, EN2={}, gs_writes={})",
+            en1, en2, report.bus.gs.internal_write_count
+        );
+        if let Some(out_path) = dump_frame {
+            println!(
+                "Skipped --dump-frame {}: PCRTC display circuits not enabled yet",
+                out_path.display()
+            );
+        }
+    }
+
     if !report.bus.stdout_buffer.is_empty() {
         let out = String::from_utf8_lossy(&report.bus.stdout_buffer);
         println!(
@@ -1438,6 +1486,7 @@ fn main() -> ExitCode {
             target_bios,
             args.disc.as_deref(),
             args.no_companions,
+            args.dump_frame.as_deref(),
             args.max_cycles,
         );
     }
@@ -1765,6 +1814,8 @@ mod tests {
             "--boot-bios",
             "local/bios/SCPH-70012.BIN",
             "--no-companions",
+            "--dump-frame",
+            "local/frame.png",
         ])
         .expect("--boot-bios <PATH> should parse");
         assert_eq!(
@@ -1772,6 +1823,10 @@ mod tests {
             Some(Some(PathBuf::from("local/bios/SCPH-70012.BIN")))
         );
         assert!(direct_bios.no_companions);
+        assert_eq!(
+            direct_bios.dump_frame,
+            Some(PathBuf::from("local/frame.png"))
+        );
 
         let flag_bios = Args::try_parse_from([
             "ps2-autotest",
@@ -1811,5 +1866,30 @@ mod tests {
         assert_eq!(summarize_secs(&[]), (0.0, 0.0, 0.0));
         assert_eq!(format_commas(0), "0");
         assert_eq!(format_commas(114_447_792), "114,447,792");
+    }
+
+    #[test]
+    fn write_rgb_png_encodes_synthetic_pcrtc_frame() {
+        let mut gs = ps2_gs::GsState::new();
+        // Configure minimal 4x2 PSMCT32 PCRTC circuit 1 with red pixel at (0,0).
+        gs.vram
+            .write_pixel_raw(ps2_gs::PixelFormat::Psmct32, 0, 1, 0, 0, 0x8000_00FF);
+        gs.write_privileged_display(0x0000, 0x0000_00FF_0000_00A1); // PMODE: EN1=1, MMOD=1, SLBG=1, ALP=0xFF
+        gs.write_privileged_display(0x0070, 0x0000_0000_0000_0200); // DISPFB1: FBP=0, FBW=1, PSM=0
+        gs.write_privileged_display(0x0080, (1u64 << 44) | (3u64 << 32)); // DISPLAY1: DW=3 (4px), DH=1 (2px)
+        let frame = gs
+            .readout_pcrtc_frame(ps2_gs::VsyncField::Even)
+            .expect("synthetic PCRTC frame should resolve");
+        assert_eq!((frame.width, frame.height), (4, 2));
+
+        let out_path = std::env::temp_dir().join(format!(
+            "ps2_autotest_pcrtc_dump_{}.png",
+            std::process::id()
+        ));
+        write_rgb_png(&out_path, frame.width, frame.height, &frame.rgb)
+            .expect("PNG encode should succeed");
+        let bytes = fs::read(&out_path).expect("PNG file should exist");
+        assert_eq!(&bytes[0..8], &[137, b'P', b'N', b'G', 13, 10, 26, 10]);
+        let _ = fs::remove_file(&out_path);
     }
 }

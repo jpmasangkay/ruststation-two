@@ -384,6 +384,7 @@ dependencies = [
  "ps2-cdvd",
  "ps2-common",
  "ps2-gs",
+ "ps2-spu2",
  "thiserror",
  "tracing",
 ]
@@ -409,6 +410,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zstd",
+]
+
+[[package]]
+name = "ps2-spu2"
+version = "0.1.0"
+dependencies = [
+ "ps2-common",
+ "tracing",
 ]
 
 [[package]]

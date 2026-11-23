@@ -4,6 +4,7 @@ members = [
     "crates/ps2-common",
     "crates/ps2-cdvd",
     "crates/ps2-gs",
+    "crates/ps2-spu2",
     "crates/ps2-core",
     "crates/ps2-autotest",
     "crates/ps2-gs-runner",
@@ -22,6 +23,7 @@ clap = { version = "4.5", features = ["derive"] }
 png = "0.17"
 ps2-cdvd = { path = "crates/ps2-cdvd" }
 ps2-gs = { path = "crates/ps2-gs" }
+ps2-spu2 = { path = "crates/ps2-spu2" }
 similar = "2.6"
 thiserror = "2.0"
 tracing = "0.1"

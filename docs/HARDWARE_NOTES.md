@@ -832,6 +832,39 @@ Implemented strictly from clean-room primary sources (`local/ps2tek/index.html` 
 - **`0160AC20020207` (`FatDsp`, NTSC-U), `0200EC20040614` (`SlimDragon`, PAL), & `0200AC20040614` (`SlimDragon`, NTSC-U)**:
   - All three clear `EE PC = 0x9FC4_2B2C` (`0x1F80_3204` `BOARDINF`) cleanly and advance to **`EE PC = 0x9FC4_30D4`** (`70,141`–`70,145` EE cycles, `8,767`–`8,768` IOP cycles), stopping strictly fail-fast on `0x1F80_1472` (`DEV9_R_1472`, Step 3 target).
 
+---
+
+## 23. `DEV9`, Launch-Model `EarlyDveI2c`, `IPU` Init, & `ps2-spu2` — Phase 3a Step 3
+
+### 23.1 Primary Sources (`FETCHED`) & Resolved Primary-Source Conflicts
+- **Primary sources (`FETCHED`)**:
+  - `local/ps2tek/index.html` (`#iomaps` L251–310, `#ipu` L2935–3140, `#spu2`/`#spu2autodma` L3434–3476, `#iopint` L3931).
+  - `ps2sdk` (`AFL-2.0`, commit `b04e8973`): `common/include/dev9regs.h`, `iop/dev9/dev9/src/ps2dev9.c`, `iop/system/ssbusc/include/ssbusc.h`, `iop/system/ssbusc/src/ssbusc.c`, `common/include/ee_regs.h`, `common/include/spu2_mmio_hwport.h`, `common/include/libsd-common.h`, `iop/sound/libsd/include/spu2regs.h`, `iop/sound/libsd/src/{freesd,block,voice}.c`.
+  - `Play!` (`BSD-2-Clause`, commit `1f272327`): `Source/ee/IPU.cpp` (L1–311), `Source/iop/Iop_Spu2.{h,cpp}`, `Source/iop/Iop_Spu2_Core.{h,cpp}`, `Source/iop/Iop_SpuBase.{h,cpp}`.
+  - `nocash psx-spx` (`https://problemkaputt.de/psx-spx.htm`): exact 512-entry 16-bit hardware Gaussian interpolation table (`-0x001..0x59B3`), `(pitch_counter >> 4) & 0xFF` 4-tap formula, and ADPCM filter/shift rules.
+- **Resolved primary-source conflicts & hardware invariants**:
+  1. **SPU2 `KON` / `KOFF` Offsets (`ps2tek` vs `ps2sdk` & `Play!`)**: `local/ps2tek/index.html` L291–292 lists `0x190`/`0x194` for `KON`/`KOFF`, colliding with `VMIXR`/`VMIXER`. Both `ps2sdk` (`spu2_mmio_hwport.h`, `spu2regs.h`, `freesd.c`) and `Play!` (`Iop_Spu2_Core.h`) unanimously prove `0x190 = VMIXR`, `0x194 = VMIXER`, `0x198 = MMIX`, `0x19A = CORE_ATTR`, `0x19C = IRQA`, **`0x1A0 = KON`**, **`0x1A4 = KOFF`**.
+  2. **SPU2 `STATX` (`0x344`) & `CORE_ATTR` (`0x19A`) Handshake (`freesd.c` L156–160, L275; `voice.c` L99)**: `ResetAll` polls `STATX & 0x7FF == 0`, `VoiceTrans_Write_IOMode` polls `STATX & 0x400 == 0`, and `TransInterrupt` polls `(STATX & 0x80) != 0` before clearing `CORE_ATTR[5:4]`. `STATX.7` (`DMA_READY`) is `0` on reset, sets to `1` on Voice DMA completion, and clears when `CORE_ATTR[5:4]` transitions to `0`.
+  3. **SPU2 Pitch Interpolation (`psx-spx` vs `Play!`)**: Implemented the exact 512-entry 4-tap hardware Gaussian filter from `nocash psx-spx` (`FETCHED`, verified `0x7F7F..=0x7F81` tap sum across all 256 indices) instead of linear/nearest resampling.
+  4. **SPU2 Pure Read Invariant**: `Spu2::read16`/`read32` are strictly pure `&self` and never advance time or mutate state; `Bus::sync_spu2()` executes solely on `HardwareEventKind::Spu2Batch` (`16` samples = `98,304` EE cycles), SPU2 MMIO writes, and IOP DMA Ch 4/7 starts.
+  5. **`IPU_CTRL` Writable Mask (`ps2tek` L2985–2991 vs `Play!` L197)**: Followed `ps2tek` (`0x00F3_0000` writable config bits `IDP`/`AS`/`IVF`/`QST`/`MP1` + write-only `RST` bit 30 raising `IntcFlags::IPU` when busy; `PCT[26:24]` read-only).
+  6. **Launch-Model `0x1A00_0000..=0x1A00_001F` (`EarlyDveI2c`, read-only inspection of `scph10000.bin` `KERNEL`)**: `0x1F80_141C` (`SSBUSC_DEV_DEV9M` delay) brackets `0x1A00_0008 = 0x0003` (write-only during `# Initialize GS ...`) and `dve_read_reg`/`dve_write_reg` (`0x00` start/len `0x81`/`0x82`, `0x02` I2C slave `0x42`/`0x43`, `0x06` W1C status polled until non-zero, `0x10`/`0x12` data bytes).
+
+### 23.2 Unconfirmed Hardware Assumptions (`H-DVE-01`, `H-DEV9-01`, `H-IPU-01`, `H-SPU2-01..03`)
+- **`H-DVE-01` (`GUESS`, Option A)**: Launch-model `0x1A00_0000..=0x1A00_001F` (`EarlyDveI2c`) models instantaneous I2C completion (`status |= 1`) backed by a 256-byte DVE register file; `0x1A00_0020..` remains strictly fail-fast.
+- **`H-DEV9-01` (`SEARCH-ONLY` / `GUESS`)**: `DEV9_R_REV` (`0x1F80_146E`) returns `0x0022` (CXD9566 PCMCIA) on `ProtoKernel` and `0x0032` (CXD9611 ExpBay) on `FatDsp`/`SlimDragon`, with `DEV9_R_1462` forcing bits `0..=1 = 1` (no device attached) and `SPD`/`AIF`/DMA Ch 8 remaining fail-fast.
+- **`H-IPU-01` (`GUESS`)**: `IPU` implements control/reset/threshold state (`IPU_CTRL.RST`, `BCLR`, `SETTH`, `IPU_BP`, `IPU_TOP`); MPEG-2 decode commands (`BDEC`/`IDEC`/`VDEC`/`FDEC`/`SETIQ`/`SETVQ`/`CSC`/`PACK`) and EE DMA Ch 3/4 remain fail-fast until Step 4.
+- **`H-SPU2-01` (`SEARCH-ONLY` / `GUESS`)**: ADSR log-step table (`Play!` `BSD-2` `+32` offset) and 24 kHz floating-point reverb DSP (`Play!` `Iop_SpuBase.cpp::UpdateReverb`, `Option A`) approximate exact PS2 fixed-point hardware reverb FIR downsampling/upsampling stages.
+- **`H-SPU2-02` (`GUESS`)**: Voice DMA transfers (`Ch 4` / `Ch 7`) copy payloads immediately on start (marking `STATX.7` and raising `DICR`/`DICR2`), whereas `ADMA` write streams pace `1024`-byte blocks into `MEMIN` double buffers at exact 48 kHz (`256` samples/block) playback rate; `ADMA` read mode currently transfers immediately like Voice DMA.
+- **`H-SPU2-03` (`GUESS`)**: `HardwareEventKind::Spu2Batch` runs every `16` samples (`98,304` EE cycles = `12,288` IOP cycles), trading sub-16-sample async `IRQA` latency against scheduler overhead when IOP is not actively writing `0x1F90_xxxx`.
+
+### 23.3 Phase 3a Step 3 Multi-BIOS LLE Verification Milestones
+All four local BIOS families execute identically with companion files and with `--no-companions` clean-room synthesis, passing IOP initialization with zero IOP register errors and converging on EE `0x1000_F510` (`sw $zero`, VU0 watchdog / `EE_F510`) right inside `# Initialize VU0 ...` after `44` GS internal writes (`PCRTC` inactive prior to `OSDSYS`):
+- **`0100JC20000117` (`ProtoKernel`, NTSC-J)**: clears `0x1A00_0008`, reaches `15,444,030` EE / `1,930,503` IOP cycles (`EE PC = 0x8000_B770`, 365 B stdout).
+- **`0160AC20020207` (`FatDsp`, NTSC-U)**: clears `0x1F80_1472` (`229x` jump from `70,141`), reaches `16,090,223` EE / `2,011,277` IOP cycles (`EE PC = 0x8000_E298`, 386 B stdout).
+- **`0200EC20040614` (`SlimDragon`, PAL)**: clears `0x1F80_1472` (`228x` jump), reaches `16,030,233` EE / `2,003,779` IOP cycles (`EE PC = 0x8000_E4B8`, 386 B stdout).
+- **`0200AC20040614` (`SlimDragon`, NTSC-U)**: clears `0x1F80_1472` (`227x` jump), reaches `15,927,102` EE / `1,990,887` IOP cycles (`EE PC = 0x8000_E4B8`, 386 B stdout).
+
 
 
 

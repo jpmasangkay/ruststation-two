@@ -39,6 +39,15 @@ pub const PAL_ACTIVE_FRAME_EE_CYCLES: u64 = 256 * PAL_HBLANK_EE_CYCLES;
 /// PAL VBlank duration between `VBlankStart` and `VBlankEnd` (`56.5` scanlines).
 pub const PAL_VBLANK_EE_CYCLES: u64 = 56 * PAL_HBLANK_EE_CYCLES + (PAL_HBLANK_EE_CYCLES / 2);
 
+/// SPU2 48 kHz sample interval in EE cycles (`768` IOP cycles × `8` EE/IOP = `6,144` EE cycles).
+pub const SPU2_SAMPLE_EE_CYCLES: u64 = 6_144;
+
+/// Number of 48 kHz SPU2 samples stepped per recurring [`HardwareEventKind::Spu2Batch`] event.
+pub const SPU2_BATCH_SAMPLES: u64 = 16;
+
+/// Recurring [`HardwareEventKind::Spu2Batch`] cadence in EE cycles (`16 * 6,144 = 98,304` EE cycles).
+pub const SPU2_BATCH_EE_CYCLES: u64 = SPU2_BATCH_SAMPLES * SPU2_SAMPLE_EE_CYCLES;
+
 /// Hardware subsystem event types managed by the central [`Scheduler`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HardwareEventKind {
@@ -52,6 +61,8 @@ pub enum HardwareEventKind {
     DmacChannelComplete(u8),
     /// Complete a scheduled asynchronous CDVD N-command and assert IOP `IRQ2` (`CDVD`).
     CdvdNcmdComplete,
+    /// Synthesize a batch of 48 kHz SPU2 stereo samples and service pending ADMA refills.
+    Spu2Batch,
     /// EE hardware timer compare/overflow check (`timer_index`: `0..=3`).
     EeTimer(u8),
     /// IOP hardware timer compare/overflow check (`timer_index`: `0..=5`).
@@ -115,6 +126,7 @@ impl Scheduler {
         };
         sched.schedule(IOP_TIMESLICE_EE_CYCLES, HardwareEventKind::IopTimeslice);
         sched.schedule(NTSC_HBLANK_EE_CYCLES, HardwareEventKind::HBlank);
+        sched.schedule(SPU2_BATCH_EE_CYCLES, HardwareEventKind::Spu2Batch);
         sched.schedule(NTSC_ACTIVE_FRAME_EE_CYCLES, HardwareEventKind::VBlankStart);
         sched
     }

@@ -11,5 +11,6 @@ bytemuck.workspace = true
 ps2-cdvd.workspace = true
 ps2-common = { path = "../ps2-common" }
 ps2-gs.workspace = true
+ps2-spu2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
