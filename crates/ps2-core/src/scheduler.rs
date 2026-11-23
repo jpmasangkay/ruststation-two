@@ -29,6 +29,16 @@ pub const NTSC_ACTIVE_FRAME_EE_CYCLES: u64 = 240 * NTSC_HBLANK_EE_CYCLES;
 /// NTSC VBlank duration between `VBlankStart` and `VBlankEnd` (`22.5` scanlines = `421,650` EE cycles).
 pub const NTSC_VBLANK_EE_CYCLES: u64 = 421_650;
 
+/// PAL HBlank interval in EE cycles (`294.912 MHz / (50.0 Hz * 312.5 lines) ~= 18,874` EE cycles,
+/// `H-IOP-TMR-02` `SEARCH-ONLY`/`GUESS`).
+pub const PAL_HBLANK_EE_CYCLES: u64 = 18_874;
+
+/// PAL active display duration before `VBlankStart` (`256` scanlines).
+pub const PAL_ACTIVE_FRAME_EE_CYCLES: u64 = 256 * PAL_HBLANK_EE_CYCLES;
+
+/// PAL VBlank duration between `VBlankStart` and `VBlankEnd` (`56.5` scanlines).
+pub const PAL_VBLANK_EE_CYCLES: u64 = 56 * PAL_HBLANK_EE_CYCLES + (PAL_HBLANK_EE_CYCLES / 2);
+
 /// Hardware subsystem event types managed by the central [`Scheduler`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HardwareEventKind {
@@ -82,6 +92,8 @@ pub struct Scheduler {
     events: [ScheduledEvent; MAX_SCHEDULED_EVENTS],
     /// Number of active events in `events[..len]`.
     len: usize,
+    /// `true` when running PAL `50.00 Hz` HBlank/VBlank timing instead of NTSC `59.94 Hz`.
+    pub is_pal: bool,
 }
 
 impl Default for Scheduler {
@@ -99,11 +111,59 @@ impl Scheduler {
             next_event_cycle: u64::MAX,
             events: [ScheduledEvent::default(); MAX_SCHEDULED_EVENTS],
             len: 0,
+            is_pal: false,
         };
         sched.schedule(IOP_TIMESLICE_EE_CYCLES, HardwareEventKind::IopTimeslice);
         sched.schedule(NTSC_HBLANK_EE_CYCLES, HardwareEventKind::HBlank);
         sched.schedule(NTSC_ACTIVE_FRAME_EE_CYCLES, HardwareEventKind::VBlankStart);
         sched
+    }
+
+    /// Switch HBlank/VBlank cadence between NTSC (`59.94 Hz`) and PAL (`50.00 Hz`).
+    ///
+    /// When called at reset (`current_ee_cycle == 0`), re-arms the initial `HBlank` and
+    /// `VBlankStart` events using the newly selected video standard.
+    pub fn set_video_pal(&mut self, is_pal: bool) {
+        self.is_pal = is_pal;
+        if self.current_ee_cycle == 0 {
+            self.cancel_by_kind(HardwareEventKind::HBlank);
+            self.cancel_by_kind(HardwareEventKind::VBlankStart);
+            self.schedule(self.hblank_ee_cycles(), HardwareEventKind::HBlank);
+            self.schedule(
+                self.active_frame_ee_cycles(),
+                HardwareEventKind::VBlankStart,
+            );
+        }
+    }
+
+    /// Current HBlank period in EE cycles (`NTSC` or `PAL`).
+    #[inline(always)]
+    pub const fn hblank_ee_cycles(&self) -> u64 {
+        if self.is_pal {
+            PAL_HBLANK_EE_CYCLES
+        } else {
+            NTSC_HBLANK_EE_CYCLES
+        }
+    }
+
+    /// Current active-display frame duration before `VBlankStart` in EE cycles.
+    #[inline(always)]
+    pub const fn active_frame_ee_cycles(&self) -> u64 {
+        if self.is_pal {
+            PAL_ACTIVE_FRAME_EE_CYCLES
+        } else {
+            NTSC_ACTIVE_FRAME_EE_CYCLES
+        }
+    }
+
+    /// Current VBlank duration between `VBlankStart` and `VBlankEnd` in EE cycles.
+    #[inline(always)]
+    pub const fn vblank_ee_cycles(&self) -> u64 {
+        if self.is_pal {
+            PAL_VBLANK_EE_CYCLES
+        } else {
+            NTSC_VBLANK_EE_CYCLES
+        }
     }
 
     /// Number of pending events currently in the queue.
@@ -215,6 +275,7 @@ mod tests {
             next_event_cycle: u64::MAX,
             events: [ScheduledEvent::default(); MAX_SCHEDULED_EVENTS],
             len: 0,
+            is_pal: false,
         };
 
         sched.schedule(300, HardwareEventKind::HBlank);
@@ -267,6 +328,7 @@ mod tests {
             next_event_cycle: u64::MAX,
             events: [ScheduledEvent::default(); MAX_SCHEDULED_EVENTS],
             len: 0,
+            is_pal: false,
         };
 
         sched.schedule(50, HardwareEventKind::EeTimer(0));
@@ -313,6 +375,7 @@ mod tests {
             next_event_cycle: u64::MAX,
             events: [ScheduledEvent::default(); MAX_SCHEDULED_EVENTS],
             len: 0,
+            is_pal: false,
         };
 
         sched.schedule(80, HardwareEventKind::DmacTick);

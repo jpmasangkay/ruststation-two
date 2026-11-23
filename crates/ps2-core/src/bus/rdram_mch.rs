@@ -58,6 +58,12 @@ impl RdramMch {
     #[inline]
     pub fn write32(&mut self, paddr: u32, data: u32) {
         match paddr {
+            0x1000_F410 => {
+                // Bit 31 is the RDRAM controller command-busy bit polled via `bltz` in BIOS
+                // `Initialize memory` (`scph10000` `PC = 0x9FC4_17B0`); auto-cleared on completion
+                // just like `MCH_RICM` (`0x1000_F430`, `H-RDRAM-01`).
+                self.regs[1] = data & !0x8000_0000;
+            }
             0x1000_F430 => self.write_f430(data),
             0x1000_F440 => self.write_f440(data),
             _ => {

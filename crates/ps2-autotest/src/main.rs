@@ -1689,6 +1689,24 @@ mod tests {
                 value: 0,
             })
         );
+        assert_ne!(
+            report.stop_reason,
+            RunStopReason::UnimplementedIopRegister(UnimplementedIopRegister {
+                paddr: 0x1F80_14A4,
+                width: 2,
+                is_write: true,
+                value: 0,
+            })
+        );
+        assert_ne!(
+            report.stop_reason,
+            RunStopReason::UnimplementedEeRegister(UnimplementedEeRegister {
+                paddr: 0x1F80_3204,
+                width: 1,
+                is_write: false,
+                value: 0,
+            })
+        );
     }
 
     #[test]

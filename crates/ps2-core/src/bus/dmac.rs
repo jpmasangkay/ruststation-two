@@ -23,6 +23,7 @@
 //!     on `MADR` after every slice, including the final slice).
 
 use crate::bus::gs_stub::GsPrivilegedStub;
+use crate::bus::sif::SifRegs;
 use crate::gif::GifUnit;
 use crate::scheduler::{HardwareEventKind, Scheduler};
 use crate::vif::VifUnit;
@@ -273,6 +274,38 @@ impl DmaFifoSink for GifUnit {
     fn push_dma_tte(&mut self, _lo: u32, _hi: u32) {}
 }
 
+impl DmaFifoSink for SifRegs {
+    #[inline(always)]
+    fn supports_tte(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn can_accept_qwc(&self) -> bool {
+        self.sif1_free() >= 4
+    }
+
+    #[inline(always)]
+    fn push_dma_qwc(&mut self, qwc: ps2_common::Reg128) {
+        let [w0, w1, w2, w3] = *qwc.u32_lanes();
+        let _ = self.sif1_push_word(w0);
+        let _ = self.sif1_push_word(w1);
+        let _ = self.sif1_push_word(w2);
+        let _ = self.sif1_push_word(w3);
+    }
+
+    #[inline(always)]
+    fn can_accept_tte(&self) -> bool {
+        self.sif1_free() >= 2
+    }
+
+    #[inline(always)]
+    fn push_dma_tte(&mut self, lo: u32, hi: u32) {
+        let _ = self.sif1_push_word(lo);
+        let _ = self.sif1_push_word(hi);
+    }
+}
+
 /// Outcome of advancing one Source Chain tag via [`EeDmac::step_source_chain_tag`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SourceChainTagStep {
@@ -316,8 +349,8 @@ pub struct EeDmac {
     pub d_enable: u32,
     /// Pending unimplemented peripheral DMA transfer error (channels `0..=7`), if triggered by guest code.
     pub unimplemented_transfer: Option<UnimplementedDmaTransfer>,
-    /// Incremental BUSCLK state for `D0` (`VIF0`), `D1` (`VIF1`), and `D2` (`GIF`).
-    fifo_dma: [FifoDmaState; 3],
+    /// Incremental BUSCLK state for scheduler-driven FIFO channels (`VIF0`, `VIF1`, `GIF`, `SIF0`, `SIF1`).
+    fifo_dma: [FifoDmaState; DMAC_CHANNEL_COUNT],
 }
 
 impl Default for EeDmac {
@@ -352,7 +385,7 @@ impl EeDmac {
             fifo_dma: [FifoDmaState {
                 phase: FifoDmaPhase::Idle,
                 chain_end: false,
-            }; 3],
+            }; DMAC_CHANNEL_COUNT],
         }
     }
 
@@ -567,12 +600,14 @@ impl EeDmac {
         ch_idx < DMAC_CHANNEL_COUNT && (self.channels[ch_idx].chcr & chcr_bits::STR) != 0
     }
 
-    /// Return `true` when any FIFO channel (`VIF0`, `VIF1`, or `GIF`) currently has `CHCR.STR == 1`.
+    /// Return `true` when any FIFO channel (`VIF0`, `VIF1`, `GIF`, `SIF0`, or `SIF1`) currently has `CHCR.STR == 1`.
     #[inline(always)]
     pub const fn has_active_fifo_transfer(&self) -> bool {
         ((self.channels[dmac_ch::VIF0].chcr
             | self.channels[dmac_ch::VIF1].chcr
-            | self.channels[dmac_ch::GIF].chcr)
+            | self.channels[dmac_ch::GIF].chcr
+            | self.channels[dmac_ch::SIF0].chcr
+            | self.channels[dmac_ch::SIF1].chcr)
             & chcr_bits::STR)
             != 0
     }
@@ -632,6 +667,168 @@ impl EeDmac {
             return false;
         }
         self.fifo_channel_can_step_inner(dmac_ch::GIF, gif)
+    }
+
+    /// Return `true` if `D5` (`SIF0`, `IOP -> EE`) is active and has enough words in `sif0_fifo`
+    /// to read a 2-word Destination Chain tag or a 4-word quadword.
+    pub fn sif0_channel_can_step(&self, sif: &SifRegs) -> bool {
+        if !self.dma_enabled() {
+            return false;
+        }
+        let ch = &self.channels[dmac_ch::SIF0];
+        if (ch.chcr & chcr_bits::STR) == 0 || ch.mode() > 1 {
+            return false;
+        }
+        if ch.mode() == 0 {
+            return ch.qwc == 0 || sif.sif0_len() >= 4;
+        }
+        match self.fifo_dma[dmac_ch::SIF0].phase {
+            FifoDmaPhase::Idle | FifoDmaPhase::ReadTag => sif.sif0_len() >= 2,
+            FifoDmaPhase::TransferData => ch.qwc == 0 || sif.sif0_len() >= 4,
+            FifoDmaPhase::SendTte { .. } => false,
+        }
+    }
+
+    /// Return `true` if `D6` (`SIF1`, `EE -> IOP`) is active and can push a tag/QWC into `sif1_fifo`.
+    pub fn sif1_channel_can_step(&self, sif: &SifRegs) -> bool {
+        if !self.dma_enabled() {
+            return false;
+        }
+        let ch = &self.channels[dmac_ch::SIF1];
+        if (ch.chcr & chcr_bits::STR) == 0 || ch.mode() > 1 {
+            return false;
+        }
+        self.fifo_channel_can_step_inner(dmac_ch::SIF1, sif)
+    }
+
+    /// Advance `D5` (`SIF0`, `IOP -> EE`) by at most one BUSCLK beat (`1` destination tag or `1` QWC).
+    ///
+    /// Supports Destination Chain (`MOD == 1`, reading 2-word EE DMATags `[tag_lo, tag_addr]`
+    /// pushed by IOP DMA Ch 9 into `sif0_fifo`) and Normal mode (`MOD == 0`). Updates `D_STADR`
+    /// when `D_CTRL.STS == 1` (`SIF0`) and raises `D_STAT.CIS5` on completion.
+    pub fn step_sif0_channel(
+        &mut self,
+        sif: &mut SifRegs,
+        ram: &mut [u8],
+        scratchpad: &mut [u8],
+    ) -> bool {
+        if !self.dma_enabled() {
+            return false;
+        }
+        let ch_idx = dmac_ch::SIF0;
+        if (self.channels[ch_idx].chcr & chcr_bits::STR) == 0 {
+            self.fifo_dma[ch_idx] = FifoDmaState::default();
+            return false;
+        }
+        let mode = self.channels[ch_idx].mode();
+        if mode > 1 {
+            return false;
+        }
+        if self.fifo_dma[ch_idx].phase == FifoDmaPhase::Idle {
+            let is_chain = mode == 1;
+            self.fifo_dma[ch_idx] = FifoDmaState {
+                phase: if is_chain {
+                    FifoDmaPhase::ReadTag
+                } else {
+                    FifoDmaPhase::TransferData
+                },
+                chain_end: !is_chain,
+            };
+        }
+
+        let update_stadr_sts = ((self.d_ctrl & d_ctrl_bits::STS_MASK) >> 4) == 1;
+        match self.fifo_dma[ch_idx].phase {
+            FifoDmaPhase::Idle | FifoDmaPhase::SendTte { .. } => false,
+            FifoDmaPhase::ReadTag => {
+                if sif.sif0_len() < 2 {
+                    return false;
+                }
+                let (Some(tag_lo), Some(tag_addr)) = (sif.sif0_pop_word(), sif.sif0_pop_word())
+                else {
+                    return false;
+                };
+                let qwc = tag_lo & 0xFFFF;
+                let tag_id = (tag_lo >> 28) & 0x7;
+                let tag_irq = (tag_lo & (1 << 31)) != 0;
+
+                let end_chain = {
+                    let ch = &mut self.channels[ch_idx];
+                    ch.chcr = (ch.chcr & !chcr_bits::TAG_MASK) | (tag_lo & chcr_bits::TAG_MASK);
+                    ch.qwc = qwc;
+                    ch.madr = tag_addr & 0xFFFF_FFF0;
+                    tag_id == 7 || (ch.tie() && tag_irq)
+                };
+                if qwc == 0 && tag_id == 0 && update_stadr_sts {
+                    self.d_stadr = self.channels[ch_idx].madr & 0x7FFF_FFF0;
+                }
+                self.fifo_dma[ch_idx].chain_end = end_chain;
+                self.finish_or_advance_after_tag(ch_idx, qwc, end_chain);
+                true
+            }
+            FifoDmaPhase::TransferData => {
+                let qwc_left = self.channels[ch_idx].qwc;
+                if qwc_left == 0 {
+                    if self.fifo_dma[ch_idx].chain_end {
+                        self.complete_channel(ch_idx);
+                        self.fifo_dma[ch_idx] = FifoDmaState::default();
+                    } else {
+                        self.fifo_dma[ch_idx].phase = FifoDmaPhase::ReadTag;
+                    }
+                    return true;
+                }
+                if sif.sif0_len() < 4 {
+                    return false;
+                }
+                let (Some(w0), Some(w1), Some(w2), Some(w3)) = (
+                    sif.sif0_pop_word(),
+                    sif.sif0_pop_word(),
+                    sif.sif0_pop_word(),
+                    sif.sif0_pop_word(),
+                ) else {
+                    return false;
+                };
+                let qwc = ps2_common::Reg128::from_u32x4(w0, w1, w2, w3);
+                let dst_addr = self.channels[ch_idx].madr;
+                write_dest_qwc(ram, scratchpad, dst_addr, qwc);
+
+                let (is_cnts_or_normal, new_madr, done_qwc) = {
+                    let ch = &mut self.channels[ch_idx];
+                    let spr_bit = dst_addr & 0x8000_0000;
+                    ch.madr = spr_bit | (dst_addr.wrapping_add(16) & 0x7FFF_FFF0);
+                    ch.qwc = qwc_left - 1;
+                    let cnts = mode == 0 || ((ch.chcr >> 28) & 0x7) == 0;
+                    (cnts, ch.madr & 0x7FFF_FFF0, ch.qwc == 0)
+                };
+                if update_stadr_sts && is_cnts_or_normal {
+                    self.d_stadr = new_madr;
+                }
+                if done_qwc {
+                    if self.fifo_dma[ch_idx].chain_end {
+                        self.complete_channel(ch_idx);
+                        self.fifo_dma[ch_idx] = FifoDmaState::default();
+                    } else {
+                        self.fifo_dma[ch_idx].phase = FifoDmaPhase::ReadTag;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Advance `D6` (`SIF1`, `EE -> IOP`) by at most one BUSCLK beat (`1` source-chain tag, `TTE`, or `1` QWC).
+    pub fn step_sif1_channel(&mut self, sif: &mut SifRegs, ram: &[u8], scratchpad: &[u8]) -> bool {
+        if !self.dma_enabled() {
+            return false;
+        }
+        let ch = &self.channels[dmac_ch::SIF1];
+        if (ch.chcr & chcr_bits::STR) == 0 {
+            self.fifo_dma[dmac_ch::SIF1] = FifoDmaState::default();
+            return false;
+        }
+        if ch.mode() > 1 {
+            return false;
+        }
+        self.step_fifo_channel_inner(dmac_ch::SIF1, sif, ram, scratchpad)
     }
 
     /// Advance `ch_idx` (`dmac_ch::VIF0` or `dmac_ch::VIF1`) by at most one BUSCLK beat (`1` tag or `1` QWC).
@@ -839,7 +1036,7 @@ impl EeDmac {
         scratchpad: &mut [u8],
         scheduler: &mut Scheduler,
     ) {
-        if ch_idx <= dmac_ch::GIF {
+        if ch_idx <= dmac_ch::GIF || ch_idx == dmac_ch::SIF0 || ch_idx == dmac_ch::SIF1 {
             let is_chain = self.channels[ch_idx].mode() == 1;
             self.fifo_dma[ch_idx] = FifoDmaState {
                 phase: if is_chain {
@@ -885,6 +1082,23 @@ impl EeDmac {
                 // On real PS2 hardware, `D2` (`GIF`) is unidirectional `EE -> GS` (`ps2tek` `#dmacio`:
                 // `CHCR.DIR` is only effective for `VIF1` and `SIF2`; `GS -> EE` VRAM readback uses `D1`).
                 if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 || ch.tte() {
+                    self.fifo_dma[ch_idx] = FifoDmaState::default();
+                    self.unimplemented_transfer = Some(UnimplementedDmaTransfer {
+                        channel: ch_idx as u8,
+                        channel_name: DmaChannel::name(ch_idx),
+                        chcr: ch.chcr,
+                        madr: ch.madr,
+                        qwc: ch.qwc,
+                        tadr: ch.tadr,
+                    });
+                    return;
+                }
+                scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
+                scheduler.schedule(2, HardwareEventKind::DmacTick);
+            }
+            dmac_ch::SIF0 | dmac_ch::SIF1 => {
+                let ch = &self.channels[ch_idx];
+                if ch.mode() > 1 {
                     self.fifo_dma[ch_idx] = FifoDmaState::default();
                     self.unimplemented_transfer = Some(UnimplementedDmaTransfer {
                         channel: ch_idx as u8,
@@ -1079,7 +1293,9 @@ impl EeDmac {
         // if the transfer region exceeds `D_STADR`, set `D_STAT.SIS` and pause before consuming the tag.
         let std_val = (self.d_ctrl & d_ctrl_bits::STD_MASK) >> 6;
         let stall_drain_enabled = (ch_idx == dmac_ch::TO_SPR && std_val != 0)
-            || (ch_idx == dmac_ch::VIF1 && std_val == 1);
+            || (ch_idx == dmac_ch::VIF1 && std_val == 1)
+            || (ch_idx == dmac_ch::GIF && std_val == 2)
+            || (ch_idx == dmac_ch::SIF1 && std_val == 3);
         if tag_id == 4 && stall_drain_enabled && (tag_addr & 0x8000_0000) == 0 {
             let end_addr = tag_addr.wrapping_add(qwc.wrapping_mul(16));
             if end_addr > self.d_stadr {

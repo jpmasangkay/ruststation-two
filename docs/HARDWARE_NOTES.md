@@ -804,6 +804,35 @@ Implemented strictly from clean-room primary sources (`local/ps2tek/index.html` 
 - `0100JC20000117` (`ProtoKernel`, NTSC-J): passes `EECONF` (`0x1F40_2005`) identically with companion files and `--no-companions` synthesis, reaching `14,286,824` EE / `1,785,853` IOP cycles (`6.5x` past previous `2,180,464` EE cycle stop) and stopping at `IOP PC = 0x0000_819C` writing `0x1F80_14A4` (IOP Timer 5 Mode, `width=2`).
 - `0160AC20020207` (`FatDsp`, NTSC-U), `0200EC20040614` (`SlimDragon`, PAL), and `0200AC20040614` (`SlimDragon`, NTSC-U): parse `ROMVER` and case-insensitive companions cleanly (`.MEC`/`.NVM`/`.ROM1`/`.ROM2`/`.EROM` and `--no-companions` fallback) and stop at `EE PC = 0x9FC4_2B2C` reading `0x1F80_3204` (`width=1`, `70,064`–`70,068` EE cycles).
 
+---
+
+## 22. IOP Timers `T0..T5`, `BOARDINF`, Bidirectional `SIF0`/`SIF1` DMA, `SIO2`, & `MCH_F410` — Phase 3a Step 2
+
+### 22.1 Primary Sources (`FETCHED`) & Resolved Primary-Source Conflicts
+- **Primary sources (`FETCHED`)**: `local/ps2tek/index.html` (`#ioptimers` L4121–4179, `#iopdma` L3965–4118, `#sif` L4209–4290, `#sio2` L3475–3906, `#eerdram` L697–754), `ps2sdk` (`AFL-2.0`, commit `b04e8973`: `iop/system/boardinf/src/boardinf.c`, `iop/system/eeconf/src/eeconf.c`, `iop/system/timrman/src/timrman.c`, `iop/system/sifman/src/sifman.c`, `iop/sio/sio2man/src/sio2man.c`, `common/include/sif_mmio_hwport.h`, `common/include/iop_mmio_hwport.h`, `common/include/dev9regs.h`), and `Play!` (`BSD-2-Clause`, commit `1f272327`: `Source/iop/Iop_RootCounters.cpp`, `Source/iop/Iop_Sio2.cpp`, `Source/ee/SIF.cpp`).
+- **Resolved primary-source conflicts & invariants**:
+  1. **IOP `SIF1` (`Ch 10`) Destination Chain `CHCR` encoding (`ps2sdk` `sifman.c` L179 vs `ps2tek` L4008–4015)**: `ps2tek` states `MOD == 1` + `bit 8 == 1` hangs in Slice mode and lists `MOD == 3` for Chain mode, whereas `ps2sdk` `sifman.c` L179 (`sceSifSetDChain`) writes **`CHCR = 0x4100_0300`** (`MOD = 1`, `bit 8 = 1`, `DIR = 0`, `STR = 1`, `BCR = 0x0000_0020`) for IOP `SIF1` Destination Chain, and L418 (`sceSifDma1Transfer`) writes `0x0100_0200` (`MOD = 1`, `bit 8 = 0`) for Slice mode (`SIF0` Source Chain uses `0x0100_0701`, `MOD = 3`, `bit 8 = 1`). `IopDmacControl` decodes `Ch 10` Destination Chain on `mode == 3 || (mode == 1 && (val & 0x100) != 0)`.
+  2. **IOP `DICR`/`DICR2` flag gating & independent `TQE` tag IRQ (`ps2tek` L4091–4105)**: Channel completion flags in `DICR[24..30]` / `DICR2[24..29]` are only raised if the channel's mask bit (`DICR[16..22]` / `DICR2[16..21]`) is `1`; however, chain tag `IRQ` (tag word 0 bit 30) raises the channel flag when `DICR2[ch]` (`TQE`, bits `4/9/10`) is `1` **independently** of the transfer completion mask (`ps2tek` L4100).
+  3. **IOP Timer `MODE` 16-bit writes (`ps2sdk` `timrman.c` L342, L483)**: `timrman` uses 16-bit `sh`/`lh` for `MODE` (`+0x4`) on all 6 timers (`T0..T5`); `Bus::iop_write_timer16`/`iop_read_timer16` dispatch directly without RMW reading `MODE` so IRQ flags `11..=12` are never spuriously cleared, and `read_count` remains pure `&self` (never mutating time).
+  4. **`SIO2` DMA Ch 11 / Ch 12 arming order (`ps2sdk` `sio2man.c` L252–264)**: `sio2man` arms both `Ch 11` (`SIO2in`) and `Ch 12` (`SIO2out`) **before** writing `SIO2_CTRL |= 1`. `Ch 11` drains IOP RAM into `Sio2Controller` TX FIFO immediately, while `Ch 12` stays armed (`CHCR.24 == 1`) until `SIO2_CTRL.0` executes `execute_batch()`, then drains RX FIFO into IOP RAM and raises `DICR2` bit 29 (`IopIrqFlags::DMA`) alongside `IopIrqFlags::SIO2` (`IRQ 17`).
+  5. **EE `0x1000_F410` RDRAM busy bit (`scph10000.bin` `Initialize memory` at `0x9FC4_1780..0x9FC4_17C4`)**: `scph10000` writes bit 31 (`0x8000_0000`) to `0x1000_F410` and loops via `bltz` waiting for bit 31 to clear (identical to `MCH_RICM` `0x1000_F430`); `RdramMch` now auto-clears bit 31 on write to `0x1000_F410` (`H-RDRAM-01`), and EE accesses to already-implemented `SSBUS2` (`0x1F80_1400..=0x1F80_1423`) forward to `Bus::iop_ssbusc.ssbus_ext`.
+
+### 22.2 Unconfirmed Hardware Assumptions (`H-BOARDINF-01`, `H-IOP-TMR-01..02`, `H-SIF-01`, `H-SIO2-01`, `H-RDRAM-01`)
+- **`H-BOARDINF-01` (`GUESS`, Decision #1 Option A)**: Shared EE/IOP `0x1F80_3204` (`BOARDINF`) returns constant `0x60` across all retail BIOSes in Step 2 (satisfying `boardinf.c`'s `294 MHz` clock table, skipping the legacy `0x10/0x20/0x30` GS probe at `0x9FC4_2B2C`, and taking `eeconf_dve_magic`'s `0x1F80_3218 = 0` path). Revisit per-model Fat vs Slim board IDs when `DEV9` is added in Step 3.
+- **`H-IOP-TMR-01` (`GUESS`)**: IOP Timer 0 external `13.5 MHz` pixel-clock divider approximated as `22` EE cycles/tick (`294.912 / 13.5 ≈ 21.845`).
+- **`H-IOP-TMR-02` (`SEARCH-ONLY` / `GUESS`)**: PAL `50.00 Hz` scheduler intervals (`PAL_HBLANK_EE_CYCLES = 18_874`, `256` active lines, `56.5` VBlank lines) selected automatically from parsed `ROMVER` `VideoMode::Pal`.
+- **`H-SIF-01` (`SEARCH-ONLY` / `GUESS`)**: `SIF_CTRL` (`0x1000_F240` / `0x1D00_0040`) baseline `0xF000_0102` (EE) / `0xF000_0002` (IOP) with EE `0x100`-gated set/clear and IOP XOR toggling on handshake bits `0x20`/`0x40`/`0x80` (`ps2sdk` `sifman.c` L175, 216, 289).
+- **`H-SIO2-01` (`GUESS`, Decision #2 Option A)**: Both Memory Card slots default to empty (`RECV1 = 0x1D100`, reply `0xFF`) while `Sio2MemCardSlot::new_blank_8mb()` probe responder (`0x11`/`0x26`/`0x27`/`0x28`/`0x81`/`0xBF`) is unit-tested and ready for Step 3 backing storage; `SIO2` Port 0 defaults to a connected DualShock 2 in neutral idle (`0x40..=0x4F`), Port 1 disconnected.
+- **`H-RDRAM-01` (`GUESS`)**: `0x1000_F410` auto-clears bit 31 (`data & !0x8000_0000`) immediately on write (matching `MCH_RICM` `0x1000_F430` in `ps2tek` L746 and unblocking `scph10000` `Initialize memory` at `0x9FC4_17B0`).
+
+### 22.3 Phase 3a Step 2 Multi-BIOS LLE Verification Milestones
+- **`0100JC20000117` (`ProtoKernel`, NTSC-J, both with companions and `--no-companions`)**:
+  - IOP clears `TIMRMAN` (`0x1F80_14A4`, formerly stuck at `14,286,824` EE / `1,785,853` IOP cycles) and boots cleanly through `SIFMAN`/`SIFCMD`/`CDVDMAN`/`SIO2MAN` into its `SIF_MSFLG` wait loop (`IOP PC = 0x0001_5D8C`, zero IOP register errors).
+  - EE clears `Initialize memory` (`0x1000_F410`), initializes 32 MB RDRAM & all 39 COP0 TLB entries, prints 204 bytes of retail EE kernel console output (`# Initialize memory`, `# Total accessable memory size: 32 MB`, `# TLB spad=0 kernel=1:12 default=13:30 extended=31:38`, `# Initialize Start.`, `# Initialize GS ...`), and stops strictly fail-fast at **`EE PC = 0x8000_AA90`** (`ee_cycles = 15,320,008`, `iop_cycles = 1,915,000`) writing `0x0003` to `0x1A00_0008` (`EXP1` / early GS video encoder control, Step 3 target).
+- **`0160AC20020207` (`FatDsp`, NTSC-U), `0200EC20040614` (`SlimDragon`, PAL), & `0200AC20040614` (`SlimDragon`, NTSC-U)**:
+  - All three clear `EE PC = 0x9FC4_2B2C` (`0x1F80_3204` `BOARDINF`) cleanly and advance to **`EE PC = 0x9FC4_30D4`** (`70,141`–`70,145` EE cycles, `8,767`–`8,768` IOP cycles), stopping strictly fail-fast on `0x1F80_1472` (`DEV9_R_1472`, Step 3 target).
+
+
 
 
 
