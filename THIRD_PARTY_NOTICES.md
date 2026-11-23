@@ -11,6 +11,7 @@ This project includes reference constants and algorithmic attribution derived fr
 - **Source files referenced**:
   - `Source/ee/MA_VU_Lower.cpp`, `Source/ee/Vpu.cpp`, `Source/ee/Vif1.cpp`, `Source/ee/GIF.cpp`, `Source/ee/Dmac_Channel.cpp`, `Source/ee/DMAC.cpp` (commit `af025c07c86323fa2edaa3cba5b8a63b9a025563`, `2026-03-11`; `master` HEAD `1f27232772e484bfb79364b751b84f41f4c87481`, dates read `2026-11-15` & `2026-11-22`) -> `crates/ps2-core/src/vu/efu.rs` (`ESIN`, `EEXP`, and `EATAN*` polynomial approximation constants and evaluation formulas/sequences), `crates/ps2-core/src/vu/micro.rs` (`XTOP`/`XITOP`/`XGKICK` encodings), `crates/ps2-core/src/gif/mod.rs` (`PATH1` VU1 memory wraparound), and `crates/ps2-core/src/bus/dmac.rs` (`DMAC D1` `VIF1` `DIR == 0` hardware `GS -> EE` VRAM readback direction)
   - `Source/gs/GSHandler.h`, `Source/gs/GSHandler.cpp`, `Source/gs/GsPixelFormats.h`, `Source/gs/GsPixelFormats.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL_Shader.cpp`, `Source/gs/GSH_OpenGL/GSH_OpenGL_Texture.cpp`, `Source/gs/GSH_Vulkan/GSH_Vulkan.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanDrawDesktop.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanDrawUtils.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanMemoryUtils.cpp`, `Source/gs/GSH_Vulkan/GSH_VulkanPresent.cpp` (`master` commit `1f27232772e484bfb79364b751b84f41f4c87481`, dates read `2026-11-15`, `2026-11-20`, & `2026-11-22`) -> `crates/ps2-gs/src/vram.rs` (GS VRAM page/block/column swizzle tables and dimensions), `crates/ps2-gs/src/regs.rs` (GS internal and privileged display register bit-field layouts), `crates/ps2-gs/src/texture.rs`, `crates/ps2-gs/src/fragment.rs`, `crates/ps2-gs/src/raster.rs` (nearest/bilinear/mipmapped texturing, CLUT swizzle, Step 3b per-fragment pipeline stage order, and 16-bit alpha/pixel conversions), and `crates/ps2-gs/src/pcrtc.rs` (PCRTC display rectangle derivation, interlaced frame-mode half-height, and `0x80 = 1.0` layer merge alpha saturation)
+  - `Source/OpticalMedia.cpp`, `Source/DiskUtils.cpp`, `Source/ISO9660/ISO9660.cpp`, `Source/iop/Iop_Cdvdman.cpp` (`master` commit `1f27232772e484bfb79364b751b84f41f4c87481`, date read `2026-11-22`) -> `crates/ps2-cdvd/src/disc.rs`, `cue.rs`, `iso9660.rs`, `rtc.rs` (single-layer DVD sector ceiling, dual-layer secondary PVD scan heuristic, 2352-byte CD Mode 2 XA vs Mode 1 offsets, `SYSTEM.CNF` serial parsing, and RTC BCD byte layout)
 
 ### Exact License Text (`License.txt`)
 
@@ -54,6 +55,10 @@ DAMAGE.
   - `common/include/gs_psm.h`
   - `ee/libgs/include/libgs.h`
   - `ee/libgs/src/dma.c`, `ee/dma/src/dma.c`, `ee/dma/include/dma.h`
+  - `common/include/dev5_mmio_hwport.h`, `common/include/iop_regs.h`, `common/include/libcdvd-common.h`
+  - `iop/cdvd/cdvdman/src/cdvdman.c`, `ee/rpc/cdvd/src/scmd.c`
+  - `ee/kernel/include/osd_config.h`, `ee/kernel/src/osd_config.c`, `ee/kernel/include/rom0_info.h`, `ee/kernel/src/rom0_info.c`
+  - `iop/fs/romdrv/include/romdrv.h`, `iop/fs/romdrv/src/romdrv.c`, `iop/fs/adddrv/src/adddrv.c`, `iop/fs/addrom2/src/addrom2.c`, `iop/fs/eromdrv/src/eromdrv.c`
 - **Permissive-license & non-code hardware-fact usage rationale**:
   - `ps2sdk`'s root `LICENSE` is `AFL-2.0` (a permissive, OSI-approved academic license compatible with this workspace's permissive-only rule).
   - Moreover, no C source code or macro text from `ps2sdk` was copied into the repository. Only factual hardware register bit offsets, masks, and `PSM` numeric opcodes were consulted (and cross-checked with `local/ps2tek/index.html` and BSD-2 `Play!`), re-expressed in independent Rust structs in `crates/ps2-gs/src/regs.rs` and `crates/ps2-gs/src/vram.rs`.

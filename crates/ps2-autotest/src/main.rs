@@ -6,6 +6,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::Parser;
+use ps2_cdvd::{
+    find_file, load_bios_companions, open_disc_image, parse_pvd, parse_system_cnf, read_file,
+    BiosCompanions, MAX_SYSTEM_CNF_BYTES,
+};
 use ps2_core::bus::{
     Bus, UnimplementedDmaTransfer, UnimplementedEeRegister, UnimplementedIopRegister,
 };
@@ -43,9 +47,18 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     bench_runs: usize,
 
-    /// Boot the PS2 BIOS image from reset (`0xBFC0_0000`) in coupled `(EE + IOP)` LLE mode until the first blocker.
+    /// Boot a PS2 BIOS image from reset (`0xBFC0_0000`) in coupled `(EE + IOP)` LLE mode until the first blocker.
+    /// Optionally pass a BIOS file/directory path directly (`--boot-bios <BIOS_PATH>`); otherwise falls back to `--bios`.
+    #[arg(long, num_args = 0..=1, value_name = "BIOS_PATH")]
+    boot_bios: Option<Option<PathBuf>>,
+
+    /// Optional `.iso` / `.cue` / `.bin` disc image to mount during `--boot-bios`.
+    #[arg(long, value_name = "DISC_PATH")]
+    disc: Option<PathBuf>,
+
+    /// Ignore adjacent companion files (`.mec`, `.nvm`, `.rom1`, `.rom2`, `.erom`) during `--boot-bios` to test clean-room synthesis.
     #[arg(long)]
-    boot_bios: bool,
+    no_companions: bool,
 
     /// Path to the `ps2autotests` repository root or its `tests/` directory.
     #[arg(
@@ -1149,14 +1162,22 @@ struct BiosBootReport {
     bus: Bus,
 }
 
-fn run_bios_boot_bytes(
+fn run_bios_boot_with_options(
     bios_bytes: &[u8],
+    companions: Option<&BiosCompanions>,
+    disc: Option<Box<dyn ps2_cdvd::DiscImage>>,
     max_ee_cycles: u64,
 ) -> Result<BiosBootReport, &'static str> {
     let mut ee = EeCpuState::new();
     let mut iop = IopCpuState::new();
     let mut bus = Bus::new();
     bus.load_bios(bios_bytes)?;
+    if let Some(comp) = companions {
+        bus.load_bios_companions(comp);
+    }
+    if let Some(img) = disc {
+        bus.cdvd.attach_disc(img);
+    }
 
     let mut ee_cycles = 0u64;
     let mut iop_cycles = 0u64;
@@ -1246,7 +1267,12 @@ fn run_bios_boot_bytes(
     })
 }
 
-fn run_bios_boot(bios_path: &Path, max_ee_cycles: u64) -> ExitCode {
+fn run_bios_boot(
+    bios_path: &Path,
+    disc_path: Option<&Path>,
+    no_companions: bool,
+    max_ee_cycles: u64,
+) -> ExitCode {
     let resolved_path = if bios_path.is_dir() {
         bios_path.join("scph10000.bin")
     } else {
@@ -1264,15 +1290,108 @@ fn run_bios_boot(bios_path: &Path, max_ee_cycles: u64) -> ExitCode {
         }
     };
 
-    let report = match run_bios_boot_bytes(&bios_bytes, max_ee_cycles) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("ERROR: {err}");
-            return ExitCode::FAILURE;
+    let companions = if no_companions {
+        None
+    } else {
+        match load_bios_companions(&resolved_path) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                eprintln!(
+                    "ERROR: failed to load BIOS companion files next to {}: {err}",
+                    resolved_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
         }
     };
 
-    println!("=== LLE BIOS BOOT REPORT ===");
+    let mut disc_summary: Option<String> = None;
+    let disc = if let Some(dp) = disc_path {
+        match open_disc_image(dp) {
+            Ok(mut img) => {
+                let dtype = img.disc_type();
+                let serial = parse_pvd(img.as_mut())
+                    .ok()
+                    .and_then(|vol| find_file(img.as_mut(), &vol, "SYSTEM.CNF;1").ok())
+                    .and_then(|entry| read_file(img.as_mut(), &entry, MAX_SYSTEM_CNF_BYTES).ok())
+                    .and_then(|bytes| parse_system_cnf(&String::from_utf8_lossy(&bytes)).serial);
+                disc_summary = Some(format!(
+                    "{:?} ({} sectors, serial={})",
+                    dtype,
+                    img.sector_count(),
+                    serial.as_deref().unwrap_or("<none>")
+                ));
+                Some(img)
+            }
+            Err(err) => {
+                eprintln!("ERROR: failed to open disc image {}: {err}", dp.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let report =
+        match run_bios_boot_with_options(&bios_bytes, companions.as_ref(), disc, max_ee_cycles) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("ERROR: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+    let bios_label = resolved_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("<bios>");
+
+    println!("=== LLE BIOS BOOT REPORT ({bios_label}) ===");
+    if let Some(ref info) = report.bus.bios_info {
+        println!(
+            "ROMVER: {} | Generation: {} | Region: {} | Video: {} | Date: {}",
+            info.romver_str(),
+            info.generation.as_str(),
+            info.region.as_str(),
+            info.video_mode.as_str(),
+            info.build_date_str()
+        );
+    } else {
+        println!("ROMVER: <not found>");
+    }
+    let mv = report.bus.cdvd.nvm.mechacon_version;
+    let mec_src = if report.bus.cdvd.nvm.loaded_from_mec_file {
+        "file"
+    } else {
+        "synthesized"
+    };
+    let nvm_src = if report.bus.cdvd.nvm.loaded_from_nvm_file {
+        "file"
+    } else {
+        "synthesized"
+    };
+    let rom1_desc = report
+        .bus
+        .rom1
+        .as_ref()
+        .map_or_else(|| "absent (0xFF)".to_owned(), |b| format!("{} B", b.len()));
+    let rom2_desc = report
+        .bus
+        .rom2
+        .as_ref()
+        .map_or_else(|| "absent (0xFF)".to_owned(), |b| format!("{} B", b.len()));
+    let erom_desc = report
+        .bus
+        .erom
+        .as_ref()
+        .map_or_else(|| "absent (0xFF)".to_owned(), |b| format!("{} B", b.len()));
+    println!(
+        "Companions: MEC=[{:02X},{:02X},{:02X},{:02X}] ({mec_src}) | NVM=({nvm_src}) | ROM1={rom1_desc} | ROM2={rom2_desc} | EROM={erom_desc}",
+        mv[0], mv[1], mv[2], mv[3]
+    );
+    if let Some(ref ds) = disc_summary {
+        println!("Disc: {ds}");
+    }
     println!(
         "Stopped on: {} at PC = 0x{:08X}",
         report.stop_cpu, report.stop_pc
@@ -1313,8 +1432,14 @@ fn main() -> ExitCode {
         .init();
 
     let args = Args::parse();
-    if args.boot_bios {
-        return run_bios_boot(&args.bios, args.max_cycles);
+    if let Some(ref boot_arg) = args.boot_bios {
+        let target_bios = boot_arg.as_deref().unwrap_or(args.bios.as_path());
+        return run_bios_boot(
+            target_bios,
+            args.disc.as_deref(),
+            args.no_companions,
+            args.max_cycles,
+        );
     }
 
     if let Some(elf_path) = args.elf.as_ref().or(args.test.as_ref()) {
@@ -1514,43 +1639,48 @@ mod tests {
     }
 
     #[test]
-    fn bios_boot_regression_guard_reaches_eeconf_if_local_bios_present() {
+    fn bios_boot_regression_guard_passes_eeconf_cdvd_if_local_bios_present() {
         let bios_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/bios");
-        let mut bios_bytes: Option<Vec<u8>> = None;
-        if let Ok(entries) = fs::read_dir(&bios_dir) {
+        let preferred = bios_dir.join("scph10000.bin");
+        let mut bios_path: Option<PathBuf> = None;
+        if preferred.is_file() {
+            bios_path = Some(preferred);
+        } else if let Ok(entries) = fs::read_dir(&bios_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() {
                     if let Ok(meta) = path.metadata() {
                         if meta.len() == 4 * 1024 * 1024 {
-                            if let Ok(bytes) = fs::read(&path) {
-                                bios_bytes = Some(bytes);
-                                break;
-                            }
+                            bios_path = Some(path);
+                            break;
                         }
                     }
                 }
             }
         }
 
-        let Some(bytes) = bios_bytes else {
+        let Some(path) = bios_path else {
+            println!("skipped");
+            return;
+        };
+        let Ok(bytes) = fs::read(&path) else {
             println!("skipped");
             return;
         };
 
-        let report =
-            run_bios_boot_bytes(&bytes, 5_000_000).expect("4 MB BIOS image should load cleanly");
+        let report = run_bios_boot_with_options(&bytes, None, None, 5_000_000)
+            .expect("4 MB BIOS image should load cleanly");
         assert!(
-            report.ee_cycles >= 2_180_464,
-            "expected ee_cycles >= 2,180,464, got {}",
+            report.ee_cycles > 2_180_464,
+            "expected BIOS boot to advance past old EECONF blocker (2,180,464 EE cycles), got {}",
             report.ee_cycles
         );
         assert!(
-            report.iop_cycles >= 272_558,
-            "expected iop_cycles >= 272,558, got {}",
+            report.iop_cycles > 272_558,
+            "expected BIOS boot to advance past old EECONF blocker (272,558 IOP cycles), got {}",
             report.iop_cycles
         );
-        assert_eq!(
+        assert_ne!(
             report.stop_reason,
             RunStopReason::UnimplementedIopRegister(UnimplementedIopRegister {
                 paddr: 0x1F40_2005,
@@ -1611,6 +1741,29 @@ mod tests {
                 .expect("--suite-dir alias should continue to parse");
         assert!(alias_parsed.gate);
         assert_eq!(alias_parsed.tests_dir, PathBuf::from("legacy/tests"));
+
+        let direct_bios = Args::try_parse_from([
+            "ps2-autotest",
+            "--boot-bios",
+            "local/bios/SCPH-70012.BIN",
+            "--no-companions",
+        ])
+        .expect("--boot-bios <PATH> should parse");
+        assert_eq!(
+            direct_bios.boot_bios,
+            Some(Some(PathBuf::from("local/bios/SCPH-70012.BIN")))
+        );
+        assert!(direct_bios.no_companions);
+
+        let flag_bios = Args::try_parse_from([
+            "ps2-autotest",
+            "--boot-bios",
+            "--bios",
+            "local/bios/scph10000.bin",
+        ])
+        .expect("bare --boot-bios with --bios should remain supported");
+        assert_eq!(flag_bios.boot_bios, Some(None));
+        assert_eq!(flag_bios.bios, PathBuf::from("local/bios/scph10000.bin"));
     }
 
     #[test]

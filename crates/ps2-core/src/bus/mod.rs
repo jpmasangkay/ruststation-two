@@ -21,6 +21,8 @@ pub mod rdram_mch;
 pub mod sif;
 pub mod timers;
 
+use ps2_cdvd::bios::{EROM_EARLY_PHYS_BASE, ROM1_PHYS_BASE, ROM2_PHYS_BASE};
+use ps2_cdvd::{BiosCompanions, BiosInfo, CdvdController};
 use ps2_common::Reg128;
 
 use crate::gif::GifUnit;
@@ -367,6 +369,18 @@ pub struct Bus {
     // TODO(verify): `ps2tek` `#memorymap` line 106 (`FETCHED`) lists `FFFE0000h (KSEG2) Cache control` without
     // per-offset bitfields (`0xFFFE_0130` `BIU_CONFIG` and `0xFFFE_0140..=0xFFFE_014F`).
     pub iop_cache_ctrl: [u32; 8],
+    /// CDVD optical drive controller & Mechacon/NVM interface (`0x1F40_2000..=0x1F40_203A`).
+    pub cdvd: CdvdController,
+    /// Parsed `ROMVER` metadata for the currently loaded 4 MB BIOS image (if valid `ROMDIR` found).
+    pub bios_info: Option<BiosInfo>,
+    /// Optional `rom1:` DVD Player ROM mapped at `0x1E00_0000` (`ps2sdk` `adddrv.c`, `FETCHED`).
+    pub rom1: Option<Box<[u8]>>,
+    /// Optional `rom2:` Chinese font/boot ROM mapped at `0x1E40_0000` (`ps2sdk` `addrom2.c`, `FETCHED`).
+    pub rom2: Option<Box<[u8]>>,
+    /// Optional `erom:` Encrypted DVD Player ROM (`0x1E04_0000` or `0x1E08_0000`, `ps2sdk` `eromdrv.c`).
+    pub erom: Option<Box<[u8]>>,
+    /// Active physical base address of `self.erom`.
+    erom_phys_base: u32,
     /// Graphics Synthesizer Interface (`GIF`, `0x1000_3000..=0x1000_30AF`, `0x1000_6000..=0x1000_6FFF`).
     pub gif: GifUnit,
     /// Vector Unit Interface 0 (`VIF0`, `0x1000_3800..=0x1000_3970`, `0x1000_4000..=0x1000_4FFF`).
@@ -420,6 +434,12 @@ impl Bus {
             iop_gm_if: 0,
             iop_post2: 0,
             iop_cache_ctrl: [0; 8],
+            cdvd: CdvdController::new(),
+            bios_info: None,
+            rom1: None,
+            rom2: None,
+            erom: None,
+            erom_phys_base: EROM_EARLY_PHYS_BASE,
             gif: GifUnit::new(),
             vif0: VifUnit::new(VifKind::Vif0),
             vif1: VifUnit::new(VifKind::Vif1),
@@ -432,13 +452,88 @@ impl Bus {
         }
     }
 
-    /// Load a 4 MB BIOS image into `self.bios`.
+    /// Load a 4 MB BIOS image into `self.bios`, parsing `ROMVER` (when present) and configuring
+    /// `self.cdvd` with matching clean-room NVM/Mechacon defaults.
     pub fn load_bios(&mut self, bios_bytes: &[u8]) -> Result<(), &'static str> {
         if bios_bytes.len() != BIOS_SIZE {
             return Err("BIOS image must be exactly 4 MB (4,194,304 bytes)");
         }
         self.bios.copy_from_slice(bios_bytes);
+        self.bios_info = ps2_cdvd::parse_bios_info(bios_bytes).ok();
+        if let Some(ref info) = self.bios_info {
+            self.cdvd.configure_for_bios(info, None);
+        }
         Ok(())
+    }
+
+    /// Attach optional BIOS companion images (`.mec`, `.nvm`, `.rom1`, `.rom2`, `.erom`).
+    pub fn load_bios_companions(&mut self, companions: &BiosCompanions) {
+        self.rom1 = companions.rom1.clone();
+        self.rom2 = companions.rom2.clone();
+        self.erom = companions.erom.clone();
+        self.erom_phys_base = companions.erom_phys_base(self.bios_info.as_ref());
+
+        if let Some(ref info) = self.bios_info {
+            self.cdvd.configure_for_bios(info, Some(companions));
+        } else {
+            if let Some(mec) = companions.mec {
+                self.cdvd.nvm.mechacon_version = mec;
+                self.cdvd.nvm.loaded_from_mec_file = true;
+            }
+            if let Some(nvm) = companions.nvm {
+                self.cdvd.nvm.data = nvm;
+                self.cdvd.nvm.loaded_from_nvm_file = true;
+            }
+        }
+    }
+
+    /// Read a byte from the optional extended ROM window (`0x1E00_0000..=0x1E7F_FFFF`: `rom1:`,
+    /// `erom:`, `rom2:`), returning `0xFF` (open-bus unpopulated flash) for unpopulated regions.
+    #[inline]
+    fn read_ext_rom_byte(&self, paddr: u32) -> u8 {
+        if let Some(ref rom1) = self.rom1 {
+            if paddr >= ROM1_PHYS_BASE {
+                let off = (paddr - ROM1_PHYS_BASE) as usize;
+                if off < rom1.len() {
+                    return rom1[off];
+                }
+            }
+        }
+        if let Some(ref erom) = self.erom {
+            if paddr >= self.erom_phys_base {
+                let off = (paddr - self.erom_phys_base) as usize;
+                if off < erom.len() {
+                    return erom[off];
+                }
+            }
+        }
+        if let Some(ref rom2) = self.rom2 {
+            if paddr >= ROM2_PHYS_BASE {
+                let off = (paddr - ROM2_PHYS_BASE) as usize;
+                if off < rom2.len() {
+                    return rom2[off];
+                }
+            }
+        }
+        0xFF
+    }
+
+    #[inline]
+    fn read_ext_rom16(&self, paddr: u32) -> u16 {
+        let aligned = paddr & !1;
+        let b0 = self.read_ext_rom_byte(aligned);
+        let b1 = self.read_ext_rom_byte(aligned.wrapping_add(1));
+        u16::from_le_bytes([b0, b1])
+    }
+
+    #[inline]
+    fn read_ext_rom32(&self, paddr: u32) -> u32 {
+        let aligned = paddr & !3;
+        let b0 = self.read_ext_rom_byte(aligned);
+        let b1 = self.read_ext_rom_byte(aligned.wrapping_add(1));
+        let b2 = self.read_ext_rom_byte(aligned.wrapping_add(2));
+        let b3 = self.read_ext_rom_byte(aligned.wrapping_add(3));
+        u32::from_le_bytes([b0, b1, b2, b3])
     }
 
     /// Write a COP0 TLB entry at `index` (`0..48`) and update the software `vtlb`.
@@ -891,6 +986,9 @@ impl Bus {
                         }
                     }
                 }
+                HardwareEventKind::CdvdNcmdComplete if self.cdvd.complete_pending_ncmd() => {
+                    self.iop_intc.raise_irq(IopIrqFlags::CDVD);
+                }
                 _ => {}
             }
         }
@@ -1108,6 +1206,9 @@ impl Bus {
 
     #[cold]
     fn read_mmio8(&mut self, paddr: u32) -> u8 {
+        if (0x1E00_0000..=0x1E7F_FFFF).contains(&paddr) {
+            return self.read_ext_rom_byte(paddr);
+        }
         match paddr & !3 {
             0x1000_0000..=0x1000_1FFF
             | 0x1000_3000..=0x1000_30FF
@@ -1143,6 +1244,9 @@ impl Bus {
 
     #[cold]
     fn read_mmio16(&mut self, paddr: u32) -> u16 {
+        if (0x1E00_0000..=0x1E7F_FFFF).contains(&paddr) {
+            return self.read_ext_rom16(paddr);
+        }
         match paddr & !3 {
             0x1000_0000..=0x1000_1FFF
             | 0x1000_3000..=0x1000_30FF
@@ -1178,6 +1282,9 @@ impl Bus {
 
     #[cold]
     fn read_mmio32(&mut self, paddr: u32) -> u32 {
+        if (0x1E00_0000..=0x1E7F_FFFF).contains(&paddr) {
+            return self.read_ext_rom32(paddr);
+        }
         match paddr {
             0x1000_0000..=0x1000_1FFF => self.timers.read32(paddr),
             0x1000_3000..=0x1000_30FF => self.gif.read32(paddr, self.gs.busdir_gs_to_ee()),
@@ -1227,6 +1334,13 @@ impl Bus {
 
     #[cold]
     fn write_mmio8(&mut self, paddr: u32, val: u8) {
+        if (0x1E00_0000..=0x1E7F_FFFF).contains(&paddr) {
+            tracing::debug!(
+                paddr = format_args!("0x{paddr:08X}"),
+                "EE ignored write8 to extended ROM window"
+            );
+            return;
+        }
         if paddr == 0x1000_F180 {
             // KPUTCHAR register (`ps2tek` `https://psi-rockin.github.io/ps2tek/#iomaps`):
             // captures kernel serial console character output.
@@ -1261,6 +1375,13 @@ impl Bus {
 
     #[cold]
     fn write_mmio16(&mut self, paddr: u32, val: u16) {
+        if (0x1E00_0000..=0x1E7F_FFFF).contains(&paddr) {
+            tracing::debug!(
+                paddr = format_args!("0x{paddr:08X}"),
+                "EE ignored write16 to extended ROM window"
+            );
+            return;
+        }
         match paddr & !3 {
             0x1000_0000..=0x1000_1FFF
             | 0x1000_3000..=0x1000_30FF
@@ -1290,6 +1411,13 @@ impl Bus {
 
     #[cold]
     fn write_mmio32(&mut self, paddr: u32, val: u32) {
+        if (0x1E00_0000..=0x1E7F_FFFF).contains(&paddr) {
+            tracing::debug!(
+                paddr = format_args!("0x{paddr:08X}"),
+                "EE ignored write32 to extended ROM window"
+            );
+            return;
+        }
         match paddr {
             0x1000_0000..=0x1000_1FFF => self.timers.write32(paddr, val),
             0x1000_3000..=0x1000_30FF => {
@@ -1424,12 +1552,54 @@ impl Bus {
         }
     }
 
+    /// Read an 8-bit byte from CDVD MMIO (`0x1F40_2000..=0x1F40_203F`).
+    #[cold]
+    fn iop_read_cdvd8(&mut self, paddr: u32) -> u8 {
+        let offset = (paddr - 0x1F40_2000) as u8;
+        match self.cdvd.read_reg(offset) {
+            Ok(b) => b,
+            Err(_) => {
+                self.record_unimplemented_iop_reg(paddr, 1, false, 0);
+                0
+            }
+        }
+    }
+
+    /// Write an 8-bit byte to CDVD MMIO (`0x1F40_2000..=0x1F40_203F`), scheduling async N-command
+    /// completion and asserting IOP `IRQ2` (`IopIrqFlags::CDVD`) when triggered.
+    #[cold]
+    fn iop_write_cdvd8(&mut self, paddr: u32, val: u8) {
+        let offset = (paddr - 0x1F40_2000) as u8;
+        match self.cdvd.write_reg(offset, val) {
+            Ok(eff) => {
+                if eff.cancel_ncmd {
+                    self.scheduler
+                        .cancel_by_kind(HardwareEventKind::CdvdNcmdComplete);
+                }
+                if let Some(delay) = eff.schedule_ncmd_ee_cycles {
+                    self.scheduler
+                        .cancel_by_kind(HardwareEventKind::CdvdNcmdComplete);
+                    self.scheduler
+                        .schedule(delay, HardwareEventKind::CdvdNcmdComplete);
+                }
+                if eff.raise_cdvd_irq {
+                    self.iop_intc.raise_irq(IopIrqFlags::CDVD);
+                }
+            }
+            Err(_) => {
+                self.record_unimplemented_iop_reg(paddr, 1, true, u32::from(val));
+            }
+        }
+    }
+
     /// Read an 8-bit byte from the R3000A IOP virtual address space.
     #[inline]
     pub fn iop_read8(&mut self, vaddr: u32) -> u8 {
         let paddr = Self::iop_translate_addr(vaddr);
         match paddr {
             0x0000_0000..=0x007F_FFFF => self.iop_ram[(paddr as usize) & (IOP_RAM_SIZE - 1)],
+            0x1E00_0000..=0x1E7F_FFFF => self.read_ext_rom_byte(paddr),
+            0x1F40_2000..=0x1F40_203F => self.iop_read_cdvd8(paddr),
             0x1F80_0000..=0x1F80_03FF => {
                 self.iop_scratchpad[(paddr as usize) & (IOP_SCRATCHPAD_SIZE - 1)]
             }
@@ -1462,6 +1632,12 @@ impl Bus {
         match paddr {
             0x0000_0000..=0x007F_FFFF => {
                 read_le_u16(&self.iop_ram, (paddr as usize) & (IOP_RAM_SIZE - 2))
+            }
+            0x1E00_0000..=0x1E7F_FFFF => self.read_ext_rom16(paddr),
+            0x1F40_2000..=0x1F40_203E => {
+                let lo = u16::from(self.iop_read_cdvd8(paddr));
+                let hi = u16::from(self.iop_read_cdvd8(paddr.wrapping_add(1)));
+                lo | (hi << 8)
             }
             0x1F80_0000..=0x1F80_03FF => read_le_u16(
                 &self.iop_scratchpad,
@@ -1498,6 +1674,14 @@ impl Bus {
         match paddr {
             0x0000_0000..=0x007F_FFFF => {
                 read_le_u32(&self.iop_ram, (paddr as usize) & (IOP_RAM_SIZE - 4))
+            }
+            0x1E00_0000..=0x1E7F_FFFF => self.read_ext_rom32(paddr),
+            0x1F40_2000..=0x1F40_203C => {
+                let b0 = u32::from(self.iop_read_cdvd8(paddr));
+                let b1 = u32::from(self.iop_read_cdvd8(paddr.wrapping_add(1)));
+                let b2 = u32::from(self.iop_read_cdvd8(paddr.wrapping_add(2)));
+                let b3 = u32::from(self.iop_read_cdvd8(paddr.wrapping_add(3)));
+                b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
             }
             0x1F80_0000..=0x1F80_03FF => read_le_u32(
                 &self.iop_scratchpad,
@@ -1551,6 +1735,15 @@ impl Bus {
         match paddr {
             0x0000_0000..=0x007F_FFFF => {
                 self.iop_ram[(paddr as usize) & (IOP_RAM_SIZE - 1)] = val;
+            }
+            0x1E00_0000..=0x1E7F_FFFF => {
+                tracing::debug!(
+                    vaddr = format_args!("0x{vaddr:08X}"),
+                    "IOP ignored write8 to extended ROM window"
+                );
+            }
+            0x1F40_2000..=0x1F40_203F => {
+                self.iop_write_cdvd8(paddr, val);
             }
             0x1F80_0000..=0x1F80_03FF => {
                 self.iop_scratchpad[(paddr as usize) & (IOP_SCRATCHPAD_SIZE - 1)] = val;
@@ -1606,6 +1799,16 @@ impl Bus {
                     (paddr as usize) & (IOP_RAM_SIZE - 2),
                     val,
                 );
+            }
+            0x1E00_0000..=0x1E7F_FFFF => {
+                tracing::debug!(
+                    vaddr = format_args!("0x{vaddr:08X}"),
+                    "IOP ignored write16 to extended ROM window"
+                );
+            }
+            0x1F40_2000..=0x1F40_203E => {
+                self.iop_write_cdvd8(paddr, (val & 0xFF) as u8);
+                self.iop_write_cdvd8(paddr.wrapping_add(1), (val >> 8) as u8);
             }
             0x1F80_0000..=0x1F80_03FF => {
                 write_le_u16(
@@ -1665,6 +1868,18 @@ impl Bus {
                     (paddr as usize) & (IOP_RAM_SIZE - 4),
                     val,
                 );
+            }
+            0x1E00_0000..=0x1E7F_FFFF => {
+                tracing::debug!(
+                    vaddr = format_args!("0x{vaddr:08X}"),
+                    "IOP ignored write32 to extended ROM window"
+                );
+            }
+            0x1F40_2000..=0x1F40_203C => {
+                let bytes = val.to_le_bytes();
+                for (i, &b) in bytes.iter().enumerate() {
+                    self.iop_write_cdvd8(paddr.wrapping_add(i as u32), b);
+                }
             }
             0x1F80_0000..=0x1F80_03FF => {
                 write_le_u32(
@@ -2837,5 +3052,71 @@ mod tests {
 
         assert_eq!(bus.pending_ee_mmio_error, None);
         assert_eq!(bus.dmac.unimplemented_transfer, None);
+    }
+
+    #[test]
+    fn iop_cdvd_mmio_async_ncmd_irq2_scmd_and_ext_rom_window() {
+        let mut bus = Bus::new();
+
+        // Unpopulated rom1/rom2/erom window returns 0xFF open-bus (Option A) without errors.
+        assert_eq!(bus.iop_read8(0xBE00_0000), 0xFF);
+        assert_eq!(bus.iop_read32(0xBE40_0000), 0xFFFF_FFFF);
+        assert_eq!(bus.read32(0xBE00_0000), 0xFFFF_FFFF);
+        assert_eq!(bus.pending_iop_mmio_error, None);
+        assert_eq!(bus.pending_ee_mmio_error, None);
+
+        // Attach synthetic companions and verify rom1/erom/rom2 + MEC override.
+        let companions = BiosCompanions {
+            mec: Some([0x02, 0x06, 0x00, 0x00]),
+            nvm: None,
+            rom1: Some(vec![0x12, 0x34, 0x56, 0x78].into_boxed_slice()),
+            rom2: Some(vec![0xAA, 0xBB, 0xCC, 0xDD].into_boxed_slice()),
+            erom: Some(vec![0xDE, 0xAD, 0xBE, 0xEF].into_boxed_slice()),
+            ..BiosCompanions::default()
+        };
+        bus.load_bios_companions(&companions);
+        assert_eq!(bus.iop_read32(0xBE00_0000), 0x7856_3412);
+        assert_eq!(bus.iop_read32(0xBE04_0000), 0xEFBE_ADDE);
+        assert_eq!(bus.iop_read32(0xBE40_0000), 0xDDCC_BBAA);
+
+        // S-command 0x03:0x00 MechaconVersion via IOP MMIO (0xBF40_2016..=0xBF40_2018).
+        assert_ne!(bus.iop_read8(0xBF40_2017) & 0x40, 0); // RFIFO empty
+        bus.iop_write8(0xBF40_2017, 0x00);
+        bus.iop_write8(0xBF40_2016, 0x03);
+        let mut mv = [0u8; 4];
+        for slot in &mut mv {
+            assert_eq!(bus.iop_read8(0xBF40_2017) & 0x40, 0);
+            *slot = bus.iop_read8(0xBF40_2018);
+        }
+        assert_eq!(mv, [0x02, 0x06, 0x00, 0x00]);
+        assert_ne!(bus.iop_read8(0xBF40_2017) & 0x40, 0);
+
+        // Async N-command (Standby = 0x02) -> busy until Scheduler fires CdvdNcmdComplete -> IRQ2.
+        assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x40);
+        bus.iop_write8(0xBF40_2004, 0x02);
+        assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x80);
+        assert_eq!(bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(), 0);
+
+        bus.step_timers(ps2_cdvd::controller::NCMD_QUICK_EE_CYCLES as u32);
+        assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x40);
+        assert_eq!(bus.iop_read8(0xBF40_2008), 0x02);
+        assert_ne!(bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(), 0);
+
+        // W1C acknowledge CDVD I_STAT.
+        bus.iop_write8(0xBF40_2008, 0x02);
+        assert_eq!(bus.iop_read8(0xBF40_2008), 0x00);
+
+        // Undocumented CDVD offset (0x1F40_2009) still fails fast cleanly.
+        assert_eq!(bus.pending_iop_mmio_error, None);
+        let _ = bus.iop_read8(0xBF40_2009);
+        assert_eq!(
+            bus.pending_iop_mmio_error,
+            Some(UnimplementedIopRegister {
+                paddr: 0x1F40_2009,
+                width: 1,
+                is_write: false,
+                value: 0,
+            })
+        );
     }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "ps2-cdvd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

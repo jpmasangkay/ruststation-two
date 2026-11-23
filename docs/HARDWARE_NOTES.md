@@ -779,6 +779,33 @@ Implemented strictly from clean-room primary sources (`local/ps2tek/index.html` 
 - Rejects external PCSX2 `0xFFFF_FFFF` extended headers and unknown `state_version` / `state_size` fail-fast (`G-037`) rather than guessing unverified PCSX2 `FreezeData` internals.
 - Verified with synthetic clean-room `.gsp -> .gs` and `.gsp -> .gs.zst` encode/replay round-trips matching direct `.gsp` renders bit-for-bit across `04`, `05`, `06`, `10`, and `20`, plus multi-frame `--frame-range`, `ReadFIFO2`, and mid-stream `Registers` page flips.
 
+---
+
+## 21. `ps2-cdvd` Controller, Multi-BIOS `ROMVER`/NVM, & Disc Media — Phase 3a Step 1
+
+### 21.1 Primary Sources (`FETCHED`) & Cross-Source Conflicts Resolved
+- **Primary sources**: `local/ps2tek/index.html` (`#cdvd`, `#biosfilestructure`, L3140–3434, L4585–4655), `ps2sdk` (`AFL-2.0`, commit `b04e8973`: `common/include/dev5_mmio_hwport.h`, `common/include/iop_regs.h`, `common/include/libcdvd-common.h`, `iop/cdvd/cdvdman/src/cdvdman.c`, `ee/kernel/include/osd_config.h`, `ee/kernel/src/osd_config.c`, `ee/kernel/src/rom0_info.c`, `ee/rpc/cdvd/src/scmd.c`, `iop/fs/romdrv/src/romdrv.c`, `iop/fs/adddrv/src/adddrv.c`, `iop/fs/addrom2/src/addrom2.c`, `iop/fs/eromdrv/src/eromdrv.c`), and `Play!` (`BSD-2-Clause`, commit `1f272327`: `Source/OpticalMedia.cpp`, `Source/DiskUtils.cpp`, `Source/ISO9660/ISO9660.cpp`, `Source/iop/Iop_Cdvdman.cpp`).
+- **Resolved primary-source conflicts**:
+  1. **S-command result port**: `ps2tek` L3348 writes `1F402017h` (typo), whereas `ps2tek` L3251, `ps2sdk` `dev5_mmio_hwport.h` (`m_dev5_reg_018`), and `cdvdman.c` L5266 confirm **`0x1F40_2018`**.
+  2. **`0x40 OpenConfig` / `0x41 ReadConfig` / `0x42 WriteConfig`**: `ps2tek` L3420–3426 omits parameters and checksums, whereas `ps2sdk` `cdvdman.c` L8484–8605 proves `0x40` takes 3 parameter bytes `[mode, block_id, num_blocks]` (`<= 0x44`) and returns 1 status byte; `0x41` returns **16 bytes = 15 payload bytes + 1 byte 8-bit wrapping sum checksum** (`CDVDMAN` rejects checksum mismatches with `RC_fail status: 0x01`); `0x42` takes 16 bytes (`15` payload + `1` checksum) and returns 1 status byte; `0x43 CloseConfig` takes 0 params and returns 1 status byte.
+  3. **`0x09 WriteRTC` length**: `ps2tek` L3394 documents 8 parameter bytes (`[ignored, sec..year]`), whereas `ps2sdk` `cdvdman.c` L7971 passes 7 parameter bytes (`&clock->second`) and reads 1 status byte; `ps2-cdvd` accepts both 7-byte and 8-byte payloads.
+  4. **`0x1F40_2005` bit 6 polarity**: `ps2sdk` `iop_regs.h` L25 comment mislabels bit 6 as "result FIFO empty", whereas `ps2tek` L3175 and `ps2sdk` `cdvdman.c` L2260 (`(reg_005 & 0xC0) == 0x40`) prove bit 6 = `1` (Drive Ready) and bit 7 = `0` (Not Busy).
+  5. **`0x1F40_2017` bit 5**: `ps2tek` L3242 marks bits `0..=5` unknown, whereas `ps2sdk` `cdvdman.c` L5273 polls `while (!(reg_017 & 0x20))` on S-cmd recovery; bit 5 is held `1` when ready.
+- **Extended ROM window (`0x1E00_0000..=0x1E7F_FFFF`)**: `rom1:` at `0x1E00_0000` (`adddrv.c`), `rom2:` at `0x1E40_0000` (`addrom2.c`), `erom:` at `0x1E04_0000` (256 KiB `rom1`) or `0x1E08_0000` (512 KiB `rom1` / DVD Player 3.11 per `eromdrv.c` L138); unpopulated bytes return `0xFF` open-bus flash so `ADDDRV` prints `"ROM directory not found"` and continues booting cleanly when optional ROM companions are absent.
+
+### 21.2 Unconfirmed Hardware Assumptions (`H-CDVD-01..05`)
+- **`H-CDVD-01` (`GUESS`)**: Synthesized 4-byte `MechaconVersion` (`0x03:0x00`) values when companion `.mec` is absent (`ProtoKernel`: `[region, 0x01, 0x01, 0x00]`, `FatDsp`: `[region, 0x03, 0x06, 0x00]`, `SlimDragon`: `[region, 0x06, 0x00, 0x00]`).
+- **`H-CDVD-02` (`SEARCH-ONLY` / `GUESS`)**: Internal 1024-byte NVM EEPROM byte-offset layout (`config0`/`config1`/`config2`, `console_id`, `ilink_id`, `model_name`, `region_params`) across DSP vs Dragon Mechacon generations when companion `.nvm` is absent.
+- **`H-CDVD-03` (`GUESS`)**: Response payload/status details for `0x36 ReadRegionParams`, `0x1A BootCertify`, and `0x03:0xFD RenewalDate` on Slim/Dragon BIOSes.
+- **`H-CDVD-04` (`SEARCH-ONLY` / `GUESS`)**: Exact `erom:` base offset selection (`0x1E04_0000` vs `0x1E08_0000`) when `.erom` is loaded without `.rom1`.
+- **`H-CDVD-05` (`GUESS`)**: Simplified deterministic N-command completion latencies (`4,096` / `16,384` EE cycles) in Step 1; full spindle spin-up and seek-delta curves (`ps2tek` L3320–3339) deferred to Phase 3a Step 2.
+
+### 21.3 Phase 3a Step 1 Multi-BIOS LLE Verification Milestones
+- `0100JC20000117` (`ProtoKernel`, NTSC-J): passes `EECONF` (`0x1F40_2005`) identically with companion files and `--no-companions` synthesis, reaching `14,286,824` EE / `1,785,853` IOP cycles (`6.5x` past previous `2,180,464` EE cycle stop) and stopping at `IOP PC = 0x0000_819C` writing `0x1F80_14A4` (IOP Timer 5 Mode, `width=2`).
+- `0160AC20020207` (`FatDsp`, NTSC-U), `0200EC20040614` (`SlimDragon`, PAL), and `0200AC20040614` (`SlimDragon`, NTSC-U): parse `ROMVER` and case-insensitive companions cleanly (`.MEC`/`.NVM`/`.ROM1`/`.ROM2`/`.EROM` and `--no-companions` fallback) and stop at `EE PC = 0x9FC4_2B2C` reading `0x1F80_3204` (`width=1`, `70,064`–`70,068` EE cycles).
+
+
+
 
 
 

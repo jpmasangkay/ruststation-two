@@ -40,6 +40,8 @@ pub enum HardwareEventKind {
     GifTick,
     /// Complete a scheduled EE DMAC channel transfer (`channel_index`: `0..=9`).
     DmacChannelComplete(u8),
+    /// Complete a scheduled asynchronous CDVD N-command and assert IOP `IRQ2` (`CDVD`).
+    CdvdNcmdComplete,
     /// EE hardware timer compare/overflow check (`timer_index`: `0..=3`).
     EeTimer(u8),
     /// IOP hardware timer compare/overflow check (`timer_index`: `0..=5`).

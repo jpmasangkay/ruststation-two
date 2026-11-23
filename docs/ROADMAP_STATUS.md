@@ -24,7 +24,7 @@
 - Instantaneous stall-cycle drain inside `step_micro_liw` without proportional EE clock advance/stall.
 - `VU1` cycle-accurate parallel timing and cycle-accurate stall backpressure deferred to Phase 4.
 
-## Phase 2b Status: COMPLETE (Ready for `tag: phase2b-done`)
+## Phase 2b Status: COMPLETE (`tag: phase2b-done`)
 - **Safety & Lint Audit**: `0` `unsafe` blocks workspace-wide (`#![forbid(unsafe_code)]` in `ps2-gs` and `ps2-gs-runner`), `0` clippy warnings (`-D warnings`), `186 / 186` unit & integration tests passing (`18` `ps2-autotest`, `11` `ps2-common`, `99` `ps2-core`, `45` `ps2-gs`, `13` `ps2-gs-runner`).
 - **Gates (`cargo run --release -p ps2-autotest -- --gate`)**:
   - **Hardware Gate**: `51 / 52 PASSED`, `1 DEFERRED` (`vu/lower/efu.elf`), `0 FAILED`.
@@ -35,7 +35,14 @@
   - **`ps2-gs` Reference Software GS**: 4 MB swizzled eDRAM across all 13 pixel formats, `Host<->Local`/`Local->Local` transfers, all 7 primitive types, nearest/bilinear/mipmapped/trilinear texturing & `CSM1`/`CSM2` CLUTs, full Step 3b per-fragment pipeline (`SCANMSK`, `FGE`, `ATE`/`AFAIL`, `DATE`, `ZTE`, `ABE`/`PABE`, `DTHE`/`DIMX`, `COLCLAMP`, `FBA`, `FBMSK`), `AA1` line Z-suppress (`G-034`), and clean-room PCRTC scanout readout (`PMODE`/`SMODE2`/`DISPFB`/`DISPLAY`/`BGCOLOR`, `G-036`).
   - **End-to-End 3D Pipeline (`ps2-core`)**: `EE -> DMAC D1 -> VIF1 (MPG + BASE/OFST + STCYCL + UNPACK + MSCAL + FLUSH) -> VU1 (XTOP/XITOP/XGKICK + second-kick stall) -> GIF PATH1 -> ps2-gs -> DMAC D1 (VIF1 DIR=0, FDR=1, GS_BUSDIR=1) -> EE RDRAM`.
   - **`ps2-gs-runner`**: `.gsp` PNG dumper, standalone R5900 ELF32 emitter (`--emit-elf`), PCSX2 PNG diff tool (`--compare-png`), and clean-room Blueprint §7 binary `.gs` / `.gs.zst` replay (`--replay-gs`, `--frame-range`, `zstd` scoped strictly to `ps2-gs-runner`, `G-037`).
-- **Blueprint §10 Items Explicitly Deferred Beyond Phase 2b**:
-  - LLE BIOS reaching "Towers" / OSDSYS (blocked on Phase 3 `ps2-cdvd` at `IOP PC = 0x0000_AFA0`, CDVD `0x1F40_2005`).
-  - External commercial PCSX2 `.gs` dumps (no copyrighted assets committed; external PCSX2 `FreezeData` binary revisions unverified under clean-room GPL-3 isolation rule, `G-037`).
-  - `egui` desktop debugger UI (deferred to desktop UI crate in Phase 3/5).
+
+## Phase 3a Status: IN PROGRESS (`Step 1 COMPLETE — ps2-cdvd & Multi-BIOS ROMVER/NVM`)
+- **Safety & Tests**: `0` `unsafe` blocks workspace-wide (`#![forbid(unsafe_code)]` in `ps2-cdvd`, `ps2-gs`, `ps2-gs-runner`), `0` new external crates, `0` clippy warnings (`-D warnings`), `200 / 200` unit & integration tests passing (`18` `ps2-autotest`, `13` `ps2-cdvd`, `11` `ps2-common`, `100` `ps2-core`, `45` `ps2-gs`, `13` `ps2-gs-runner`).
+- **Completed (`Step 1`)**:
+  - **`crates/ps2-cdvd`**: `ROMDIR`/`ROMVER` parser, case-insensitive companion file loader (`.mec`/`.nvm`/`.rom1`/`.rom2`/`.erom`), clean-room 1024-byte NVM & Mechacon synthesizer, injectable deterministic RTC (`RtcClock`), CDVD controller (`0x1F40_2004..=0x1F40_203A`) N-command/S-command state machines (`0x40..=0x43` 15-byte + 8-bit sum checksum config blocks), `DiscImage` trait, `IsoImage` (2048 B + DVD-9 dual-layer detection), `BinCueImage` (2352 B Mode 2 XA / Mode 1 + `.cue` parser), bounded 64-sector cache, and ISO9660 + `SYSTEM.CNF` / serial (`SLUS-xxxxx`) / IEEE CRC32 parser.
+  - **`crates/ps2-core`**: Wired `CdvdController` into IOP MMIO (`0x1F40_2000..=0x1F40_203F`), `HardwareEventKind::CdvdNcmdComplete` -> `IopIrqFlags::CDVD` (`IRQ2`), and read-only `0x1E00_0000..=0x1E7F_FFFF` (`rom1:`/`erom:`/`rom2:`, returning `0xFF` open-bus when companions are absent).
+  - **Multi-BIOS LLE Boot Milestones (`--boot-bios`, both with companions and `--no-companions` synthesis)**:
+    - `ProtoKernel` (`0100JC20000117`, NTSC-J): unblocked `EECONF` (`0x1F40_2005`, old `2,180,464` EE cycles) and advanced **6.5x** to `14,286,824` EE / `1,785,853` IOP cycles; next blocker `IOP PC = 0x0000_819C` writing `0x1F80_14A4` (IOP Timer 5 Mode).
+    - `FatDsp` (`0160AC20020207`, NTSC-U) & `SlimDragon` (`0200EC20040614` PAL / `0200AC20040614` NTSC-U): parsed `ROMVER`/companions cleanly; next blocker `EE PC = 0x9FC4_2B2C` reading `0x1F80_3204` (`70,064`–`70,068` EE cycles).
+- **Deferred to Subsequent Phase 3a Steps**:
+  - IOP Hardware Timers `0..5` (`0x1F80_1100..=0x1F80_112C`, `0x1F80_1480..=0x1F80_14AC`), EE/IOP `0x1F80_3204` probe, IOP DMA Ch3 (`CDVD`) / SIF0-1 LLE DMA, SIO2 (`PADMAN`/`MCMAN`), `ps2-spu2`, and `.cso`/`.chd` compressed `DiscImage` codecs (`flate2`, `lz4_flex`, `chd`).
