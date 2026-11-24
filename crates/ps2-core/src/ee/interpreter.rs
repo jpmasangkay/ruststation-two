@@ -133,7 +133,7 @@ impl EeCpuState {
     /// Flush any accumulated cycles in the active [`Self::run_batch`] / [`Self::run_batch_hle`]
     /// into `COP0.Count` and [`Bus::step_timers`] and request a batch break after this instruction.
     #[inline(always)]
-    pub(super) fn flush_batch_before_io(&mut self, bus: &mut Bus) {
+    pub fn flush_batch_before_io(&mut self, bus: &mut Bus) {
         if self.batch_start_countdown > 0 {
             let elapsed = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
             if elapsed > 0 {
@@ -148,7 +148,7 @@ impl EeCpuState {
     /// Fast-path flush helper for EE loads and stores: skips flush on ordinary RAM/Scratchpad
     /// addresses and flushes before any MMIO, VU memory, IOP RAM, or unmapped access.
     #[inline(always)]
-    pub(super) fn flush_batch_if_io(&mut self, vaddr: u32, bus: &mut Bus) {
+    pub fn flush_batch_if_io(&mut self, vaddr: u32, bus: &mut Bus) {
         if self.batch_start_countdown > 0 && bus.is_ee_io_vaddr(vaddr) {
             self.flush_batch_before_io(bus);
         }
@@ -156,7 +156,7 @@ impl EeCpuState {
 
     /// Compute the maximum cycle budget for a single event-driven EE downcounting batch.
     #[inline]
-    fn compute_batch_budget(&self, bus: &Bus, max_cycles: u32) -> u32 {
+    pub fn compute_batch_budget(&self, bus: &Bus, max_cycles: u32) -> u32 {
         if max_cycles <= 1 || bus.vu0.running || bus.vu1.running {
             return max_cycles.min(1);
         }
@@ -185,6 +185,74 @@ impl EeCpuState {
             }
         }
         budget.max(1)
+    }
+
+    /// Initialize batch countdown and flush tracking before entering a JIT or interpreter sub-batch.
+    #[inline(always)]
+    pub fn begin_batch_window(&mut self, budget: u32) {
+        self.cycle_countdown = budget as i32;
+        self.batch_start_countdown = self.cycle_countdown;
+        self.batch_extra_cycles = 0;
+        self.batch_break = false;
+    }
+
+    /// Flush remaining elapsed cycles at the end of a sub-batch and return total EE cycles run
+    /// (including any mid-batch proportional VU0 interlock stalls).
+    #[inline(always)]
+    pub fn finish_batch_window(&mut self, bus: &mut Bus, budget: u32) -> u32 {
+        let rem = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
+        self.batch_start_countdown = 0;
+        if rem > 0 {
+            self.advance_cop0_count(rem);
+            bus.step_timers(rem);
+        }
+        let executed_in_sub = (budget as i32 - self.cycle_countdown).max(0) as u32;
+        let total = executed_in_sub.saturating_add(self.batch_extra_cycles);
+        self.batch_extra_cycles = 0;
+        total
+    }
+
+    /// Signal that the active batch loop must break and re-check interrupts/scheduler boundaries.
+    #[inline(always)]
+    pub fn request_batch_break(&mut self) {
+        self.batch_break = true;
+    }
+
+    /// Return `true` if a batch break was requested during the current sub-batch.
+    #[inline(always)]
+    pub const fn batch_break_requested(&self) -> bool {
+        self.batch_break
+    }
+
+    /// Execute a single decoded instruction on behalf of `ps2-jit` (used by fallback stubs for
+    /// `MMI`, `COP0`, `COP1`, `COP2`, `CACHE`, unaligned LSU, traps, and exceptions).
+    ///
+    /// Expects `self.cycle_countdown` to already reflect all instructions completed prior to
+    /// `instr_pc` so any `flush_batch_before_io` / `flush_batch_if_io` flushes the exact elapsed
+    /// cycle count. Returns `true` if the JIT block must exit immediately (control-flow change,
+    /// exception/`ERET`, bus diagnostic error, or I/O/COP0/COP2 batch break).
+    #[inline]
+    pub fn execute_instruction_for_jit(
+        &mut self,
+        instr: u32,
+        instr_pc: u32,
+        default_after: u32,
+        was_in_delay_slot: bool,
+        bus: &mut Bus,
+    ) -> bool {
+        self.pc = instr_pc;
+        self.next_pc = default_after;
+        self.in_delay_slot = was_in_delay_slot;
+        let outcome = self.execute_instruction(instr, instr_pc, was_in_delay_slot, bus);
+        if bus.pending_ee_mmio_error.is_some() || bus.dmac.unimplemented_transfer.is_some() {
+            self.last_error_pc = instr_pc;
+            self.batch_break = true;
+        }
+        if matches!(outcome, StepOutcome::ExceptionOrEret) {
+            self.batch_break = true;
+        }
+        self.commit_outcome(outcome, instr_pc, default_after, was_in_delay_slot);
+        self.batch_break || !matches!(outcome, StepOutcome::Normal)
     }
 
     /// Execute a single R5900 instruction at `self.pc`, advancing `COP0.Count` and EE hardware

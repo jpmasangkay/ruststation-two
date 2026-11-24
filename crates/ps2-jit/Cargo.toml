@@ -1,0 +1,15 @@
+[package]
+name = "ps2-jit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ps2-common = { path = "../ps2-common" }
+ps2-core = { path = "../ps2-core" }
+dynasm.workspace = true
+dynasmrt.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+tracing.workspace = true

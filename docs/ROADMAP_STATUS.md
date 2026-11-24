@@ -1,17 +1,22 @@
 # PS2 Emulator Roadmap Status (`docs/ROADMAP_STATUS.md`)
 
 ## Phase 1 Status: COMPLETE (`tag: phase1-done`)
+
 - **Hardware Gate**: `35 / 35 PASS` (`23` EE CPU/COP0/COP1/MMI/MMU + `5` EE DMAC/SPR + `7` IOP R3000A).
 - **LLE BIOS Boot (`Task 6b`)**: `PARTIAL` — reaches `EECONF` (`2,180,464` EE, `272,558` IOP cycles); stops at `IOP PC = 0x0000_AFA0` on CDVD `0x1F40_2005` (deferred to Phase 3 `ps2-cdvd`).
 
 ## Phase 2a Status: COMPLETE (`tags: phase2a-core`, `phase2a-done`, `51 / 52`, EFU partial)
+
 - **Hardware Gate**: `51 / 52 PASSED`, `1 DEFERRED`, `0 FAILED` (`cpu/vu0_macro` 2, `vu/` 6/7 pass, `dma/vif` 6, `gs/` 2).
 - **Deferred Suite (`vu/lower/efu.elf`)**: reason `"partial: 184/208 vectors; see HARDWARE_NOTES.md EFU section"` (`5` ops `16/16`, `8` ops `PARTIAL`, `0` fail).
 
 ## Speed Baseline (Release: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`)
-- **Phase 1+2a Bench (`52` suites, Phase 3a Step 5c event-driven `cycle_countdown` batching)**: `114,784,912` EE (`45` suites) + `30,724` IOP (`7` suites) — **EE Median `1.128 s` (`101.74 EE Mcycles/s`, `0.34x` of `294.912 MHz`, best `102.84 EE Mcycles/s`)**, **`2.00x` speedup** over pre-batching Step 4 (`50.79 EE Mcycles/s`, `2.253 s`); Phase 1 EE median `104.31 EE Mcycles/s` (best `105.14`), Phase 2a EE median `97.61 EE Mcycles/s` (best `99.24`), IOP median `7.573 ms` (`4.06 IOP Mcycles/s`). Full `78`-suite Hardware Gate completes in **`1.238 s`** (down from `2.852 s`). See `docs/PERFORMANCE_TARGETS.md`.
+
+- **Phase 3b Step 1 (`ps2-jit` x86-64 EE Basic-Block JIT + 4 GiB Fastmem, `52` suites)**: `114,784,912` EE (`45` suites) + `30,724` IOP (`7` suites) — **EE Median `0.344 s` (`333.30 EE Mcycles/s`, `1.13x` of `294.912 MHz`, best `333.67 EE Mcycles/s`)**, **`3.28x` speedup** over Step 5c interpreter (`101.74 EE Mcycles/s`) and **`6.56x`** over Step 4 (`50.79 EE Mcycles/s`); Phase 1 EE median **`358.97 EE Mcycles/s`** (`1.22x` real-time, best `360.47`), Phase 2a EE median **`281.44 EE Mcycles/s`** (best `284.64`); `--no-fastmem` EE median `218.37 EE Mcycles/s` (`0.74x` real-time, proving **`+52.6%`** net fastmem gain). Full `78`-suite Hardware Gate completes in **`0.441 s`** (`--gate --jit`).
+- **Phase 3a Step 5c Interpreter Oracle (`52` suites, event-driven `cycle_countdown` batching)**: **EE Median `1.128 s` (`101.74 EE Mcycles/s`, `0.34x` of `294.912 MHz`, best `102.84 EE Mcycles/s`)**, **`2.00x` speedup** over pre-batching Step 4 (`50.79 EE Mcycles/s`, `2.253 s`); IOP median `7.573 ms` (`4.06 IOP Mcycles/s`). See `docs/PERFORMANCE_TARGETS.md`.
 
 ## `GUESS` / `SEARCH-ONLY` / Untested-by-Hardware Areas (`docs/HARDWARE_NOTES.md`, `docs/GS_GUESSES.md`)
+
 - **EE/MCH/EXP2 Stubs (`GUESS`)**: `0x1000_F500`/`0x1000_F510` (`EeDmac::d_f500`/`d_f510`, `H-EE-F510-01`), non-`F430`/`F440` `RdramMch` slots (`TODO(verify)`), retail `BoardID = 0` at `0x1F80_3800` (`H-EXP2-01`), and EE Timer HBlank gate pulse width (`H-TMR-GATE-01`).
 - **GS Privileged (`SEARCH-ONLY` / `GUESS`)**: `GS_CSR` bits beyond `SIGNAL`/`FINISH` (`HSINT`, `VSINT`, `EDWINT`, `FLUSH`/`RESET`, `NFIELD`/`FIELD`, `FIFO`, `REV`/`ID = 0x551B`), second-`SIGNAL` stall, `GS_IMR`, PCRTC partial-alpha/16-bit/interlace edge cases (`G-036`), and clean-room `.gs` schema boundary (`G-037`).
 - **GIF / VU1 (`untested by hardware suites`)**: `IMT` intermittent preemption & `PATH3` save/restore (`GIF_P3CNT`/`GIF_P3TAG`), `M3R` boundary, `PSE`-gated debug reads, `REGLIST` odd-count discard, `XGKICK` FMAC startup latency & `P1Q`/`GIF_CNT[20..=29]` timing (`G-035`), `PACKED` edge descriptors.
@@ -19,10 +24,12 @@
 - **CPU/FPU/VU (`inferred` / Deferred)**: `BC1F`/`BC1T` chained delay slots; `ps2float` Booth-1 / `MADD` overflow / `(q25+1)>>1` rounding; VU FMAC plain-RTZ multiply (`H-VU-MUL-01`) & `MAC`/`Status` edge cases (`H-VU-MAC-01`, `H-VU-STAT-01`); `EFU` `x^2` stepping, RTZ `pi/4` (`0x3F49_0FDA`), and un-fitted `1..5` ULP / `2^-31` gaps.
 
 ## Known Timing Debt (Retired vs Phase 4)
+
 - **Retired in Phase 3a Step 5c:** Synchronous `finish_vu0_micro` replaced with proportional `wait_vu0_interlock` (`COP0.Count` + `Bus::step_timers(1)` + `UPPER_BIT_M` write release); instantaneous multi-cycle stall drain replaced with per-cycle `try_advance_stall_cycle`; per-instruction `EeTimers` replaced with lazy `EeTimer(0..=3)` scheduler events + `cycle_countdown` batching.
 - **Remaining (Phase 4):** Multi-threaded `VU1` (`MTVU`) parallel execution and cycle-accurate bus/stall backpressure.
 
 ## Phase 2b Status: COMPLETE (`tag: phase2b-done`)
+
 - **Safety & Lint Audit**: `0` `unsafe` blocks workspace-wide (`#![forbid(unsafe_code)]` in `ps2-gs` and `ps2-gs-runner`), `0` clippy warnings (`-D warnings`), `186 / 186` unit & integration tests passing (`18` `ps2-autotest`, `11` `ps2-common`, `99` `ps2-core`, `45` `ps2-gs`, `13` `ps2-gs-runner`).
 - **Gates (`cargo run --release -p ps2-autotest -- --gate`)**:
   - **Hardware Gate**: `51 / 52 PASSED`, `1 DEFERRED` (`vu/lower/efu.elf`), `0 FAILED`.
@@ -35,6 +42,7 @@
   - **`ps2-gs-runner`**: `.gsp` PNG dumper, standalone R5900 ELF32 emitter (`--emit-elf`), PCSX2 PNG diff tool (`--compare-png`), and clean-room Blueprint §7 binary `.gs` / `.gs.zst` replay (`--replay-gs`, `--frame-range`, `zstd` scoped strictly to `ps2-gs-runner`, `G-037`).
 
 ## Phase 3a Status: COMPLETE (`Step 5c COMPLETE — Ready for Phase 3b ps2-jit`)
+
 - **Safety, MSRV & Tests**: `0` `unsafe` blocks workspace-wide (`#![forbid(unsafe_code)]` in `ps2-cdvd`, `ps2-gs`, `ps2-gs-runner`, `ps2-spu2`), workspace MSRV `"1.89"`, `0` GPL/AGPL transitive dependencies across all `119` `Cargo.lock` packages, `0` clippy warnings (`-D warnings`), `262 / 262` unit & integration tests passing (`19` `ps2-autotest`, `23` `ps2-cdvd` / `19` `--no-default-features`, `11` `ps2-common`, `142` `ps2-core`, `46` `ps2-gs`, `13` `ps2-gs-runner`, `8` `ps2-spu2`).
 - **Hardware & GS Gates (`cargo run --release -p ps2-autotest -- --gate`)**:
   - **Hardware Gate**: `77 / 78 PASSED`, `1 DEFERRED` (`vu/lower/efu.elf`), `0 FAILED` (`35` Phase 1 + `17` Phase 2a + `26` Phase 3a Kernel HLE; `--bench` remains on the `52` Phase 1+2a suites for apples-to-apples throughput tracking).
@@ -72,3 +80,17 @@
   - **DMAC `MFIFO` & `STD`/`D_STADR` Drain (`crates/ps2-core/src/bus/dmac.rs`)**: `D_CTRL.MFD` (`VIF1`/`GIF` ring wrap `D_RBOR | (addr & D_RBSR)`), `D_STAT.MEIS` empty-stall & zero-spin `stalled` wakeups, external `REFE`/`REF`/`REFS` address preservation, `D8` (`fromSPR`) ring wrap, and strict `D_CTRL.STD` (`VIF1`/`GIF`/`SIF1` only).
   - **Lazy Event-Driven `EeTimers`, `cycle_countdown` Batching, `CACHE` Hook, & JIT Layout (`crates/ps2-core/src/{bus/timers.rs,mmu/vtlb.rs,ee/{state,interpreter}.rs,iop/interpreter.rs}`)**: O(1) pure `&self` `EeTimers::read32_at` + `HardwareEventKind::EeTimer(0..=3)` + `GATE`/`HOLD` (`SBUS` IRQ latch), Cache Line 0 `#[repr(C, align(64))]` `EeCpuState` layout verified via `std::mem::offset_of!`, `CACHE` (`0x2F`) I-cache invalidation epoch (`0x07`/`0x0B`/`0x0C`), `EeCpuState::{run_batch,run_batch_hle}` (`2.00x` interpreter speedup: `50.79 -> 101.74 EE Mcycles/s`), and coupled `IopTimeslice` (`256` EE = `32` IOP cycles) with exact `8:1` early `SIF` wakeup sync preserving bit-identical 4-BIOS `OSDSYS` parity.
 - **Next Phase**: Phase 3b (`ps2-jit` dynamic recompilers with differential testing against the Step 5c interpreter oracle).
+
+## Phase 3b Status: IN PROGRESS (`Step 1 COMPLETE — 4 GiB Fastmem Arena & x86-64 EE Basic-Block JIT`)
+
+- **Safety, Licensing & Tests**: `unsafe` strictly confined to `crates/ps2-common/src/vmem*` and `crates/ps2-jit/` with `// SAFETY:` on every block (`0` `unsafe` in `ps2-core`, `ps2-cdvd`, `ps2-gs`, `ps2-spu2`, `ps2-gs-runner`, `ps2-autotest`); strictly W^X dual-mapped code slabs (zero RWX pages); `0` GPL/AGPL transitive crates in `Cargo.lock` (`dynasm`/`dynasmrt` `MPL-2.0`); `0` clippy warnings (`-D warnings`); **`274 / 274`** workspace unit & integration tests passing (`20` `ps2-autotest`, `23` `ps2-cdvd`, `12` `ps2-common`, `143` `ps2-core`, `46` `ps2-gs`, `13` `ps2-gs-runner`, `9` `ps2-jit`, `8` `ps2-spu2`).
+- **Crate Dependency Direction (Decision #1 — Option A)**: `ps2-common -> ps2-core -> ps2-jit -> ps2-autotest` (acyclic; `ps2-core` stays `0` `unsafe` and platform-independent).
+- **Completed (`Step 1`)**:
+  - **`crates/ps2-common/src/vmem*`**: OS 4 GiB `FastmemArena` (`VirtualAlloc2`/`MapViewOfFile3` dynamically resolved from `kernelbase.dll` on Windows; `memfd_create`/`shm_open` + `mmap` on Unix) aligned to retail PS2 `InitTLB` `KUSEG`/`KSEG0`/`KSEG1` windows (incl. `48 KiB` Scratchpad guard and read-only BIOS), raw-pointer `ArenaView` (`NonNull<u8>` + `Arc`), lock-free `FastmemFaultSlot` + VEH/`sigaction` `RIP` redirect, and strict W^X `DualMappedSlab` (`R-X` + `RW-` views).
+  - **`crates/ps2-core`**: `GuestMemory` (`Owned` | `Arena`) backing RDRAM/Scratchpad/BIOS, Bus + DMAC 4 KB RDRAM SMC dirty bitmaps, `Vtlb::fastmem_divergent_pages()` + `tlb_epoch()`, and `EeCpuState` JIT batch hooks (keeping `0` `unsafe`).
+  - **`crates/ps2-jit`**: `HostCpuFeatures::detect()` (`AVX2+FMA`), single-page basic-block decoder (`MAX_BLOCK_INSNS = 64`) with branch + delay-slot fusion, bounded 32 MiB W^X `CodeCache` (`16 × 2 MiB` `DualMappedSlab`) with fixed `code_page_bitmap: Box<[u64; 128]>` + 4,096-entry direct-mapped L1 table + in-trampoline x86-64 `run_l1_loop`, native x86-64 lowering for scalar ALU/shifts/mul-div/branches/fastmem loads & stores + inline 4 KB SMC bitmap check, and strict W^X hot-MMIO VEH slow-path promotion (`VEH_PROMOTE_THRESHOLD = 2`).
+  - **`crates/ps2-autotest`**: `--jit`, `--diff-jit`, and `--no-fastmem` across single ELF, `--gate`, `--bench`, and `--boot-bios`.
+- **Verification Gates & Retail BIOS Parity (`Step 1`)**:
+  - **`--gate --jit`**, **`--gate --diff-jit`**, and **`--gate --jit --no-fastmem`**: **`77 / 78 PASSED, 1 DEFERRED, 0 FAILED`** (exact cycle, register, and stdout parity vs Step 5c interpreter oracle across all `78` hardware suites + `22/22` GS render + `22/22` GS ELF self-check).
+  - **4-BIOS Retail `OSDSYS` Parity (`--boot-bios --jit --stop-after-pcrtc-vblanks 30`)**: `scph10000.bin` (`309,491,100` cyc, `55,199` px, `368,698` GS writes, `7.012 s`), `SCPH-39001` (`358,683,600` cyc, `54,993` px, `381,612` writes, `8.422 s`), `SCPH-70004` PAL (`388,209,869` cyc, `63,402` px, `351,634` writes, `8.546 s`), and `SCPH-70012` (`363,602,850` cyc, `54,918` px, `381,612` writes, `7.443 s`) — **100% identical to Step 5c interpreter** with **`fastmem_active = true`, `divergent_tlb_pages = 0`** on all 4 families.
+- **Next (`Phase 3b Step 2`)**: Register allocator, direct block linking, native COP1 (`ps2float`) + MMI SIMD (`SSE4.1`/`AVX2+FMA`) lowering, and `VU0`/`VU1` + `IOP` dynamic recompilers.

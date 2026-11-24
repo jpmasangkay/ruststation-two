@@ -7,4 +7,7 @@ pub mod vmem;
 
 pub use ps2float::{ps2_clamp_f32_bits, Fcr31Flags, Ps2FloatResult};
 pub use types::Reg128;
-pub use vmem::VmemConfig;
+pub use vmem::{
+    ArenaView, DualMappedSlab, FastmemArena, FastmemError, FastmemFaultGuard, FastmemFaultSite,
+    FastmemFaultSlot, FastmemSlotGuard, GuestMemory, VmemConfig,
+};

@@ -390,6 +390,11 @@ pub struct EeDmac {
     pub unimplemented_transfer: Option<UnimplementedDmaTransfer>,
     /// Incremental BUSCLK state for scheduler-driven FIFO channels (`VIF0`, `VIF1`, `GIF`, `SIF0`, `SIF1`).
     fifo_dma: [FifoDmaState; DMAC_CHANNEL_COUNT],
+    /// 4 KB RDRAM page dirty bitmap (`8,192` bits = `128 x u64`) marked whenever DMAC writes to
+    /// EE Main RDRAM (`fromSPR`, `fromIPU`, `SIF0`, `VIF1` GS readback) for `ps2-jit` SMC coherence.
+    pub ram_write_dirty_bitmap: [u64; 128],
+    /// Fast summary flag indicating whether any bit in [`Self::ram_write_dirty_bitmap`] is set.
+    pub ram_write_dirty_any: bool,
 }
 
 impl Default for EeDmac {
@@ -428,7 +433,17 @@ impl EeDmac {
                 madr_in_mfifo: false,
                 stalled: false,
             }; DMAC_CHANNEL_COUNT],
+            ram_write_dirty_bitmap: [0; 128],
+            ram_write_dirty_any: false,
         }
+    }
+
+    /// Record a DMA write into EE Main RDRAM at physical byte offset `ram_off` for JIT SMC tracking.
+    #[inline(always)]
+    fn mark_ram_dirty(&mut self, ram_off: usize) {
+        let page = (ram_off & (EE_RAM_SIZE - 1)) >> 12;
+        self.ram_write_dirty_bitmap[page >> 6] |= 1u64 << (page & 63);
+        self.ram_write_dirty_any = true;
     }
 
     /// Return the active MFIFO drain channel from `D_CTRL.MFD` (`bits 2..=3`: `2 = VIF1`, `3 = GIF`,
@@ -859,6 +874,9 @@ impl EeDmac {
         };
         let dst_addr = self.channels[ch_idx].madr;
         write_dest_qwc(ram, scratchpad, dst_addr, qwc);
+        if (dst_addr & 0x8000_0000) == 0 {
+            self.mark_ram_dirty(dst_addr as usize);
+        }
 
         let update_stadr_sts = ((self.d_ctrl & d_ctrl_bits::STS_MASK) >> 4) == 3;
         let (new_madr, done_qwc) = {
@@ -1029,6 +1047,9 @@ impl EeDmac {
                 let qwc = ps2_common::Reg128::from_u32x4(w0, w1, w2, w3);
                 let dst_addr = self.channels[ch_idx].madr;
                 write_dest_qwc(ram, scratchpad, dst_addr, qwc);
+                if (dst_addr & 0x8000_0000) == 0 {
+                    self.mark_ram_dirty(dst_addr as usize);
+                }
 
                 let (is_cnts_or_normal, new_madr, done_qwc) = {
                     let ch = &mut self.channels[ch_idx];
@@ -1128,6 +1149,9 @@ impl EeDmac {
         };
         let dst_addr = self.channels[ch_idx].madr;
         write_dest_qwc(ram, scratchpad, dst_addr, qwc);
+        if (dst_addr & 0x8000_0000) == 0 {
+            self.mark_ram_dirty(dst_addr as usize);
+        }
 
         let ch = &mut self.channels[ch_idx];
         let spr_bit = dst_addr & 0x8000_0000;
@@ -1810,6 +1834,8 @@ impl EeDmac {
         let rbsr = self.d_rbsr & 0x7FFF_FFF0;
         let final_madr = {
             let ch = &mut self.channels[dmac_ch::FROM_SPR];
+            let dirty_bitmap = &mut self.ram_write_dirty_bitmap;
+            let mut wrote_any = false;
             for _ in 0..count {
                 let spr_off = (ch.sadr as usize) & (SCRATCHPAD_SIZE - 16);
                 let dst_madr = if wrap_mfifo {
@@ -1819,6 +1845,9 @@ impl EeDmac {
                 };
                 let ram_off = (dst_madr as usize) & (EE_RAM_SIZE - 16);
                 ram[ram_off..ram_off + 16].copy_from_slice(&scratchpad[spr_off..spr_off + 16]);
+                let page = ram_off >> 12;
+                dirty_bitmap[page >> 6] |= 1u64 << (page & 63);
+                wrote_any = true;
                 ch.sadr = ch.sadr.wrapping_add(16) & 0x3FF0;
                 ch.madr = if wrap_mfifo {
                     rbor | (dst_madr.wrapping_add(16) & rbsr)
@@ -1826,6 +1855,9 @@ impl EeDmac {
                     dst_madr.wrapping_add(16) & 0x7FFF_FFF0
                 };
                 ch.qwc = ch.qwc.wrapping_sub(1) & 0xFFFF;
+            }
+            if wrote_any {
+                self.ram_write_dirty_any = true;
             }
             ch.madr
         };

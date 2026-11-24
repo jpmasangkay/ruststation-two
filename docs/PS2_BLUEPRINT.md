@@ -168,7 +168,7 @@ The Cargo workspace is partitioned into ten specialized crates with strict acycl
 
 |**ps2-com** **mon**|Foundation|Fixed-size integers, bitfield macros,ps2floatbit-exact float model, OS virtual memory (mmap/VirtualAlloc2), and SIGSEGV/VEHfault-handler registry.|bitflags,bytemuck, libc,windows-sys, thiserror,tracing|
 |---|---|---|---|
-|**ps2-jit**|Code Generation|Cross-platform x86-64 and AArch64 code emitter, executable page allocator (W^X/ dual-mapped), register allocator, and SMC block invalidation table.|dynasmrt,dynasm, smallvec, rustc-hash|
+|**ps2-jit**|Code Generation|Cross-platform x86-64 and AArch64 code emitter, executable page allocator (W^X/ dual-mapped), register allocator, and SMC block invalidation table. Phase 3b Option A dependency edge: `ps2-common -> ps2-core -> ps2-jit -> ps2-autotest` (keeping `ps2-core` at `0` `unsafe` and platform-independent while giving `ps2-jit` direct `offset_of!(EeCpuState, ...)` and Rust runtime helpers).|dynasmrt,dynasm, smallvec, rustc-hash|
 |**ps2-cdvd**|Media & I/O|Sector reader and async read-ahead cache for.iso, .bin/.cue,.cso, and.chdv5 images; ISO9660 parser to extract game serial (SLUS-xxxxx) and ELF CRC.|chd,flate2, lz4_flex, memmap2|
 |**ps2-gs**|Graphics Engine|GIF packet parser (PATH1/2/3), 4 MB swizzled eDRAM local memory table, 8 KB page-granular Texture Cache, Channel Shuffle detector, reference SW rasterizer, and native Vulkan 1.1 (`ash`) HW backend + SW GS fallback behind a static backend enum.|`ash`, `gpu-allocator`, `xxhash-rust` (XXH3-64 texture hashing)|
 |**ps2-spu2**|Audio Engine|Dual-core 48-voice ADPCM decoder, hardware ADSR envelope generator, Gaussian pitch interpolator, reverb processor, and time-stretching output resampler.|`rubato` or custom Sinc/SoundTouch resampler|

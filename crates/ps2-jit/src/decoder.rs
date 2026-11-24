@@ -1,0 +1,309 @@
+//! R5900 Emotion Engine Basic-Block Decoder for `ps2-jit`.
+//!
+//! Decodes a contiguous sequence of up to [`MAX_BLOCK_INSNS`] guest EE instructions within a
+//! single 4 KB virtual page (`entry_pc >> 12`), terminating cleanly at branches, jumps,
+//! delay-slot boundaries, exceptions, `COP0`/`COP2`/`CACHE`, or HLE sentinel boundaries.
+//!
+//! Primary clean-room references:
+//! - `ps2tek` (`local/ps2tek/index.html` `#eeinstructions`, `FETCHED`).
+//! - `ps2autotests` (`tests/cpu/ee/{alu,branch,branchdelay,lsu,muldiv}.cpp`, `FETCHED`).
+
+use ps2_common::vmem::GUEST_PAGE_SHIFT;
+use ps2_core::bus::{Bus, BIOS_SIZE, EE_RAM_SIZE, SCRATCHPAD_SIZE};
+use ps2_core::ee::{EE_HLE_IRQ_RETURN_RA, EE_HLE_THREAD_EXIT_RA};
+use ps2_core::mmu::{TranslatedAddr, VtlbTarget};
+
+/// Hard upper bound on instructions decoded into a single JIT basic block (TigerStyle bound).
+pub const MAX_BLOCK_INSNS: usize = 64;
+
+/// High-level classification of a single 32-bit R5900 instruction for basic-block formation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InsnClass {
+    /// Non-branch instruction eligible for native x86-64 lowering or inline non-terminating fallback.
+    Linear,
+    /// Native non-likely branch or jump (`J`, `JAL`, `JR`, `JALR`, `BEQ`, `BNE`, `BLEZ`, `BGTZ`,
+    /// `BLTZ`, `BGEZ`, `BLTZAL`, `BGEZAL`).
+    NativeBranch,
+    /// Native Branch Likely (`BEQL`, `BNEL`, `BLEZL`, `BGTZL`, `BLTZL`, `BGEZL`, `BLTZALL`, `BGEZALL`).
+    NativeBranchLikely,
+    /// Coprocessor branch (`BC0*`, `BC1*`, `BC2*`): handled via fallback and terminates block so
+    /// the delay slot executes cleanly in the outer loop.
+    FallbackBranch,
+    /// Non-branch instruction that must terminate the block immediately after executing
+    /// (`SYSCALL`, `BREAK`, `CACHE`, `COP0`, `COP2`, `LWC1`/`SWC1` not needed to terminate unless I/O,
+    /// `LQC2`/`SQC2` may stall VU0, traps `TGE*`/`TLT*`/`TEQ*`/`TNE*`, or reserved opcodes).
+    Terminator,
+}
+
+/// Decoded guest instruction inside a [`DecodedBlock`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DecodedInsn {
+    pub pc: u32,
+    pub raw: u32,
+    pub class: InsnClass,
+}
+
+/// How a [`DecodedBlock`] ends.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BlockTail {
+    /// Reached `MAX_BLOCK_INSNS`, a 4 KB page boundary, an HLE sentinel, a `SYSCALL` (in HLE mode),
+    /// or a [`InsnClass::Terminator`] / [`InsnClass::FallbackBranch`] without a fused delay slot.
+    Linear { next_pc: u32 },
+    /// Ended with a [`InsnClass::NativeBranch`] or [`InsnClass::NativeBranchLikely`] paired with
+    /// an inline non-branch delay-slot instruction on the same 4 KB page.
+    BranchWithDelaySlot {
+        branch: DecodedInsn,
+        delay_slot: DecodedInsn,
+        is_likely: bool,
+    },
+}
+
+/// Decoded single-page R5900 basic block ready for native x86-64 code generation.
+#[derive(Clone, Debug)]
+pub struct DecodedBlock {
+    /// Guest virtual address of the first instruction in the block (always 4-byte aligned).
+    pub entry_pc: u32,
+    /// 4 KB guest virtual page index (`entry_pc >> 12`).
+    pub virt_page: u32,
+    /// Backing physical 4 KB RDRAM page index (`0..8192`) if code resides in Main RDRAM, else `None`
+    /// (e.g., BIOS ROM or Scratchpad).
+    pub ram_phys_page: Option<u32>,
+    /// Linear body instructions executed strictly before [`Self::tail`].
+    pub body: Vec<DecodedInsn>,
+    /// Block terminator (linear fallthrough or fused branch + delay slot).
+    pub tail: BlockTail,
+    /// Worst-case EE instruction count executed by this block (used to guarantee exact cycle
+    /// alignment against `cycle_countdown` scheduler boundaries).
+    pub max_insns: u16,
+}
+
+/// Pure, side-effect-free code fetch from `Ram`, `Bios`, or `Scratchpad` via `bus.vtlb`.
+///
+/// Returns `None` for unaligned addresses or non-executable targets (`Mmio`, `VuMem`, `IopRam`,
+/// `Unmapped`), forcing the caller to fall back cleanly to the interpreter.
+#[inline]
+pub fn peek_executable_word(bus: &Bus, vaddr: u32) -> Option<(u32, Option<u32>)> {
+    if (vaddr & 3) != 0 {
+        return None;
+    }
+    let TranslatedAddr { target, offset } = bus.vtlb.translate(vaddr);
+    let off = offset as usize;
+    match target {
+        VtlbTarget::Ram => {
+            let idx = off & (EE_RAM_SIZE - 4);
+            let word = u32::from_le_bytes([
+                bus.ram[idx],
+                bus.ram[idx + 1],
+                bus.ram[idx + 2],
+                bus.ram[idx + 3],
+            ]);
+            Some((word, Some((idx >> GUEST_PAGE_SHIFT) as u32)))
+        }
+        VtlbTarget::Bios => {
+            let idx = off & (BIOS_SIZE - 4);
+            let word = u32::from_le_bytes([
+                bus.bios[idx],
+                bus.bios[idx + 1],
+                bus.bios[idx + 2],
+                bus.bios[idx + 3],
+            ]);
+            Some((word, None))
+        }
+        VtlbTarget::Scratchpad => {
+            let idx = off & (SCRATCHPAD_SIZE - 4);
+            let word = u32::from_le_bytes([
+                bus.scratchpad[idx],
+                bus.scratchpad[idx + 1],
+                bus.scratchpad[idx + 2],
+                bus.scratchpad[idx + 3],
+            ]);
+            Some((word, None))
+        }
+        VtlbTarget::IopRam | VtlbTarget::VuMem | VtlbTarget::Mmio | VtlbTarget::Unmapped => None,
+    }
+}
+
+/// Classify a 32-bit R5900 instruction word for basic-block boundary detection.
+#[inline]
+pub const fn classify_instr(instr: u32) -> InsnClass {
+    let opcode = instr >> 26;
+    let rs = (instr >> 21) & 0x1F;
+    let rt = (instr >> 16) & 0x1F;
+    let funct = instr & 0x3F;
+
+    match opcode {
+        // SPECIAL
+        0x00 => match funct {
+            0x08 | 0x09 => InsnClass::NativeBranch,      // JR, JALR
+            0x0C | 0x0D => InsnClass::Terminator,        // SYSCALL, BREAK
+            0x30..=0x34 | 0x36 => InsnClass::Terminator, // TGE, TGEU, TLT, TLTU, TEQ, TNE
+            _ => InsnClass::Linear,
+        },
+        // REGIMM
+        0x01 => match rt {
+            0x00 | 0x01 | 0x10 | 0x11 => InsnClass::NativeBranch, // BLTZ, BGEZ, BLTZAL, BGEZAL
+            0x02 | 0x03 | 0x12 | 0x13 => InsnClass::NativeBranchLikely, // BLTZL, BGEZL, BLTZALL, BGEZALL
+            0x08..=0x0C | 0x0E => InsnClass::Terminator,                // T*I traps
+            0x18 | 0x19 => InsnClass::Linear,                           // MTSAB, MTSAH
+            _ => InsnClass::Terminator,
+        },
+        // J, JAL, BEQ, BNE, BLEZ, BGTZ
+        0x02..=0x07 => InsnClass::NativeBranch,
+        // BEQL, BNEL, BLEZL, BGTZL
+        0x14..=0x17 => InsnClass::NativeBranchLikely,
+        // COP0 (always flushes / may alter TLB, interrupts, or ERET)
+        0x10 => {
+            if rs == 0x08 {
+                InsnClass::FallbackBranch // BC0*
+            } else {
+                InsnClass::Terminator
+            }
+        }
+        // COP1 (FPU)
+        0x11 => {
+            if rs == 0x08 {
+                InsnClass::FallbackBranch // BC1*
+            } else {
+                InsnClass::Linear
+            }
+        }
+        // COP2 (VU0 Macro / may interlock or start VU0)
+        0x12 => {
+            if rs == 0x08 {
+                InsnClass::FallbackBranch // BC2*
+            } else {
+                InsnClass::Terminator
+            }
+        }
+        // CACHE (may invalidate I-cache), LQC2/SQC2 (VU0 interlock)
+        0x2F | 0x36 | 0x3E => InsnClass::Terminator,
+        // Standard scalar ALU, shifts, MMI, loads, stores, LWC1, SWC1, PREF
+        0x08..=0x0F | 0x18..=0x1C | 0x1E..=0x2E | 0x31 | 0x33 | 0x37 | 0x39 | 0x3F => {
+            InsnClass::Linear
+        }
+        // Reserved opcodes raise RI exception
+        _ => InsnClass::Terminator,
+    }
+}
+
+/// Return `true` if `instr` is a `SYSCALL` (`opcode == 0x00, funct == 0x0C`).
+#[inline(always)]
+pub const fn is_syscall(instr: u32) -> bool {
+    (instr >> 26) == 0 && (instr & 0x3F) == 0x0C
+}
+
+/// Decode a single-page R5900 basic block starting at `entry_pc`.
+///
+/// Returns `None` if `entry_pc` cannot be fetched from executable memory (`Ram`/`Bios`/`Scratchpad`),
+/// or if `hle_mode` is `true` and `entry_pc` is an HLE sentinel or `SYSCALL`.
+pub fn decode_block(bus: &Bus, entry_pc: u32, hle_mode: bool) -> Option<DecodedBlock> {
+    if (entry_pc & 3) != 0 {
+        return None;
+    }
+    if hle_mode && (entry_pc == EE_HLE_THREAD_EXIT_RA || entry_pc == EE_HLE_IRQ_RETURN_RA) {
+        return None;
+    }
+
+    let entry_page = entry_pc >> GUEST_PAGE_SHIFT;
+    let (_, ram_phys_page) = peek_executable_word(bus, entry_pc)?;
+    let mut body = Vec::with_capacity(16);
+    let mut cur_pc = entry_pc;
+
+    while body.len() < MAX_BLOCK_INSNS {
+        if (cur_pc >> GUEST_PAGE_SHIFT) != entry_page {
+            break;
+        }
+        if hle_mode && (cur_pc == EE_HLE_THREAD_EXIT_RA || cur_pc == EE_HLE_IRQ_RETURN_RA) {
+            break;
+        }
+        let Some((raw, _)) = peek_executable_word(bus, cur_pc) else {
+            break;
+        };
+        if hle_mode && is_syscall(raw) {
+            break;
+        }
+
+        let class = classify_instr(raw);
+        let decoded = DecodedInsn {
+            pc: cur_pc,
+            raw,
+            class,
+        };
+
+        match class {
+            InsnClass::Linear => {
+                body.push(decoded);
+                cur_pc = cur_pc.wrapping_add(4);
+            }
+            InsnClass::Terminator | InsnClass::FallbackBranch => {
+                body.push(decoded);
+                cur_pc = cur_pc.wrapping_add(4);
+                break;
+            }
+            InsnClass::NativeBranch | InsnClass::NativeBranchLikely => {
+                let is_likely = matches!(class, InsnClass::NativeBranchLikely);
+                let delay_pc = cur_pc.wrapping_add(4);
+                let delay_same_page = (delay_pc >> GUEST_PAGE_SHIFT) == entry_page;
+                let delay_not_sentinel = !hle_mode
+                    || (delay_pc != EE_HLE_THREAD_EXIT_RA && delay_pc != EE_HLE_IRQ_RETURN_RA);
+                let room_for_pair = body.len() + 2 <= MAX_BLOCK_INSNS;
+
+                if delay_same_page && delay_not_sentinel && room_for_pair {
+                    if let Some((delay_raw, _)) = peek_executable_word(bus, delay_pc) {
+                        let delay_class = classify_instr(delay_raw);
+                        // Fuse delay slot when it is a non-branch linear instruction (never fuse
+                        // branch-in-delay-slot or HLE SYSCALL; those fall through cleanly to the
+                        // exact interpreter step on `in_delay_slot == true`).
+                        if matches!(delay_class, InsnClass::Linear)
+                            && !(hle_mode && is_syscall(delay_raw))
+                        {
+                            let delay_slot = DecodedInsn {
+                                pc: delay_pc,
+                                raw: delay_raw,
+                                class: delay_class,
+                            };
+                            let max_insns = (body.len() + 2) as u16;
+                            return Some(DecodedBlock {
+                                entry_pc,
+                                virt_page: entry_page,
+                                ram_phys_page,
+                                body,
+                                tail: BlockTail::BranchWithDelaySlot {
+                                    branch: decoded,
+                                    delay_slot,
+                                    is_likely,
+                                },
+                                max_insns,
+                            });
+                        }
+                    }
+                }
+
+                // Cannot fuse delay slot (cross-page, branch-in-delay-slot, HLE SYSCALL/sentinel,
+                // or terminator in delay slot): emit the branch itself via fallback terminator so
+                // `in_delay_slot = true` is preserved cleanly for the next interpreter step.
+                body.push(DecodedInsn {
+                    pc: cur_pc,
+                    raw,
+                    class: InsnClass::FallbackBranch,
+                });
+                cur_pc = cur_pc.wrapping_add(4);
+                break;
+            }
+        }
+    }
+
+    if body.is_empty() {
+        return None;
+    }
+
+    let max_insns = body.len() as u16;
+    Some(DecodedBlock {
+        entry_pc,
+        virt_page: entry_page,
+        ram_phys_page,
+        body,
+        tail: BlockTail::Linear { next_pc: cur_pc },
+        max_insns,
+    })
+}

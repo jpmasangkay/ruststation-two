@@ -284,3 +284,16 @@ the express written permission of its copyright owner.
   - `chd` (`SnowflakePowered/chd-rs`, `0.4.0`): `BSD-3-Clause` (with pure-Rust permissive transitive codecs `lzma-rust2` `Apache-2.0`, `zrip*` `MIT`, `claxon` `Apache-2.0`, `zlib-rs` `Zlib`).
   - `flate2` (`1.1.11`, pure-Rust `rust_backend` via `miniz_oxide`): `MIT OR Apache-2.0`.
   - `lz4_flex` (`0.11.7`): `MIT`.
+
+---
+
+## Dynamic Recompiler & OS Virtual Memory Crates (`crates/ps2-jit`, `crates/ps2-common`)
+
+- **Usage**:
+  - `dynasm` / `dynasmrt` (`5.1.0`, `CensoredUsername/dynasm-rs`): Scoped strictly to `crates/ps2-jit` for compile-time-validated x86-64 machine-code assembly and executable buffer management (used unmodified from crates.io; `ps2-core`, `ps2-gs`, `ps2-cdvd`, and `ps2-spu2` carry zero JIT/assembler dependencies).
+  - `rustc-hash` (`2.1.3`) and `smallvec` (`1.16.5`): Scoped to `crates/ps2-jit` for low-overhead code-cache indexing and per-page SMC block lists.
+  - `windows-sys` (`0.61.2`) and `libc` (`0.2.191`): Scoped to `crates/ps2-common::vmem` for OS 4 GiB virtual-memory fastmem arenas (`VirtualAlloc2`/`MapViewOfFile3` on Windows; `memfd_create`/`shm_open` + `mmap` on Unix), strict W^X dual-mapped code slabs, and VEH/`sigaction` fastmem fault redirection.
+- **Licenses**:
+  - `dynasm` / `dynasmrt` (`5.1.0`): **Mozilla Public License 2.0 (`MPL-2.0`)** — weak file-level copyleft, non-GPL/non-AGPL; upstream source repository at <https://github.com/CensoredUsername/dynasm-rs>.
+  - `rustc-hash` (`2.1.3`), `smallvec` (`1.16.5`), `memmap2` (`0.9.12`), `fnv` (`1.0.7`), `libc` (`0.2.191`), `windows-sys` (`0.61.2`): `MIT OR Apache-2.0` (`Apache-2.0 / MIT`).
+  - `byteorder` (`1.5.0`): `Unlicense OR MIT`.

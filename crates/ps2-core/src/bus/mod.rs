@@ -27,7 +27,7 @@ pub mod timers;
 
 use ps2_cdvd::bios::{BiosGeneration, EROM_EARLY_PHYS_BASE, ROM1_PHYS_BASE, ROM2_PHYS_BASE};
 use ps2_cdvd::{BiosCompanions, BiosInfo, CdvdController, VideoMode};
-use ps2_common::Reg128;
+use ps2_common::{FastmemArena, GuestMemory, Reg128, VmemConfig};
 use ps2_spu2::core::ADMA_BLOCK_HALFWORDS;
 use ps2_spu2::Spu2;
 
@@ -501,12 +501,21 @@ const fn normalize_vu_mem_offset(offset: u32) -> usize {
 
 /// Emotion Engine System Bus and backing memory arrays.
 pub struct Bus {
-    /// 32 MB Main RDRAM (`0x0000_0000..=0x01FF_FFFF`).
-    pub ram: Box<[u8]>,
+    /// 32 MB Main RDRAM (`0x0000_0000..=0x01FF_FFFF`), backed by either a heap allocation or a
+    /// canonical shared-mapping view into [`Self::fastmem_arena`].
+    pub ram: GuestMemory,
     /// 16 KB Scratchpad SRAM (`0x7000_0000..=0x7000_3FFF`).
-    pub scratchpad: Box<[u8]>,
+    pub scratchpad: GuestMemory,
     /// 4 MB System BIOS ROM (`0x1FC0_0000..=0x1FFF_FFFF`).
-    pub bios: Box<[u8]>,
+    pub bios: GuestMemory,
+    /// Optional 4 GiB OS virtual-memory fastmem arena backing `ram`, `scratchpad`, and `bios`
+    /// with coherent multi-segment aliases for `ps2-jit`.
+    pub fastmem_arena: Option<FastmemArena>,
+    /// 4 KB RDRAM page dirty bitmap (`8,192` bits = `128 x u64`) marked by `Bus::write*` RDRAM
+    /// writes for `ps2-jit` self-modifying-code (SMC) invalidation.
+    pub smc_dirty_bitmap: [u64; 128],
+    /// Fast summary flag indicating whether any bit in [`Self::smc_dirty_bitmap`] is set.
+    pub smc_dirty_any: bool,
     /// 2 MB IOP Main RAM (`0x1C00_0000..=0x1C1F_FFFF` on EE, `0x0000_0000..=0x001F_FFFF` on IOP).
     pub iop_ram: Box<[u8]>,
     /// 1 KB IOP Scratchpad SRAM (`0x1F80_0000..=0x1F80_03FF` on IOP, `ps2tek` `#memorymap`).
@@ -630,12 +639,58 @@ impl Default for Bus {
 }
 
 impl Bus {
-    /// Allocate and initialize the PS2 system bus and default `vtlb` mappings.
+    /// Allocate and initialize the PS2 system bus using standard heap-backed memory (no 4 GiB
+    /// fastmem arena reservation). Use [`Self::new_with_vmem`] when running with `ps2-jit`.
     pub fn new() -> Self {
+        Self::new_with_vmem(VmemConfig {
+            enable_os_fastmem: false,
+        })
+    }
+
+    /// Allocate and initialize the PS2 system bus with the requested [`VmemConfig`].
+    ///
+    /// When `config.enable_os_fastmem` is `true`, attempts to reserve a 4 GiB OS virtual-memory
+    /// [`FastmemArena`] and backs `ram`, `scratchpad`, and `bios` with coherent shared views into
+    /// that arena. Gracefully falls back to heap-backed [`GuestMemory::Owned`] if the host OS
+    /// rejects the reservation.
+    pub fn new_with_vmem(config: VmemConfig) -> Self {
+        let (ram, scratchpad, bios, fastmem_arena) = if config.enable_os_fastmem {
+            match FastmemArena::try_new() {
+                Ok(arena) => {
+                    let ram = arena.ram_memory();
+                    let scratchpad = arena.scratchpad_memory();
+                    let bios = arena.bios_memory();
+                    (ram, scratchpad, bios, Some(arena))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "Fastmem 4 GiB arena unavailable; falling back to software vtlb"
+                    );
+                    (
+                        GuestMemory::new_zeroed(EE_RAM_SIZE),
+                        GuestMemory::new_zeroed(SCRATCHPAD_SIZE),
+                        GuestMemory::new_zeroed(BIOS_SIZE),
+                        None,
+                    )
+                }
+            }
+        } else {
+            (
+                GuestMemory::new_zeroed(EE_RAM_SIZE),
+                GuestMemory::new_zeroed(SCRATCHPAD_SIZE),
+                GuestMemory::new_zeroed(BIOS_SIZE),
+                None,
+            )
+        };
+
         Self {
-            ram: vec![0u8; EE_RAM_SIZE].into_boxed_slice(),
-            scratchpad: vec![0u8; SCRATCHPAD_SIZE].into_boxed_slice(),
-            bios: vec![0u8; BIOS_SIZE].into_boxed_slice(),
+            ram,
+            scratchpad,
+            bios,
+            fastmem_arena,
+            smc_dirty_bitmap: [0; 128],
+            smc_dirty_any: false,
             iop_ram: vec![0u8; IOP_RAM_SIZE].into_boxed_slice(),
             iop_scratchpad: vec![0u8; IOP_SCRATCHPAD_SIZE].into_boxed_slice(),
             vu_mem: vec![0u8; VU_MEM_WINDOW_SIZE].into_boxed_slice(),
@@ -687,6 +742,56 @@ impl Bus {
             stdout_buffer: Vec::new(),
             pending_ee_mmio_error: None,
             pending_iop_mmio_error: None,
+        }
+    }
+
+    /// Return the 4 GiB fastmem arena base pointer when the arena is active and no `KUSEG`
+    /// fastmem-window page currently diverges in [`Self::vtlb`]; returns null otherwise so
+    /// compiled JIT blocks route cleanly through the software `vtlb` slow path.
+    #[inline(always)]
+    pub fn fastmem_base_ptr(&self) -> *mut u8 {
+        match self.fastmem_arena {
+            Some(ref arena) if self.vtlb.fastmem_divergent_pages() == 0 => arena.base_ptr(),
+            _ => std::ptr::null_mut(),
+        }
+    }
+
+    /// Record a write to EE Main RDRAM at physical offset `offset` for JIT SMC invalidation.
+    #[inline(always)]
+    pub fn mark_ram_smc_dirty(&mut self, offset: u32) {
+        let page = ((offset as usize) & (EE_RAM_SIZE - 1)) >> 12;
+        self.smc_dirty_bitmap[page >> 6] |= 1u64 << (page & 63);
+        self.smc_dirty_any = true;
+    }
+
+    /// Return `true` if any Bus or DMAC write has dirtied an EE RDRAM 4 KB page since the last drain.
+    #[inline(always)]
+    pub const fn has_smc_dirty_pages(&self) -> bool {
+        self.smc_dirty_any || self.dmac.ram_write_dirty_any
+    }
+
+    /// Drain all dirtied 4 KB EE RDRAM page indices (`0..8192`) from both Bus and DMAC bitmaps,
+    /// invoking `on_dirty_page(page_idx)` for each set bit.
+    pub fn drain_smc_dirty_pages(&mut self, mut on_dirty_page: impl FnMut(u32)) {
+        if !self.smc_dirty_any && !self.dmac.ram_write_dirty_any {
+            return;
+        }
+        self.smc_dirty_any = false;
+        self.dmac.ram_write_dirty_any = false;
+        for word_idx in 0..128usize {
+            let mut bits =
+                self.smc_dirty_bitmap[word_idx] | self.dmac.ram_write_dirty_bitmap[word_idx];
+            if bits == 0 {
+                continue;
+            }
+            self.smc_dirty_bitmap[word_idx] = 0;
+            self.dmac.ram_write_dirty_bitmap[word_idx] = 0;
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                let page_idx = ((word_idx as u32) << 6) | tz;
+                on_dirty_page(page_idx);
+                bits &= bits - 1;
+            }
         }
     }
 
@@ -943,7 +1048,10 @@ impl Bus {
     pub fn write8(&mut self, vaddr: u32, val: u8) {
         let TranslatedAddr { target, offset } = self.vtlb.translate(vaddr);
         match target {
-            VtlbTarget::Ram => self.ram[(offset as usize) & (EE_RAM_SIZE - 1)] = val,
+            VtlbTarget::Ram => {
+                self.ram[(offset as usize) & (EE_RAM_SIZE - 1)] = val;
+                self.mark_ram_smc_dirty(offset);
+            }
             VtlbTarget::Scratchpad => {
                 self.scratchpad[(offset as usize) & (SCRATCHPAD_SIZE - 1)] = val;
             }
@@ -968,7 +1076,8 @@ impl Bus {
         let TranslatedAddr { target, offset } = self.vtlb.translate(vaddr);
         match target {
             VtlbTarget::Ram => {
-                write_le_u16(&mut self.ram, (offset as usize) & (EE_RAM_SIZE - 2), val)
+                write_le_u16(&mut self.ram, (offset as usize) & (EE_RAM_SIZE - 2), val);
+                self.mark_ram_smc_dirty(offset);
             }
             VtlbTarget::Scratchpad => write_le_u16(
                 &mut self.scratchpad,
@@ -1004,7 +1113,8 @@ impl Bus {
         let TranslatedAddr { target, offset } = self.vtlb.translate(vaddr);
         match target {
             VtlbTarget::Ram => {
-                write_le_u32(&mut self.ram, (offset as usize) & (EE_RAM_SIZE - 4), val)
+                write_le_u32(&mut self.ram, (offset as usize) & (EE_RAM_SIZE - 4), val);
+                self.mark_ram_smc_dirty(offset);
             }
             VtlbTarget::Scratchpad => write_le_u32(
                 &mut self.scratchpad,
@@ -1040,7 +1150,8 @@ impl Bus {
         let TranslatedAddr { target, offset } = self.vtlb.translate(vaddr);
         match target {
             VtlbTarget::Ram => {
-                write_le_u64(&mut self.ram, (offset as usize) & (EE_RAM_SIZE - 8), val)
+                write_le_u64(&mut self.ram, (offset as usize) & (EE_RAM_SIZE - 8), val);
+                self.mark_ram_smc_dirty(offset);
             }
             VtlbTarget::Scratchpad => write_le_u64(
                 &mut self.scratchpad,
@@ -1081,6 +1192,7 @@ impl Bus {
         match target {
             VtlbTarget::Ram => {
                 write_le_reg128(&mut self.ram, (offset as usize) & (EE_RAM_SIZE - 16), val);
+                self.mark_ram_smc_dirty(offset);
             }
             VtlbTarget::Scratchpad => write_le_reg128(
                 &mut self.scratchpad,

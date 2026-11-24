@@ -14,4 +14,4 @@ pub use interpreter::HleStepResult;
 pub use state::{
     EeCpuState, EE_COP0_PRID_DEFAULT, EE_COP1_FCR0_DEFAULT, EE_COP1_FCR31_DEFAULT, EE_RESET_PC,
 };
-pub use syscall::{EeHleState, SyscallError};
+pub use syscall::{EeHleState, SyscallError, EE_HLE_IRQ_RETURN_RA, EE_HLE_THREAD_EXIT_RA};

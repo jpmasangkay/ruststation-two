@@ -1,6 +1,6 @@
 # Performance Targets & Reference Devices (`docs/PERFORMANCE_TARGETS.md`)
 
-> **Current Phase Scope (Phase 3a Step 5c — Phase 3a Complete):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC` (incl. `MFIFO` & `IPU` Ch 3/4), `VIF`, `GIF`, `IPU` (full MPEG-1/2 decoder), lazy event-driven `EeTimers`, `ps2-cdvd` (`.iso`/`.bin+.cue`/`.cso`/`.zso`/`.chd`), `ps2-spu2`, `SIO2` (`PAD`/8 MiB `.ps2` `MemCard`), event-driven `cycle_countdown` batching, and the reference single-threaded CPU software GS (`ps2-gs`) are complete and boot all 4 BIOS families to `OSDSYS`. Dynamic recompilers (`ps2-jit`, Phase 3b with runtime `SSE4.1 -> AVX2+FMA / NEON` SIMD dispatch and no `AVX-512` requirement), multi-threaded `MTVU`/`MTGS` + **Vulkan 1.1 (`ash`) primary HW GS + SW GS fallback** behind a static backend enum (Phase 4; raw Metal / D3D11.1 / D3D12 left as optional future phases), and `ARM64` JITs (Phase 6) are not yet built. Cross-machine measurements today cover **headless interpreter throughput (`ps2-autotest --bench`) only**.
+> **Current Phase Scope (Phase 3b Step 1 — 4 GiB Fastmem + x86-64 EE Basic-Block JIT):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC` (incl. `MFIFO` & `IPU` Ch 3/4), `VIF`, `GIF`, `IPU` (full MPEG-1/2 decoder), lazy event-driven `EeTimers`, `ps2-cdvd` (`.iso`/`.bin+.cue`/`.cso`/`.zso`/`.chd`), `ps2-spu2`, `SIO2` (`PAD`/8 MiB `.ps2` `MemCard`), event-driven `cycle_countdown` batching, reference single-threaded CPU software GS (`ps2-gs`), and **Phase 3b Step 1 (`ps2-common` 4 GiB OS Fastmem + `ps2-jit` x86-64 EE Basic-Block JIT with strict W^X dual-mapped slabs and L1 in-trampoline dispatch)** are complete and boot all 4 BIOS families to `OSDSYS` with bit-exact parity (`fastmem_active=true`, `divergent_tlb_pages=0`). Phase 3b Step 2 (EE register allocation, direct block linking, native COP1/MMI `SSE4.1`/`AVX2+FMA` lowering, `VU0`/`VU1`/`IOP` JITs), Phase 4 (`MTVU`/`MTGS` + Vulkan 1.1 `ash` HW GS), and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench` (interpreter & EE JIT)**.
 
 ---
 
@@ -35,7 +35,27 @@
 
 ---
 
-## Measured Baseline — Developer Machine (Current Headless Interpreter)
+## Measured Milestone M2 — Developer Machine (Phase 3b Step 1 x86-64 EE Basic-Block JIT + 4 GiB Fastmem)
+
+Measured at **Phase 3b Step 1** (`ps2-jit` x86-64 EE scalar/branch/fastmem basic-block recompiler, strict W^X `DualMappedSlab`, 4,096-entry L1 in-trampoline dispatch, strict W^X hot-MMIO VEH slow-path promotion; COP1/FPU & MMI SIMD still on interpreter fallback until Step 2) with the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`):
+
+- **Command (Fastmem ON):** `cargo run --release -p ps2-autotest -- --bench --jit --tests-dir local/ps2autotests`
+  - **Host SIMD detected:** `AVX2+FMA`
+  - **Measured runs (3 passes):**
+    - `Run 1`: Wall `0.352 s` | EE `0.344 s` (`333.67 EE Mcycles/s`) | IOP `7.501 ms` (`4.10 IOP Mcycles/s`) [Phase 1: `0.234 s`, Phase 2a: `0.117 s`]
+    - `Run 2`: Wall `0.352 s` | EE `0.344 s` (`333.30 EE Mcycles/s`) | IOP `7.384 ms` (`4.16 IOP Mcycles/s`) [Phase 1: `0.233 s`, Phase 2a: `0.118 s`]
+    - `Run 3`: Wall `0.354 s` | EE `0.346 s` (`331.56 EE Mcycles/s`) | IOP `7.828 ms` (`3.93 IOP Mcycles/s`) [Phase 1: `0.235 s`, Phase 2a: `0.119 s`]
+  - **EE Summary (`fastmem=on`):** **Median `0.344 s` (`333.30 EE Mcycles/s`, `1.13x` of `294.912 MHz`)** | Best `0.344 s` (`333.67 EE Mcycles/s`) | Worst `0.346 s` (`331.56 EE Mcycles/s`) — **`3.28x` speedup over Step 5c interpreter (`101.74 EE Mcycles/s`)** and **`6.56x` over Step 4 (`50.79 EE Mcycles/s`)**!
+  - **Breakdown (`fastmem=on`):** Phase 1 EE median **`0.227 s` (`358.97 EE Mcycles/s`, `1.22x` real-time, best `360.47`)** | Phase 2a EE median **`0.118 s` (`281.44 EE Mcycles/s`, best `284.64`)** | Phase 1 IOP median `7.501 ms` (`4.10 IOP Mcycles/s`).
+  - **Correctness:** `51/52 PASSED`, `1 DEFERRED` (`vu/lower/efu.elf`), `0 FAILED` (`77/78` exact parity under `--gate --diff-jit`).
+- **Command (Fastmem OFF — software `vtlb` slow-path comparison):** `cargo run --release -p ps2-autotest -- --bench --jit --no-fastmem --tests-dir local/ps2autotests`
+  - **EE Summary (`fastmem=off`):** **Median `0.526 s` (`218.37 EE Mcycles/s`, `0.74x` of `294.912 MHz`)** | Best `0.524 s` (`218.89 EE Mcycles/s`) | Worst `0.530 s` (`216.68 EE Mcycles/s`)
+  - **Breakdown (`fastmem=off`):** Phase 1 EE median `0.357 s` (`228.41 EE Mcycles/s`) | Phase 2a EE median `0.170 s` (`196.31 EE Mcycles/s`)
+  - **Measured 4 GiB Fastmem Gain:** **`+52.6%` overall** (`333.30` vs `218.37 EE Mcycles/s`), **`+57.2%`** on Phase 1 EE, and **`+43.4%`** on Phase 2a EE.
+
+---
+
+## Measured Baseline — Developer Machine (Headless Interpreter Oracle)
 
 Measured at **Phase 3a Step 5c (event-driven `cycle_countdown` batching + lazy `EeTimers` + `EeCpuState` Cache Line 0 layout)** using the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`) with separated `EE` vs `IOP` throughput reporting:
 

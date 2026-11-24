@@ -110,6 +110,17 @@ pub struct Vtlb {
     /// in the default-RAM fast-path segments (`(vaddr & 0x5E00_0000) == 0`, i.e., `0x0000_0000`,
     /// `0x2000_0000`, `0x8000_0000`, `0xA000_0000`) to a non-[`VtlbTarget::Ram`] target.
     has_low_non_ram_mapping: bool,
+    /// Number of 4 KB pages inside the fixed `KUSEG` fastmem windows (`0x0000_0000..0x0200_0000`,
+    /// `0x1FC0_0000..0x2000_0000`, `0x2000_0000..0x2200_0000`, `0x3000_0000..0x3200_0000`,
+    /// `0x7000_0000..0x7000_4000`) whose active `vtlb` entry currently diverges from the fixed
+    /// [`ps2_common::FastmemArena`] host mapping.
+    ///
+    /// Retail PS2 BIOSes install standard identity `TLBWI` entries that keep this counter at `0`,
+    /// allowing JIT fastmem to stay active during `OSDSYS` and retail games while automatically
+    /// routing custom remappings/unmappings through software `vtlb`.
+    fastmem_divergent_pages: u32,
+    /// Monotonic counter incremented whenever any `vtlb` page slot changes value.
+    tlb_epoch: u64,
 }
 
 impl Default for Vtlb {
@@ -124,6 +135,8 @@ impl Vtlb {
         let mut vtlb = Self {
             entries: vec![VtlbEntry::UNMAPPED; VTLB_PAGE_COUNT].into_boxed_slice(),
             has_low_non_ram_mapping: false,
+            fastmem_divergent_pages: 0,
+            tlb_epoch: 0,
         };
         vtlb.reset_default_mappings();
         vtlb
@@ -136,10 +149,135 @@ impl Vtlb {
         self.has_low_non_ram_mapping
     }
 
+    /// Number of 4 KB `KUSEG` fastmem-window pages whose active `vtlb` entry diverges from the
+    /// fixed [`ps2_common::FastmemArena`] mapping (`0` means fastmem is 100% coherent with `vtlb`).
+    #[inline(always)]
+    pub const fn fastmem_divergent_pages(&self) -> u32 {
+        self.fastmem_divergent_pages
+    }
+
+    /// Monotonic generation counter incremented whenever a dynamic TLB write mutates any `vtlb` slot.
+    #[inline(always)]
+    pub const fn tlb_epoch(&self) -> u64 {
+        self.tlb_epoch
+    }
+
+    /// Collect up to `max_ranges` contiguous `[start_vaddr, end_vaddr_exclusive)` ranges inside the
+    /// `KUSEG` fastmem windows that currently diverge from [`Self::expected_fastmem_entry`].
+    pub fn divergent_fastmem_ranges(&self, max_ranges: usize) -> Vec<(u32, u32)> {
+        if self.fastmem_divergent_pages == 0 || max_ranges == 0 {
+            return Vec::new();
+        }
+        const WINDOWS: [(usize, usize); 5] = [
+            (0x00080, 0x02000),
+            (0x1FC00, 0x20000),
+            (0x20080, 0x22000),
+            (0x30100, 0x32000),
+            (0x70000, 0x70004),
+        ];
+        let mut out = Vec::new();
+        for &(start, end) in &WINDOWS {
+            let mut run_start: Option<usize> = None;
+            for page in start..end {
+                let div =
+                    Self::expected_fastmem_entry(page).is_some_and(|exp| self.entries[page] != exp);
+                match (run_start, div) {
+                    (None, true) => run_start = Some(page),
+                    (Some(s), false) => {
+                        out.push((
+                            (s << GUEST_PAGE_SHIFT) as u32,
+                            (page << GUEST_PAGE_SHIFT) as u32,
+                        ));
+                        run_start = None;
+                        if out.len() >= max_ranges {
+                            return out;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(s) = run_start {
+                out.push((
+                    (s << GUEST_PAGE_SHIFT) as u32,
+                    (end << GUEST_PAGE_SHIFT) as u32,
+                ));
+                if out.len() >= max_ranges {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
+    /// Expected [`VtlbEntry`] for 4 KB `KUSEG` pages mapped inside [`ps2_common::FastmemArena`].
+    ///
+    /// Matches the real PS2 EE kernel `InitTLB` `KUSEG` layout (`[0x0008_0000..0x0200_0000)`,
+    /// `[0x1FC0_0000..0x2000_0000)`, `[0x2008_0000..0x2200_0000)`, `[0x3010_0000..0x3200_0000)`,
+    /// `[0x7000_0000..0x7000_4000)`). Kernel-reserved low `KUSEG` windows (`0x0000_0000..0x0008_0000`,
+    /// `0x2000_0000..0x2008_0000`, `0x3000_0000..0x3010_0000`) and all other virtual pages stay
+    /// `PAGE_NOACCESS` / `PROT_NONE` in `FastmemArena` so accesses trap cleanly to `vtlb` without
+    /// disabling fastmem across retail BIOSes.
+    #[inline(always)]
+    const fn expected_fastmem_entry(page_idx: usize) -> Option<VtlbEntry> {
+        match page_idx {
+            0x00080..=0x01FFF => Some(VtlbEntry::new(
+                VtlbTarget::Ram,
+                (page_idx << GUEST_PAGE_SHIFT) as u32,
+            )),
+            0x1FC00..=0x1FFFF => Some(VtlbEntry::new(
+                VtlbTarget::Bios,
+                ((page_idx - 0x1FC00) << GUEST_PAGE_SHIFT) as u32,
+            )),
+            0x20080..=0x21FFF => Some(VtlbEntry::new(
+                VtlbTarget::Ram,
+                ((page_idx - 0x20000) << GUEST_PAGE_SHIFT) as u32,
+            )),
+            0x30100..=0x31FFF => Some(VtlbEntry::new(
+                VtlbTarget::Ram,
+                ((page_idx - 0x30000) << GUEST_PAGE_SHIFT) as u32,
+            )),
+            0x70000..=0x70003 => Some(VtlbEntry::new(
+                VtlbTarget::Scratchpad,
+                ((page_idx - 0x70000) << GUEST_PAGE_SHIFT) as u32,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Update a single `KUSEG` `vtlb` page slot, maintaining `fastmem_divergent_pages`,
+    /// `has_low_non_ram_mapping`, and `tlb_epoch`.
+    #[inline]
+    fn write_slot(&mut self, page_idx: usize, new_entry: VtlbEntry) {
+        let Some(slot) = self.entries.get_mut(page_idx) else {
+            return;
+        };
+        let old_entry = *slot;
+        if old_entry == new_entry {
+            return;
+        }
+        *slot = new_entry;
+        self.tlb_epoch = self.tlb_epoch.wrapping_add(1);
+        if let Some(expected) = Self::expected_fastmem_entry(page_idx) {
+            let was_divergent = old_entry != expected;
+            let is_divergent = new_entry != expected;
+            if !was_divergent && is_divergent {
+                self.fastmem_divergent_pages = self.fastmem_divergent_pages.saturating_add(1);
+            } else if was_divergent && !is_divergent {
+                self.fastmem_divergent_pages = self.fastmem_divergent_pages.saturating_sub(1);
+            }
+        }
+        if new_entry.target() != VtlbTarget::Ram
+            && (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0
+        {
+            self.has_low_non_ram_mapping = true;
+        }
+    }
+
     /// Populate hardware `KSEG0`/`KSEG1` mappings and default `KUSEG` mirrors (`ps2tek`).
     pub fn reset_default_mappings(&mut self) {
         self.entries.fill(VtlbEntry::UNMAPPED);
         self.has_low_non_ram_mapping = false;
+        self.fastmem_divergent_pages = 0;
 
         // 1. Architecturally unmapped KSEG0 (0x8000_0000..=0x9FFF_FFFF) and KSEG1 (0xA000_0000..=0xBFFF_FFFF).
         let kseg_pages = 0x2000_0000usize >> GUEST_PAGE_SHIFT; // 131,072 pages per 512 MB segment
@@ -204,12 +342,10 @@ impl Vtlb {
                 if (0x80000..0xC0000).contains(&page_idx) {
                     continue;
                 }
-                if let Some(slot) = self.entries.get_mut(page_idx) {
-                    *slot = VtlbEntry::new(VtlbTarget::Scratchpad, (i << GUEST_PAGE_SHIFT) as u32);
-                    if (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0 {
-                        self.has_low_non_ram_mapping = true;
-                    }
-                }
+                self.write_slot(
+                    page_idx,
+                    VtlbEntry::new(VtlbTarget::Scratchpad, (i << GUEST_PAGE_SHIFT) as u32),
+                );
             }
             return;
         }
@@ -226,20 +362,13 @@ impl Vtlb {
             if (0x80000..0xC0000).contains(&page_idx) {
                 continue;
             }
-            if let Some(slot) = self.entries.get_mut(page_idx) {
-                let mapped = if entry.even_valid() {
-                    let paddr = even_pbase.wrapping_add((i << GUEST_PAGE_SHIFT) as u32);
-                    VtlbEntry::from_physical_page(paddr)
-                } else {
-                    VtlbEntry::UNMAPPED
-                };
-                *slot = mapped;
-                if mapped.target() != VtlbTarget::Ram
-                    && (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0
-                {
-                    self.has_low_non_ram_mapping = true;
-                }
-            }
+            let mapped = if entry.even_valid() {
+                let paddr = even_pbase.wrapping_add((i << GUEST_PAGE_SHIFT) as u32);
+                VtlbEntry::from_physical_page(paddr)
+            } else {
+                VtlbEntry::UNMAPPED
+            };
+            self.write_slot(page_idx, mapped);
         }
 
         // Odd page range
@@ -251,20 +380,13 @@ impl Vtlb {
             if (0x80000..0xC0000).contains(&page_idx) {
                 continue;
             }
-            if let Some(slot) = self.entries.get_mut(page_idx) {
-                let mapped = if entry.odd_valid() {
-                    let paddr = odd_pbase.wrapping_add((i << GUEST_PAGE_SHIFT) as u32);
-                    VtlbEntry::from_physical_page(paddr)
-                } else {
-                    VtlbEntry::UNMAPPED
-                };
-                *slot = mapped;
-                if mapped.target() != VtlbTarget::Ram
-                    && (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0
-                {
-                    self.has_low_non_ram_mapping = true;
-                }
-            }
+            let mapped = if entry.odd_valid() {
+                let paddr = odd_pbase.wrapping_add((i << GUEST_PAGE_SHIFT) as u32);
+                VtlbEntry::from_physical_page(paddr)
+            } else {
+                VtlbEntry::UNMAPPED
+            };
+            self.write_slot(page_idx, mapped);
         }
     }
 
@@ -283,12 +405,7 @@ impl Vtlb {
                 if (0x80000..0xC0000).contains(&page_idx) {
                     continue;
                 }
-                if let Some(slot) = self.entries.get_mut(page_idx) {
-                    *slot = VtlbEntry::UNMAPPED;
-                    if (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0 {
-                        self.has_low_non_ram_mapping = true;
-                    }
-                }
+                self.write_slot(page_idx, VtlbEntry::UNMAPPED);
             }
             return;
         }
@@ -301,12 +418,7 @@ impl Vtlb {
                 if (0x80000..0xC0000).contains(&page_idx) {
                     continue;
                 }
-                if let Some(slot) = self.entries.get_mut(page_idx) {
-                    *slot = VtlbEntry::UNMAPPED;
-                    if (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0 {
-                        self.has_low_non_ram_mapping = true;
-                    }
-                }
+                self.write_slot(page_idx, VtlbEntry::UNMAPPED);
             }
         }
         if entry.odd_valid() {
@@ -316,12 +428,7 @@ impl Vtlb {
                 if (0x80000..0xC0000).contains(&page_idx) {
                     continue;
                 }
-                if let Some(slot) = self.entries.get_mut(page_idx) {
-                    *slot = VtlbEntry::UNMAPPED;
-                    if (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0 {
-                        self.has_low_non_ram_mapping = true;
-                    }
-                }
+                self.write_slot(page_idx, VtlbEntry::UNMAPPED);
             }
         }
     }
@@ -444,5 +551,66 @@ mod tests {
                 offset: 0x3456
             }
         );
+    }
+
+    #[test]
+    fn vtlb_fastmem_divergence_tracks_identity_vs_custom_remappings() {
+        let mut vtlb = Vtlb::new();
+        assert_eq!(vtlb.fastmem_divergent_pages(), 0);
+
+        // Retail BIOS-style identity entries (`0x0010_0000`, `0x2010_0000`, `0x3010_0000`, `0x7000_0000`)
+        // must keep `fastmem_divergent_pages == 0`.
+        let identity_ram = TlbEntry {
+            page_mask: 0x0000_0000, // 4 KB pages
+            entry_hi: 0x0010_0000,
+            entry_lo0: (0x00100 << 6) | 0b0111,
+            entry_lo1: (0x00101 << 6) | 0b0111,
+        };
+        vtlb.map_tlb_entry(&identity_ram);
+        assert_eq!(vtlb.fastmem_divergent_pages(), 0);
+
+        let identity_ucab = TlbEntry {
+            page_mask: 0x0000_0000,
+            entry_hi: 0x3010_0000,
+            entry_lo0: (0x00100 << 6) | 0b0111,
+            entry_lo1: (0x00101 << 6) | 0b0111,
+        };
+        vtlb.map_tlb_entry(&identity_ucab);
+        assert_eq!(vtlb.fastmem_divergent_pages(), 0);
+
+        let identity_spr = TlbEntry {
+            page_mask: 0x0000_0000,
+            entry_hi: 0x7000_0000,
+            entry_lo0: 0x8000_0000 | 0b0111,
+            entry_lo1: 0,
+        };
+        vtlb.map_tlb_entry(&identity_spr);
+        assert_eq!(vtlb.fastmem_divergent_pages(), 0);
+
+        // Mapping outside the fastmem windows (`0x4000_0000`) traps to VEH -> vtlb, so divergence stays 0.
+        let external_map = TlbEntry {
+            page_mask: 0x0000_0000,
+            entry_hi: 0x4000_0000,
+            entry_lo0: (0x00500 << 6) | 0b0111,
+            entry_lo1: (0x00600 << 6) | 0b0111,
+        };
+        vtlb.map_tlb_entry(&external_map);
+        assert_eq!(vtlb.fastmem_divergent_pages(), 0);
+
+        // Remapping inside a fastmem window (`0x0010_0000` -> physical `0x0050_0000`) diverges by 2 pages.
+        let divergent_map = TlbEntry {
+            page_mask: 0x0000_0000,
+            entry_hi: 0x0010_0000,
+            entry_lo0: (0x00500 << 6) | 0b0111,
+            entry_lo1: (0x00501 << 6) | 0b0111,
+        };
+        vtlb.map_tlb_entry(&divergent_map);
+        assert_eq!(vtlb.fastmem_divergent_pages(), 2);
+
+        // Unmapping leaves them divergent; restoring identity brings divergence back to 0.
+        vtlb.unmap_tlb_entry(&divergent_map);
+        assert_eq!(vtlb.fastmem_divergent_pages(), 2);
+        vtlb.map_tlb_entry(&identity_ram);
+        assert_eq!(vtlb.fastmem_divergent_pages(), 0);
     }
 }

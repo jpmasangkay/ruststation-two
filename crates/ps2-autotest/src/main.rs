@@ -10,6 +10,7 @@ use ps2_cdvd::{
     find_file, load_bios_companions, open_disc_image, parse_pvd, parse_system_cnf, read_file,
     BiosCompanions, MAX_SYSTEM_CNF_BYTES,
 };
+use ps2_common::VmemConfig;
 use ps2_core::bus::{
     Bus, UnimplementedDmaTransfer, UnimplementedEeRegister, UnimplementedIopRegister,
 };
@@ -22,7 +23,42 @@ use ps2_core::iop::{
     UnimplementedIopImport,
 };
 use ps2_core::{load_elf32, ElfError, LoadedElf};
+use ps2_jit::{EeJit, HostCpuFeatures, JitConfig, JitStats};
 use similar::TextDiff;
+
+/// Emotion Engine execution backend selected via `--jit`, `--diff-jit`, and `--no-fastmem`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EeExecMode {
+    /// Reference Step 5c EE interpreter.
+    Interpreter,
+    /// `ps2-jit` x86-64 basic-block dynamic recompiler.
+    Jit { fastmem: bool },
+    /// Differential oracle: run both Step 5c interpreter and `ps2-jit` and verify exact parity.
+    DiffJit { fastmem: bool },
+}
+
+impl EeExecMode {
+    const fn from_flags(jit: bool, diff_jit: bool, no_fastmem: bool) -> Self {
+        let fastmem = !no_fastmem;
+        if diff_jit {
+            Self::DiffJit { fastmem }
+        } else if jit {
+            Self::Jit { fastmem }
+        } else {
+            Self::Interpreter
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Interpreter => "interpreter",
+            Self::Jit { fastmem: true } => "JIT (fastmem=on)",
+            Self::Jit { fastmem: false } => "JIT (fastmem=off)",
+            Self::DiffJit { fastmem: true } => "DIFF-JIT (fastmem=on)",
+            Self::DiffJit { fastmem: false } => "DIFF-JIT (fastmem=off)",
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "ps2-autotest", about = "Headless PS2 autotest runner")]
@@ -42,6 +78,18 @@ struct Args {
     /// Run the 52 Phase 1 + Phase 2a hardware autotest suites in headless benchmark mode (no GS repo fixtures required) and print throughput summary.
     #[arg(long)]
     bench: bool,
+
+    /// Execute Emotion Engine code using the `ps2-jit` x86-64 dynamic recompiler instead of the reference interpreter.
+    #[arg(long)]
+    jit: bool,
+
+    /// Differential oracle mode: run both reference interpreter and `ps2-jit`, asserting exact stdout, cycle, and CPU register parity.
+    #[arg(long)]
+    diff_jit: bool,
+
+    /// Disable the 4 GiB OS virtual-memory fastmem arena (forces `ps2-jit` through software `vtlb` slow paths).
+    #[arg(long)]
+    no_fastmem: bool,
 
     /// Number of timed iterations for `--bench` (minimum 1).
     #[arg(long, default_value_t = 3)]
@@ -234,11 +282,36 @@ pub fn run_irx_bytes(irx_bytes: &[u8], max_ee_cycles: u64) -> Result<IrxRunRepor
     })
 }
 
-/// Load and execute an ELF32 binary image headlessly for up to `max_cycles` EE cycles.
-pub fn run_elf_bytes(elf_bytes: &[u8], max_cycles: u64) -> Result<ElfRunReport, ElfError> {
+/// Full execution snapshot returned by [`run_elf_bytes_detailed`] for differential JIT verification.
+struct DetailedElfRun {
+    report: ElfRunReport,
+    cpu: EeCpuState,
+    scheduler_ee_cycle: u64,
+    jit_stats: Option<JitStats>,
+}
+
+fn run_elf_bytes_detailed(
+    elf_bytes: &[u8],
+    max_cycles: u64,
+    use_jit: bool,
+    fastmem: bool,
+) -> Result<DetailedElfRun, ElfError> {
     let mut cpu = EeCpuState::new();
-    let mut bus = Bus::new();
+    let mut bus = if use_jit && fastmem {
+        Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        })
+    } else {
+        Bus::new()
+    };
     let mut hle = EeHleState::new();
+    let mut jit = if use_jit {
+        Some(EeJit::new(JitConfig {
+            enable_fastmem: fastmem,
+        }))
+    } else {
+        None
+    };
 
     let loaded = load_elf32(elf_bytes, &mut cpu, &mut bus)?;
     let mut cycles = 0u64;
@@ -247,7 +320,11 @@ pub fn run_elf_bytes(elf_bytes: &[u8], max_cycles: u64) -> Result<ElfRunReport, 
             break RunStopReason::MaxCyclesReached(cycles);
         }
         let chunk = (max_cycles - cycles).min(65_536) as u32;
-        let (ran, step_res) = cpu.run_batch_hle(&mut bus, &mut hle, chunk);
+        let (ran, step_res) = if let Some(ref mut recompiler) = jit {
+            recompiler.run_batch_hle(&mut cpu, &mut bus, &mut hle, chunk)
+        } else {
+            cpu.run_batch_hle(&mut bus, &mut hle, chunk)
+        };
         cycles += u64::from(ran);
         match step_res {
             HleStepResult::Continue => {}
@@ -274,13 +351,209 @@ pub fn run_elf_bytes(elf_bytes: &[u8], max_cycles: u64) -> Result<ElfRunReport, 
 
     let raw_stdout = String::from_utf8_lossy(&bus.stdout_buffer);
     let stdout = normalize_newlines(&raw_stdout);
+    let scheduler_ee_cycle = bus.scheduler.current_ee_cycle;
+    let jit_stats = jit.as_ref().map(EeJit::stats);
 
-    Ok(ElfRunReport {
-        loaded,
-        cycles,
-        stop_reason,
-        stdout,
+    Ok(DetailedElfRun {
+        report: ElfRunReport {
+            loaded,
+            cycles,
+            stop_reason,
+            stdout,
+        },
+        cpu,
+        scheduler_ee_cycle,
+        jit_stats,
     })
+}
+
+/// Compare reference interpreter and `ps2-jit` final architectural state and scheduler cycles.
+/// Returns `None` on exact bit-for-bit parity, or `Some(report)` describing every divergence.
+fn compare_ee_run_parity(interp: &DetailedElfRun, jit: &DetailedElfRun) -> Option<String> {
+    let mut diffs = Vec::new();
+    if interp.report.stop_reason != jit.report.stop_reason {
+        diffs.push(format!(
+            "stop_reason: interp={} vs jit={}",
+            interp.report.stop_reason, jit.report.stop_reason
+        ));
+    }
+    if interp.report.cycles != jit.report.cycles {
+        diffs.push(format!(
+            "cycles: interp={} vs jit={}",
+            interp.report.cycles, jit.report.cycles
+        ));
+    }
+    if interp.scheduler_ee_cycle != jit.scheduler_ee_cycle {
+        diffs.push(format!(
+            "scheduler_ee_cycle: interp={} vs jit={}",
+            interp.scheduler_ee_cycle, jit.scheduler_ee_cycle
+        ));
+    }
+    if interp.cpu.pc != jit.cpu.pc {
+        diffs.push(format!(
+            "pc: interp=0x{:08X} vs jit=0x{:08X}",
+            interp.cpu.pc, jit.cpu.pc
+        ));
+    }
+    if interp.cpu.next_pc != jit.cpu.next_pc {
+        diffs.push(format!(
+            "next_pc: interp=0x{:08X} vs jit=0x{:08X}",
+            interp.cpu.next_pc, jit.cpu.next_pc
+        ));
+    }
+    if interp.cpu.in_delay_slot != jit.cpu.in_delay_slot {
+        diffs.push(format!(
+            "in_delay_slot: interp={} vs jit={}",
+            interp.cpu.in_delay_slot, jit.cpu.in_delay_slot
+        ));
+    }
+    if interp.cpu.sa != jit.cpu.sa {
+        diffs.push(format!(
+            "sa: interp=0x{:X} vs jit=0x{:X}",
+            interp.cpu.sa, jit.cpu.sa
+        ));
+    }
+    if interp.cpu.hi != jit.cpu.hi {
+        diffs.push(format!(
+            "hi: interp=0x{:032X} vs jit=0x{:032X}",
+            interp.cpu.hi.0, jit.cpu.hi.0
+        ));
+    }
+    if interp.cpu.lo != jit.cpu.lo {
+        diffs.push(format!(
+            "lo: interp=0x{:032X} vs jit=0x{:032X}",
+            interp.cpu.lo.0, jit.cpu.lo.0
+        ));
+    }
+    for i in 0..32usize {
+        if interp.cpu.gpr[i] != jit.cpu.gpr[i] {
+            diffs.push(format!(
+                "gpr[{i}] ({}): interp=0x{:032X} vs jit=0x{:032X}",
+                MIPS_GPR_NAMES[i], interp.cpu.gpr[i].0, jit.cpu.gpr[i].0
+            ));
+        }
+    }
+    for i in 0..32usize {
+        if interp.cpu.fpr[i] != jit.cpu.fpr[i] {
+            diffs.push(format!(
+                "fpr[{i}]: interp=0x{:08X} vs jit=0x{:08X}",
+                interp.cpu.fpr[i], jit.cpu.fpr[i]
+            ));
+        }
+    }
+    if interp.cpu.fcr31 != jit.cpu.fcr31 {
+        diffs.push(format!(
+            "fcr31: interp=0x{:08X} vs jit=0x{:08X}",
+            interp.cpu.fcr31, jit.cpu.fcr31
+        ));
+    }
+    if interp.cpu.facc != jit.cpu.facc {
+        diffs.push(format!(
+            "facc: interp=0x{:08X} vs jit=0x{:08X}",
+            interp.cpu.facc, jit.cpu.facc
+        ));
+    }
+    for i in 0..32usize {
+        if interp.cpu.cop0_regs[i] != jit.cpu.cop0_regs[i] {
+            diffs.push(format!(
+                "cop0[{i}]: interp=0x{:08X} vs jit=0x{:08X}",
+                interp.cpu.cop0_regs[i], jit.cpu.cop0_regs[i]
+            ));
+        }
+    }
+    if interp.cpu.cop0_pccr != jit.cpu.cop0_pccr {
+        diffs.push(format!(
+            "cop0_pccr: interp=0x{:08X} vs jit=0x{:08X}",
+            interp.cpu.cop0_pccr, jit.cpu.cop0_pccr
+        ));
+    }
+    if interp.cpu.cop0_pcr != jit.cpu.cop0_pcr {
+        diffs.push(format!(
+            "cop0_pcr: interp={:?} vs jit={:?}",
+            interp.cpu.cop0_pcr, jit.cpu.cop0_pcr
+        ));
+    }
+    if interp.report.stdout != jit.report.stdout {
+        diffs.push(format!(
+            "stdout mismatch:\n{}",
+            format_expected_diff(&interp.report.stdout, &jit.report.stdout)
+        ));
+    }
+
+    if diffs.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "DIFF-JIT PARITY FAILURE:\n  {}\n",
+            diffs.join("\n  ")
+        ))
+    }
+}
+
+/// Pinpoint the earliest cycle window where `ps2-jit` diverges from the reference interpreter on
+/// a single ELF binary (invoked only when `--diff-jit <elf>` reports a mismatch).
+fn diagnose_first_jit_divergence(elf_bytes: &[u8], max_cycles: u64, fastmem: bool) -> String {
+    let mut cpu_i = EeCpuState::new();
+    let mut bus_i = Bus::new();
+    let mut hle_i = EeHleState::new();
+    let mut cpu_j = EeCpuState::new();
+    let mut bus_j = if fastmem {
+        Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        })
+    } else {
+        Bus::new()
+    };
+    let mut hle_j = EeHleState::new();
+    let mut jit = EeJit::new(JitConfig {
+        enable_fastmem: fastmem,
+    });
+
+    if load_elf32(elf_bytes, &mut cpu_i, &mut bus_i).is_err()
+        || load_elf32(elf_bytes, &mut cpu_j, &mut bus_j).is_err()
+    {
+        return "lockstep diagnosis unavailable (ELF load failed)".to_owned();
+    }
+
+    let limit = max_cycles.min(2_000_000);
+    let mut cycles = 0u64;
+    while cycles < limit {
+        let pre_pc = cpu_i.pc;
+        let step_budget = (limit - cycles).min(256) as u32;
+        let (ri, si) = cpu_i.run_batch_hle(&mut bus_i, &mut hle_i, step_budget);
+        let (rj, sj) = jit.run_batch_hle(&mut cpu_j, &mut bus_j, &mut hle_j, step_budget);
+        cycles += u64::from(ri);
+        if ri != rj
+            || si != sj
+            || cpu_i.pc != cpu_j.pc
+            || cpu_i.gpr != cpu_j.gpr
+            || cpu_i.hi != cpu_j.hi
+            || cpu_i.lo != cpu_j.lo
+            || cpu_i.cop0_regs != cpu_j.cop0_regs
+            || bus_i.scheduler.current_ee_cycle != bus_j.scheduler.current_ee_cycle
+            || bus_i.stdout_buffer != bus_j.stdout_buffer
+        {
+            return format!(
+                "First divergence in [{}, {}] (window start PC=0x{pre_pc:08X}): interp_pc=0x{:08X} (ran={ri}, sched={}) vs jit_pc=0x{:08X} (ran={rj}, sched={})",
+                cycles.saturating_sub(u64::from(ri)),
+                cycles,
+                cpu_i.pc,
+                bus_i.scheduler.current_ee_cycle,
+                cpu_j.pc,
+                bus_j.scheduler.current_ee_cycle
+            );
+        }
+        if !matches!(si, HleStepResult::Continue) {
+            break;
+        }
+    }
+    format!("No divergence detected within first {limit} cycles")
+}
+
+/// Load and execute an ELF32 binary image headlessly for up to `max_cycles` EE cycles using the
+/// reference Step 5c interpreter.
+pub fn run_elf_bytes(elf_bytes: &[u8], max_cycles: u64) -> Result<ElfRunReport, ElfError> {
+    run_elf_bytes_detailed(elf_bytes, max_cycles, false, false).map(|d| d.report)
 }
 
 /// Normalize CRLF (`\r\n`) to LF (`\n`) for cross-platform `.expected` comparison.
@@ -297,7 +570,7 @@ pub fn format_expected_diff(expected: &str, actual: &str) -> String {
         .to_string()
 }
 
-fn run_single_elf_file(elf_path: &Path, max_cycles: u64) -> ExitCode {
+fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> ExitCode {
     let elf_bytes = match fs::read(elf_path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -306,6 +579,8 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64) -> ExitCode {
         }
     };
 
+    let mut diff_failure: Option<String> = None;
+    let mut jit_stats_line: Option<String> = None;
     let (stdout, stop_reason, cycles, entry_pc, label) = if is_irx_binary(&elf_bytes) {
         let report = match run_irx_bytes(&elf_bytes, max_cycles) {
             Ok(rep) => rep,
@@ -322,20 +597,94 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64) -> ExitCode {
             "IOP",
         )
     } else {
-        let report = match run_elf_bytes(&elf_bytes, max_cycles) {
-            Ok(rep) => rep,
-            Err(err) => {
-                eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
-                return ExitCode::FAILURE;
+        match mode {
+            EeExecMode::Interpreter => {
+                let detailed = match run_elf_bytes_detailed(&elf_bytes, max_cycles, false, false) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                (
+                    detailed.report.stdout,
+                    detailed.report.stop_reason,
+                    detailed.report.cycles,
+                    detailed.report.loaded.entry_pc,
+                    "EE",
+                )
             }
-        };
-        (
-            report.stdout,
-            report.stop_reason,
-            report.cycles,
-            report.loaded.entry_pc,
-            "EE",
-        )
+            EeExecMode::Jit { fastmem } => {
+                let detailed = match run_elf_bytes_detailed(&elf_bytes, max_cycles, true, fastmem) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Some(st) = detailed.jit_stats {
+                    jit_stats_line = Some(format!(
+                        "=== JIT ({}): compiled={}, executed={}, smc_inv={}, icache_inv={}, tlb_inv={}, bytes={} ===",
+                        mode.label(),
+                        st.blocks_compiled,
+                        st.blocks_executed,
+                        st.smc_invalidations,
+                        st.icache_invalidations,
+                        st.tlb_invalidations,
+                        st.bytes_emitted
+                    ));
+                }
+                (
+                    detailed.report.stdout,
+                    detailed.report.stop_reason,
+                    detailed.report.cycles,
+                    detailed.report.loaded.entry_pc,
+                    "EE-JIT",
+                )
+            }
+            EeExecMode::DiffJit { fastmem } => {
+                let interp = match run_elf_bytes_detailed(&elf_bytes, max_cycles, false, false) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let jit = match run_elf_bytes_detailed(&elf_bytes, max_cycles, true, fastmem) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Some(st) = jit.jit_stats {
+                    jit_stats_line = Some(format!(
+                        "=== JIT ({}): compiled={}, executed={}, smc_inv={}, icache_inv={}, tlb_inv={}, bytes={} ===",
+                        mode.label(),
+                        st.blocks_compiled,
+                        st.blocks_executed,
+                        st.smc_invalidations,
+                        st.icache_invalidations,
+                        st.tlb_invalidations,
+                        st.bytes_emitted
+                    ));
+                }
+                if let Some(mut mismatch) = compare_ee_run_parity(&interp, &jit) {
+                    mismatch.push_str(&format!(
+                        "  {}\n",
+                        diagnose_first_jit_divergence(&elf_bytes, max_cycles, fastmem)
+                    ));
+                    diff_failure = Some(mismatch);
+                }
+                (
+                    jit.report.stdout,
+                    jit.report.stop_reason,
+                    jit.report.cycles,
+                    jit.report.loaded.entry_pc,
+                    "EE-DIFF-JIT",
+                )
+            }
+        }
     };
 
     println!("=== {label} STDOUT ({}) ===", elf_path.display());
@@ -347,6 +696,14 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64) -> ExitCode {
         "=== STOP: {} after {} cycles (entry=0x{:08X}) ===",
         stop_reason, cycles, entry_pc
     );
+    if let Some(ref line) = jit_stats_line {
+        println!("{line}");
+    }
+    if let Some(ref mismatch) = diff_failure {
+        eprint!("{mismatch}");
+        println!("RESULT: FAIL-DIFF-JIT ({})", elf_path.display());
+        return ExitCode::FAILURE;
+    }
 
     let expected_path = elf_path.with_extension("expected");
     if expected_path.exists() {
@@ -525,7 +882,9 @@ fn execute_suite_bytes(
     bin_bytes: &[u8],
     expected: &str,
     max_cycles: u64,
+    mode: EeExecMode,
 ) -> SuiteExecSummary {
+    let mut diff_mismatch: Option<String> = None;
     let (stdout, stop_reason, cycles, ee_cycles, iop_cycles, target_label) =
         if is_irx_binary(bin_bytes) {
             match run_irx_bytes(bin_bytes, max_cycles) {
@@ -550,21 +909,108 @@ fn execute_suite_bytes(
                 }
             }
         } else {
-            match run_elf_bytes(bin_bytes, max_cycles) {
-                Ok(rep) => (rep.stdout, rep.stop_reason, rep.cycles, rep.cycles, 0, "EE"),
-                Err(err) => {
-                    return SuiteExecSummary {
-                        target_label: "EE",
-                        cycles: 0,
-                        ee_cycles: 0,
-                        iop_cycles: 0,
-                        outcome: GateOutcome::Fail,
-                        stop_display: format!("LoadError({err})"),
-                        failure_diff: Some(format!("ELF load error: {err}\n")),
+            match mode {
+                EeExecMode::Interpreter => {
+                    match run_elf_bytes_detailed(bin_bytes, max_cycles, false, false) {
+                        Ok(d) => (
+                            d.report.stdout,
+                            d.report.stop_reason,
+                            d.report.cycles,
+                            d.report.cycles,
+                            0,
+                            "EE",
+                        ),
+                        Err(err) => {
+                            return SuiteExecSummary {
+                                target_label: "EE",
+                                cycles: 0,
+                                ee_cycles: 0,
+                                iop_cycles: 0,
+                                outcome: GateOutcome::Fail,
+                                stop_display: format!("LoadError({err})"),
+                                failure_diff: Some(format!("ELF load error: {err}\n")),
+                            };
+                        }
+                    }
+                }
+                EeExecMode::Jit { fastmem } => {
+                    match run_elf_bytes_detailed(bin_bytes, max_cycles, true, fastmem) {
+                        Ok(d) => (
+                            d.report.stdout,
+                            d.report.stop_reason,
+                            d.report.cycles,
+                            d.report.cycles,
+                            0,
+                            "EE-JIT",
+                        ),
+                        Err(err) => {
+                            return SuiteExecSummary {
+                                target_label: "EE-JIT",
+                                cycles: 0,
+                                ee_cycles: 0,
+                                iop_cycles: 0,
+                                outcome: GateOutcome::Fail,
+                                stop_display: format!("LoadError({err})"),
+                                failure_diff: Some(format!("ELF load error: {err}\n")),
+                            };
+                        }
+                    }
+                }
+                EeExecMode::DiffJit { fastmem } => {
+                    let interp = match run_elf_bytes_detailed(bin_bytes, max_cycles, false, false) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return SuiteExecSummary {
+                                target_label: "EE-DIF",
+                                cycles: 0,
+                                ee_cycles: 0,
+                                iop_cycles: 0,
+                                outcome: GateOutcome::Fail,
+                                stop_display: format!("LoadError({err})"),
+                                failure_diff: Some(format!("ELF load error: {err}\n")),
+                            };
+                        }
                     };
+                    let jit = match run_elf_bytes_detailed(bin_bytes, max_cycles, true, fastmem) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return SuiteExecSummary {
+                                target_label: "EE-DIF",
+                                cycles: 0,
+                                ee_cycles: 0,
+                                iop_cycles: 0,
+                                outcome: GateOutcome::Fail,
+                                stop_display: format!("LoadError({err})"),
+                                failure_diff: Some(format!("ELF load error: {err}\n")),
+                            };
+                        }
+                    };
+                    diff_mismatch = compare_ee_run_parity(&interp, &jit);
+                    (
+                        jit.report.stdout,
+                        jit.report.stop_reason,
+                        jit.report.cycles,
+                        jit.report.cycles,
+                        0,
+                        "EE-DIF",
+                    )
                 }
             }
         };
+
+    // Any differential parity mismatch between interpreter and JIT is ALWAYS a hard gate failure
+    // (even on a deferred suite such as `vu/lower/efu.elf`).
+    if let Some(mismatch) = diff_mismatch {
+        return SuiteExecSummary {
+            target_label,
+            cycles,
+            ee_cycles,
+            iop_cycles,
+            outcome: GateOutcome::Fail,
+            stop_display: format!("{stop_reason} (DIFF-JIT MISMATCH)"),
+            failure_diff: Some(mismatch),
+        };
+    }
 
     match evaluate_gate_outcome(rel_path, stdout == expected) {
         GateOutcome::Pass => SuiteExecSummary {
@@ -597,7 +1043,7 @@ fn execute_suite_bytes(
     }
 }
 
-fn run_hardware_gate(suite_dir: &Path, max_cycles: u64) -> ExitCode {
+fn run_hardware_gate(suite_dir: &Path, max_cycles: u64, mode: EeExecMode) -> ExitCode {
     let start_time = Instant::now();
     let mut passed_count = 0usize;
     let mut deferred_count = 0usize;
@@ -605,6 +1051,15 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64) -> ExitCode {
         + PHASE2A_HW_GATE_SUITES.len()
         + PHASE3A_KERNEL_GATE_SUITES.len();
     let mut failure_diffs: Vec<(String, String)> = Vec::new();
+
+    if mode != EeExecMode::Interpreter {
+        let features = HostCpuFeatures::detect();
+        println!(
+            "=== EE EXEC MODE: {} | Host SIMD: {} ===",
+            mode.label(),
+            features.tier_label()
+        );
+    }
 
     println!(
         "| {:>2} | {:<36} | {:<6} | {:<8} | {:>12} | {:<18} |",
@@ -664,7 +1119,7 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64) -> ExitCode {
         };
         let expected = normalize_newlines(&expected_raw);
 
-        let summary = execute_suite_bytes(rel_path, &bin_bytes, &expected, max_cycles);
+        let summary = execute_suite_bytes(rel_path, &bin_bytes, &expected, max_cycles, mode);
         let status_str = match summary.outcome {
             GateOutcome::Pass => {
                 passed_count += 1;
@@ -770,7 +1225,11 @@ struct BucketRunTotals {
     failures: Vec<(String, String)>,
 }
 
-fn run_loaded_bucket(suites: &[LoadedGateSuite], max_cycles: u64) -> BucketRunTotals {
+fn run_loaded_bucket(
+    suites: &[LoadedGateSuite],
+    max_cycles: u64,
+    mode: EeExecMode,
+) -> BucketRunTotals {
     let mut totals = BucketRunTotals::default();
     for suite in suites {
         let suite_start = Instant::now();
@@ -779,6 +1238,7 @@ fn run_loaded_bucket(suites: &[LoadedGateSuite], max_cycles: u64) -> BucketRunTo
             &suite.bin_bytes,
             &suite.expected,
             max_cycles,
+            mode,
         );
         let suite_secs = suite_start.elapsed().as_secs_f64();
         if summary.target_label == "IOP" {
@@ -840,7 +1300,7 @@ fn format_commas(n: u64) -> String {
     out.chars().rev().collect()
 }
 
-fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize) -> ExitCode {
+fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize, mode: EeExecMode) -> ExitCode {
     if !tests_dir.is_dir() {
         eprintln!(
             "ERROR: tests directory {} does not exist; pass --tests-dir <path> (ps2autotests repo root or its tests/ subdirectory)",
@@ -890,11 +1350,11 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize) -> ExitCode {
 
     for run_idx in 0..runs {
         let p1_start = Instant::now();
-        let p1_tot = run_loaded_bucket(&phase1, max_cycles);
+        let p1_tot = run_loaded_bucket(&phase1, max_cycles, mode);
         let p1_secs = p1_start.elapsed().as_secs_f64();
 
         let p2_start = Instant::now();
-        let p2_tot = run_loaded_bucket(&phase2a, max_cycles);
+        let p2_tot = run_loaded_bucket(&phase2a, max_cycles, mode);
         let p2_secs = p2_start.elapsed().as_secs_f64();
 
         let run_wall_secs = p1_secs + p2_secs;
@@ -957,7 +1417,15 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize) -> ExitCode {
     let iop_best_mcps = mcycles_per_sec(total_iop_cycles, iop_best_s);
     let iop_worst_mcps = mcycles_per_sec(total_iop_cycles, iop_worst_s);
 
-    println!("=== PS2-AUTOTEST BENCHMARK (Phase 1 + Phase 2a, headless interpreter) ===");
+    let bench_header = match mode {
+        EeExecMode::Interpreter => "headless interpreter".to_owned(),
+        _ => format!(
+            "headless {}, SIMD={}",
+            mode.label(),
+            HostCpuFeatures::detect().tier_label()
+        ),
+    };
+    println!("=== PS2-AUTOTEST BENCHMARK (Phase 1 + Phase 2a, {bench_header}) ===");
     println!("Tests dir   : {}", tests_dir.display());
     println!(
         "Suites      : {} ({} EE + {} IOP; {} Phase 1 + {} Phase 2a) | Measured runs: {}",
@@ -1284,6 +1752,8 @@ struct BiosBootReport {
     ee_pc: u32,
     iop_pc: u32,
     pcrtc_active_vblanks: u64,
+    jit_stats: Option<JitStats>,
+    fastmem_active: bool,
     bus: Bus,
 }
 
@@ -1293,10 +1763,28 @@ fn run_bios_boot_with_options(
     disc: Option<Box<dyn ps2_cdvd::DiscImage>>,
     stop_after_pcrtc_vblanks: Option<u64>,
     max_ee_cycles: u64,
+    mode: EeExecMode,
 ) -> Result<BiosBootReport, &'static str> {
     let mut ee = EeCpuState::new();
     let mut iop = IopCpuState::new();
-    let mut bus = Bus::new();
+    let (use_jit, fastmem) = match mode {
+        EeExecMode::Interpreter => (false, false),
+        EeExecMode::Jit { fastmem } | EeExecMode::DiffJit { fastmem } => (true, fastmem),
+    };
+    let mut bus = if use_jit && fastmem {
+        Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        })
+    } else {
+        Bus::new()
+    };
+    let mut jit = if use_jit {
+        Some(EeJit::new(JitConfig {
+            enable_fastmem: fastmem,
+        }))
+    } else {
+        None
+    };
     bus.load_bios(bios_bytes)?;
     if let Some(comp) = companions {
         bus.load_bios_companions(comp);
@@ -1319,7 +1807,11 @@ fn run_bios_boot_with_options(
         }
 
         let remaining_ee = (max_ee_cycles - ee_cycles).min(65_536) as u32;
-        let ran_ee = ee.run_batch(&mut bus, remaining_ee);
+        let ran_ee = if let Some(ref mut recompiler) = jit {
+            recompiler.run_batch(&mut ee, &mut bus, remaining_ee)
+        } else {
+            ee.run_batch(&mut bus, remaining_ee)
+        };
         ee_cycles += u64::from(ran_ee);
 
         if let Some(reg_err) = bus.pending_ee_mmio_error.take() {
@@ -1396,6 +1888,9 @@ fn run_bios_boot_with_options(
         }
     };
 
+    let jit_stats = jit.as_ref().map(EeJit::stats);
+    let fastmem_active = use_jit && fastmem && !bus.fastmem_base_ptr().is_null();
+
     Ok(BiosBootReport {
         stop_cpu,
         stop_pc,
@@ -1405,6 +1900,8 @@ fn run_bios_boot_with_options(
         ee_pc: ee.pc,
         iop_pc: iop.pc,
         pcrtc_active_vblanks,
+        jit_stats,
+        fastmem_active,
         bus,
     })
 }
@@ -1437,6 +1934,7 @@ fn run_bios_boot(
     dump_frame: Option<&Path>,
     stop_after_pcrtc_vblanks: Option<u64>,
     max_ee_cycles: u64,
+    mode: EeExecMode,
 ) -> ExitCode {
     let resolved_path = if bios_path.is_dir() {
         bios_path.join("scph10000.bin")
@@ -1503,6 +2001,7 @@ fn run_bios_boot(
         disc,
         stop_after_pcrtc_vblanks,
         max_ee_cycles,
+        mode,
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -1571,6 +2070,27 @@ fn run_bios_boot(
         "Progress: ee_cycles = {}, iop_cycles = {} (current EE PC = 0x{:08X}, IOP PC = 0x{:08X})",
         report.ee_cycles, report.iop_cycles, report.ee_pc, report.iop_pc
     );
+    if let Some(st) = report.jit_stats {
+        println!(
+            "JIT: mode={} | compiled={} | executed={} | smc_inv={} | icache_inv={} | tlb_inv={} | fastmem_active={} | divergent_tlb_pages={}",
+            mode.label(),
+            st.blocks_compiled,
+            st.blocks_executed,
+            st.smc_invalidations,
+            st.icache_invalidations,
+            st.tlb_invalidations,
+            report.fastmem_active,
+            report.bus.vtlb.fastmem_divergent_pages()
+        );
+        if report.bus.vtlb.fastmem_divergent_pages() > 0 {
+            let ranges = report.bus.vtlb.divergent_fastmem_ranges(8);
+            print!("JIT divergent TLB ranges:");
+            for (s, e) in ranges {
+                print!(" [0x{s:08X}..0x{e:08X})");
+            }
+            println!();
+        }
+    }
     println!(
         "SIF: mscom=0x{:08X} smcom=0x{:08X} msflg=0x{:08X} smflg=0x{:08X} ctrl=0x{:08X} sif0={}w sif1={}w",
         report.bus.sif.mscom,
@@ -1656,6 +2176,7 @@ fn main() -> ExitCode {
         .init();
 
     let args = Args::parse();
+    let mode = EeExecMode::from_flags(args.jit, args.diff_jit, args.no_fastmem);
     if let Some(ref boot_arg) = args.boot_bios {
         let target_bios = boot_arg.as_deref().unwrap_or(args.bios.as_path());
         return run_bios_boot(
@@ -1665,21 +2186,22 @@ fn main() -> ExitCode {
             args.dump_frame.as_deref(),
             args.stop_after_pcrtc_vblanks,
             args.max_cycles,
+            mode,
         );
     }
 
     if let Some(elf_path) = args.elf.as_ref().or(args.test.as_ref()) {
-        return run_single_elf_file(elf_path, args.max_cycles);
+        return run_single_elf_file(elf_path, args.max_cycles, mode);
     }
 
     let resolved_tests_dir = resolve_tests_dir(&args.tests_dir);
 
     if args.bench {
-        return run_bench(&resolved_tests_dir, args.max_cycles, args.bench_runs);
+        return run_bench(&resolved_tests_dir, args.max_cycles, args.bench_runs, mode);
     }
 
     if args.gate || resolved_tests_dir.exists() {
-        return run_hardware_gate(&resolved_tests_dir, args.max_cycles);
+        return run_hardware_gate(&resolved_tests_dir, args.max_cycles, mode);
     }
 
     eprintln!(
@@ -1894,8 +2416,15 @@ mod tests {
             return;
         };
 
-        let report = run_bios_boot_with_options(&bytes, None, None, None, 20_000_000)
-            .expect("4 MB BIOS image should load cleanly");
+        let report = run_bios_boot_with_options(
+            &bytes,
+            None,
+            None,
+            None,
+            20_000_000,
+            EeExecMode::Interpreter,
+        )
+        .expect("4 MB BIOS image should load cleanly");
         assert!(
             report.ee_cycles > 15_444_030,
             "expected BIOS boot to advance past old 0x1000_F510 blocker (15,444,030 EE cycles), got {}",
@@ -2024,10 +2553,58 @@ mod tests {
             "--boot-bios",
             "--bios",
             "local/bios/scph10000.bin",
+            "--jit",
+            "--no-fastmem",
         ])
-        .expect("bare --boot-bios with --bios should remain supported");
+        .expect("bare --boot-bios with --bios and --jit/--no-fastmem should parse");
         assert_eq!(flag_bios.boot_bios, Some(None));
         assert_eq!(flag_bios.bios, PathBuf::from("local/bios/scph10000.bin"));
+        assert!(flag_bios.jit);
+        assert!(flag_bios.no_fastmem);
+        assert_eq!(
+            EeExecMode::from_flags(flag_bios.jit, flag_bios.diff_jit, flag_bios.no_fastmem),
+            EeExecMode::Jit { fastmem: false }
+        );
+
+        let diff_parsed = Args::try_parse_from(["ps2-autotest", "--gate", "--diff-jit"])
+            .expect("--gate --diff-jit should parse");
+        assert!(diff_parsed.diff_jit);
+        assert_eq!(
+            EeExecMode::from_flags(
+                diff_parsed.jit,
+                diff_parsed.diff_jit,
+                diff_parsed.no_fastmem
+            ),
+            EeExecMode::DiffJit { fastmem: true }
+        );
+    }
+
+    #[test]
+    fn runner_diff_jit_matches_interpreter_on_synthetic_elf() {
+        let code = [
+            0x3C08_1000, // lui $t0, 0x1000
+            0x3508_F180, // ori $t0, $t0, 0xF180 (KPUTCHAR MMIO -> VEH trap under fastmem!)
+            0x3409_004A, // ori $t1, $zero, 'J'
+            0xA109_0000, // sb $t1, 0($t0)
+            0x3409_0049, // ori $t1, $zero, 'I'
+            0xA109_0000, // sb $t1, 0($t0)
+            0x3409_0054, // ori $t1, $zero, 'T'
+            0xA109_0000, // sb $t1, 0($t0)
+            0x3409_000A, // ori $t1, $zero, '\n'
+            0xA109_0000, // sb $t1, 0($t0)
+            0x2404_0000, // addiu $a0, $zero, 0
+            0x2403_0004, // addiu $v1, $zero, 0x04 (Exit)
+            0x0000_000C, // syscall
+        ];
+        let elf = build_synthetic_mips_elf(0x0010_0000, &code, &[]);
+        let interp = run_elf_bytes_detailed(&elf, 1_000, false, false).expect("interp run");
+        let jit_fast = run_elf_bytes_detailed(&elf, 1_000, true, true).expect("jit fastmem run");
+        let jit_nofast =
+            run_elf_bytes_detailed(&elf, 1_000, true, false).expect("jit no-fastmem run");
+
+        assert_eq!(jit_fast.report.stdout, "JIT\n");
+        assert_eq!(compare_ee_run_parity(&interp, &jit_fast), None);
+        assert_eq!(compare_ee_run_parity(&interp, &jit_nofast), None);
     }
 
     #[test]
