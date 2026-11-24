@@ -187,7 +187,11 @@ impl Vtlb {
         if entry.is_scratchpad() {
             let start_page = (even_vbase >> GUEST_PAGE_SHIFT) as usize;
             for i in 0..4usize {
-                if let Some(slot) = self.entries.get_mut(start_page.wrapping_add(i)) {
+                let page_idx = start_page.wrapping_add(i);
+                if (0x80000..0xC0000).contains(&page_idx) {
+                    continue;
+                }
+                if let Some(slot) = self.entries.get_mut(page_idx) {
                     *slot = VtlbEntry::new(VtlbTarget::Scratchpad, (i << GUEST_PAGE_SHIFT) as u32);
                 }
             }
@@ -232,6 +236,55 @@ impl Vtlb {
                 } else {
                     VtlbEntry::UNMAPPED
                 };
+            }
+        }
+    }
+
+    /// Clear all virtual pages mapped by a displaced COP0 [`TlbEntry`] (called before overwriting
+    /// a TLB slot on `TLBWI`/`TLBWR` so stale pages never remain accessible in `vtlb`).
+    ///
+    /// Only clears pages that were actually valid (or scratchpad) on `entry`, preserving
+    /// hardware-unmapped `KSEG0`/`KSEG1` (`0x8000_0000..=0xBFFF_FFFF`) and leaving default
+    /// bootstrap mappings intact when overwriting an uninitialized all-zero TLB slot.
+    pub fn unmap_tlb_entry(&mut self, entry: &TlbEntry) {
+        let even_vbase = entry.even_vbase();
+        if entry.is_scratchpad() {
+            let start_page = (even_vbase >> GUEST_PAGE_SHIFT) as usize;
+            for i in 0..4usize {
+                let page_idx = start_page.wrapping_add(i);
+                if (0x80000..0xC0000).contains(&page_idx) {
+                    continue;
+                }
+                if let Some(slot) = self.entries.get_mut(page_idx) {
+                    *slot = VtlbEntry::UNMAPPED;
+                }
+            }
+            return;
+        }
+
+        let subpages = (entry.page_size_bytes() as usize) / GUEST_PAGE_SIZE;
+        if entry.even_valid() {
+            let even_start_page = (even_vbase >> GUEST_PAGE_SHIFT) as usize;
+            for i in 0..subpages {
+                let page_idx = even_start_page.wrapping_add(i);
+                if (0x80000..0xC0000).contains(&page_idx) {
+                    continue;
+                }
+                if let Some(slot) = self.entries.get_mut(page_idx) {
+                    *slot = VtlbEntry::UNMAPPED;
+                }
+            }
+        }
+        if entry.odd_valid() {
+            let odd_start_page = (entry.odd_vbase() >> GUEST_PAGE_SHIFT) as usize;
+            for i in 0..subpages {
+                let page_idx = odd_start_page.wrapping_add(i);
+                if (0x80000..0xC0000).contains(&page_idx) {
+                    continue;
+                }
+                if let Some(slot) = self.entries.get_mut(page_idx) {
+                    *slot = VtlbEntry::UNMAPPED;
+                }
             }
         }
     }

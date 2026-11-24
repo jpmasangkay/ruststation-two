@@ -717,11 +717,17 @@ fn load_gate_suite_bucket(
     Ok(loaded)
 }
 
+const EE_CLOCK_MHZ: f64 = 294.912;
+const IOP_CLOCK_MHZ: f64 = 36.864;
+
 #[derive(Default)]
 struct BucketRunTotals {
-    cycles: u64,
     ee_cycles: u64,
     iop_cycles: u64,
+    ee_secs: f64,
+    iop_secs: f64,
+    ee_suites: usize,
+    iop_suites: usize,
     passed: usize,
     deferred: usize,
     failures: Vec<(String, String)>,
@@ -730,15 +736,23 @@ struct BucketRunTotals {
 fn run_loaded_bucket(suites: &[LoadedGateSuite], max_cycles: u64) -> BucketRunTotals {
     let mut totals = BucketRunTotals::default();
     for suite in suites {
+        let suite_start = Instant::now();
         let summary = execute_suite_bytes(
             suite.rel_path,
             &suite.bin_bytes,
             &suite.expected,
             max_cycles,
         );
-        totals.cycles += summary.cycles;
-        totals.ee_cycles += summary.ee_cycles;
-        totals.iop_cycles += summary.iop_cycles;
+        let suite_secs = suite_start.elapsed().as_secs_f64();
+        if summary.target_label == "IOP" {
+            totals.iop_cycles += summary.iop_cycles;
+            totals.iop_secs += suite_secs;
+            totals.iop_suites += 1;
+        } else {
+            totals.ee_cycles += summary.ee_cycles;
+            totals.ee_secs += suite_secs;
+            totals.ee_suites += 1;
+        }
         match summary.outcome {
             GateOutcome::Pass => totals.passed += 1,
             GateOutcome::Deferred(_) => totals.deferred += 1,
@@ -815,15 +829,24 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize) -> ExitCode {
 
     let runs = bench_runs.max(1);
     let total_suites = phase1.len() + phase2a.len();
-    let mut p1_times = Vec::with_capacity(runs);
-    let mut p2_times = Vec::with_capacity(runs);
-    let mut total_times = Vec::with_capacity(runs);
+    let mut ee_times = Vec::with_capacity(runs);
+    let mut iop_times = Vec::with_capacity(runs);
+    let mut p1_ee_times = Vec::with_capacity(runs);
+    let mut p1_iop_times = Vec::with_capacity(runs);
+    let mut p2_ee_times = Vec::with_capacity(runs);
+    let mut wall_times = Vec::with_capacity(runs);
     let mut run_records = Vec::with_capacity(runs);
 
     let mut total_ee_cycles = 0u64;
     let mut total_iop_cycles = 0u64;
-    let mut p1_cycles = 0u64;
-    let mut p2_cycles = 0u64;
+    let mut total_ee_suites = 0usize;
+    let mut total_iop_suites = 0usize;
+    let mut p1_ee_cycles = 0u64;
+    let mut p1_iop_cycles = 0u64;
+    let mut p1_ee_suites = 0usize;
+    let mut p1_iop_suites = 0usize;
+    let mut p2_ee_cycles = 0u64;
+    let mut p2_ee_suites = 0usize;
     let mut passed_count = 0usize;
     let mut deferred_count = 0usize;
     let mut failed_count = 0usize;
@@ -837,14 +860,21 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize) -> ExitCode {
         let p2_tot = run_loaded_bucket(&phase2a, max_cycles);
         let p2_secs = p2_start.elapsed().as_secs_f64();
 
-        let run_secs = p1_secs + p2_secs;
-        let run_cycles = p1_tot.cycles + p2_tot.cycles;
+        let run_wall_secs = p1_secs + p2_secs;
+        let run_ee_secs = p1_tot.ee_secs + p2_tot.ee_secs;
+        let run_iop_secs = p1_tot.iop_secs + p2_tot.iop_secs;
 
         if run_idx == 0 {
             total_ee_cycles = p1_tot.ee_cycles + p2_tot.ee_cycles;
             total_iop_cycles = p1_tot.iop_cycles + p2_tot.iop_cycles;
-            p1_cycles = p1_tot.cycles;
-            p2_cycles = p2_tot.cycles;
+            total_ee_suites = p1_tot.ee_suites + p2_tot.ee_suites;
+            total_iop_suites = p1_tot.iop_suites + p2_tot.iop_suites;
+            p1_ee_cycles = p1_tot.ee_cycles;
+            p1_iop_cycles = p1_tot.iop_cycles;
+            p1_ee_suites = p1_tot.ee_suites;
+            p1_iop_suites = p1_tot.iop_suites;
+            p2_ee_cycles = p2_tot.ee_cycles;
+            p2_ee_suites = p2_tot.ee_suites;
             passed_count = p1_tot.passed + p2_tot.passed;
             deferred_count = p1_tot.deferred + p2_tot.deferred;
             failed_count = p1_tot.failures.len() + p2_tot.failures.len();
@@ -860,71 +890,114 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize) -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        p1_times.push(p1_secs);
-        p2_times.push(p2_secs);
-        total_times.push(run_secs);
-        run_records.push((run_idx + 1, run_secs, run_cycles, p1_secs, p2_secs));
+        ee_times.push(run_ee_secs);
+        iop_times.push(run_iop_secs);
+        p1_ee_times.push(p1_tot.ee_secs);
+        p1_iop_times.push(p1_tot.iop_secs);
+        p2_ee_times.push(p2_tot.ee_secs);
+        wall_times.push(run_wall_secs);
+        run_records.push((
+            run_idx + 1,
+            run_wall_secs,
+            run_ee_secs,
+            run_iop_secs,
+            p1_secs,
+            p2_secs,
+        ));
     }
 
-    let total_cycles = total_ee_cycles + total_iop_cycles;
-    let (best_s, med_s, worst_s) = summarize_secs(&total_times);
-    let (p1_best_s, p1_med_s, _) = summarize_secs(&p1_times);
-    let (p2_best_s, p2_med_s, _) = summarize_secs(&p2_times);
+    let (ee_best_s, ee_med_s, ee_worst_s) = summarize_secs(&ee_times);
+    let (iop_best_s, iop_med_s, iop_worst_s) = summarize_secs(&iop_times);
+    let (wall_best_s, wall_med_s, wall_worst_s) = summarize_secs(&wall_times);
+    let (p1_ee_best_s, p1_ee_med_s, _) = summarize_secs(&p1_ee_times);
+    let (p1_iop_best_s, p1_iop_med_s, _) = summarize_secs(&p1_iop_times);
+    let (p2_ee_best_s, p2_ee_med_s, _) = summarize_secs(&p2_ee_times);
+
+    let ee_med_mcps = mcycles_per_sec(total_ee_cycles, ee_med_s);
+    let ee_best_mcps = mcycles_per_sec(total_ee_cycles, ee_best_s);
+    let ee_worst_mcps = mcycles_per_sec(total_ee_cycles, ee_worst_s);
+    let iop_med_mcps = mcycles_per_sec(total_iop_cycles, iop_med_s);
+    let iop_best_mcps = mcycles_per_sec(total_iop_cycles, iop_best_s);
+    let iop_worst_mcps = mcycles_per_sec(total_iop_cycles, iop_worst_s);
 
     println!("=== PS2-AUTOTEST BENCHMARK (Phase 1 + Phase 2a, headless interpreter) ===");
     println!("Tests dir   : {}", tests_dir.display());
     println!(
-        "Suites      : {} ({} Phase 1 + {} Phase 2a) | Measured runs: {}",
+        "Suites      : {} ({} EE + {} IOP; {} Phase 1 + {} Phase 2a) | Measured runs: {}",
         total_suites,
+        total_ee_suites,
+        total_iop_suites,
         phase1.len(),
         phase2a.len(),
         runs
     );
     println!(
-        "Cycles/run  : {} EE + {} IOP = {} total",
+        "Cycles/run  : {} EE ({} suites) | {} IOP ({} suites)",
         format_commas(total_ee_cycles),
+        total_ee_suites,
         format_commas(total_iop_cycles),
-        format_commas(total_cycles)
+        total_iop_suites
     );
     println!(
-        "  Phase 1   : {} cycles ({} suites)",
-        format_commas(p1_cycles),
-        phase1.len()
+        "  Phase 1   : {} EE ({} suites) | {} IOP ({} suites)",
+        format_commas(p1_ee_cycles),
+        p1_ee_suites,
+        format_commas(p1_iop_cycles),
+        p1_iop_suites
     );
     println!(
-        "  Phase 2a  : {} cycles ({} suites)",
-        format_commas(p2_cycles),
-        phase2a.len()
+        "  Phase 2a  : {} EE ({} suites)",
+        format_commas(p2_ee_cycles),
+        p2_ee_suites
     );
-    for (num, run_s, run_cycles, p1_s, p2_s) in run_records {
+    for (num, wall_s, ee_s, iop_s, p1_s, p2_s) in run_records {
         println!(
-            "  Run {:>2}    : {:.3} s ({:.2} Mcycles/s) [Phase 1: {:.3} s, Phase 2a: {:.3} s]",
+            "  Run {:>2}    : Wall {:.3} s | EE {:.3} s ({:.2} EE Mcycles/s) | IOP {:.3} ms ({:.2} IOP Mcycles/s) [Phase 1: {:.3} s, Phase 2a: {:.3} s]",
             num,
-            run_s,
-            mcycles_per_sec(run_cycles, run_s),
+            wall_s,
+            ee_s,
+            mcycles_per_sec(total_ee_cycles, ee_s),
+            iop_s * 1_000.0,
+            mcycles_per_sec(total_iop_cycles, iop_s),
             p1_s,
             p2_s
         );
     }
     println!(
-        "Summary     : Median {:.3} s ({:.2} Mcycles/s) | Best {:.3} s ({:.2} Mcycles/s) | Worst {:.3} s ({:.2} Mcycles/s)",
-        med_s,
-        mcycles_per_sec(total_cycles, med_s),
-        best_s,
-        mcycles_per_sec(total_cycles, best_s),
-        worst_s,
-        mcycles_per_sec(total_cycles, worst_s)
+        "EE Summary  : Median {:.3} s ({:.2} EE Mcycles/s, {:.2}x of {EE_CLOCK_MHZ:.3} MHz) | Best {:.3} s ({:.2} EE Mcycles/s) | Worst {:.3} s ({:.2} EE Mcycles/s)",
+        ee_med_s,
+        ee_med_mcps,
+        ee_med_mcps / EE_CLOCK_MHZ,
+        ee_best_s,
+        ee_best_mcps,
+        ee_worst_s,
+        ee_worst_mcps
     );
     println!(
-        "Breakdown   : Phase 1 median {:.3} s ({:.2} Mcycles/s), best {:.3} s ({:.2} Mcycles/s) | Phase 2a median {:.3} s ({:.2} Mcycles/s), best {:.3} s ({:.2} Mcycles/s)",
-        p1_med_s,
-        mcycles_per_sec(p1_cycles, p1_med_s),
-        p1_best_s,
-        mcycles_per_sec(p1_cycles, p1_best_s),
-        p2_med_s,
-        mcycles_per_sec(p2_cycles, p2_med_s),
-        p2_best_s,
-        mcycles_per_sec(p2_cycles, p2_best_s)
+        "IOP Summary : Median {:.3} ms ({:.2} IOP Mcycles/s, {:.2}x of {IOP_CLOCK_MHZ:.3} MHz) | Best {:.3} ms ({:.2} IOP Mcycles/s) | Worst {:.3} ms ({:.2} IOP Mcycles/s)",
+        iop_med_s * 1_000.0,
+        iop_med_mcps,
+        iop_med_mcps / IOP_CLOCK_MHZ,
+        iop_best_s * 1_000.0,
+        iop_best_mcps,
+        iop_worst_s * 1_000.0,
+        iop_worst_mcps
+    );
+    println!(
+        "Wall Total  : Median {:.3} s | Best {:.3} s | Worst {:.3} s",
+        wall_med_s, wall_best_s, wall_worst_s
+    );
+    println!(
+        "Breakdown   : Phase 1 EE median {:.3} s ({:.2} EE Mcycles/s, best {:.2}) | Phase 1 IOP median {:.3} ms ({:.2} IOP Mcycles/s, best {:.2}) | Phase 2a EE median {:.3} s ({:.2} EE Mcycles/s, best {:.2})",
+        p1_ee_med_s,
+        mcycles_per_sec(p1_ee_cycles, p1_ee_med_s),
+        mcycles_per_sec(p1_ee_cycles, p1_ee_best_s),
+        p1_iop_med_s * 1_000.0,
+        mcycles_per_sec(p1_iop_cycles, p1_iop_med_s),
+        mcycles_per_sec(p1_iop_cycles, p1_iop_best_s),
+        p2_ee_med_s,
+        mcycles_per_sec(p2_ee_cycles, p2_ee_med_s),
+        mcycles_per_sec(p2_ee_cycles, p2_ee_best_s)
     );
     println!(
         "Correctness : {passed_count}/{total_suites} PASSED, {deferred_count} DEFERRED, {failed_count} FAILED"
@@ -1385,12 +1458,12 @@ fn run_bios_boot(
         stop_after_pcrtc_vblanks,
         max_ee_cycles,
     ) {
-            Ok(r) => r,
-            Err(err) => {
-                eprintln!("ERROR: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("ERROR: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let bios_label = resolved_path
         .file_name()

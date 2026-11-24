@@ -234,17 +234,10 @@ impl Spu2 {
             let (c1_out, e1) = self.cores[1].step_sample(&mut self.ram, c0_out);
             irq_edge |= e0 || e1;
 
-            // Core 0 output feeds Core 1 external input when `EX_INPUT_ENABLE` is set; if Core 1
-            // does not route Core 0 externally, sum both cores directly so Core 0 audio is audible.
-            let final_frame = if (self.cores[1].attr & core::core_attr::EX_INPUT_ENABLE) != 0 {
-                c1_out
-            } else {
-                [
-                    c0_out[0].saturating_add(c1_out[0]),
-                    c0_out[1].saturating_add(c1_out[1]),
-                ]
-            };
-            self.pcm_out.push(final_frame);
+            // On PS2 hardware, Core 0 outputs exclusively into Core 1's external input
+            // (`AVOLL`/`AVOLR`, gated by Core 1 `CORE_ATTR.EX_INPUT_ENABLE` and `MMIX[11:8]`),
+            // and Core 1 drives the final stereo DAC output.
+            self.pcm_out.push(c1_out);
             self.samples_generated = self.samples_generated.wrapping_add(1);
         }
         irq_edge
@@ -376,6 +369,17 @@ mod tests {
         spu.write16(0x019A, core_attr::CORE_ENABLE | core_attr::UNMUTE);
         assert_eq!(spu.read16(0x07C2) & 0x0004, 0);
 
+        // Route Core 0 through Core 1 external input (matching hardware `libsd` `InitSpu2`).
+        spu.write16(
+            0x059A,
+            core_attr::CORE_ENABLE | core_attr::UNMUTE | core_attr::EX_INPUT_ENABLE,
+        );
+        spu.write16(0x0598, 0x0C00); // Core 1 MMIX: external input dry L+R
+        spu.write16(0x0788, 0x3FFF); // Core 1 MVOLL
+        spu.write16(0x078A, 0x3FFF); // Core 1 MVOLR
+        spu.write16(0x0790, 0x7FFF); // Core 1 AVOLL
+        spu.write16(0x0792, 0x7FFF); // Core 1 AVOLR
+
         // Configure Voice 0 on Core 0: fast attack, full volume, pitch=0x1000 (1:1 48 kHz), SSA=0x2800.
         spu.write16(0x0000, 0x3FFF); // VOLL
         spu.write16(0x0002, 0x3FFF); // VOLR
@@ -411,6 +415,17 @@ mod tests {
     #[test]
     fn adma_double_buffer_and_reverb_dsp_produce_output() {
         let mut spu = Spu2::new();
+        // Route Core 0 through Core 1 external input (matching hardware `libsd` `InitSpu2`).
+        spu.write16(
+            0x059A,
+            core_attr::CORE_ENABLE | core_attr::UNMUTE | core_attr::EX_INPUT_ENABLE,
+        );
+        spu.write16(0x0598, 0x0C00); // Core 1 MMIX: external input dry L+R
+        spu.write16(0x0788, 0x3FFF); // Core 1 MVOLL
+        spu.write16(0x078A, 0x3FFF); // Core 1 MVOLR
+        spu.write16(0x0790, 0x7FFF); // Core 1 AVOLL
+        spu.write16(0x0792, 0x7FFF); // Core 1 AVOLR
+
         // Enable Core 0 + unmute + reverb, route ADMA dry & wet (`MMIX = 0x00F3`).
         spu.write16(
             0x019A,
@@ -467,6 +482,122 @@ mod tests {
         assert_ne!(
             spu.cores[0].reverb.curr_addr, spu.cores[0].reverb.esa,
             "reverb cursor must advance"
+        );
+    }
+
+    #[test]
+    fn core0_does_not_bypass_core1_when_ex_input_enable_is_clear() {
+        let mut spu = Spu2::new();
+        // Enable Core 0 with loud ADMA stereo stream.
+        spu.write16(0x019A, core_attr::CORE_ENABLE | core_attr::UNMUTE);
+        spu.write16(0x0198, 0x00C0); // ADMA dry L+R
+        spu.write16(0x0760, 0x3FFF);
+        spu.write16(0x0762, 0x3FFF);
+        spu.write16(0x076C, 0x7FFF);
+        spu.write16(0x076E, 0x7FFF);
+        spu.write16(0x01B0, 0x0001);
+        let block = [12_000i16 as u16; ADMA_BLOCK_HALFWORDS];
+        spu.adma_push_block(0, &block);
+
+        // Core 1 enabled & unmuted, with MMIX/AVOL/MVOL set, but `EX_INPUT_ENABLE == 0` -> output MUST be silent!
+        spu.write16(0x059A, core_attr::CORE_ENABLE | core_attr::UNMUTE);
+        spu.write16(0x0598, 0x0C00);
+        spu.write16(0x0788, 0x3FFF);
+        spu.write16(0x078A, 0x3FFF);
+        spu.write16(0x0790, 0x7FFF);
+        spu.write16(0x0792, 0x7FFF);
+        spu.step_samples(4);
+        while let Some(frame) = spu.pcm_out.pop() {
+            assert_eq!(
+                frame,
+                [0, 0],
+                "Core 0 must stay silent when EX_INPUT_ENABLE=0"
+            );
+        }
+
+        // Now enable `EX_INPUT_ENABLE` on Core 1 -> Core 0 audio becomes audible.
+        spu.write16(
+            0x059A,
+            core_attr::CORE_ENABLE | core_attr::UNMUTE | core_attr::EX_INPUT_ENABLE,
+        );
+        spu.step_samples(4);
+        let frame = spu.pcm_out.pop().expect("PCM frame");
+        assert!(frame[0] > 1000 && frame[1] > 1000, "got {frame:?}");
+    }
+
+    #[test]
+    fn reverb_apf2_passes_signal_when_fb_alpha_is_zero_and_allows_esa_zero() {
+        use crate::reverb::{rev_addr, rev_coef, ReverbState};
+
+        let mut ram = vec![0u16; SPU2_RAM_HALFWORDS];
+        let mut rev = ReverbState::new(0);
+        // Configure ESA = 0 (`0x0000..=0xFFFF` valid work area), FB_ALPHA = 0, FB_X = 0,
+        // non-zero APF1 delay (`FB_SRC_A = 2`) and APF2 delay (`FB_SRC_B = 2`).
+        rev.set_esa_hi(0);
+        rev.set_esa_lo(0);
+        rev.set_eea_hi(0); // EEA = 0xFFFF
+        rev.coefs[rev_coef::IIR_ALPHA] = 0x7FFF;
+        rev.coefs[rev_coef::ACC_COEF_A] = 0x7FFF;
+        rev.coefs[rev_coef::IN_COEF_L] = 0x7FFF;
+        rev.coefs[rev_coef::IN_COEF_R] = 0x7FFF;
+        rev.coefs[rev_coef::FB_ALPHA] = 0; // FB_ALPHA == 0!
+        rev.coefs[rev_coef::FB_X] = 0;
+        rev.addrs[rev_addr::IIR_DEST_A0] = 0x10;
+        rev.addrs[rev_addr::ACC_SRC_A0] = 0x11; // IIR_DEST_A0 + 1
+        rev.addrs[rev_addr::FB_SRC_A] = 2;
+        rev.addrs[rev_addr::FB_SRC_B] = 2;
+        rev.addrs[rev_addr::MIX_DEST_A0] = 0x20;
+        rev.addrs[rev_addr::MIX_DEST_B0] = 0x30;
+
+        // Feed impulse over several 24 kHz reverb steps so it traverses APF1 (delay 2) -> APF2 (delay 2).
+        let mut peak_l = 0i16;
+        for _ in 0..20 {
+            let [l, _] = rev.step(16_000, 0, true, &mut ram, |_| {});
+            peak_l = peak_l.max(l.saturating_abs());
+        }
+        assert!(
+            peak_l > 1000,
+            "APF2 must pass delayed APF1 signal when FB_ALPHA == 0 and ESA == 0, got peak={peak_l}"
+        );
+        assert_ne!(rev.curr_addr, 0, "ESA == 0 reverb cursor must advance");
+
+        // Disabling `effect_enable` suppresses RAM writes while continuing to step read-only so
+        // `wet_out` does not freeze forever on a non-zero sample once the buffer drains into zeros.
+        ram.fill(0);
+        let [after_disable_l, _] = rev.step(16_000, 0, false, &mut ram, |_| {});
+        let [after_disable_l2, _] = rev.step(16_000, 0, false, &mut ram, |_| {});
+        assert_eq!(after_disable_l.min(after_disable_l2), 0);
+        assert!(
+            ram.iter().all(|&w| w == 0),
+            "effect_enable=false must not write RAM"
+        );
+    }
+
+    #[test]
+    fn volume_sweep_exponential_decrease_direction_and_proportional_decay() {
+        use crate::adsr::{step_volume, MAX_ADSR_VOLUME};
+
+        // Sweep mode: bit 15 = 1, bit 14 = exp (1), bit 13 = dec (1) => 0xE000 | rate.
+        let fastest = step_volume(0xE000, MAX_ADSR_VOLUME);
+        let medium = step_volume(0xE000 | 0x20, MAX_ADSR_VOLUME);
+        let slowest = step_volume(0xE000 | 0x7F, MAX_ADSR_VOLUME);
+
+        assert_eq!(
+            slowest, MAX_ADSR_VOLUME,
+            "rate=0x7F must hold steady (zero decay), not mute in 1 sample"
+        );
+        assert!(
+            fastest < medium && medium < slowest,
+            "rate=0 must decay faster than rate=0x20 < rate=0x7F (got {fastest}, {medium}, {slowest})"
+        );
+
+        // Exponential curve: step at half volume must be smaller than step at full volume.
+        let full_step = MAX_ADSR_VOLUME - step_volume(0xE000 | 0x10, MAX_ADSR_VOLUME);
+        let half_vol = MAX_ADSR_VOLUME / 2;
+        let half_step = half_vol - step_volume(0xE000 | 0x10, half_vol);
+        assert!(
+            half_step > 0 && half_step < full_step,
+            "exponential decay step must shrink with amplitude (full_step={full_step}, half_step={half_step})"
         );
     }
 }

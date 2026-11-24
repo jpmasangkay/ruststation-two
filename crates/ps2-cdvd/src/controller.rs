@@ -21,8 +21,12 @@ pub const CDVD_FIFO_CAPACITY: usize = 16;
 /// Standard CD-ROM ToC DMA transfer payload size (`32 * 8 * 4 = 1024` bytes; `ps2sdk` `cdvdman.c` L6331–6332, `FETCHED`).
 pub const CD_TOC_BYTES: usize = 1024;
 
-/// Maximum sectors buffered by a single N-command read in Step 1 (`256 * 2352 B ~= 602 KiB`).
-pub const MAX_NCMD_SECTORS: u32 = 256;
+/// Bounded number of sectors buffered per streaming chunk (`16 * 2352 B = 37.6 KiB`).
+///
+/// Multi-hundred-sector `ReadCd` / `ReadDvd` transfers stream through this fixed-size staging
+/// window on demand during [`CdvdController::read_dma_word`] so large reads never truncate and
+/// host memory stays bounded.
+pub const STREAM_CHUNK_SECTORS: u32 = 16;
 
 /// Deterministic EE-cycle completion latency for quick N-commands (`NOP`, `Standby`, `Pause`,
 /// `Seek`, `ReadKey`, `H-CDVD-05` `GUESS`).
@@ -104,6 +108,39 @@ enum PendingNcmd {
     Unknown(u8),
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct ActiveReadStream {
+    next_lsn: u32,
+    remaining_sectors: u32,
+    block_mode: u8,
+    is_dvd: bool,
+}
+
+#[inline]
+const fn cd_block_size(block_mode: u8) -> usize {
+    match block_mode {
+        1 => 2328,
+        2 => 2340,
+        _ => USER_SECTOR_SIZE,
+    }
+}
+
+impl ActiveReadStream {
+    #[inline]
+    const fn sector_stride(self) -> usize {
+        if self.is_dvd {
+            DVD_FRAMED_SECTOR_SIZE
+        } else {
+            cd_block_size(self.block_mode)
+        }
+    }
+
+    #[inline]
+    const fn remaining_bytes(self) -> usize {
+        (self.remaining_sectors as usize).saturating_mul(self.sector_stride())
+    }
+}
+
 /// Clean-room PlayStation 2 CDVD hardware controller (`0x1F40_2000..=0x1F40_203A`).
 pub struct CdvdController {
     /// `0x04`: Most recent N-command opcode.
@@ -150,6 +187,8 @@ pub struct CdvdController {
     sector_buffer: Vec<u8>,
     /// Current byte read cursor within `sector_buffer` for multi-chunk IOP DMA Ch 3 transfers.
     sector_read_offset: usize,
+    /// Active streaming state for reads larger than [`STREAM_CHUNK_SECTORS`].
+    active_read_stream: Option<ActiveReadStream>,
     /// Mechacon v5+ wake-up alarm latch (`S-cmd 0x21/0x22`, `ps2sdk` `cdvdman.c` L7755–7817, `FETCHED`).
     wakeup_time: [u8; 8],
     /// Mechacon v5+ IR remote bypass latch (`S-cmd 0x24 RcBypassCtl`, `ps2sdk` `cdvdman.c` L7873, `FETCHED`).
@@ -196,6 +235,7 @@ impl CdvdController {
             current_lsn: 0,
             sector_buffer: Vec::new(),
             sector_read_offset: 0,
+            active_read_stream: None,
             wakeup_time: [0xFF, 0, 0, 0, 0, 0, 0, 0],
             rc_bypass_mode: 0,
             nvm: NvmState::new_default(),
@@ -220,6 +260,7 @@ impl CdvdController {
 
     /// Mount an optical disc image into the drive (closing the tray and updating `0x0F`).
     pub fn attach_disc(&mut self, disc: Box<dyn DiscImage>) {
+        self.clear_staged_sectors();
         self.disc_type = disc.disc_type();
         self.disc = Some(disc);
         self.current_lsn = 0;
@@ -234,45 +275,66 @@ impl CdvdController {
         self.set_drive_status(drive_stat::STOP);
     }
 
-    /// Clear any staged sector/ToC payload and reset the DMA read cursor.
+    /// Clear any staged sector/ToC payload, active read stream, and DMA read cursor.
     #[inline]
     pub fn clear_staged_sectors(&mut self) {
         self.sector_buffer.clear();
         self.sector_read_offset = 0;
+        self.active_read_stream = None;
     }
 
-    /// Access the unread staged sector bytes produced by the most recent `ReadCd`/`ReadDvd`/`GetToc`.
+    /// Access the unread staged sector bytes currently buffered in memory.
     pub fn staged_sector_bytes(&self) -> &[u8] {
         &self.sector_buffer[self.sector_read_offset..]
     }
 
-    /// Number of unread staged bytes currently available for IOP DMA Channel 3 (`0x1F80_10B0`).
+    /// Number of unread staged bytes currently available for IOP DMA Channel 3 (`0x1F80_10B0`),
+    /// including unbuffered tail sectors of an active streaming read.
     #[inline]
     pub fn staged_remaining(&self) -> usize {
         debug_assert!(self.sector_read_offset <= self.sector_buffer.len());
-        self.sector_buffer
+        let buffered = self
+            .sector_buffer
             .len()
-            .saturating_sub(self.sector_read_offset)
+            .saturating_sub(self.sector_read_offset);
+        let streamed = self
+            .active_read_stream
+            .map_or(0, ActiveReadStream::remaining_bytes);
+        buffered.saturating_add(streamed)
     }
 
     /// Pop up to 4 staged bytes as a little-endian 32-bit word for IOP DMA Channel 3, advancing
-    /// `sector_read_offset` so multi-chunk `intrh_dma_3` re-arms (`ps2sdk` `cdvdman.c` L5590–5601)
-    /// stream consecutive chunks without re-issuing an N-command.
+    /// `sector_read_offset` and transparently refilling bounded chunks from `active_read_stream`
+    /// so multi-chunk `intrh_dma_3` re-arms (`ps2sdk` `cdvdman.c` L5590–5601) stream arbitrarily
+    /// large reads without truncation or re-issuing an N-command.
     #[inline]
     pub fn read_dma_word(&mut self) -> Option<u32> {
         debug_assert!(self.sector_read_offset <= self.sector_buffer.len());
-        let rem = self.staged_remaining();
-        if rem == 0 {
+        if self.sector_read_offset >= self.sector_buffer.len() {
+            if self.active_read_stream.is_some() {
+                if !self.refill_stream_chunk() {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        let buffered_rem = self
+            .sector_buffer
+            .len()
+            .saturating_sub(self.sector_read_offset);
+        if buffered_rem == 0 {
             return None;
         }
-        let take = rem.min(4);
+        let take = buffered_rem.min(4);
         let mut bytes = [0u8; 4];
         bytes[..take].copy_from_slice(
             &self.sector_buffer[self.sector_read_offset..self.sector_read_offset + take],
         );
         self.sector_read_offset += take;
         if self.sector_read_offset >= self.sector_buffer.len() {
-            self.clear_staged_sectors();
+            self.sector_buffer.clear();
+            self.sector_read_offset = 0;
         }
         Some(u32::from_le_bytes(bytes))
     }
@@ -569,83 +631,123 @@ impl CdvdController {
         true
     }
 
-    fn perform_cd_read(&mut self, lsn: u32, count: u32, block_mode: u8) -> bool {
-        let Some(ref mut disc) = self.disc else {
+    fn start_read_stream(&mut self, lsn: u32, count: u32, block_mode: u8, is_dvd: bool) -> bool {
+        self.clear_staged_sectors();
+        let Some(ref disc) = self.disc else {
             self.error = 0x12; // SCECdErNODISC
             self.set_drive_status(drive_stat::STOP);
             return false;
         };
-        let clamped_count = count.min(MAX_NCMD_SECTORS);
-        let block_size: usize = match block_mode {
-            1 => 2328,
-            2 => 2340,
-            _ => USER_SECTOR_SIZE,
-        };
-        self.sector_buffer.clear();
-        self.sector_read_offset = 0;
-        self.sector_buffer
-            .reserve((clamped_count as usize) * block_size);
+        if count == 0 {
+            self.set_drive_status(drive_stat::PAUSE);
+            return true;
+        }
+        let total_sectors = u64::from(disc.sector_count());
+        let end_lsn = u64::from(lsn).saturating_add(u64::from(count));
+        if end_lsn > total_sectors {
+            self.error = 0x20; // SCECdErIPI
+            self.set_drive_status(drive_stat::PAUSE);
+            return false;
+        }
 
-        let mut user = [0u8; USER_SECTOR_SIZE];
-        let mut raw = [0u8; 2352];
-        for idx in 0..clamped_count {
-            let cur = lsn.saturating_add(idx);
-            let res = if block_size == USER_SECTOR_SIZE {
-                disc.read_user_sector(cur, &mut user).map(|()| {
-                    self.sector_buffer.extend_from_slice(&user);
-                })
-            } else {
-                disc.read_raw_sector(cur, &mut raw).map(|n| {
-                    let start = if n >= 2352 { 2352 - block_size } else { 0 };
-                    let avail = n.saturating_sub(start).min(block_size);
-                    self.sector_buffer
-                        .extend_from_slice(&raw[start..start + avail]);
-                    if avail < block_size {
-                        self.sector_buffer
-                            .resize(self.sector_buffer.len() + (block_size - avail), 0);
-                    }
-                })
-            };
-            if res.is_err() {
-                self.sector_buffer.clear();
-                self.sector_read_offset = 0;
-                self.error = 0x20; // SCECdErIPI
-                self.set_drive_status(drive_stat::PAUSE);
-                return false;
-            }
-            self.current_lsn = cur.saturating_add(1);
+        self.active_read_stream = Some(ActiveReadStream {
+            next_lsn: lsn,
+            remaining_sectors: count,
+            block_mode,
+            is_dvd,
+        });
+        if !self.refill_stream_chunk() {
+            return false;
         }
         self.set_drive_status(drive_stat::PAUSE);
         true
     }
 
-    fn perform_dvd_read(&mut self, lsn: u32, count: u32) -> bool {
+    fn refill_stream_chunk(&mut self) -> bool {
+        let Some(mut stream) = self.active_read_stream else {
+            return false;
+        };
+        if stream.remaining_sectors == 0 {
+            self.active_read_stream = None;
+            return false;
+        }
         let Some(ref mut disc) = self.disc else {
+            self.clear_staged_sectors();
             self.error = 0x12; // SCECdErNODISC
             self.set_drive_status(drive_stat::STOP);
             return false;
         };
-        let clamped_count = count.min(MAX_NCMD_SECTORS);
+
+        let chunk = stream.remaining_sectors.min(STREAM_CHUNK_SECTORS);
+        let stride = stream.sector_stride();
         self.sector_buffer.clear();
         self.sector_read_offset = 0;
-        self.sector_buffer
-            .reserve((clamped_count as usize) * DVD_FRAMED_SECTOR_SIZE);
-
-        let mut framed = [0u8; DVD_FRAMED_SECTOR_SIZE];
-        for idx in 0..clamped_count {
-            let cur = lsn.saturating_add(idx);
-            if disc.read_raw_sector(cur, &mut framed).is_err() {
-                self.sector_buffer.clear();
-                self.sector_read_offset = 0;
-                self.error = 0x20; // SCECdErIPI
-                self.set_drive_status(drive_stat::PAUSE);
-                return false;
-            }
-            self.sector_buffer.extend_from_slice(&framed);
-            self.current_lsn = cur.saturating_add(1);
+        let needed = (chunk as usize) * stride;
+        if self.sector_buffer.capacity() < needed {
+            self.sector_buffer.reserve(needed);
         }
-        self.set_drive_status(drive_stat::PAUSE);
+
+        if stream.is_dvd {
+            let mut framed = [0u8; DVD_FRAMED_SECTOR_SIZE];
+            for idx in 0..chunk {
+                let cur = stream.next_lsn.saturating_add(idx);
+                if disc.read_raw_sector(cur, &mut framed).is_err() {
+                    self.clear_staged_sectors();
+                    self.error = 0x20; // SCECdErIPI
+                    self.set_drive_status(drive_stat::PAUSE);
+                    return false;
+                }
+                self.sector_buffer.extend_from_slice(&framed);
+                self.current_lsn = cur.saturating_add(1);
+            }
+        } else {
+            let mut user = [0u8; USER_SECTOR_SIZE];
+            let mut raw = [0u8; 2352];
+            for idx in 0..chunk {
+                let cur = stream.next_lsn.saturating_add(idx);
+                let res = if stride == USER_SECTOR_SIZE {
+                    disc.read_user_sector(cur, &mut user).map(|()| {
+                        self.sector_buffer.extend_from_slice(&user);
+                    })
+                } else {
+                    disc.read_raw_sector(cur, &mut raw).map(|n| {
+                        let start = if n >= 2352 { 2352 - stride } else { 0 };
+                        let avail = n.saturating_sub(start).min(stride);
+                        self.sector_buffer
+                            .extend_from_slice(&raw[start..start + avail]);
+                        if avail < stride {
+                            self.sector_buffer
+                                .resize(self.sector_buffer.len() + (stride - avail), 0);
+                        }
+                    })
+                };
+                if res.is_err() {
+                    self.clear_staged_sectors();
+                    self.error = 0x20; // SCECdErIPI
+                    self.set_drive_status(drive_stat::PAUSE);
+                    return false;
+                }
+                self.current_lsn = cur.saturating_add(1);
+            }
+        }
+
+        stream.next_lsn = stream.next_lsn.saturating_add(chunk);
+        stream.remaining_sectors -= chunk;
+        self.active_read_stream = if stream.remaining_sectors > 0 {
+            Some(stream)
+        } else {
+            None
+        };
+        debug_assert_eq!(self.sector_buffer.len(), needed);
         true
+    }
+
+    fn perform_cd_read(&mut self, lsn: u32, count: u32, block_mode: u8) -> bool {
+        self.start_read_stream(lsn, count, block_mode, false)
+    }
+
+    fn perform_dvd_read(&mut self, lsn: u32, count: u32) -> bool {
+        self.start_read_stream(lsn, count, 0, true)
     }
 
     fn push_s_result(&mut self, bytes: &[u8]) {
@@ -1080,6 +1182,154 @@ mod tests {
         for _ in 1..(USER_SECTOR_SIZE / 4) {
             assert!(ctrl.read_dma_word().is_some());
         }
+        assert_eq!(ctrl.staged_remaining(), 0);
+        assert_eq!(ctrl.read_dma_word(), None);
+    }
+
+    #[test]
+    fn streaming_reads_exceeding_256_sectors_transfer_without_truncation_and_clear_on_abort() {
+        const SECTORS: u32 = 300;
+        let mut raw = vec![0u8; (SECTORS as usize) * USER_SECTOR_SIZE];
+        for s in 0..SECTORS {
+            let tag = 0xA500_0000u32 | s;
+            let off = (s as usize) * USER_SECTOR_SIZE;
+            raw[off..off + 4].copy_from_slice(&tag.to_le_bytes());
+        }
+
+        let mut ctrl = CdvdController::new();
+        ctrl.attach_disc(Box::new(
+            IsoImage::from_reader(Cursor::new(raw.clone())).expect("iso"),
+        ));
+
+        // 1. ReadCd 300 sectors (> 256) streams in bounded 16-sector chunks with zero truncation.
+        let count_bytes = SECTORS.to_le_bytes();
+        for &b in &[
+            0u8,
+            0,
+            0,
+            0,
+            count_bytes[0],
+            count_bytes[1],
+            count_bytes[2],
+            count_bytes[3],
+            0,
+            0,
+            0,
+        ] {
+            ctrl.write_reg(0x05, b).unwrap();
+        }
+        let _ = ctrl.write_reg(0x04, 0x06).unwrap();
+        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.last_error(), 0);
+        assert_eq!(
+            ctrl.staged_remaining(),
+            (SECTORS as usize) * USER_SECTOR_SIZE
+        );
+        assert!(
+            ctrl.staged_sector_bytes().len() <= (STREAM_CHUNK_SECTORS as usize) * USER_SECTOR_SIZE,
+            "buffered chunk must remain bounded"
+        );
+
+        let words_per_cd_sector = USER_SECTOR_SIZE / 4;
+        for s in 0..SECTORS {
+            let first = ctrl.read_dma_word().expect("sector tag word");
+            assert_eq!(first, 0xA500_0000u32 | s, "sector {s} mismatch");
+            for _ in 1..words_per_cd_sector {
+                assert!(ctrl.read_dma_word().is_some());
+            }
+        }
+        assert_eq!(ctrl.staged_remaining(), 0);
+        assert_eq!(ctrl.read_dma_word(), None);
+
+        // 2. ReadDvd 300 sectors (> 256) streams framed 2064-byte sectors without truncation.
+        for &b in &[
+            0u8,
+            0,
+            0,
+            0,
+            count_bytes[0],
+            count_bytes[1],
+            count_bytes[2],
+            count_bytes[3],
+        ] {
+            ctrl.write_reg(0x05, b).unwrap();
+        }
+        let _ = ctrl.write_reg(0x04, 0x08).unwrap();
+        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.last_error(), 0);
+        assert_eq!(
+            ctrl.staged_remaining(),
+            (SECTORS as usize) * DVD_FRAMED_SECTOR_SIZE
+        );
+        let words_per_dvd_sector = DVD_FRAMED_SECTOR_SIZE / 4;
+        for s in 0..SECTORS {
+            // Header is 12 bytes (3 words), user data starts at word 3.
+            let hdr0 = ctrl.read_dma_word().expect("dvd header word 0");
+            let psn = s + 0x0003_0000;
+            let expected_hdr0 = u32::from_le_bytes([
+                0x20,
+                ((psn >> 16) & 0xFF) as u8,
+                ((psn >> 8) & 0xFF) as u8,
+                (psn & 0xFF) as u8,
+            ]);
+            assert_eq!(hdr0, expected_hdr0, "DVD PSN header mismatch at sector {s}");
+            let _ = ctrl.read_dma_word().expect("dvd header word 1");
+            let _ = ctrl.read_dma_word().expect("dvd header word 2");
+            let tag = ctrl.read_dma_word().expect("dvd payload tag");
+            assert_eq!(
+                tag,
+                0xA500_0000u32 | s,
+                "DVD payload mismatch at sector {s}"
+            );
+            for _ in 4..words_per_dvd_sector {
+                assert!(ctrl.read_dma_word().is_some());
+            }
+        }
+        assert_eq!(ctrl.staged_remaining(), 0);
+        assert_eq!(ctrl.read_dma_word(), None);
+
+        // 3. Aborting an active stream via BREAK, HOWTO (idle), start_ncmd, and eject_disc clears active_read_stream.
+        let start_300_dvd = |c: &mut CdvdController| {
+            for &b in &[
+                0u8,
+                0,
+                0,
+                0,
+                count_bytes[0],
+                count_bytes[1],
+                count_bytes[2],
+                count_bytes[3],
+            ] {
+                c.write_reg(0x05, b).unwrap();
+            }
+            let _ = c.write_reg(0x04, 0x08).unwrap();
+            assert!(c.complete_pending_ncmd());
+            assert!(c.read_dma_word().is_some());
+            assert!(c.staged_remaining() > 0);
+        };
+
+        // 3a. BREAK (0x07)
+        start_300_dvd(&mut ctrl);
+        let _ = ctrl.write_reg(0x07, 1).unwrap();
+        assert_eq!(ctrl.staged_remaining(), 0);
+        assert_eq!(ctrl.read_dma_word(), None);
+
+        // 3b. Idle HOWTO (0x06)
+        start_300_dvd(&mut ctrl);
+        let _ = ctrl.write_reg(0x06, 0x80).unwrap();
+        assert_eq!(ctrl.staged_remaining(), 0);
+        assert_eq!(ctrl.read_dma_word(), None);
+
+        // 3c. New N-command (NOP 0x00)
+        start_300_dvd(&mut ctrl);
+        let _ = ctrl.write_reg(0x04, 0x00).unwrap();
+        assert_eq!(ctrl.staged_remaining(), 0);
+        assert_eq!(ctrl.read_dma_word(), None);
+        assert!(ctrl.complete_pending_ncmd());
+
+        // 3d. eject_disc()
+        start_300_dvd(&mut ctrl);
+        ctrl.eject_disc();
         assert_eq!(ctrl.staged_remaining(), 0);
         assert_eq!(ctrl.read_dma_word(), None);
     }

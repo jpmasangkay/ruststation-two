@@ -1,6 +1,6 @@
 # Performance Targets & Reference Devices (`docs/PERFORMANCE_TARGETS.md`)
 
-> **Current Phase Scope (Phase 2b):** Only the headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC`/`VIF`/`GIF`, and the reference single-threaded CPU software GS (`ps2-gs`) exist today. Dynamic recompilers (`ps2-jit`, Phase 3), multi-threaded `MTVU`/`MTGS` + `wgpu` GPU hardware rendering (Phase 4), and `ARM64` JITs (Phase 6) are not yet built. Cross-machine measurements today cover **headless interpreter throughput (`ps2-autotest --bench`) only**.
+> **Current Phase Scope (Phase 3a Step 4):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC`/`VIF`/`GIF`, `ps2-cdvd`, `ps2-spu2`, `SIO2` (`PAD`/`MemCard`), and the reference single-threaded CPU software GS (`ps2-gs`) are implemented and boot all 4 BIOS families to `OSDSYS`. Dynamic recompilers (`ps2-jit`, Phase 3b with runtime `SSE4.1 -> AVX2+FMA / NEON` SIMD dispatch and no `AVX-512` requirement), multi-threaded `MTVU`/`MTGS` + **Vulkan 1.1 (`ash`) primary HW GS + SW GS fallback** behind a static backend enum (Phase 4; raw Metal / D3D11.1 / D3D12 left as optional future phases), and `ARM64` JITs (Phase 6) are not yet built. Cross-machine measurements today cover **headless interpreter throughput (`ps2-autotest --bench`) only**.
 
 ---
 
@@ -16,12 +16,12 @@
 
 ## Reference devices
 
-| Tier / Role | Device & OS | Performance Goal | Status / Label |
-| :--- | :--- | :--- | :--- |
-| **Developer machine** | AMD Ryzen 9 8945HX with Radeon Graphics (`16C / 32T`, OS-reported `MaxClockSpeed: 2501 MHz`), `31.8 GiB` RAM (`34,142,187,520` bytes), NVIDIA GeForce RTX 5070 Laptop GPU (`8151 MiB`, driver `616.92`), Microsoft Windows 11 Home (`10.0.26300`, `64-bit`) | **Measured baseline only** (development & regression reference; **not** a minimum spec target) | **Measured** (headless Phase 1+2a interpreter baseline below; JIT/GPU unbuilt) |
-| **Tier A** | Asus laptop: Intel Core i7-8750H (`6C / 12T`), NVIDIA GTX 1050 Ti `4 GB`, `8 GB` DDR4, Windows | **Heavy games at native resolution (`1x`) at full speed** (`59.94 Hz` NTSC / `50.00 Hz` PAL) | **Interpreter baseline measured** (`27.87 Mcycles/s`, 10 runs; power state/mode not reported; heavy `1x` game target remains **unverified aspiration** until JIT + GPU exist) |
-| **Tier B** | Raspberry Pi 5 (`ARM64` Linux SBC; Blueprint §6 notes BCM2712 `4x Cortex-A76 @ 2.4 GHz`) | **Light/medium games; heavy best-effort** (e.g., native `1x`, with `75%` EE cycle rate / minimal blending fallback if needed in Phase 6) | **Unverified target** (Phase 6 `ARM64` JIT) |
-| **Tier C** | Raspberry Pi 4 (`ARM64` Linux SBC) | **Stretch** (exploratory / lightweight homebrew only; full-speed commercial games not guaranteed) | **Unverified stretch goal** |
+| Tier / Role           | Device & OS                                                                                                                                                                                                                                                 | Performance Goal                                                                                                                         | Status / Label                                                                                                                                                                |
+| :-------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Developer machine** | AMD Ryzen 9 8945HX with Radeon Graphics (`16C / 32T`, OS-reported `MaxClockSpeed: 2501 MHz`), `31.8 GiB` RAM (`34,142,187,520` bytes), NVIDIA GeForce RTX 5070 Laptop GPU (`8151 MiB`, driver `616.92`), Microsoft Windows 11 Home (`10.0.26300`, `64-bit`) | **Measured baseline only** (development & regression reference; **not** a minimum spec target)                                           | **Measured** (headless Phase 1+2a interpreter baseline below; JIT/GPU unbuilt)                                                                                                |
+| **Tier A**            | Asus laptop: Intel Core i7-8750H (`6C / 12T`), NVIDIA GTX 1050 Ti `4 GB`, `8 GB` DDR4, Windows                                                                                                                                                              | **Heavy games at native resolution (`1x`) at full speed** (`59.94 Hz` NTSC / `50.00 Hz` PAL)                                             | **Interpreter baseline measured** (`27.87 Mcycles/s`, 10 runs; power state/mode not reported; heavy `1x` game target remains **unverified aspiration** until JIT + GPU exist) |
+| **Tier B**            | Raspberry Pi 5 (`ARM64` Linux SBC; Blueprint §6 notes BCM2712 `4x Cortex-A76 @ 2.4 GHz`)                                                                                                                                                                    | **Light/medium games; heavy best-effort** (e.g., native `1x`, with `75%` EE cycle rate / minimal blending fallback if needed in Phase 6) | **Unverified target** (Phase 6 `ARM64` JIT)                                                                                                                                   |
+| **Tier C**            | Raspberry Pi 4 (`ARM64` Linux SBC)                                                                                                                                                                                                                          | **Stretch** (exploratory / lightweight homebrew only; full-speed commercial games not guaranteed)                                        | **Unverified stretch goal**                                                                                                                                                   |
 
 ### Tier A Notes (Asus laptop: i7-8750H / GTX 1050 Ti 4 GB / 8 GB DDR4 / Windows)
 
@@ -30,27 +30,32 @@
   - Always **benchmark plugged in** to AC power and record the active Windows power mode/plan (plus any OEM fan/performance mode).
   - Run multi-iteration passes (`ps2-autotest --bench` runs `3` passes by default) and **record whether the laptop thermally throttles** (e.g., noticeable slowdown from `Run 1` to `Run 3` or sustained CPU clock drop under load).
 - **GPU API support to verify (do not assume):**
-  - When Phase 4 (`wgpu` / Vulkan / Direct3D 12 GS hardware renderer) is built, **verify actual Vulkan and D3D12 device/driver feature support** on the target Windows GTX 1050 Ti driver (`4 GB` VRAM) rather than assuming feature availability — specifically `DUAL_SOURCE_BLENDING` (`dualSrcBlend`), fallback ordered/interlock features (Vulkan `VK_EXT_fragment_shader_interlock` / D3D12 ROV) for recursive blending/`DATE`/`FBMASK`/`COLCLIP`, and VRAM footprint inside `4 GB`.
+  - When Phase 4 (**Vulkan 1.1 (`ash`) primary HW GS + SW GS fallback** behind a static backend enum; raw Metal / D3D11.1 / D3D12 left as optional future phases) is built, **verify actual Vulkan 1.1 device/driver feature support** on the target Windows GTX 1050 Ti driver (`4 GB` VRAM) rather than assuming feature availability — specifically `dualSrcBlend`, runtime-probed interlock/barrier extensions (`VK_EXT_fragment_shader_interlock`, never assuming ROV/interlock speed on Pascal/Tier A) for recursive blending/`DATE`/`FBMASK`/`COLCLIP`, and VRAM footprint inside `4 GB`.
 - **Memory headroom (`8 GB` DDR4):** Track host memory consumption across fastmem backing, texture cache staging, shader pipelines, and Windows OS overhead.
 
 ---
 
 ## Measured Baseline — Developer Machine (Current Headless Interpreter)
 
-Measured at **Phase 2b closure** using the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`):
+Measured at **Phase 3a Step 4 (post-audit cleanup)** using the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`) with separated `EE` vs `IOP` throughput reporting:
 
 - **Command:** `cargo run --release -p ps2-autotest -- --bench --tests-dir local/ps2autotests`
-- **Suites executed:** `52` (`35` Phase 1 + `17` Phase 2a; `51/52 PASSED`, `1 DEFERRED` [`vu/lower/efu.elf`], `0 FAILED`)
-- **Cycles per run:** `114,417,068` EE + `30,724` IOP = `114,447,792` total (`Phase 1`: `81,148,523` cycles; `Phase 2a`: `33,299,269` cycles)
-- **Measured runs (3 passes, post-Phase-2b closure, immediately after release build):**
-  - `Run 1`: `2.382 s` (`48.04 Mcycles/s`) — Phase 1: `1.684 s`, Phase 2a: `0.698 s`
-  - `Run 2`: `2.528 s` (`45.26 Mcycles/s`) — Phase 1: `1.753 s`, Phase 2a: `0.775 s`
-  - `Run 3`: `2.574 s` (`44.46 Mcycles/s`) — Phase 1: `1.793 s`, Phase 2a: `0.781 s`
-- **Summary:** **Median `2.528 s` (`45.26 Mcycles/s`)**, Best `2.382 s` (`48.04 Mcycles/s`), Worst `2.574 s` (`44.46 Mcycles/s`)
-  - Phase 1 breakdown: median `1.753 s` (`46.28 Mcycles/s`), best `1.684 s` (`48.19 Mcycles/s`)
-  - Phase 2a breakdown: median `0.775 s` (`42.96 Mcycles/s`), best `0.698 s` (`47.70 Mcycles/s`)
-  - **EE-only real-time ratio (interpreter):** `0.15` (headless interpreter vs `294.912 MHz` EE clock; excludes VU, GS, audio).
-- **Prior cool-machine baseline (Phase 2a / pre-Step-5, Plugged in AC, Windows `Balanced`):** Median `2.148 s` (`53.28 Mcycles/s`), Best `2.097 s` (`54.59 Mcycles/s`), Worst `2.181 s` (`52.48 Mcycles/s`); EE-only ratio `0.18`. (Hot-path interpreter code did not regress in Step 5; post-compile thermal/background variance accounts for the `48.04 -> 44.46 Mcycles/s` drift across Runs 1–3.)
+- **Suites executed:** `52` (`45` EE + `7` IOP; `35` Phase 1 + `17` Phase 2a; `51/52 PASSED`, `1 DEFERRED` [`vu/lower/efu.elf`], `0 FAILED`)
+- **Cycles per run:** `114,417,068` EE (`45` suites) | `30,724` IOP (`7` suites)
+  - Phase 1: `81,117,799` EE (`28` suites) | `30,724` IOP (`7` suites)
+  - Phase 2a: `33,299,269` EE (`17` suites)
+- **Measured runs (3 passes):**
+  - `Run 1`: Wall `2.427 s` | EE `2.419 s` (`47.29 EE Mcycles/s`) | IOP `7.538 ms` (`4.08 IOP Mcycles/s`) — Phase 1: `1.729 s`, Phase 2a: `0.698 s`
+  - `Run 2`: Wall `2.260 s` | EE `2.253 s` (`50.79 EE Mcycles/s`) | IOP `7.638 ms` (`4.02 IOP Mcycles/s`) — Phase 1: `1.596 s`, Phase 2a: `0.664 s`
+  - `Run 3`: Wall `2.231 s` | EE `2.223 s` (`51.46 EE Mcycles/s`) | IOP `7.831 ms` (`3.92 IOP Mcycles/s`) — Phase 1: `1.563 s`, Phase 2a: `0.668 s`
+- **Separated Summary:**
+  - **EE Summary:** **Median `2.253 s` (`50.79 EE Mcycles/s`, `0.17x` of `294.912 MHz`)** | Best `2.223 s` (`51.46 EE Mcycles/s`) | Worst `2.419 s` (`47.29 EE Mcycles/s`)
+  - **IOP Summary:** **Median `7.638 ms` (`4.02 IOP Mcycles/s`, `0.11x` of `36.864 MHz`)** | Best `7.538 ms` (`4.08 IOP Mcycles/s`) | Worst `7.831 ms` (`3.92 IOP Mcycles/s`) — _note: the `7` tiny `.irx` suites total only `30,724` IOP cycles, so per-suite `Bus::new()` setup dominates the `~7.6 ms` wall time rather than steady-state R3000A execution._
+  - **Wall Total:** Median `2.260 s` | Best `2.231 s` | Worst `2.427 s`
+  - **Breakdown:** Phase 1 EE median `1.589 s` (`51.06 EE Mcycles/s`, best `52.15`) | Phase 1 IOP median `7.638 ms` (`4.02 IOP Mcycles/s`, best `4.08`) | Phase 2a EE median `0.668 s` (`49.87 EE Mcycles/s`, best `50.14`)
+- **Historical baselines (prior blended-cycle `--bench` format):**
+  - Phase 2b closure (immediately after release build): Median `2.528 s` (`45.26 Mcycles/s`), Best `2.382 s` (`48.04 Mcycles/s`), Worst `2.574 s` (`44.46 Mcycles/s`).
+  - Phase 2a cool-machine baseline (Plugged in AC, Windows `Balanced`): Median `2.148 s` (`53.28 Mcycles/s`), Best `2.097 s` (`54.59 Mcycles/s`), Worst `2.181 s` (`52.48 Mcycles/s`).
 
 ---
 

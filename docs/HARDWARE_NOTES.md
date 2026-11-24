@@ -67,7 +67,7 @@ Every citation is labeled with its verification status from this session:
 
 ### 3.2 `MUL.S` / `MULA.S` Radix-4 Booth Multiplier Low-Group Truncation
 
-- **Behavior**: When the second multiplier operand `ft` (`t`) has significand bits `sig2[1:0] >= 2` (which encodes a negative Radix-4 Booth digit `-2` or `-1` in the lowest 2-bit Booth group), the R5900 multiplier omits the `+1` two's-complement hot-one of that lowest partial product (`prod = sig1 * sig2 - sig1` before shifting right by `23 + carry`). Consequently, multiplication is not commutative in the lowest bit for operands with `sig[1:0] >= 2`: `MUL.S(1.0, 0x3FFF_FFFF) = 0x3FFF_FFFE`, whereas `MUL.S(0x3FFF_FFFF, 1.0) = 0x3FFF_FFFF`.
+- **Behavior**: When the second multiplier operand `ft` (`t`) has significand bits `sig2[1:0] >= 2` (which encodes a negative Radix-4 Booth digit `-2` or `-1` in the lowest 2-bit Booth group), the R5900 multiplier omits the `+1` two's-complement hot-one of that lowest partial product (`prod = sig1 * sig2 - 1` before shifting right by `23 + carry`, as implemented in `crates/ps2-common/src/ps2float.rs`). Consequently, multiplication is not commutative in the lowest bit for operands with `sig[1:0] >= 2`: `MUL.S(1.0, 0x3FFF_FFFF) = 0x3FFF_FFFE`, whereas `MUL.S(0x3FFF_FFFF, 1.0) = 0x3FFF_FFFF`.
 - **Evidence**: `local/ps2autotests/tests/cpu/ee_fpu/muldiv.expected` lines 308, 311, 314–317 (`FETCHED`).
 - **Source Classification**: **Inferred from test vectors (`fits test vectors; may not generalize`)**.
 
@@ -194,7 +194,7 @@ Every citation is labeled with its verification status from this session:
 ### 7.1 EE DMAC `0x1000_F500` Undocumented Control Latch (`EeDmac::d_f500`)
 
 - **Behavior**:
-  - Backed by a 32-bit R/W latch (`EeDmac::d_f500`, reset `0`) at physical address `0x1000_F500` in the `0x1000_F5xx` DMAC disable/enable register block (`D_ENABLEW` `0x1000_F520`, `D_ENABLER` `0x1000_F590`).
+  - Backed by a 32-bit R/W latch (`EeDmac::d_f500`, reset `0`) at physical address `0x1000_F500` in the `0x1000_F5xx` DMAC disable/enable register block (`D_ENABLER` `0x1000_F520`, `D_ENABLEW` `0x1000_F590`).
 - **Evidence**: Hit on Round 1 Iteration 1 of coupled LLE BIOS boot (`EE PC = 0xBFC0_0838`, `sw $v0, 0($v1)` with `$v1 = 0xB000_F500`, `val = 0x0000_0001`). The BIOS only writes to `0x1000_F500` here and does not branch on reading it.
 - **Source Classification**: `TODO(verify)` / `GUESS` for readback behavior (`ps2tek` `#dmacio` [`local/ps2tek/index.html`, `FETCHED`] documents `0x1000_F520` and `0x1000_F590` in the `0x1000_F5xx` block, but omits `0x1000_F500`).
 
@@ -267,7 +267,7 @@ Every citation is labeled with its verification status from this session:
 
 | Iteration | Physical Address Range | Subsystem / Struct | Behavior & Reset Value | Value Returned on Reads | BIOS Branches on Read Value? | Classification & Primary Source Evidence (`FETCHED` / `SEARCH-ONLY` / `GUESS`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **R1.1** | `0x1000_F500` (EE) | `EeDmac::d_f500` | 32-bit R/W latch; reset `0x0000_0000`. Written with `1` at `EE PC = 0xBFC0_0838`. | Last 32-bit value written (`0` at reset). | **No** (write-only during boot). | **`GUESS` / `TODO(verify)`**: `ps2tek` `#dmacio` (`local/ps2tek/index.html` lines 1075–1095, `FETCHED`) documents `0x1000_F520` (`D_ENABLEW`) and `0x1000_F590` (`D_ENABLER`), but omits `0x1000_F500`. |
+| **R1.1** | `0x1000_F500` (EE) | `EeDmac::d_f500` | 32-bit R/W latch; reset `0x0000_0000`. Written with `1` at `EE PC = 0xBFC0_0838`. | Last 32-bit value written (`0` at reset). | **No** (write-only during boot). | **`GUESS` / `TODO(verify)`**: `ps2tek` `#dmacio` (`local/ps2tek/index.html` lines 1675–1681, `FETCHED`) documents `0x1000_F520` (`D_ENABLER`) and `0x1000_F590` (`D_ENABLEW`), but omits `0x1000_F500`. |
 | **R1.2** | `0x1000_F100..=0x1000_F1C0` (EE) | `EeSio` (`LCR`, `LSR`, `IER`, `ISR`, `FCR`, `BGR`, `TXFIFO`, `RXFIFO`) | `LCR`/`LSR`/`IER`/`FCR`/`BGR`/`RXFIFO` 32-bit R/W (reset `0`); `SIO_ISR` (`0x1000_F130`) bits `0..=2` W1C; `SIO_TXFIFO` (`0x1000_F180`) appends byte to `stdout_buffer`. | `0x1000_F130` (`SIO_ISR`) returns `0` (`TX FIFO` empty / ready); `0x1000_F180` returns `0`; others return last written value. | **Yes (Steering on `0x1000_F130` `SIO_ISR`)**: EE BIOS `sio_putc` polls `(_lw(SIO_ISR) & 0xF000) == 0x8000` (TX FIFO full) before each byte write to `0x1000_F180`. | **Primary source (`FETCHED`)**: `ps2sdk` `ee/kernel/include/sio.h` & `ee/kernel/src/sio.c` lines 123–133 (`FETCHED`) and `ps2tek` `#iomaps` (`local/ps2tek/index.html` line 212, `FETCHED`). |
 | **R1.3** | `0x1F80_1450` (IOP) | `Bus::iop_gm_if` (`GM_IF`) | 32-bit R/W latch; reset `0x0000_0000`. | `0x0000_0000` on reset (bit 3 = `0` -> PS2 mode; bit 31 = `0` -> MIPS R3000A); last written value after writes. | **Yes (Steering)**: `IOP PC = 0xBFC0_2040` and `intrman._start` branch on bit 3 (`0` = PS2 IOP bootstrap, `1` = PS1 mode); `eeconf` checks bit 31. | **Primary source (`FETCHED`)**: `ps2sdk` `iop/system/intrman/src/intrman.c` lines 51–65 (`FETCHED`), `common/include/iop_mmio_hwport.h` line 213 (`FETCHED`), `common/include/iop_regs.h` line 55 (`FETCHED`), and `ps2tek` `#ps1drv` / `#iop` (`local/ps2tek/index.html` lines 5095, 5297, `FETCHED`). |
 | **R1.4** | `0x1F80_1000..=0x1F80_1023`, `0x1F80_1060`, `0x1F80_1400..=0x1F80_1423` (IOP) | `IopSsbusc` (`memctrl1`, `ram_size`, `ssbus_ext`) | 32-bit R/W arrays; reset `0x0000_0000`. | Last 32-bit value written (`0` at reset). At `IOP PC = 0xBFC0_20C4`, RMW on `0x1F80_1010` preserves bit 12 (`ATYP`). | **No**: The loop at `0xBFC0_20AC..0xBFC0_20D8` branches on the ROM init table opcodes at `0xBFC1_4200`, never on the value read from `0x1F80_1010`. | **Primary source (`FETCHED`)**: `ps2sdk` `iop/system/ssbusc/include/ssbusc.h` lines 35–42 (`FETCHED`), `iop/system/ssbusc/src/ssbusc.c` (`FETCHED`), and `common/include/iop_mmio_hwport.h` (`FETCHED`). |
@@ -327,10 +327,10 @@ Implemented in `crates/ps2-core/src/vu/pipeline.rs` (`VuPipeline`) and integrate
 - **Implemented behavior**:
   - In `step_micro_liw`, any pending `branch_delay_active` target is latched into `vu.tpc` at the start of the delay-slot LIW's successor; before executing `(upper, lower)`, `before_liw(vu, upper, lower, has_i_bit)` computes `stall = compute_stall_cycles(...)` and runs `advance_cycle_with_fmac` / `advance_stall_cycle` for all `stall` cycles, draining `fmac_pipe`, `clip_queue`, `fdiv_cycles`, and `efu_cycles` in order.
   - Consequently, a branch delay-slot LIW that triggers an FMAC RAW stall (for example `IBLTZ` + `MADD` followed by delay slot `CLIP` in `fdivdelay.cpp` `PerformStalledBranch`) drains those `3` stall cycles out of `fdiv_cycles` and `clip_queue` while executing the delay slot and still branching cleanly to `branch_delay_target`.
-  - Externally, `Bus::step_timers(ee_cycles)` calls VU micro stepping `1.max(ee_cycles / 2)` times per scheduler slice: an EE step with `ee_cycles == 1` executes one VU LIW (including any internal VU stall cycles drained instantaneously inside `step_micro_liw`), unless EE executes `CFC2.I`/`CTC2.I`/`QMFC2.I`/`QMTC2.I`, which drains VU0 via `finish_vu0_micro`.
+  - Externally, `Bus::step_timers(ee_cycles)` calls VU micro stepping `ee_cycles` times (`1:1` with the `294.912 MHz` EE clock, `0` steps when `ee_cycles == 0`; any internal VU stall cycles drain inside `step_micro_liw`), unless EE executes `CFC2.I`/`CTC2.I`/`QMFC2.I`/`QMTC2.I`, which drains VU0 via `finish_vu0_micro`.
 - **Classification**:
   - **Sourced (`FETCHED`)**: Delay-slot FMAC RAW stalls draining in-flight `FDIV`/`CLIP` pipelines cleanly across taken branches — `local/ps2autotests/tests/vu/lower/fdivdelay.cpp` (`PerformStalledBranch`) + `fdivdelay.expected` (`FETCHED`).
-  - **`inferred; fits test vectors, may not generalize`**: Draining all VU stall cycles instantaneously inside one `step_micro_liw` invocation rather than co-scheduling EE vs stalled VU cycle-by-cycle in `Bus::step_timers` (consistent with `1.max(ee_cycles / 2)` and synchronous `finish_vu0_micro`, unverified against cycle-exact EE/VU race tests).
+  - **`inferred; fits test vectors, may not generalize`**: Draining all VU stall cycles instantaneously inside one `step_micro_liw` invocation rather than co-scheduling EE vs stalled VU cycle-by-cycle in `Bus::step_timers` (alongside synchronous `finish_vu0_micro`, unverified against cycle-exact EE/VU race tests).
 
 ### 9.5 Step 2b Rule Summary Table
 
@@ -345,7 +345,7 @@ Implemented in `crates/ps2-core/src/vu/pipeline.rs` (`VuPipeline`) and integrate
 | `EFU` `P` latency table (`11..54` cycles) | `efu_latency` table in `vu/pipeline.rs` | **Sourced (`FETCHED`)** (ops in `vu/efu.rs`, `184/208`; see §12) | `ps2tek` `#vupipelining` |
 | `EFU` stall boundary (`efu_cycles` vs `efu_cycles - 1`) & `CTC2 $22` cancel | Stalls full `efu_cycles`; `CTC2 $22` zeroes `fdiv_cycles` | **`inferred; fits test vectors, may not generalize`** | Unverified pending Step 2c EFU resume |
 | Delay-slot RAW stalls draining `FDIV`/`CLIP` across branches | `before_liw` drains stall cycles cleanly with `branch_delay_active` | **Sourced (`FETCHED`)** | `fdivdelay.cpp` (`PerformStalledBranch`) |
-| Instantaneous stall drain per `step_micro_liw` in `Bus::step_timers` | `1.max(ee_cycles / 2)` LIW steps without slowing EE clock | **`inferred; fits test vectors, may not generalize`** | Untested against cycle-accurate EE/VU race tests |
+| Instantaneous stall drain per `step_micro_liw` in `Bus::step_timers` | `ee_cycles` (`1:1` @ `294.912 MHz`) LIW steps without slowing EE clock | **`inferred; fits test vectors, may not generalize`** | Untested against cycle-accurate EE/VU race tests |
 
 ---
 
@@ -894,14 +894,3 @@ All four local BIOS families complete `# Initialize Done.`, print the `EE DECI2 
 - **`0160AC20020207` (`FatDsp`, NTSC-U, `SCPH-39001`)**: `432,472,350` EE / `54,059,043` IOP cycles (`45` VBlanks, `1,333` B stdout incl. 2× `# Restart Without Memory Clear Done.`, `640x224`, `non_black_px = 55,531`, `1,060,123` GS writes); `--no-companions` (`30` VBlanks): `358,683,600` EE / `44,835,449` IOP cycles (`640x224`, `non_black_px = 54,993`).
 - **`0200EC20040614` (`SlimDragon`, PAL, `SCPH-70004`)**: `476,681,744` EE / `59,585,217` IOP cycles (`45` VBlanks with `ROM1`/`ROM2`/`EROM`, `1,333` B stdout, `640x256` PAL, `non_black_px = 64,420`, `1,060,157` GS writes); `--no-companions` (`30` VBlanks): `388,209,869` EE / `48,526,233` IOP cycles (`640x256`, `non_black_px = 63,402`).
 - **`0200AC20040614` (`SlimDragon`, NTSC-U, `SCPH-70012`)**: `437,391,600` EE / `54,673,949` IOP cycles (`45` VBlanks, `1,333` B stdout, `640x224`, `non_black_px = 55,599`, `1,060,123` GS writes); `--no-companions` (`30` VBlanks): `363,602,850` EE / `45,450,356` IOP cycles (`640x224`, `non_black_px = 54,918`).
-
-
-
-
-
-
-
-
-
-
-

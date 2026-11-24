@@ -835,7 +835,7 @@ impl GifUnit {
             cur_reg_idx: 0,
             sub_qwc_half: 0,
         };
-        if tag.pre {
+        if tag.pre && matches!(tag.format, GifDataFormat::Packed | GifDataFormat::Reglist) {
             let _ = gs.write_internal_reg(gs_reg::PRIM, u64::from(tag.prim), intc);
         }
         GifStepOutcome {

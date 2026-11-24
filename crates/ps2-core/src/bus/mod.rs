@@ -465,6 +465,24 @@ pub struct UnimplementedIopRegister {
 
 // TODO(verify): 4x mirroring of 4 KB VU0 Micro (0x1100_0000..=0x1100_3FFF) and 4 KB VU0 Data
 // (0x1100_4000..=0x1100_7FFF) across the 16 KB windows is not explicitly stated in ps2tek #memorymap.
+/// Returns `true` if two COP0 [`TlbEntry`] virtual address ranges overlap.
+#[inline]
+const fn tlb_entries_overlap(a: &TlbEntry, b: &TlbEntry) -> bool {
+    let a_start = a.even_vbase() as u64;
+    let a_span = if a.is_scratchpad() {
+        SCRATCHPAD_SIZE as u64
+    } else {
+        (a.page_size_bytes() as u64) * 2
+    };
+    let b_start = b.even_vbase() as u64;
+    let b_span = if b.is_scratchpad() {
+        SCRATCHPAD_SIZE as u64
+    } else {
+        (b.page_size_bytes() as u64) * 2
+    };
+    a_start < b_start + b_span && b_start < a_start + a_span
+}
+
 /// Normalize a 16-bit offset within `0x1100_0000..=0x1100_FFFF` to account for 4 KB VU0 Micro/Data mirroring.
 #[inline(always)]
 const fn normalize_vu_mem_offset(offset: u32) -> usize {
@@ -737,12 +755,29 @@ impl Bus {
         u32::from_le_bytes([b0, b1, b2, b3])
     }
 
-    /// Write a COP0 TLB entry at `index` (`0..48`) and update the software `vtlb`.
+    /// Write a COP0 TLB entry at `index` (`0..48`) and synchronize the software `vtlb`,
+    /// unmapping any virtual pages previously owned by the displaced entry and restoring
+    /// surviving overlapping entries before applying `entry`.
     pub fn set_tlb_entry(&mut self, index: usize, entry: TlbEntry) {
-        if let Some(slot) = self.tlb.entries.get_mut(index) {
-            *slot = entry;
-            self.vtlb.map_tlb_entry(&entry);
+        if index >= self.tlb.entries.len() {
+            return;
         }
+        let old = self.tlb.entries[index];
+        let had_mapping = old.is_scratchpad() || old.even_valid() || old.odd_valid();
+        self.tlb.entries[index] = entry;
+        if had_mapping {
+            self.vtlb.unmap_tlb_entry(&old);
+            // Re-apply any surviving valid TLB entries overlapping `old` (bounded to 48 entries).
+            for (i, other) in self.tlb.entries.iter().enumerate() {
+                if i != index
+                    && (other.is_scratchpad() || other.even_valid() || other.odd_valid())
+                    && tlb_entries_overlap(&old, other)
+                {
+                    self.vtlb.map_tlb_entry(other);
+                }
+            }
+        }
+        self.vtlb.map_tlb_entry(&entry);
     }
 
     /// Read an 8-bit byte from guest virtual address `vaddr`.
@@ -1091,7 +1126,8 @@ impl Bus {
             let vu0_was_running = self.vu0.running;
             let vu1_was_running = self.vu1.running;
             let mut vu1_kicked_path1 = false;
-            let vu_steps = 1.max(ee_cycles / 2);
+            // Both VU0 and VU1 run at `294.912 MHz` (1:1 with the EE core; `ps2tek` `#vuarchitecture`, `FETCHED`).
+            let vu_steps = ee_cycles;
             for _ in 0..vu_steps {
                 let mut stepped = false;
                 if self.vu0.running && !self.vu0.xgkick_stall {
@@ -2185,12 +2221,6 @@ impl Bus {
             );
             return;
         }
-        if paddr == 0x1000_F180 {
-            // KPUTCHAR register (`ps2tek` `https://psi-rockin.github.io/ps2tek/#iomaps`):
-            // captures kernel serial console character output.
-            self.stdout_buffer.push(val);
-            return;
-        }
         if (0x1A00_0000..=0x1A00_001F).contains(&paddr) {
             self.early_dve.write8(paddr - 0x1A00_0000, val);
             return;
@@ -2203,34 +2233,7 @@ impl Bus {
             self.dev9.write8(paddr - 0x1F80_1460, val);
             return;
         }
-        match paddr & !3 {
-            0x1000_0000..=0x1000_1FFF
-            | 0x1000_2000..=0x1000_203F
-            | 0x1000_3000..=0x1000_30FF
-            | 0x1000_3800..=0x1000_39FF
-            | 0x1000_3C00..=0x1000_3DFF
-            | 0x1000_4000..=0x1000_6FFF
-            | 0x1000_8000..=0x1000_E060
-            | 0x1000_F000
-            | 0x1000_F010
-            | 0x1000_F100
-            | 0x1000_F110
-            | 0x1000_F120
-            | 0x1000_F130
-            | 0x1000_F140
-            | 0x1000_F150
-            | 0x1000_F1C0
-            | 0x1000_F200..=0x1000_F260
-            | 0x1000_F400..=0x1000_F4F0
-            | 0x1000_F500
-            | 0x1000_F510
-            | 0x1000_F520
-            | 0x1000_F590
-            | 0x1200_0000..=0x1200_1FFF
-            | 0x1F80_1400..=0x1F80_1423
-            | 0x1F80_3218 => self.write_mmio32(paddr & !3, u32::from(val)),
-            _ => self.record_unimplemented_ee_reg(paddr, 1, true, u32::from(val)),
-        }
+        self.write_ee_subword_mmio(paddr, u32::from(val), 0xFF, 1);
     }
 
     #[cold]
@@ -2255,34 +2258,84 @@ impl Bus {
             self.dev9.write16(paddr - 0x1F80_1460, val);
             return;
         }
-        match paddr & !3 {
-            0x1000_0000..=0x1000_1FFF
-            | 0x1000_2000..=0x1000_203F
-            | 0x1000_3000..=0x1000_30FF
-            | 0x1000_3800..=0x1000_39FF
-            | 0x1000_3C00..=0x1000_3DFF
+        self.write_ee_subword_mmio(paddr, u32::from(val), 0xFFFF, 2);
+    }
+
+    /// Dispatch a sub-word (`8`-bit or `16`-bit) EE MMIO write into the enclosing 32-bit register
+    /// slot with exact little-endian byte-lane shifting and W1C/W1T-safe merging.
+    #[cold]
+    fn write_ee_subword_mmio(&mut self, paddr: u32, val: u32, lane_mask: u32, width: u8) {
+        let aligned = paddr & !3;
+        let shift = (paddr & 3) * 8;
+        let shifted_val = val << shift;
+        let shifted_mask = lane_mask << shift;
+
+        match aligned {
+            // `KPUTCHAR` / `SIO_TXFIFO`: only byte 0 emits a serial console character.
+            0x1000_F180 => {
+                if (paddr & 3) == 0 {
+                    self.stdout_buffer.push((val & 0xFF) as u8);
+                }
+            }
+            // Write-1-to-Clear / Write-1-to-Toggle / Write-1-to-Set / write-only trigger registers:
+            // shift into the target byte lane and keep untouched lanes zero (never RMW).
+            0x1000_2000
+            | 0x1000_3000
+            | 0x1000_3010
+            | 0x1000_3810
+            | 0x1000_3C10
             | 0x1000_4000..=0x1000_6FFF
-            | 0x1000_8000..=0x1000_E060
+            | 0x1000_7010..=0x1000_701C
+            | 0x1000_E010
             | 0x1000_F000
             | 0x1000_F010
+            | 0x1000_F130
+            | 0x1000_F220
+            | 0x1000_F230
+            | 0x1000_F240
+            | 0x1200_1000 => {
+                self.write_mmio32(aligned, shifted_val);
+            }
+            // EE Timer `TN_MODE` (`0x1000_0010`, `0x0810`, `0x1010`, `0x1810`):
+            // bits `0..=9` are R/W config while bits `10..=11` (`EQUF`/`OVFF`) are W1C.
+            // Mask W1C bits to `0` in readback so sub-word writes to byte 0 never clear flags.
+            0x1000_0010 | 0x1000_0810 | 0x1000_1010 | 0x1000_1810 => {
+                let cur = self.read_mmio32(aligned) & !0x0000_0C00;
+                let merged = (cur & !shifted_mask) | shifted_val;
+                self.write_mmio32(aligned, merged);
+            }
+            // Standard 32-bit R/W EE MMIO registers (including `Dn_CHCR` byte 1 `STR`, `MADR`,
+            // `QWC`, `D_CTRL`, `TIMn_COUNT`/`COMP`/`HOLD`, `SIO`, `SIF_MSCOM`, `MCH`, `GS`, `SSBUS2`).
+            0x1000_0000..=0x1000_1FFF
+            | 0x1000_2004..=0x1000_203F
+            | 0x1000_3004..=0x1000_30FF
+            | 0x1000_3800..=0x1000_39FF
+            | 0x1000_3C00..=0x1000_3DFF
+            | 0x1000_8000..=0x1000_E060
             | 0x1000_F100
             | 0x1000_F110
             | 0x1000_F120
-            | 0x1000_F130
             | 0x1000_F140
             | 0x1000_F150
-            | 0x1000_F180
             | 0x1000_F1C0
             | 0x1000_F200..=0x1000_F260
-            | 0x1000_F400..=0x1000_F4F0
             | 0x1000_F500
             | 0x1000_F510
             | 0x1000_F520
             | 0x1000_F590
             | 0x1200_0000..=0x1200_1FFF
             | 0x1F80_1400..=0x1F80_1423
-            | 0x1F80_3218 => self.write_mmio32(paddr & !3, u32::from(val)),
-            _ => self.record_unimplemented_ee_reg(paddr, 2, true, u32::from(val)),
+            | 0x1F80_3218 => {
+                let cur = self.read_mmio32(aligned);
+                let merged = (cur & !shifted_mask) | shifted_val;
+                self.write_mmio32(aligned, merged);
+            }
+            0x1000_F400..=0x1000_F4F0 if (aligned & 0xF) == 0 => {
+                let cur = self.read_mmio32(aligned);
+                let merged = (cur & !shifted_mask) | shifted_val;
+                self.write_mmio32(aligned, merged);
+            }
+            _ => self.record_unimplemented_ee_reg(paddr, width, true, val),
         }
     }
 
@@ -3049,14 +3102,30 @@ impl Bus {
                     (word & !(0xFF << shift)) | (u32::from(val) << shift),
                 );
             }
+            0x1F80_10F4..=0x1F80_10F7 => {
+                // `DICR` bits `24..=30` are W1C; clear them in readback so writing lower bytes
+                // never spuriously acknowledges pending DMA channel flags.
+                let shift = (paddr & 3) * 8;
+                let word = self.iop_dmac.dicr & !0x7F00_0000;
+                let merged = (word & !(0xFF << shift)) | (u32::from(val) << shift);
+                self.iop_write32(0x1F80_10F4, merged);
+            }
+            0x1F80_1574..=0x1F80_1577 => {
+                // `DICR2` bits `24..=29` are W1C; same non-clobbering mask as `DICR`.
+                let shift = (paddr & 3) * 8;
+                let word = self.iop_dmac.dicr2 & !0x3F00_0000;
+                let merged = (word & !(0xFF << shift)) | (u32::from(val) << shift);
+                self.iop_write32(0x1F80_1574, merged);
+            }
             0x1F80_1000..=0x1F80_1023
             | 0x1F80_1060..=0x1F80_1063
             | 0x1F80_1074..=0x1F80_1077
-            | 0x1F80_1080..=0x1F80_10F7
+            | 0x1F80_1080..=0x1F80_10F3
             | 0x1F80_1400..=0x1F80_1423
             | 0x1F80_1450..=0x1F80_1457
             | 0x1F80_14B0..=0x1F80_14C3
-            | 0x1F80_1500..=0x1F80_157F
+            | 0x1F80_1500..=0x1F80_1573
+            | 0x1F80_1578..=0x1F80_157F
             | 0x1F80_15F0..=0x1F80_15F3
             | 0x1F80_2070..=0x1F80_2073
             | 0xFFFE_0130..=0xFFFE_014F => {
@@ -3174,14 +3243,27 @@ impl Bus {
                     (word & !(0xFFFF << shift)) | (u32::from(val) << shift),
                 );
             }
+            0x1F80_10F4..=0x1F80_10F7 => {
+                let shift = (paddr & 2) * 8;
+                let word = self.iop_dmac.dicr & !0x7F00_0000;
+                let merged = (word & !(0xFFFF << shift)) | (u32::from(val) << shift);
+                self.iop_write32(0x1F80_10F4, merged);
+            }
+            0x1F80_1574..=0x1F80_1577 => {
+                let shift = (paddr & 2) * 8;
+                let word = self.iop_dmac.dicr2 & !0x3F00_0000;
+                let merged = (word & !(0xFFFF << shift)) | (u32::from(val) << shift);
+                self.iop_write32(0x1F80_1574, merged);
+            }
             0x1F80_1000..=0x1F80_1023
             | 0x1F80_1060..=0x1F80_1063
             | 0x1F80_1074..=0x1F80_1077
-            | 0x1F80_1080..=0x1F80_10F7
+            | 0x1F80_1080..=0x1F80_10F3
             | 0x1F80_1400..=0x1F80_1423
             | 0x1F80_1450..=0x1F80_1457
             | 0x1F80_14B0..=0x1F80_14C3
-            | 0x1F80_1500..=0x1F80_157F
+            | 0x1F80_1500..=0x1F80_1573
+            | 0x1F80_1578..=0x1F80_157F
             | 0x1F80_15F0..=0x1F80_15F3
             | 0x1F80_2070..=0x1F80_2073
             | 0xFFFE_0130..=0xFFFE_014F => {
@@ -4031,12 +4113,11 @@ mod tests {
         bus.vu1.reset_unit();
         bus.start_vu1_micro(0);
 
-        // Step 2 EE cycles per BUSCLK beat (LIWs 0..3):
-        // - Beat 1 (LIW 0): IADDIU vi01
-        // - Beat 2 (LIW 1): IADDIU vi02
-        // - Beat 3 (LIW 2): XGKICK vi01 (schedules GifTick at +2; scheduler advance fires beat 1/4 of p1)
-        // - Beat 4 (LIW 3): XGKICK vi02 (queues kick 2, sets xgkick_stall=true; beat 2/4 of p1 drains)
-        for _ in 0..4 {
+        // Step 2 EE cycles per BUSCLK beat (`1:1` 294.912 MHz EE/VU1 = 2 VU1 LIWs per BUSCLK):
+        // - Beat 1 (EE +2): LIW 0 (`IADDIU vi01`), LIW 1 (`IADDIU vi02`)
+        // - Beat 2 (EE +2): LIW 2 (`XGKICK vi01` schedules GifTick at +2), LIW 3 (`XGKICK vi02`
+        //   queues kick 2 & sets `xgkick_stall = true`), then scheduler drains QWC 1/4 of p1
+        for _ in 0..2 {
             bus.step_timers(2);
         }
         assert!(bus.vu1.running);
@@ -4044,18 +4125,20 @@ mod tests {
         assert_eq!(bus.vu1.tpc, 4);
         assert_eq!(bus.vu1.read_vi(5), 0); // LIW 4 has NOT executed yet!
 
-        // Beat 5 drains QWC 3/4 of p1: VU1 must stay stalled at TPC=4 (`vi05 == 0`).
-        bus.step_timers(2);
-        assert!(bus.vu1.xgkick_stall);
-        assert_eq!(bus.vu1.tpc, 4);
-        assert_eq!(bus.vu1.read_vi(5), 0);
+        // Beats 3 & 4 drain QWC 2/4 and 3/4 of p1: VU1 stays stalled at TPC=4 (`vi05 == 0`).
+        for _ in 0..2 {
+            bus.step_timers(2);
+            assert!(bus.vu1.xgkick_stall);
+            assert_eq!(bus.vu1.tpc, 4);
+            assert_eq!(bus.vu1.read_vi(5), 0);
+        }
 
-        // Beat 6 drains QWC 4/4 (EOP == 1) of p1 -> promotes p2 and clears `xgkick_stall`!
+        // Beat 5 drains QWC 4/4 (EOP == 1) of p1 -> promotes p2 and clears `xgkick_stall`!
         bus.step_timers(2);
         assert!(!bus.vu1.xgkick_stall);
         assert_eq!(bus.vu1.read_vi(5), 0); // LIW 4 runs on the next VU step after unstall.
 
-        // Beat 7 runs LIW 4 (`IADDIU vi05, 0x00AA`), and remaining beats finish LIW 5..6 & p2.
+        // Beat 6 runs LIW 4 (`IADDIU vi05, 0x00AA`) & LIW 5 (E-bit), and remaining beats finish p2.
         bus.step_timers(2);
         assert_eq!(bus.vu1.read_vi(5), 0x00AA);
         for _ in 0..8 {
@@ -4971,7 +5054,9 @@ mod tests {
         bus.write16(0xB000_F510, 0x1234);
         assert_eq!(bus.read16(0xB000_F510), 0x1234);
         bus.write8(0xB000_F510, 0x56);
-        assert_eq!(bus.read32(0xB000_F510), 0x0000_0056);
+        assert_eq!(bus.read32(0xB000_F510), 0x0000_1256);
+        bus.write8(0xB000_F511, 0x78);
+        assert_eq!(bus.read32(0xB000_F510), 0x0000_7856);
         assert_eq!(bus.pending_ee_mmio_error, None);
 
         // 2. `D_ENABLEW` (`0x1000_F590`) bit 16 suspends active EE DMA and resumes when cleared.
@@ -5198,5 +5283,116 @@ mod tests {
         assert_eq!(bus.iop_read32(0x0001_9500), 0x0000_0010); // pkt->psize intact!
         assert_eq!(bus.iop_read32(0x0001_9508), 0x8000_0002); // SIF_CMD_INIT_CMD intact!
         assert_eq!(bus.iop_read32(0x0001_950C), 0x2008_C240);
+    }
+
+    #[test]
+    fn subword_mmio_writes_shift_lanes_and_preserve_w1c_w1t_and_adjacent_bytes() {
+        let mut bus = Bus::new();
+
+        // 1. EE `sb` to `D2_CHCR+1` (`0x1000_A001`) sets `STR` (bit 8) without clobbering byte 0 (`DIR|MOD|TIE`).
+        bus.write32(0xB000_E000, 0); // Hold DMAC disabled while checking CHCR register merge
+        bus.write32(0xB000_A000, 0x1234_0085); // TAG=0x1234, TIE=1, MOD=1, DIR=1, STR=0
+        bus.write8(0xB000_A001, 0x01); // Set bit 8 (STR) only
+        assert_eq!(bus.read32(0xB000_A000), 0x1234_0185);
+        // Writing byte 2 (`0x1000_A002`) updates TAG low byte without touching byte 0/1/3.
+        bus.write8(0xB000_A002, 0xAB);
+        assert_eq!(bus.read32(0xB000_A000), 0x12AB_0185);
+
+        // 2. EE `sh` to `D_STAT+2` (`0x1000_E012`) toggles mask bits `16..=30` without clearing CIS bits `0..=9`.
+        bus.dmac.d_stat = 0x0000_0005; // CIS0 | CIS2 set, no masks
+        bus.write16(0xB000_E012, 0x0003); // Toggle CIM0 | CIM1 (bits 16..17)
+        assert_eq!(bus.read32(0xB000_E010), 0x0003_0005);
+        // `sb` to `D_STAT+0` clears CIS0 without toggling CIM or clearing CIS2.
+        bus.write8(0xB000_E010, 0x01);
+        assert_eq!(bus.read32(0xB000_E010), 0x0003_0004);
+
+        // 3. EE `sb` to `INTC_STAT+1` (`0x1000_F001`) clears TIM0 (bit 9) without clearing VBLANK_START (bit 2).
+        bus.intc
+            .raise_irq(IntcFlags::VBLANK_START | IntcFlags::TIM0);
+        bus.write8(0xB000_F001, 1 << 1); // bit 9 = byte 1 bit 1
+        assert_eq!(bus.intc.read_stat(), IntcFlags::VBLANK_START.bits());
+
+        // 4. EE `sb` to `TIM0_MODE+0` preserves W1C `EQUF` (bit 10) while updating byte 0.
+        bus.timers.channels[0].mode = timers::mode_bits::CUE | timers::mode_bits::EQUF;
+        bus.write8(0xB000_0010, 0x81); // CLKS=1 | CUE
+        assert_eq!(
+            bus.timers.read32(0x1000_0010),
+            0x81 | timers::mode_bits::EQUF
+        );
+
+        // 5. `KPUTCHAR` only emits on byte 0 (`0x1000_F180`), not `0x1000_F182`.
+        bus.stdout_buffer.clear();
+        bus.write16(0xB000_F182, 0x0041);
+        assert!(bus.stdout_buffer.is_empty());
+        bus.write16(0xB000_F180, 0x0042);
+        assert_eq!(bus.stdout_buffer, b"B");
+
+        // 6. IOP `sb` to `DICR+0` does not spuriously W1C-clear pending `DICR` bits `24..=30`.
+        bus.iop_dmac.dicr = (1 << 27) | (1 << 23) | (1 << 19);
+        bus.iop_write8(0xBF80_10F4, 0x01);
+        assert_ne!(bus.iop_dmac.dicr & (1 << 27), 0);
+    }
+
+    #[test]
+    fn vu_micro_steps_one_to_one_with_ee_cycles_and_zero_on_zero_cycles() {
+        let mut bus = Bus::new();
+        // Write 16 NOP/NOP LIWs into VU0 micro memory (`0x1100_0000`), starting at TPC=0.
+        // Upper NOP = 0x0000_02FF, Lower NOP = 0x8000_033C.
+        for i in 0..16u32 {
+            bus.write32(0x1100_0000 + i * 8, 0x8000_033C);
+            bus.write32(0x1100_0000 + i * 8 + 4, 0x0000_02FF);
+        }
+        bus.start_vu0_micro(0);
+        assert_eq!(bus.vu0.tpc, 0);
+
+        // 0 EE cycles must execute 0 VU steps.
+        bus.step_timers(0);
+        assert_eq!(bus.vu0.tpc, 0);
+
+        // 8 EE cycles must advance VU0 by 8 LIWs (294.912 MHz 1:1 with EE).
+        bus.step_timers(8);
+        assert_eq!(bus.vu0.tpc, 8);
+    }
+
+    #[test]
+    fn tlb_overwrite_unmaps_stale_vtlb_pages_and_preserves_surviving_overlap() {
+        let mut bus = Bus::new();
+
+        // Map slot 0: 0x4000_0000..=0x4000_1FFF -> RAM 0x0010_0000..0x0010_1FFF.
+        let entry_a = TlbEntry {
+            page_mask: 0,
+            entry_hi: 0x4000_0000,
+            entry_lo0: (0x00100 << 6) | 0b0111,
+            entry_lo1: (0x00101 << 6) | 0b0111,
+        };
+        bus.set_tlb_entry(0, entry_a);
+        assert_eq!(bus.vtlb.translate(0x4000_0000).target, VtlbTarget::Ram);
+        assert_eq!(bus.vtlb.translate(0x4000_1000).target, VtlbTarget::Ram);
+
+        // Overwrite slot 0 with a new VA (0x4100_0000): old 0x4000_0000..0x4000_1FFF must become Unmapped!
+        let entry_b = TlbEntry {
+            page_mask: 0,
+            entry_hi: 0x4100_0000,
+            entry_lo0: (0x00200 << 6) | 0b0111,
+            entry_lo1: (0x00201 << 6) | 0b0111,
+        };
+        bus.set_tlb_entry(0, entry_b);
+        assert_eq!(bus.vtlb.translate(0x4000_0000).target, VtlbTarget::Unmapped);
+        assert_eq!(bus.vtlb.translate(0x4000_1000).target, VtlbTarget::Unmapped);
+        assert_eq!(bus.vtlb.translate(0x4100_0000).target, VtlbTarget::Ram);
+        assert_eq!(bus.vtlb.translate(0x4100_0000).offset, 0x0020_0000);
+
+        // If slot 1 also maps 0x4100_0000..0x4100_1FFF (e.g. surviving mapping), overwriting slot 0 restores slot 1.
+        let entry_c = TlbEntry {
+            page_mask: 0,
+            entry_hi: 0x4100_0000,
+            entry_lo0: (0x00300 << 6) | 0b0111,
+            entry_lo1: (0x00301 << 6) | 0b0111,
+        };
+        bus.set_tlb_entry(1, entry_c);
+        bus.set_tlb_entry(0, entry_a);
+        assert_eq!(bus.vtlb.translate(0x4100_0000).target, VtlbTarget::Ram);
+        assert_eq!(bus.vtlb.translate(0x4100_0000).offset, 0x0030_0000);
+        assert_eq!(bus.vtlb.translate(0x4000_0000).target, VtlbTarget::Ram);
     }
 }

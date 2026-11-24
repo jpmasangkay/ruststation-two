@@ -7,7 +7,7 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::disc::{DiscImage, DiscType};
 use crate::CdvdError;
@@ -108,6 +108,7 @@ impl CueSheet {
                         reason: "only BINARY FILE directives are supported",
                     });
                 }
+                let _ = validate_cue_relative_path(&filename, line_no)?;
                 current_file = Some(filename);
             } else if upper_prefix.eq_ignore_ascii_case("TRACK") {
                 if tracks.len() >= MAX_CUE_TRACKS {
@@ -266,7 +267,7 @@ impl BinCueImage<File> {
             .unwrap_or(&sheet.tracks[0]);
 
         let parent = cue_path.parent().unwrap_or_else(|| Path::new("."));
-        let bin_path = resolve_cue_bin_path(parent, &data_track.file_name);
+        let bin_path = resolve_cue_bin_path(parent, &data_track.file_name)?;
         let file = File::open(&bin_path)?;
         let has_audio = sheet
             .tracks
@@ -280,30 +281,85 @@ impl BinCueImage<File> {
     }
 }
 
-fn resolve_cue_bin_path(parent: &Path, referenced_name: &str) -> PathBuf {
-    let direct = parent.join(referenced_name);
+/// Validate that a `.cue` `FILE` reference is a safe, relative path inside the `.cue` directory.
+///
+/// Explicitly rejects `Component::ParentDir` (`..`), `Component::RootDir`, `Component::Prefix`,
+/// drive-letter colons (`:`), NUL bytes, and cross-platform slash/backslash traversal segments
+/// rather than silently stripping prefixes to a basename.
+fn validate_cue_relative_path(referenced_name: &str, line_no: usize) -> Result<PathBuf, CdvdError> {
+    let trimmed = referenced_name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
+        return Err(CdvdError::InvalidCueSheet {
+            line: line_no,
+            reason: "unsafe or absolute path in FILE directive",
+        });
+    }
+
+    for seg in trimmed.split(['/', '\\']) {
+        if seg == ".." {
+            return Err(CdvdError::InvalidCueSheet {
+                line: line_no,
+                reason: "parent directory traversal ('..') is forbidden in FILE directive",
+            });
+        }
+    }
+
+    let mut clean = PathBuf::new();
+    let mut normal_count = 0usize;
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(part) => {
+                clean.push(part);
+                normal_count += 1;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CdvdError::InvalidCueSheet {
+                    line: line_no,
+                    reason: "unsafe or absolute path in FILE directive",
+                });
+            }
+        }
+    }
+
+    if normal_count == 0 {
+        return Err(CdvdError::InvalidCueSheet {
+            line: line_no,
+            reason: "empty relative filename in FILE directive",
+        });
+    }
+
+    Ok(clean)
+}
+
+fn resolve_cue_bin_path(parent: &Path, referenced_name: &str) -> Result<PathBuf, CdvdError> {
+    let rel = validate_cue_relative_path(referenced_name, 1)?;
+    let direct = parent.join(&rel);
     if direct.exists() {
-        return direct;
+        return Ok(direct);
     }
-    // Strip any path prefix inside the CUE (e.g., Windows paths on Linux) and match case-insensitively.
-    let base_name = referenced_name
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(referenced_name);
-    let fallback = parent.join(base_name);
-    if fallback.exists() {
-        return fallback;
-    }
-    if let Ok(rd) = std::fs::read_dir(parent) {
-        for entry in rd.take(crate::bios::MAX_DIR_SCAN_ENTRIES).flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if name.eq_ignore_ascii_case(base_name) {
-                    return entry.path();
+
+    // For a validated single-file relative name, allow case-insensitive matching within `parent`
+    // (common for uppercase DOS/ISO filenames on case-sensitive Linux/macOS filesystems).
+    if rel.components().count() == 1 {
+        if let Some(base_name) = rel.file_name().and_then(|n| n.to_str()) {
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for entry in rd.take(crate::bios::MAX_DIR_SCAN_ENTRIES).flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if name.eq_ignore_ascii_case(base_name) {
+                            return Ok(entry.path());
+                        }
+                    }
                 }
             }
         }
     }
-    direct
+    Ok(direct)
 }
 
 impl<R: Read + Seek + Send> BinCueImage<R> {
@@ -454,5 +510,51 @@ mod tests {
         let bytes = read_file(&mut img, &entry, MAX_SYSTEM_CNF_BYTES).expect("read SYSTEM.CNF");
         let parsed = parse_system_cnf(&String::from_utf8_lossy(&bytes));
         assert_eq!(parsed.serial.as_deref(), Some("SLPS-25001"));
+    }
+
+    #[test]
+    fn rejects_parent_dir_root_and_prefix_path_traversal_in_cue_files() {
+        let parent = Path::new("virtual_cue_dir");
+        let rejected = [
+            "../secret.bin",
+            "..\\secret.bin",
+            "sub/../secret.bin",
+            "sub\\..\\secret.bin",
+            "/etc/passwd",
+            "\\Windows\\System32\\foo.bin",
+            "C:\\Windows\\foo.bin",
+            "C:foo.bin",
+            "\\\\server\\share\\foo.bin",
+            ".",
+            "",
+        ];
+        for bad in rejected {
+            assert!(
+                matches!(
+                    resolve_cue_bin_path(parent, bad),
+                    Err(CdvdError::InvalidCueSheet { .. })
+                ),
+                "expected Err(InvalidCueSheet) for {bad:?}"
+            );
+            if !bad.is_empty() {
+                let cue = format!(
+                    "FILE \"{bad}\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+                );
+                assert!(
+                    matches!(
+                        CueSheet::parse(&cue),
+                        Err(CdvdError::InvalidCueSheet { .. })
+                    ),
+                    "CueSheet::parse must also reject unsafe FILE path {bad:?}"
+                );
+            }
+        }
+
+        // Valid relative paths stay cleanly confined inside `parent`.
+        let ok = resolve_cue_bin_path(parent, "GAME_CD.BIN").expect("valid local filename");
+        assert_eq!(ok, parent.join("GAME_CD.BIN"));
+        let ok_sub =
+            resolve_cue_bin_path(parent, "tracks/track01.bin").expect("valid relative subpath");
+        assert_eq!(ok_sub, parent.join("tracks").join("track01.bin"));
     }
 }

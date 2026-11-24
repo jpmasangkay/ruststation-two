@@ -174,7 +174,9 @@ impl GifStreamDecoder {
             if tag.nloop == 0 {
                 return tag.eop;
             }
-            if tag.pre && tag.format == GifDataFormat::Packed {
+            // Per `ps2tek` `#giftags`, every new GIFtag with `NLOOP > 0` resets internal `Q` to `1.0f`.
+            self.internal_q = 0x3F80_0000;
+            if tag.pre && matches!(tag.format, GifDataFormat::Packed | GifDataFormat::Reglist) {
                 gs.write_internal_reg(gs_reg::PRIM, u64::from(tag.prim));
             }
             self.tag = tag;
@@ -614,6 +616,51 @@ mod tests {
         assert!(dec.feed_qwc(&mut gs, Reg128::from_u64_pair(0xDEAD, 0xBEEF)));
         assert_eq!(gs.internal_reg(gs_reg::PRIM), 0x6);
         assert_eq!(gs.regs.fog.f(), 0x55);
+    }
+
+    #[test]
+    fn gif_stream_decoder_resets_internal_q_on_new_tag_and_honors_pre_on_reglist() {
+        let mut gs = GsState::new();
+        let mut dec = GifStreamDecoder::new();
+
+        // 1. PACKED GIFtag writing ST (with Q = 2.0f = 0x4000_0000) then RGBAQ.
+        // regs = [ST (0x2), RGBAQ (0x1)], nregs = 2, nloop = 1, eop = 1
+        let tag1 = Reg128::from_u64_pair(1 | (1 << 15) | (2u64 << 60), 0x0012);
+        assert!(!dec.feed_qwc(&mut gs, tag1));
+        assert!(!dec.feed_qwc(&mut gs, Reg128::from_u64_pair(0, 0x4000_0000)));
+        assert!(dec.feed_qwc(&mut gs, Reg128::from_u32x4(0x10, 0x20, 0x30, 0x40)));
+        assert_eq!((gs.internal_reg(gs_reg::RGBAQ) >> 32) as u32, 0x4000_0000);
+
+        // 2. Subsequent PACKED GIFtag writing RGBAQ directly (without ST) must observe reset Q = 1.0f.
+        let tag2 = Reg128::from_u64_pair(1 | (1 << 15) | (1u64 << 60), 0x1);
+        assert!(!dec.feed_qwc(&mut gs, tag2));
+        assert!(dec.feed_qwc(&mut gs, Reg128::from_u32x4(0xAA, 0xBB, 0xCC, 0x80)));
+        assert_eq!(
+            (gs.internal_reg(gs_reg::RGBAQ) >> 32) as u32,
+            0x3F80_0000,
+            "new GIFtag must reset internal_q to 1.0f (0x3F80_0000)"
+        );
+
+        // 3. REGLIST GIFtag with PRE=1 writes tag.prim into PRIM; IMAGE with PRE=1 must ignore PRE.
+        let reglist_pre = Reg128::from_u64_pair(
+            1 | (1 << 15) | (1u64 << 46) | (0x155u64 << 47) | (1u64 << 58) | (1u64 << 60),
+            0xF, // NOP descriptor so PRIM comes strictly from PRE
+        );
+        assert!(!dec.feed_qwc(&mut gs, reglist_pre));
+        assert!(dec.feed_qwc(&mut gs, Reg128::from_u64_pair(0, 0)));
+        assert_eq!(gs.internal_reg(gs_reg::PRIM), 0x155);
+
+        let image_pre = Reg128::from_u64_pair(
+            1 | (1 << 15) | (1u64 << 46) | (0x777u64 << 47) | (2u64 << 58),
+            0,
+        );
+        assert!(!dec.feed_qwc(&mut gs, image_pre));
+        assert!(dec.feed_qwc(&mut gs, Reg128::from_u64_pair(0, 0)));
+        assert_eq!(
+            gs.internal_reg(gs_reg::PRIM),
+            0x155,
+            "IMAGE format GIFtag must ignore PRE"
+        );
     }
 
     #[test]

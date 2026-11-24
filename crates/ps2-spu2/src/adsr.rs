@@ -249,10 +249,18 @@ pub fn step_volume(reg: u16, current_abs: i32) -> i32 {
                 current_abs.saturating_add(LINEAR_INC_SWEEP_DELTAS[rate] as i32)
             }
         } else if dec {
-            let base = current_abs.max(1);
-            let step = ((i64::from(base) * i64::from(rate as u32)) / 0x7F).clamp(1, i64::from(base))
-                as i32;
-            base - step
+            // Hardware exponential decrease (`psx-spx` SPU Volume Sweep, `FETCHED`):
+            // `rate = 0` is fastest and `rate = 0x7F` is slowest (`0` delta); effective step scales
+            // proportionally with `current_abs` (`(base_delta * current_abs) >> 31`).
+            let base_delta = LINEAR_DEC_SWEEP_DELTAS[rate];
+            if base_delta == 0 || current_abs <= 0 {
+                current_abs.max(0)
+            } else {
+                let scaled = ((u64::from(base_delta) * (current_abs as u64)) >> 31)
+                    .max(1)
+                    .min(current_abs as u64) as i32;
+                current_abs - scaled
+            }
         } else {
             let delta = if current_abs < 0x6000_0000 {
                 LINEAR_INC_SWEEP_DELTAS[rate] as i32

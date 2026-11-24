@@ -32,10 +32,10 @@
 - Keep hot CPU/VU state `#[repr(C, align(64))]` so JIT offsets stay within compact 8/12-bit displacements.
 - **Phase 3–4 JIT & Concurrency Invariants:**
   - Use event-driven downcounting cycle batches (`cycle_countdown`) in `ps2-jit`—never tick timers per instruction in compiled code.
-  - Design `ps2-jit` for 4 GiB fastmem + fault backpatching (16 KB host-page safe), direct block linking, inline indirect-jump LUTs, whole-microprogram VU1 dead-flag elimination, and native AVX2/NEON SIMD for EE MMI/VU vectors.
+  - Design `ps2-jit` for 4 GiB fastmem + fault backpatching (16 KB host-page safe), direct block linking, inline indirect-jump LUTs, whole-microprogram VU1 dead-flag elimination, and runtime `SSE4.1 -> AVX2+FMA / NEON` SIMD dispatch for EE MMI/VU vectors (no `AVX-512` requirement).
   - Treat per-game accuracy toggles (`ps2float` fallback, FPU/VU clamping, timing fixes) as JIT/pipeline specialization constants rather than runtime `if` branches in hot loops.
   - Communicate across `EE -> MTVU -> MTGS -> Audio` via 64-byte-aligned (`#[repr(align(64))]`) lock-free SPSC ring buffers; never acquire a mutex inside the frame loop.
-  - Design Phase 4 HW GS around native Vulkan (`ash`) with 8 KB page-granular texture caching, draw buffering/primitive coalescing, Dual-Source Blending, shader-folded Channel Shuffles, and explicit driver-feature verification (never assume ROV/interlock speed on Pascal/Tier A).
+  - Design Phase 4 HW GS around **Vulkan 1.1 (`ash`) primary + SW GS fallback** behind a static backend enum (leaving raw Metal / D3D11.1 / D3D12 as optional future phases rather than Phase 4 requirements), with 8 KB page-granular texture caching, draw buffering/primitive coalescing, Dual-Source Blending, shader-folded Channel Shuffles, and explicit driver-feature verification (never assume ROV/interlock speed on Pascal/Tier A).
 - No `unwrap()` or `expect()` outside tests and startup code.
 - Release profile: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`.
 - Never commit toolchain, linker, or environment workarounds. If the build breaks, report the error and ask.

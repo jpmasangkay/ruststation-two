@@ -422,7 +422,9 @@ mod tests {
         gs.write_privileged_display(0x0070, make_dispfb(0, 1, PixelFormat::Psmct16, 0, 0));
         gs.write_privileged_display(0x0080, make_display(0, 0, 0, 0, 0, 3)); // 1x4 -> 1x2 per field
 
-        let even_field = gs.readout_pcrtc_frame(VsyncField::Even).expect("even field");
+        let even_field = gs
+            .readout_pcrtc_frame(VsyncField::Even)
+            .expect("even field");
         let odd_field = gs.readout_pcrtc_frame(VsyncField::Odd).expect("odd field");
         assert_eq!((even_field.width, even_field.height), (1, 2));
         assert_eq!((odd_field.width, odd_field.height), (1, 2));
@@ -433,7 +435,9 @@ mod tests {
         // Case 2: INT=1, FFMD=1 (FRAME mode: read every line `ly` sequentially from half-height buffer).
         // Used by retail BIOS `OSDSYS` (`640x224` NTSC / `640x256` PAL double-buffered in VRAM).
         gs.write_privileged_display(0x0020, 0x3); // INT=1, FFMD=1 (Frame interlace)
-        let even_frame = gs.readout_pcrtc_frame(VsyncField::Even).expect("even frame");
+        let even_frame = gs
+            .readout_pcrtc_frame(VsyncField::Even)
+            .expect("even frame");
         let odd_frame = gs.readout_pcrtc_frame(VsyncField::Odd).expect("odd frame");
         assert_eq!((even_frame.width, even_frame.height), (1, 2));
         assert_eq!((odd_frame.width, odd_frame.height), (1, 2));

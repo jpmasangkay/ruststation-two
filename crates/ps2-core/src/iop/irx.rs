@@ -33,6 +33,10 @@ pub const PT_SCE_IOPMOD: u32 = 0x7000_0080;
 const PT_LOAD: u32 = 1;
 /// ELF `sh_type` for `SHT_REL` relocation sections (`9`).
 const SHT_REL: u32 = 9;
+/// Minimum ELF32 program header entry size in bytes (`sizeof(Elf32_Phdr)`).
+const ELF32_PHDR_MIN_SIZE: usize = 32;
+/// Minimum ELF32 section header entry size in bytes (`sizeof(Elf32_Shdr)`).
+const ELF32_SHDR_MIN_SIZE: usize = 40;
 
 /// MIPS relocation types (`r_info & 0xFF`).
 const R_MIPS_NONE: u8 = 0;
@@ -149,8 +153,8 @@ pub fn load_irx_at(
 
     let ei_class = bytes[4];
     let ei_data = bytes[5];
-    let e_type = read_u16(bytes, 16);
-    let e_machine = read_u16(bytes, 18);
+    let e_type = read_u16(bytes, 16).ok_or(IrxError::BufferTooSmall(bytes.len()))?;
+    let e_machine = read_u16(bytes, 18).ok_or(IrxError::BufferTooSmall(bytes.len()))?;
     if ei_class != 1 || ei_data != 1 || e_machine != 8 {
         return Err(IrxError::UnsupportedTarget {
             ei_class,
@@ -162,13 +166,17 @@ pub fn load_irx_at(
         return Err(IrxError::UnsupportedElfType(e_type));
     }
 
-    let e_entry = read_u32(bytes, 24);
-    let e_phoff = read_u32(bytes, 28) as usize;
-    let e_shoff = read_u32(bytes, 32) as usize;
-    let e_phentsize = read_u16(bytes, 42) as usize;
-    let e_phnum = read_u16(bytes, 44) as usize;
-    let e_shentsize = read_u16(bytes, 46) as usize;
-    let e_shnum = read_u16(bytes, 48) as usize;
+    let e_entry = read_u32(bytes, 24).ok_or(IrxError::BufferTooSmall(bytes.len()))?;
+    let e_phoff = read_u32(bytes, 28).ok_or(IrxError::BufferTooSmall(bytes.len()))? as usize;
+    let e_shoff = read_u32(bytes, 32).ok_or(IrxError::BufferTooSmall(bytes.len()))? as usize;
+    let e_phentsize = read_u16(bytes, 42).ok_or(IrxError::BufferTooSmall(bytes.len()))? as usize;
+    let e_phnum = read_u16(bytes, 44).ok_or(IrxError::BufferTooSmall(bytes.len()))? as usize;
+    let e_shentsize = read_u16(bytes, 46).ok_or(IrxError::BufferTooSmall(bytes.len()))? as usize;
+    let e_shnum = read_u16(bytes, 48).ok_or(IrxError::BufferTooSmall(bytes.len()))? as usize;
+
+    if e_phnum > 0 && e_phentsize < ELF32_PHDR_MIN_SIZE {
+        return Err(IrxError::HeaderTableOutOfBounds);
+    }
 
     let ph_end = e_phoff
         .checked_add(
@@ -186,14 +194,16 @@ pub fn load_irx_at(
 
     for i in 0..e_phnum {
         let ph = e_phoff + i * e_phentsize;
-        let p_type = read_u32(bytes, ph);
-        let p_offset = read_u32(bytes, ph + 4);
-        let p_vaddr = read_u32(bytes, ph + 8);
-        let p_filesz = read_u32(bytes, ph + 16);
-        let p_memsz = read_u32(bytes, ph + 20);
+        let p_type = read_u32(bytes, ph).ok_or(IrxError::HeaderTableOutOfBounds)?;
+        let p_offset = read_u32(bytes, ph + 4).ok_or(IrxError::HeaderTableOutOfBounds)?;
+        let p_vaddr = read_u32(bytes, ph + 8).ok_or(IrxError::HeaderTableOutOfBounds)?;
+        let p_filesz = read_u32(bytes, ph + 16).ok_or(IrxError::HeaderTableOutOfBounds)?;
+        let p_memsz = read_u32(bytes, ph + 20).ok_or(IrxError::HeaderTableOutOfBounds)?;
 
-        if p_type == PT_SCE_IOPMOD && (p_offset as usize).saturating_add(12) <= bytes.len() {
-            gp_offset = read_u32(bytes, (p_offset as usize) + 8);
+        if p_type == PT_SCE_IOPMOD {
+            if let Some(gp) = read_u32(bytes, (p_offset as usize).saturating_add(8)) {
+                gp_offset = gp;
+            }
             continue;
         }
         if p_type != PT_LOAD {
@@ -213,17 +223,24 @@ pub fn load_irx_at(
             });
         }
 
-        let dest_start = base_addr.wrapping_add(p_vaddr) as usize;
+        let dest_vaddr =
+            base_addr
+                .checked_add(p_vaddr)
+                .ok_or(IrxError::SegmentOutOfIopRamBounds {
+                    vaddr: p_vaddr,
+                    memsz: p_memsz,
+                })?;
+        let dest_start = dest_vaddr as usize;
         let dest_end =
             dest_start
                 .checked_add(p_memsz as usize)
                 .ok_or(IrxError::SegmentOutOfIopRamBounds {
-                    vaddr: base_addr.wrapping_add(p_vaddr),
+                    vaddr: dest_vaddr,
                     memsz: p_memsz,
                 })?;
         if dest_end > IOP_RAM_SIZE || p_filesz > p_memsz {
             return Err(IrxError::SegmentOutOfIopRamBounds {
-                vaddr: base_addr.wrapping_add(p_vaddr),
+                vaddr: dest_vaddr,
                 memsz: p_memsz,
             });
         }
@@ -241,6 +258,9 @@ pub fn load_irx_at(
     // Apply all SHT_REL relocation sections if present.
     let mut relocations_applied = 0usize;
     if e_shoff != 0 && e_shnum != 0 {
+        if e_shentsize < ELF32_SHDR_MIN_SIZE {
+            return Err(IrxError::HeaderTableOutOfBounds);
+        }
         let sh_end = e_shoff
             .checked_add(
                 e_shentsize
@@ -254,12 +274,14 @@ pub fn load_irx_at(
 
         for i in 0..e_shnum {
             let sh = e_shoff + i * e_shentsize;
-            let sh_type = read_u32(bytes, sh + 4);
+            let sh_type = read_u32(bytes, sh + 4).ok_or(IrxError::HeaderTableOutOfBounds)?;
             if sh_type != SHT_REL {
                 continue;
             }
-            let sh_offset = read_u32(bytes, sh + 16) as usize;
-            let sh_size = read_u32(bytes, sh + 20) as usize;
+            let sh_offset =
+                read_u32(bytes, sh + 16).ok_or(IrxError::HeaderTableOutOfBounds)? as usize;
+            let sh_size =
+                read_u32(bytes, sh + 20).ok_or(IrxError::HeaderTableOutOfBounds)? as usize;
             let rel_end = sh_offset
                 .checked_add(sh_size)
                 .ok_or(IrxError::HeaderTableOutOfBounds)?;
@@ -273,10 +295,29 @@ pub fn load_irx_at(
 
             for r in 0..count {
                 let entry_off = sh_offset + r * 8;
-                let r_offset = read_u32(bytes, entry_off);
-                let r_info = read_u32(bytes, entry_off + 4);
+                let r_offset =
+                    read_u32(bytes, entry_off).ok_or(IrxError::HeaderTableOutOfBounds)?;
+                let r_info =
+                    read_u32(bytes, entry_off + 4).ok_or(IrxError::HeaderTableOutOfBounds)?;
                 let r_type = (r_info & 0xFF) as u8;
-                let target_vaddr = base_addr.wrapping_add(r_offset);
+                if r_type == R_MIPS_NONE {
+                    relocations_applied += 1;
+                    continue;
+                }
+                let target_vaddr =
+                    base_addr
+                        .checked_add(r_offset)
+                        .ok_or(IrxError::SegmentOutOfIopRamBounds {
+                            vaddr: r_offset,
+                            memsz: 4,
+                        })?;
+                let target_end = (target_vaddr as usize).checked_add(4);
+                if target_end.map_or(true, |end| end > IOP_RAM_SIZE) {
+                    return Err(IrxError::SegmentOutOfIopRamBounds {
+                        vaddr: target_vaddr,
+                        memsz: 4,
+                    });
+                }
 
                 match r_type {
                     R_MIPS_NONE => {}
@@ -357,16 +398,79 @@ pub fn load_irx_at(
 }
 
 #[inline(always)]
-fn read_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 #[inline(always)]
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_minimal_irx() -> Vec<u8> {
+        let mut buf = vec![0u8; 52 + 32 + 40 + 4];
+        buf[0..4].copy_from_slice(b"\x7FELF");
+        buf[4] = 1; // ELFCLASS32
+        buf[5] = 1; // ELFDATA2LSB
+        buf[16..18].copy_from_slice(&ET_SCE_IOPRELEXEC.to_le_bytes());
+        buf[18..20].copy_from_slice(&8u16.to_le_bytes()); // EM_MIPS
+        buf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+        buf[32..36].copy_from_slice(&(52u32 + 32).to_le_bytes()); // e_shoff
+        buf[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        buf[44..46].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        buf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
+        buf[48..50].copy_from_slice(&1u16.to_le_bytes()); // e_shnum
+                                                          // PT_LOAD at offset 52 -> 4 bytes at offset 124
+        buf[52..56].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[56..60].copy_from_slice(&(52u32 + 32 + 40).to_le_bytes());
+        buf[68..72].copy_from_slice(&4u32.to_le_bytes());
+        buf[72..76].copy_from_slice(&4u32.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn irx_loader_rejects_undersized_phentsize_shentsize_and_oob_relocations() {
+        let mut iop = IopCpuState::new();
+        let mut bus = Bus::new();
+
+        // 1. Undersized e_phentsize (4 < 32) at EOF must return HeaderTableOutOfBounds, not panic.
+        let mut bad_ph = build_minimal_irx();
+        let eof_off = (bad_ph.len() - 4) as u32;
+        bad_ph[28..32].copy_from_slice(&eof_off.to_le_bytes());
+        bad_ph[42..44].copy_from_slice(&4u16.to_le_bytes());
+        assert_eq!(
+            load_irx(&bad_ph, &mut iop, &mut bus),
+            Err(IrxError::HeaderTableOutOfBounds)
+        );
+
+        // 2. Undersized e_shentsize (8 < 40) at EOF must return HeaderTableOutOfBounds, not panic.
+        let mut bad_sh = build_minimal_irx();
+        let sh_eof = (bad_sh.len() - 8) as u32;
+        bad_sh[32..36].copy_from_slice(&sh_eof.to_le_bytes());
+        bad_sh[46..48].copy_from_slice(&8u16.to_le_bytes());
+        assert_eq!(
+            load_irx(&bad_sh, &mut iop, &mut bus),
+            Err(IrxError::HeaderTableOutOfBounds)
+        );
+
+        // 3. Relocation targeting outside 2 MB IOP RAM (e.g. IOP MMIO) must be rejected cleanly.
+        let mut bad_rel = build_minimal_irx();
+        let rel_off = bad_rel.len() as u32;
+        bad_rel.extend_from_slice(&0x1F80_0000u32.to_le_bytes()); // r_offset -> outside IOP RAM
+        bad_rel.extend_from_slice(&u32::from(R_MIPS_32).to_le_bytes());
+        // Section 0 at offset 84: SHT_REL covering the 8-byte entry at rel_off.
+        bad_rel[84 + 4..84 + 8].copy_from_slice(&SHT_REL.to_le_bytes());
+        bad_rel[84 + 16..84 + 20].copy_from_slice(&rel_off.to_le_bytes());
+        bad_rel[84 + 20..84 + 24].copy_from_slice(&8u32.to_le_bytes());
+        assert!(matches!(
+            load_irx(&bad_rel, &mut iop, &mut bus),
+            Err(IrxError::SegmentOutOfIopRamBounds { .. })
+        ));
+    }
 }

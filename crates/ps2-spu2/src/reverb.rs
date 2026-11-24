@@ -182,12 +182,13 @@ impl ReverbState {
         ram[addr as usize] = clamped as u16;
     }
 
-    /// Step the SPU2 reverb engine by one 48 kHz sample tick (`Play!` `Iop_SpuBase.cpp::UpdateReverb`,
-    /// `BSD-2-Clause`, `FETCHED`).
+    /// Step the SPU2 reverb engine by one 48 kHz sample tick (`psx-spx` SPU Reverb Formula &
+    /// `Play!` `Iop_SpuBase.cpp::UpdateReverb`, `BSD-2-Clause`, `FETCHED`).
     ///
-    /// When `effect_enable` is `true` and `esa < eea`, writes updated delay samples into `ram` at
-    /// 24 kHz (every odd tick) and checks `irqa_check(hw_addr)` on every RAM access. Returns the
-    /// wet stereo pair `(left, right)` before `EVOL_L`/`EVOL_R` scaling.
+    /// When `esa < eea`, runs the 24 kHz DSP pass on every odd tick, checking `irqa_check(hw_addr)`
+    /// on every RAM access; RAM writes are gated by `effect_enable` (`CORE_ATTR.7`) so disabling
+    /// `EFFECT_ENABLE` steps read-only without corrupting SPU2 RAM or freezing `wet_out` on stale DC.
+    /// Returns the wet stereo pair `(left, right)` before `EVOL_L`/`EVOL_R` scaling.
     pub fn step(
         &mut self,
         input_l: i16,
@@ -196,9 +197,9 @@ impl ReverbState {
         ram: &mut [u16],
         mut irqa_check: impl FnMut(u32),
     ) -> [i16; 2] {
-        let valid_area = self.esa < self.eea && self.esa != 0;
+        let valid_area = self.esa < self.eea;
 
-        if effect_enable && valid_area && (self.ticks & 1) == 1 {
+        if valid_area && (self.ticks & 1) == 1 {
             let in_l = f32::from(input_l) * 0.5;
             let in_r = f32::from(input_r) * 0.5;
 
@@ -257,31 +258,33 @@ impl ReverbState {
                     &mut irqa_check,
                 ) * (1.0 - iir_alpha);
 
-            // `+1` halfword = `+1` 16-bit sample (`+2` bytes in Play!).
-            self.write_sample(
-                ram,
-                (self.addrs[rev_addr::IIR_DEST_A0] as i32).wrapping_add(1),
-                iir_a0,
-                &mut irqa_check,
-            );
-            self.write_sample(
-                ram,
-                (self.addrs[rev_addr::IIR_DEST_A1] as i32).wrapping_add(1),
-                iir_a1,
-                &mut irqa_check,
-            );
-            self.write_sample(
-                ram,
-                (self.addrs[rev_addr::IIR_DEST_B0] as i32).wrapping_add(1),
-                iir_b0,
-                &mut irqa_check,
-            );
-            self.write_sample(
-                ram,
-                (self.addrs[rev_addr::IIR_DEST_B1] as i32).wrapping_add(1),
-                iir_b1,
-                &mut irqa_check,
-            );
+            if effect_enable {
+                // `+1` halfword = `+1` 16-bit sample (`+2` bytes in Play!).
+                self.write_sample(
+                    ram,
+                    (self.addrs[rev_addr::IIR_DEST_A0] as i32).wrapping_add(1),
+                    iir_a0,
+                    &mut irqa_check,
+                );
+                self.write_sample(
+                    ram,
+                    (self.addrs[rev_addr::IIR_DEST_A1] as i32).wrapping_add(1),
+                    iir_a1,
+                    &mut irqa_check,
+                );
+                self.write_sample(
+                    ram,
+                    (self.addrs[rev_addr::IIR_DEST_B0] as i32).wrapping_add(1),
+                    iir_b0,
+                    &mut irqa_check,
+                );
+                self.write_sample(
+                    ram,
+                    (self.addrs[rev_addr::IIR_DEST_B1] as i32).wrapping_add(1),
+                    iir_b1,
+                    &mut irqa_check,
+                );
+            }
 
             let acc_a = self.coef_f32(rev_coef::ACC_COEF_A);
             let acc_b = self.coef_f32(rev_coef::ACC_COEF_B);
@@ -331,85 +334,78 @@ impl ReverbState {
 
             let fb_src_a = self.addrs[rev_addr::FB_SRC_A] as i32;
             let fb_src_b = self.addrs[rev_addr::FB_SRC_B] as i32;
-            let fb_a0 = self.read_sample(
-                ram,
-                (self.addrs[rev_addr::MIX_DEST_A0] as i32).wrapping_sub(fb_src_a),
-                &mut irqa_check,
-            );
-            let fb_a1 = self.read_sample(
-                ram,
-                (self.addrs[rev_addr::MIX_DEST_A1] as i32).wrapping_sub(fb_src_a),
-                &mut irqa_check,
-            );
-            let fb_b0 = self.read_sample(
-                ram,
-                (self.addrs[rev_addr::MIX_DEST_B0] as i32).wrapping_sub(fb_src_b),
-                &mut irqa_check,
-            );
-            let fb_b1 = self.read_sample(
-                ram,
-                (self.addrs[rev_addr::MIX_DEST_B1] as i32).wrapping_sub(fb_src_b),
-                &mut irqa_check,
-            );
+            let mix_a0 = self.addrs[rev_addr::MIX_DEST_A0] as i32;
+            let mix_a1 = self.addrs[rev_addr::MIX_DEST_A1] as i32;
+            let mix_b0 = self.addrs[rev_addr::MIX_DEST_B0] as i32;
+            let mix_b1 = self.addrs[rev_addr::MIX_DEST_B1] as i32;
 
             let fb_alpha = self.coef_f32(rev_coef::FB_ALPHA);
             let fb_x = self.coef_f32(rev_coef::FB_X);
 
-            self.write_sample(
-                ram,
-                self.addrs[rev_addr::MIX_DEST_A0] as i32,
-                acc0 - fb_a0 * fb_alpha,
-                &mut irqa_check,
-            );
-            self.write_sample(
-                ram,
-                self.addrs[rev_addr::MIX_DEST_A1] as i32,
-                acc1 - fb_a1 * fb_alpha,
-                &mut irqa_check,
-            );
-            self.write_sample(
-                ram,
-                self.addrs[rev_addr::MIX_DEST_B0] as i32,
-                fb_alpha * acc0 + fb_a0 * fb_alpha - fb_b0 * fb_x,
-                &mut irqa_check,
-            );
-            self.write_sample(
-                ram,
-                self.addrs[rev_addr::MIX_DEST_B1] as i32,
-                fb_alpha * acc1 + fb_a1 * fb_alpha - fb_b1 * fb_x,
-                &mut irqa_check,
-            );
+            // Schroeder All-Pass Filter 1 (`psx-spx` SPU Reverb Formula):
+            //   [mAPF1] = acc - vAPF1 * [mAPF1 - dAPF1]
+            //   out1    = [mAPF1] * vAPF1 + [mAPF1 - dAPF1]
+            // Reading `[mAPF1 - dAPF1]` after writing `[mAPF1]` preserves both normal delayed
+            // operation (`dAPF1 > 0`, including `vAPF1 == 0`) and zero-delay pass-through (`dAPF1 == 0`).
+            let fb_a0_pre = self.read_sample(ram, mix_a0.wrapping_sub(fb_src_a), &mut irqa_check);
+            let fb_a1_pre = self.read_sample(ram, mix_a1.wrapping_sub(fb_src_a), &mut irqa_check);
+            let apf1_l =
+                (acc0 - fb_a0_pre * fb_alpha).clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+            let apf1_r =
+                (acc1 - fb_a1_pre * fb_alpha).clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+            if effect_enable {
+                self.write_sample(ram, mix_a0, apf1_l, &mut irqa_check);
+                self.write_sample(ram, mix_a1, apf1_r, &mut irqa_check);
+            }
+            let fb_a0_post = if fb_src_a == 0 && effect_enable {
+                apf1_l
+            } else {
+                fb_a0_pre
+            };
+            let fb_a1_post = if fb_src_a == 0 && effect_enable {
+                apf1_r
+            } else {
+                fb_a1_pre
+            };
+            let apf1_out_l = apf1_l * fb_alpha + fb_a0_post;
+            let apf1_out_r = apf1_r * fb_alpha + fb_a1_post;
+
+            // Schroeder All-Pass Filter 2 (`psx-spx` SPU Reverb Formula):
+            //   [mAPF2] = out1 - vAPF2 * [mAPF2 - dAPF2]
+            //   out2    = [mAPF2] * vAPF2 + [mAPF2 - dAPF2]
+            let fb_b0_pre = self.read_sample(ram, mix_b0.wrapping_sub(fb_src_b), &mut irqa_check);
+            let fb_b1_pre = self.read_sample(ram, mix_b1.wrapping_sub(fb_src_b), &mut irqa_check);
+            let apf2_l =
+                (apf1_out_l - fb_b0_pre * fb_x).clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+            let apf2_r =
+                (apf1_out_r - fb_b1_pre * fb_x).clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+            if effect_enable {
+                self.write_sample(ram, mix_b0, apf2_l, &mut irqa_check);
+                self.write_sample(ram, mix_b1, apf2_r, &mut irqa_check);
+            }
+            let fb_b0_post = if fb_src_b == 0 && effect_enable {
+                apf2_l
+            } else {
+                fb_b0_pre
+            };
+            let fb_b1_post = if fb_src_b == 0 && effect_enable {
+                apf2_r
+            } else {
+                fb_b1_pre
+            };
+            let out_l = apf2_l * fb_x + fb_b0_post;
+            let out_r = apf2_r * fb_x + fb_b1_post;
+
+            self.wet_out = [
+                out_l.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16,
+                out_r.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16,
+            ];
 
             self.curr_addr = if self.curr_addr >= self.eea {
                 self.esa
             } else {
                 self.curr_addr.wrapping_add(1)
             };
-
-            let out_l = 0.5
-                * (self.read_sample(
-                    ram,
-                    self.addrs[rev_addr::MIX_DEST_A0] as i32,
-                    &mut irqa_check,
-                ) + self.read_sample(
-                    ram,
-                    self.addrs[rev_addr::MIX_DEST_B0] as i32,
-                    &mut irqa_check,
-                ));
-            let out_r = 0.5
-                * (self.read_sample(
-                    ram,
-                    self.addrs[rev_addr::MIX_DEST_A1] as i32,
-                    &mut irqa_check,
-                ) + self.read_sample(
-                    ram,
-                    self.addrs[rev_addr::MIX_DEST_B1] as i32,
-                    &mut irqa_check,
-                ));
-            self.wet_out = [
-                out_l.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16,
-                out_r.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16,
-            ];
         } else if !valid_area {
             self.wet_out = [0, 0];
         }

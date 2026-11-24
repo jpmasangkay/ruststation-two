@@ -12,7 +12,9 @@
 
 use std::fmt;
 
-use crate::bus::Bus;
+use ps2_common::vmem::GUEST_PAGE_SIZE;
+
+use crate::bus::{Bus, EE_RAM_SIZE};
 use crate::ee::EeCpuState;
 use crate::mmu::vtlb::VtlbTarget;
 
@@ -286,20 +288,34 @@ pub fn load_elf32(
                 file_len: bytes.len(),
             })?;
 
-        // Verify start and end bytes of the segment translate to Main RDRAM or Scratchpad.
-        let start_trans = bus.vtlb.translate(p_vaddr);
-        let last_trans = bus.vtlb.translate(end_vaddr - 1);
-        if !matches!(start_trans.target, VtlbTarget::Ram | VtlbTarget::Scratchpad) {
-            return Err(ElfError::UnmappedLoadAddress {
+        if (p_memsz as usize) > EE_RAM_SIZE {
+            return Err(ElfError::InvalidSegmentBounds {
                 index: idx,
+                offset: p_offset,
                 vaddr: p_vaddr,
+                filesz: p_filesz,
+                memsz: p_memsz,
+                file_len: bytes.len(),
             });
         }
-        if !matches!(last_trans.target, VtlbTarget::Ram | VtlbTarget::Scratchpad) {
-            return Err(ElfError::UnmappedLoadAddress {
-                index: idx,
-                vaddr: end_vaddr - 1,
-            });
+
+        // Verify every 4 KB virtual page in `[p_vaddr .. end_vaddr)` translates to Main RDRAM or
+        // Scratchpad so a segment cannot span across unmapped/MMIO/BIOS regions (`<= 8,193` pages).
+        let first_page = p_vaddr & !0xFFF;
+        let last_page = (end_vaddr - 1) & !0xFFF;
+        let mut page_vaddr = first_page;
+        loop {
+            let page_trans = bus.vtlb.translate(page_vaddr);
+            if !matches!(page_trans.target, VtlbTarget::Ram | VtlbTarget::Scratchpad) {
+                return Err(ElfError::UnmappedLoadAddress {
+                    index: idx,
+                    vaddr: page_vaddr,
+                });
+            }
+            if page_vaddr == last_page {
+                break;
+            }
+            page_vaddr = page_vaddr.wrapping_add(GUEST_PAGE_SIZE as u32);
         }
 
         load_segments.push((p_offset as usize, p_vaddr, p_filesz, p_memsz));
@@ -460,6 +476,26 @@ mod tests {
         assert!(matches!(
             load_elf32(&unmapped, &mut cpu, &mut bus),
             Err(ElfError::UnmappedLoadAddress { .. })
+        ));
+
+        // 7. Multi-region spanning segment (start in RAM 0x0010_0000, end in uncached RAM 0x200F_FFFF)
+        // must be rejected rather than writing across unmapped/MMIO/BIOS space.
+        let huge_span =
+            build_minimal_mips_elf(0x0010_0000, 0x0010_0000, &[1, 2, 3, 4], 0x2000_0000);
+        assert!(matches!(
+            load_elf32(&huge_span, &mut cpu, &mut bus),
+            Err(ElfError::InvalidSegmentBounds { .. })
+        ));
+
+        // 8. Segment <= 32 MB that starts in RAM (`0x01FF_F000`) and crosses into unmapped (`0x0200_0000`).
+        let cross_unmapped =
+            build_minimal_mips_elf(0x01FF_F000, 0x01FF_F000, &[1, 2, 3, 4], 0x2000);
+        assert!(matches!(
+            load_elf32(&cross_unmapped, &mut cpu, &mut bus),
+            Err(ElfError::UnmappedLoadAddress {
+                vaddr: 0x0200_0000,
+                ..
+            })
         ));
     }
 }

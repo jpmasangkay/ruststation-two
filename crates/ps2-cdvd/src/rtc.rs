@@ -114,36 +114,95 @@ impl RtcTime {
         })
     }
 
-    /// Advance this timestamp by `seconds` (capped to avoid unbounded loops).
+    /// Advance this timestamp by `seconds` in `O(1)` time (bounded to `<= 12` month steps,
+    /// wrapping cleanly across the 100-year `2000..=2099` Mechacon RTC epoch).
     pub fn advance_seconds(&mut self, seconds: u32) {
-        let mut rem = seconds;
-        while rem > 0 {
-            let to_min = 60 - u32::from(self.second);
-            if rem < to_min {
-                self.second += rem as u8;
-                return;
-            }
-            rem -= to_min;
-            self.second = 0;
-            self.minute += 1;
-            if self.minute >= 60 {
-                self.minute = 0;
-                self.hour += 1;
-                if self.hour >= 24 {
-                    self.hour = 0;
-                    self.day += 1;
-                    if self.day > days_in_month(self.year, self.month) {
-                        self.day = 1;
-                        self.month += 1;
-                        if self.month > 12 {
-                            self.month = 1;
-                            self.year = (self.year + 1) % 100;
-                        }
-                    }
-                }
-            }
+        // Normalize any out-of-range fields before modular arithmetic.
+        self.second %= 60;
+        self.minute %= 60;
+        self.hour %= 24;
+        self.year %= 100;
+        if !(1..=12).contains(&self.month) {
+            self.month = 1;
         }
+        let max_day = days_in_month(self.year, self.month);
+        if self.day < 1 || self.day > max_day {
+            self.day = 1;
+        }
+
+        if seconds == 0 {
+            return;
+        }
+
+        let rem_secs = u64::from(seconds) % SECONDS_PER_100_YEARS;
+        let total_secs = u64::from(self.second) + rem_secs;
+        self.second = (total_secs % 60) as u8;
+        let total_mins = u64::from(self.minute) + (total_secs / 60);
+        self.minute = (total_mins % 60) as u8;
+        let total_hours = u64::from(self.hour) + (total_mins / 60);
+        self.hour = (total_hours % 24) as u8;
+        let rem_days = (total_hours / 24) as u32;
+
+        if rem_days == 0 {
+            return;
+        }
+
+        let cur_day_of_century = date_to_day_of_century(self.year, self.month, self.day);
+        let next_day_of_century = (cur_day_of_century + rem_days) % DAYS_PER_100_YEARS;
+        let (year, month, day) = day_of_century_to_date(next_day_of_century);
+        self.year = year;
+        self.month = month;
+        self.day = day;
+
+        debug_assert!(self.year < 100);
+        debug_assert!((1..=12).contains(&self.month));
+        debug_assert!((1..=days_in_month(self.year, self.month)).contains(&self.day));
     }
+}
+
+/// Exact number of days in the 100-year `2000..=2099` Mechacon RTC epoch (`25` leap + `75` normal).
+const DAYS_PER_100_YEARS: u32 = 25 * 366 + 75 * 365;
+
+/// Exact number of seconds in the 100-year Mechacon RTC epoch (`3_155_760_000` s).
+const SECONDS_PER_100_YEARS: u64 = (DAYS_PER_100_YEARS as u64) * 86_400;
+
+/// Cumulative days before month `1..=12` in a non-leap year.
+const DAYS_BEFORE_MONTH: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+/// Days in one 4-year Mechacon cycle starting at a leap year (`366 + 365 * 3`).
+const DAYS_PER_4_YEARS: u32 = 1_461;
+
+#[inline]
+const fn date_to_day_of_century(year: u8, month: u8, day: u8) -> u32 {
+    let y = year as u32;
+    let leap_years_before = if y == 0 { 0 } else { (y - 1) / 4 + 1 };
+    let days_before_year = y * 365 + leap_years_before;
+    let m_idx = (month - 1) as usize;
+    let leap_day = if (year & 3) == 0 && month > 2 { 1 } else { 0 };
+    days_before_year + DAYS_BEFORE_MONTH[m_idx] + leap_day + (day as u32 - 1)
+}
+
+#[inline]
+const fn day_of_century_to_date(day_of_century: u32) -> (u8, u8, u8) {
+    let quad = day_of_century / DAYS_PER_4_YEARS;
+    let rem_in_quad = day_of_century % DAYS_PER_4_YEARS;
+    let (y_in_quad, mut doy) = if rem_in_quad < 366 {
+        (0, rem_in_quad)
+    } else {
+        let r = rem_in_quad - 366;
+        (1 + r / 365, r % 365)
+    };
+    let year = (quad * 4 + y_in_quad) as u8;
+    let mut month = 1u8;
+    while month <= 12 {
+        let dim = days_in_month(year, month) as u32;
+        if doy < dim {
+            return (year, month, (doy + 1) as u8);
+        }
+        doy -= dim;
+        month += 1;
+    }
+    (year, 12, 31)
 }
 
 #[inline]
@@ -248,6 +307,59 @@ mod tests {
                 day: 1,
                 month: 1,
                 year: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn advance_seconds_handles_u32_max_leap_day_and_full_century_wrap_in_o1() {
+        // Exact 100-year wrap returns to the identical timestamp.
+        let leap = RtcTime {
+            second: 56,
+            minute: 34,
+            hour: 12,
+            day: 29,
+            month: 2,
+            year: 4,
+        };
+        let mut wrapped = leap;
+        wrapped.advance_seconds(SECONDS_PER_100_YEARS as u32);
+        assert_eq!(wrapped, leap);
+
+        // Leap day rollover on Feb 28 2000 -> Feb 29 2000 -> Mar 1 2000.
+        let mut t = RtcTime {
+            second: 0,
+            minute: 0,
+            hour: 0,
+            day: 28,
+            month: 2,
+            year: 0,
+        };
+        t.advance_seconds(86_400);
+        assert_eq!((t.year, t.month, t.day), (0, 2, 29));
+        t.advance_seconds(86_400);
+        assert_eq!((t.year, t.month, t.day), (0, 3, 1));
+
+        // u32::MAX (4,294,967,295 s = 100 years + 13,185 days + 6h 28m 15s) completes instantly.
+        // 13,185 days from 2000-01-01 = 9 * 1461 (36 years -> 2036-01-01, leap year) + 36 days = 2036-02-06.
+        let mut epoch = RtcTime {
+            second: 0,
+            minute: 0,
+            hour: 0,
+            day: 1,
+            month: 1,
+            year: 0,
+        };
+        epoch.advance_seconds(u32::MAX);
+        assert_eq!(
+            epoch,
+            RtcTime {
+                second: 15,
+                minute: 28,
+                hour: 6,
+                day: 6,
+                month: 2,
+                year: 36,
             }
         );
     }

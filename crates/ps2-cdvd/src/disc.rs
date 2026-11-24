@@ -31,6 +31,12 @@ pub const MAX_CACHED_SECTORS: usize = 64;
 /// Maximum sectors scanned when locating a DVD-9 Layer 1 Primary Volume Descriptor.
 const MAX_DUAL_LAYER_SCAN_SECTORS: u32 = 2_000_000;
 
+/// Contiguous chunk size (512 sectors = 1 MiB) used by the DVD-9 fallback scan to avoid per-sector seeks.
+const DUAL_LAYER_SCAN_CHUNK_SECTORS: usize = 512;
+
+/// ISO9660 Primary Volume Descriptor magic signature (`\x01CD001\x01`).
+const ISO9660_PVD_MAGIC: [u8; 7] = [0x01, b'C', b'D', b'0', b'0', b'1', 0x01];
+
 /// PlayStation 2 `0x1F40_200F` (`CDVDreg_TYPE`) media type codes (`ps2tek` L3221–3234 & `ps2sdk`
 /// `common/include/libcdvd-common.h`, `FETCHED`).
 #[repr(u8)]
@@ -176,17 +182,54 @@ fn detect_dvd_layer1<R: Read + Seek>(
     if sector_count <= DVD_SINGLE_LAYER_MAX_SECTORS {
         return Ok(None);
     }
-    // Heuristic from `Play!` `Source/OpticalMedia.cpp` L125–155 (`FETCHED`):
-    // start scanning at 35% of image size for the secondary ISO9660 PVD (`\x01CD001\x01`).
+
+    // Fast O(1) path: inspect the Layer-0 ISO9660 PVD at LSN 16 for its little-endian
+    // `volume_space_size` (bytes 80..84), then probe `l0_size + 16` directly (2 syscalls).
+    let mut l0_pvd = [0u8; 84];
+    reader.seek(SeekFrom::Start(16 * USER_SECTOR_SIZE as u64))?;
+    reader.read_exact(&mut l0_pvd)?;
+    if l0_pvd[0..7] == ISO9660_PVD_MAGIC {
+        let l0_size = u32::from_le_bytes([l0_pvd[80], l0_pvd[81], l0_pvd[82], l0_pvd[83]]);
+        if l0_size >= 16 && u64::from(l0_size) + 16 < u64::from(sector_count) {
+            let cand_pvd_lba = l0_size + 16;
+            let mut l1_hdr = [0u8; 7];
+            reader.seek(SeekFrom::Start(
+                u64::from(cand_pvd_lba) * USER_SECTOR_SIZE as u64,
+            ))?;
+            reader.read_exact(&mut l1_hdr)?;
+            if l1_hdr == ISO9660_PVD_MAGIC {
+                return Ok(Some(l0_size));
+            }
+        }
+    }
+
+    // Fallback heuristic from `Play!` `Source/OpticalMedia.cpp` L125–155 (`FETCHED`):
+    // scan starting at 35% of image size using contiguous 1 MiB chunk reads (single seek).
     let start_lba = ((u64::from(sector_count) * 7) / 20) as u32;
     let end_lba = sector_count.min(start_lba.saturating_add(MAX_DUAL_LAYER_SCAN_SECTORS));
-    let mut header = [0u8; 7];
-    for lba in start_lba..end_lba {
-        reader.seek(SeekFrom::Start(u64::from(lba) * USER_SECTOR_SIZE as u64))?;
-        reader.read_exact(&mut header)?;
-        if header == [0x01, b'C', b'D', b'0', b'0', b'1', 0x01] && lba >= 16 {
-            return Ok(Some(lba - 16));
+    if start_lba >= end_lba {
+        return Ok(None);
+    }
+
+    reader.seek(SeekFrom::Start(
+        u64::from(start_lba) * USER_SECTOR_SIZE as u64,
+    ))?;
+    let mut chunk_buf = vec![0u8; DUAL_LAYER_SCAN_CHUNK_SECTORS * USER_SECTOR_SIZE];
+    let mut cur_lba = start_lba;
+    while cur_lba < end_lba {
+        let batch = ((end_lba - cur_lba) as usize).min(DUAL_LAYER_SCAN_CHUNK_SECTORS);
+        let byte_len = batch * USER_SECTOR_SIZE;
+        reader.read_exact(&mut chunk_buf[..byte_len])?;
+        for i in 0..batch {
+            let off = i * USER_SECTOR_SIZE;
+            if chunk_buf[off..off + 7] == ISO9660_PVD_MAGIC {
+                let found_lba = cur_lba + i as u32;
+                if found_lba >= 16 {
+                    return Ok(Some(found_lba - 16));
+                }
+            }
         }
+        cur_lba += batch as u32;
     }
     Ok(None)
 }
@@ -300,7 +343,27 @@ impl<D: DiscImage> DiscImage for CachedDiscImage<D> {
     }
 
     fn read_raw_sector(&mut self, lsn: u32, out: &mut [u8]) -> Result<usize, CdvdError> {
-        self.inner.read_raw_sector(lsn, out)
+        if self.inner.sector_size() == USER_SECTOR_SIZE {
+            if out.len() < USER_SECTOR_SIZE {
+                return Err(CdvdError::BufferTooSmall {
+                    actual: out.len(),
+                    required: USER_SECTOR_SIZE,
+                });
+            }
+            let mut user = [0u8; USER_SECTOR_SIZE];
+            self.read_user_sector(lsn, &mut user)?;
+            if self.inner.disc_type().is_dvd() && out.len() >= DVD_FRAMED_SECTOR_SIZE {
+                let mut framed = [0u8; DVD_FRAMED_SECTOR_SIZE];
+                frame_dvd_sector(lsn, self.inner.layer1_start_lsn(), &user, &mut framed);
+                out[..DVD_FRAMED_SECTOR_SIZE].copy_from_slice(&framed);
+                Ok(DVD_FRAMED_SECTOR_SIZE)
+            } else {
+                out[..USER_SECTOR_SIZE].copy_from_slice(&user);
+                Ok(USER_SECTOR_SIZE)
+            }
+        } else {
+            self.inner.read_raw_sector(lsn, out)
+        }
     }
 }
 
@@ -407,5 +470,193 @@ mod tests {
             cached.read_user_sector(4, &mut user),
             Err(CdvdError::SectorOutOfRange { lsn: 4, count: 4 })
         ));
+    }
+
+    struct CountingDisc<D: DiscImage> {
+        inner: D,
+        user_reads: usize,
+        raw_reads: usize,
+    }
+
+    impl<D: DiscImage> DiscImage for CountingDisc<D> {
+        fn disc_type(&self) -> DiscType {
+            self.inner.disc_type()
+        }
+        fn sector_size(&self) -> usize {
+            self.inner.sector_size()
+        }
+        fn sector_count(&self) -> u32 {
+            self.inner.sector_count()
+        }
+        fn layer1_start_lsn(&self) -> Option<u32> {
+            self.inner.layer1_start_lsn()
+        }
+        fn read_user_sector(
+            &mut self,
+            lsn: u32,
+            out: &mut [u8; USER_SECTOR_SIZE],
+        ) -> Result<(), CdvdError> {
+            self.user_reads += 1;
+            self.inner.read_user_sector(lsn, out)
+        }
+        fn read_raw_sector(&mut self, lsn: u32, out: &mut [u8]) -> Result<usize, CdvdError> {
+            self.raw_reads += 1;
+            self.inner.read_raw_sector(lsn, out)
+        }
+    }
+
+    #[test]
+    fn cached_disc_image_read_raw_sector_hits_cache_and_matches_iso_framing() {
+        let mut raw = vec![0u8; 4 * USER_SECTOR_SIZE];
+        raw[USER_SECTOR_SIZE] = 0x12;
+        raw[USER_SECTOR_SIZE + 1] = 0x34;
+        raw[2 * USER_SECTOR_SIZE - 1] = 0x99;
+
+        let mut direct_iso = IsoImage::from_reader(Cursor::new(raw.clone())).expect("direct ISO");
+        let mut expected_framed = [0u8; DVD_FRAMED_SECTOR_SIZE];
+        assert_eq!(
+            direct_iso
+                .read_raw_sector(1, &mut expected_framed)
+                .expect("direct raw read"),
+            DVD_FRAMED_SECTOR_SIZE
+        );
+
+        let counting = CountingDisc {
+            inner: IsoImage::from_reader(Cursor::new(raw)).expect("wrapped ISO"),
+            user_reads: 0,
+            raw_reads: 0,
+        };
+        let mut cached = CachedDiscImage::new(counting);
+
+        let mut framed1 = [0u8; DVD_FRAMED_SECTOR_SIZE];
+        let mut framed2 = [0u8; DVD_FRAMED_SECTOR_SIZE];
+        assert_eq!(
+            cached.read_raw_sector(1, &mut framed1).expect("first raw"),
+            DVD_FRAMED_SECTOR_SIZE
+        );
+        assert_eq!(
+            cached.read_raw_sector(1, &mut framed2).expect("second raw"),
+            DVD_FRAMED_SECTOR_SIZE
+        );
+        assert_eq!(framed1, expected_framed);
+        assert_eq!(framed2, expected_framed);
+        assert_eq!(
+            cached.inner.user_reads, 1,
+            "second read_raw_sector must hit cache"
+        );
+        assert_eq!(
+            cached.inner.raw_reads, 0,
+            "2048-byte DVD read_raw_sector must route through user cache, not bypass it"
+        );
+    }
+
+    struct SparseVirtualDvd9 {
+        sector_count: u32,
+        pos: u64,
+        l0_pvd_volume_size: Option<u32>,
+        l1_start: u32,
+        seeks: usize,
+        reads: usize,
+    }
+
+    impl Read for SparseVirtualDvd9 {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            let total_bytes = u64::from(self.sector_count) * USER_SECTOR_SIZE as u64;
+            if self.pos >= total_bytes {
+                return Ok(0);
+            }
+            let avail = (total_bytes - self.pos).min(buf.len() as u64) as usize;
+            buf[..avail].fill(0);
+
+            let write_pvd =
+                |dst: &mut [u8], base_pos: u64, target_lba: u32, vol_size: Option<u32>| {
+                    let pvd_start = u64::from(target_lba) * USER_SECTOR_SIZE as u64;
+                    let pvd_end = pvd_start + 84;
+                    let range_end = base_pos + dst.len() as u64;
+                    if base_pos < pvd_end && range_end > pvd_start {
+                        let mut pvd = [0u8; 84];
+                        pvd[0..7].copy_from_slice(&ISO9660_PVD_MAGIC);
+                        if let Some(vs) = vol_size {
+                            pvd[80..84].copy_from_slice(&vs.to_le_bytes());
+                        }
+                        let lo = base_pos.max(pvd_start);
+                        let hi = range_end.min(pvd_end);
+                        let src_off = (lo - pvd_start) as usize;
+                        let dst_off = (lo - base_pos) as usize;
+                        let len = (hi - lo) as usize;
+                        dst[dst_off..dst_off + len].copy_from_slice(&pvd[src_off..src_off + len]);
+                    }
+                };
+
+            if let Some(vs) = self.l0_pvd_volume_size {
+                write_pvd(&mut buf[..avail], self.pos, 16, Some(vs));
+            }
+            write_pvd(&mut buf[..avail], self.pos, self.l1_start + 16, None);
+
+            self.pos += avail as u64;
+            Ok(avail)
+        }
+    }
+
+    impl Seek for SparseVirtualDvd9 {
+        fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+            self.seeks += 1;
+            let total_bytes = u64::from(self.sector_count) * USER_SECTOR_SIZE as u64;
+            let next = match style {
+                SeekFrom::Start(n) => n as i128,
+                SeekFrom::End(n) => total_bytes as i128 + n as i128,
+                SeekFrom::Current(n) => self.pos as i128 + n as i128,
+            };
+            if next < 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "negative seek",
+                ));
+            }
+            self.pos = next as u64;
+            Ok(self.pos)
+        }
+    }
+
+    #[test]
+    fn detect_dvd_layer1_uses_o1_pvd_fast_path_and_chunked_fallback() {
+        // 1. Standard DVD-9 where Layer-0 PVD volume_space_size directly points to Layer 1.
+        let mut fast_disc = SparseVirtualDvd9 {
+            sector_count: 3_000_000,
+            pos: 0,
+            l0_pvd_volume_size: Some(1_500_000),
+            l1_start: 1_500_000,
+            seeks: 0,
+            reads: 0,
+        };
+        let fast_sectors = fast_disc.sector_count;
+        let l1 = detect_dvd_layer1(&mut fast_disc, fast_sectors).expect("fast probe");
+        assert_eq!(l1, Some(1_500_000));
+        assert_eq!(fast_disc.seeks, 2);
+        assert_eq!(fast_disc.reads, 2);
+
+        // 2. Non-standard DVD-9 where Layer-0 PVD is absent: fallback uses 1 MiB chunks & single seek.
+        let l1_fallback_target = 1_051_000; // right after 35% of 3,000,000 (= 1,050,000)
+        let mut scan_disc = SparseVirtualDvd9 {
+            sector_count: 3_000_000,
+            pos: 0,
+            l0_pvd_volume_size: None,
+            l1_start: l1_fallback_target,
+            seeks: 0,
+            reads: 0,
+        };
+        let scan_sectors = scan_disc.sector_count;
+        let l1 = detect_dvd_layer1(&mut scan_disc, scan_sectors).expect("chunked scan");
+        assert_eq!(l1, Some(l1_fallback_target));
+        assert_eq!(
+            scan_disc.seeks, 2,
+            "1 seek for L0 PVD + 1 seek for chunked scan"
+        );
+        assert!(
+            scan_disc.reads <= 4,
+            "chunked scan should take only a few 1 MiB reads, got {}",
+            scan_disc.reads
+        );
     }
 }
