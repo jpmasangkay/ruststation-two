@@ -312,7 +312,7 @@ pub fn load_irx_at(
                             memsz: 4,
                         })?;
                 let target_end = (target_vaddr as usize).checked_add(4);
-                if target_end.map_or(true, |end| end > IOP_RAM_SIZE) {
+                if target_end.is_none_or(|end| end > IOP_RAM_SIZE) {
                     return Err(IrxError::SegmentOutOfIopRamBounds {
                         vaddr: target_vaddr,
                         memsz: 4,

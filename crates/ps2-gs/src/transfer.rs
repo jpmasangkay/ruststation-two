@@ -408,8 +408,8 @@ mod tests {
                 while stream.len() % 8 != 0 {
                     stream.push(0);
                 }
-                for chunk in stream.chunks_exact(8) {
-                    host_words.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+                for chunk in stream.as_chunks::<8>().0 {
+                    host_words.push(u64::from_le_bytes(*chunk));
                 }
             } else {
                 let per_word = 64 / bpp;

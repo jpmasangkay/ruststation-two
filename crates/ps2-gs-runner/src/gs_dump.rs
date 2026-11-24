@@ -278,10 +278,8 @@ fn replay_uncompressed_gs_stream<R: Read>(
     let mut raw_regs_bytes = [0u8; GS_INTERNAL_REGS_BYTES];
     read_exact_or_eof(reader, &mut raw_regs_bytes, "header internal GS registers")?;
     let mut raw_regs = [0u64; 128];
-    for (dst, chunk) in raw_regs.iter_mut().zip(raw_regs_bytes.chunks_exact(8)) {
-        *dst = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    for (dst, chunk) in raw_regs.iter_mut().zip(raw_regs_bytes.as_chunks::<8>().0) {
+        *dst = u64::from_le_bytes(*chunk);
     }
 
     let mut vram_bytes = vec![0u8; VRAM_SIZE_BYTES];
@@ -350,7 +348,7 @@ fn replay_uncompressed_gs_stream<R: Read>(
                     return Err(GsDumpError::StreamLimitExceeded);
                 }
                 let decoder = &mut decoders[usize::from(path)];
-                for chunk in transfer_buf.chunks_exact(16) {
+                for chunk in transfer_buf.as_chunks::<16>().0 {
                     let lo = u64::from_le_bytes([
                         chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
                         chunk[7],

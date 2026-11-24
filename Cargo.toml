@@ -13,13 +13,16 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 bitflags = "2.6"
 bytemuck = { version = "1.19", features = ["derive", "min_const_generics"] }
+chd = { version = "0.4", default-features = false, features = ["std", "cd_full", "fast_lzma"] }
 clap = { version = "4.5", features = ["derive"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+lz4_flex = { version = "0.11", default-features = false }
 png = "0.17"
 ps2-cdvd = { path = "crates/ps2-cdvd" }
 ps2-gs = { path = "crates/ps2-gs" }

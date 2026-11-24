@@ -175,6 +175,42 @@ impl<R: Read + Seek + Send> IsoImage<R> {
     }
 }
 
+/// Generic DVD-9 Layer-1 PVD detector over any sector reader closure (shared by `CsoImage` and `ChdImage`).
+#[cfg(any(feature = "cso", feature = "chd"))]
+pub(crate) fn detect_dvd_layer1_via_reader<F>(
+    sector_count: u32,
+    mut read_sector: F,
+) -> Result<Option<u32>, CdvdError>
+where
+    F: FnMut(u32, &mut [u8; USER_SECTOR_SIZE]) -> Result<(), CdvdError>,
+{
+    if sector_count <= DVD_SINGLE_LAYER_MAX_SECTORS {
+        return Ok(None);
+    }
+
+    let mut sector = [0u8; USER_SECTOR_SIZE];
+    read_sector(16, &mut sector)?;
+    if sector[0..7] == ISO9660_PVD_MAGIC {
+        let l0_size = u32::from_le_bytes([sector[80], sector[81], sector[82], sector[83]]);
+        if l0_size >= 16 && u64::from(l0_size) + 16 < u64::from(sector_count) {
+            read_sector(l0_size + 16, &mut sector)?;
+            if sector[0..7] == ISO9660_PVD_MAGIC {
+                return Ok(Some(l0_size));
+            }
+        }
+    }
+
+    let start_lba = ((u64::from(sector_count) * 7) / 20) as u32;
+    let end_lba = sector_count.min(start_lba.saturating_add(MAX_DUAL_LAYER_SCAN_SECTORS));
+    for lba in start_lba..end_lba {
+        read_sector(lba, &mut sector)?;
+        if sector[0..7] == ISO9660_PVD_MAGIC && lba >= 16 {
+            return Ok(Some(lba - 16));
+        }
+    }
+    Ok(None)
+}
+
 fn detect_dvd_layer1<R: Read + Seek>(
     reader: &mut R,
     sector_count: u32,
@@ -396,8 +432,8 @@ fn classify_disc_type(disc: &mut dyn DiscImage, default_type: DiscType) -> DiscT
     }
 }
 
-/// Open an uncompressed `.iso`, `.cue`, or `.bin` disc image from disk, auto-detecting its sector
-/// geometry and PlayStation disc type.
+/// Open an optical disc image (`.iso`, `.cue`, `.bin`, `.cso`, `.zso`, or `.chd`) from disk,
+/// auto-detecting its sector geometry and PlayStation disc type.
 pub fn open_disc_image(path: &Path) -> Result<Box<dyn DiscImage>, CdvdError> {
     let ext = path
         .extension()
@@ -420,6 +456,39 @@ pub fn open_disc_image(path: &Path) -> Result<Box<dyn DiscImage>, CdvdError> {
             let detected = classify_disc_type(&mut img, default_type);
             img.set_disc_type(detected);
             Ok(Box::new(CachedDiscImage::new(img)))
+        }
+        "cso" | "zso" => {
+            #[cfg(feature = "cso")]
+            {
+                let mut img = crate::cso::CsoImage::open(path)?;
+                let detected = classify_disc_type(&mut img, DiscType::Ps2Dvd);
+                img.set_disc_type(detected);
+                Ok(Box::new(CachedDiscImage::new(img)))
+            }
+            #[cfg(not(feature = "cso"))]
+            {
+                Err(CdvdError::UnsupportedCodec {
+                    format: "CSO/ZSO",
+                    feature: "cso",
+                })
+            }
+        }
+        "chd" => {
+            #[cfg(feature = "chd")]
+            {
+                let mut img = crate::chd::ChdImage::open(path)?;
+                let default_type = img.disc_type();
+                let detected = classify_disc_type(&mut img, default_type);
+                img.set_disc_type(detected);
+                Ok(Box::new(CachedDiscImage::new(img)))
+            }
+            #[cfg(not(feature = "chd"))]
+            {
+                Err(CdvdError::UnsupportedCodec {
+                    format: "CHD",
+                    feature: "chd",
+                })
+            }
         }
         _ => {
             let mut img = IsoImage::open(path)?;

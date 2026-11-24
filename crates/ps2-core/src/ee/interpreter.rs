@@ -156,11 +156,38 @@ impl EeCpuState {
         self.cycle_countdown -= 1;
     }
 
-    /// Execute a single R5900 instruction at `self.pc` with HLE kernel syscall interception
-    /// and explicit unimplemented-ISA detection (`MMI`, `COP1`, `COP2`) for `ps2-autotest`.
+    /// Execute a single R5900 instruction at `self.pc` with HLE kernel syscall interception,
+    /// HLE INTC/DMAC handler dispatch, and idle-thread scheduler fast-forward for `ps2-autotest`.
     pub fn step_hle(&mut self, bus: &mut Bus, hle: &mut EeHleState) -> HleStepResult {
         if hle.exited {
             return HleStepResult::Exited(hle.exit_code);
+        }
+
+        // Complete returning HLE interrupt handlers or thread exit trampolines before fetching.
+        if hle.check_sentinel_return(self) {
+            if hle.exited {
+                return HleStepResult::Exited(hle.exit_code);
+            }
+            return HleStepResult::Continue;
+        }
+
+        // Dispatch pending hardware DMAC/INTC interrupts registered via HLE syscalls (`0x10`/`0x12`).
+        if hle.try_dispatch_hle_irq(self, bus) {
+            return HleStepResult::Continue;
+        }
+
+        // When all EE user threads are waiting (`WaitSema`/`SleepThread`), fast-forward the
+        // hardware scheduler directly to the next scheduled event (e.g., `VBlankStart` or `DmacTick`).
+        if hle.is_idle() {
+            let delta = bus
+                .scheduler
+                .next_event_cycle
+                .saturating_sub(bus.scheduler.current_ee_cycle)
+                .clamp(1, 10_000_000);
+            self.advance_cop0_count(delta as u32);
+            bus.step_timers(delta as u32);
+            let _ = hle.try_dispatch_hle_irq(self, bus);
+            return HleStepResult::Continue;
         }
 
         if self.check_and_service_interrupts(bus) {

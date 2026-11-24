@@ -11,7 +11,10 @@ pub mod interpreter;
 pub mod irx;
 pub mod state;
 
-pub use hle::{try_handle_iop_import_stub, UnimplementedIopImport, IOP_IMPORT_MAGIC, MIPS_JR_RA};
+pub use hle::{
+    IopHleState, IopImportOutcome, UnimplementedIopImport, IOP_HLE_IRQ_RETURN_RA,
+    IOP_HLE_THREAD_EXIT_RA, IOP_IMPORT_MAGIC, MIPS_JR_RA,
+};
 pub use interpreter::IopStepResult;
 pub use irx::{
     is_irx_binary, load_irx, load_irx_at, IrxError, LoadedIrx, ET_SCE_IOPRELEXEC,

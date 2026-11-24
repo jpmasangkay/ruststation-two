@@ -63,6 +63,7 @@ DAMAGE.
   - `iop/fs/romdrv/include/romdrv.h`, `iop/fs/romdrv/src/romdrv.c`, `iop/fs/adddrv/src/adddrv.c`, `iop/fs/addrom2/src/addrom2.c`, `iop/fs/eromdrv/src/eromdrv.c`
   - `common/include/sif_mmio_hwport.h`, `common/include/iop_mmio_hwport.h`, `common/include/dev9regs.h`, `iop/system/boardinf/src/boardinf.c`, `iop/system/eeconf/src/eeconf.c`, `iop/system/timrman/src/timrman.c`, `iop/system/sifman/src/sifman.c`, `iop/sio/sio2man/src/sio2man.c` (date read `2026-11-23`)
   - `iop/dev9/dev9/src/ps2dev9.c`, `iop/system/ssbusc/include/ssbusc.h`, `iop/system/ssbusc/src/ssbusc.c`, `common/include/ee_regs.h`, `common/include/spu2_mmio_hwport.h`, `common/include/libsd-common.h`, `iop/sound/libsd/include/spu2regs.h`, `iop/sound/libsd/src/{freesd,block,voice}.c` (date read `2026-11-23`; SPU2 MMIO map, `STATX`/`CORE_ATTR` handshake bits, IOP DMA Ch 4/7 block/voice modes, `DEV9` probe flags, and `SSBUSC_DEV_DEV9M` mapping)
+  - `common/include/sifrpc-common.h`, `ee/kernel/include/kernel.h`, `ee/kernel/src/{sifrpc,fileio}.c`, `iop/kernel/include/kerr.h`, `iop/system/threadman/include/{thbase,thsemap,thevent,thmsgbx,thvpool}.h`, `iop/system/intrman/include/intrman.h`, `iop/system/sysclib/include/sysclib.h`, `iop/memorycard/mcman/src/mcsio2.c` (date read `2026-11-24`; EE/IOP HLE kernel syscall/IRX ABI layouts, `SifRpcClientData_t` completion semaphore & `end_function` offsets, IOP `kerr.h` error codes, and 8 MiB Memory Card `0x81` SIO2 command framing)
 - **Permissive-license & non-code hardware-fact usage rationale**:
   - `ps2sdk`'s root `LICENSE` is `AFL-2.0` (a permissive, OSI-approved academic license compatible with this workspace's permissive-only rule).
   - Moreover, no C source code or macro text from `ps2sdk` was copied into the repository. Only factual hardware register bit offsets, masks, and `PSM` numeric opcodes were consulted (and cross-checked with `local/ps2tek/index.html` and BSD-2 `Play!`), re-expressed in independent Rust structs in `crates/ps2-gs/src/regs.rs` and `crates/ps2-gs/src/vram.rs`.
@@ -258,3 +259,21 @@ the express written permission of its copyright owner.
 
 - **Usage**: Scoped strictly to `crates/ps2-gs-runner` (`Cargo.toml` dependency `zstd = "0.13"`, resolved `0.13.5` wrapping `zstd-sys` + `zstd 1.5.7`) for streaming RFC 8878 `.gs.zst` dump decompression and test compression (`ps2-gs` and `ps2-core` have zero compression dependencies).
 - **Licenses**: `zstd` (`BSD-3-Clause`; `0.13.3` `MIT`), `zstd-safe` / `zstd-sys` (`MIT OR Apache-2.0`), upstream `facebook/zstd` (`BSD-3-Clause` dual-licensed `BSD-3-Clause OR GPL-2.0` — used under the permissive `BSD-3-Clause` option).
+
+---
+
+## Open-PS2-Loader (`ps2homebrew/Open-PS2-Loader`)
+
+- **License**: Academic Free License v. 3.0 (`AFL-3.0`, permissive OSI-approved academic license, non-GPL/non-AGPL).
+- **Repository**: <https://github.com/ps2homebrew/Open-PS2-Loader>
+- **Usage**: Clean-room reference for the `.zso` (`ZISO`) LZ4 compressed ISO container format (`24`-byte `CISO`/`ZISO` header, `u32` block-offset index table bit-31 raw/compressed polarity, and `align`-padded LZ4 block decoding semantics) re-expressed independently in `crates/ps2-cdvd/src/cso.rs`. No C/Python source code from Open-PS2-Loader was copied into this repository.
+
+---
+
+## Compressed Disc Image Crates in `crates/ps2-cdvd` (`chd`, `flate2`, `lz4_flex`)
+
+- **Usage**: Scoped strictly to `crates/ps2-cdvd` behind default-enabled optional Cargo features `cso` (`flate2`, `lz4_flex`) and `chd` (`chd` with `std`, `cd_full`, `fast_lzma`; `encode` enabled in `[dev-dependencies]` only for synthetic unit tests). `ps2-core`, `ps2-gs`, and `ps2-spu2` carry zero compression crate dependencies.
+- **Licenses**:
+  - `chd` (`SnowflakePowered/chd-rs`, `0.4.0`): `BSD-3-Clause` (with pure-Rust permissive transitive codecs `lzma-rust2` `Apache-2.0`, `zrip*` `MIT`, `claxon` `Apache-2.0`, `zlib-rs` `Zlib`).
+  - `flate2` (`1.1.11`, pure-Rust `rust_backend` via `miniz_oxide`): `MIT OR Apache-2.0`.
+  - `lz4_flex` (`0.11.7`): `MIT`.

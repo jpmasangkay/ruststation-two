@@ -18,7 +18,7 @@ mod gs_elf_gate;
 mod gs_gate;
 use ps2_core::ee::{EeCpuState, EeHleState, HleStepResult};
 use ps2_core::iop::{
-    is_irx_binary, load_irx, IopCpuState, IopStepResult, IrxError, LoadedIrx,
+    is_irx_binary, load_irx, IopCpuState, IopHleState, IopStepResult, IrxError, LoadedIrx,
     UnimplementedIopImport,
 };
 use ps2_core::{load_elf32, ElfError, LoadedElf};
@@ -35,11 +35,11 @@ struct Args {
     #[arg(long)]
     test: Option<PathBuf>,
 
-    /// Run all 52 hardware gate suites (35 Phase 1 + 17 Phase 2a), print the summary table, and exit nonzero on any non-deferred failure.
+    /// Run all 78 hardware gate suites (35 Phase 1 + 17 Phase 2a + 26 Phase 3a kernel), print the summary table, and exit nonzero on any non-deferred failure.
     #[arg(long)]
     gate: bool,
 
-    /// Run the 52 hardware autotest suites in headless benchmark mode (no GS repo fixtures required) and print throughput summary.
+    /// Run the 52 Phase 1 + Phase 2a hardware autotest suites in headless benchmark mode (no GS repo fixtures required) and print throughput summary.
     #[arg(long)]
     bench: bool,
 
@@ -52,7 +52,7 @@ struct Args {
     #[arg(long, num_args = 0..=1, value_name = "BIOS_PATH")]
     boot_bios: Option<Option<PathBuf>>,
 
-    /// Optional `.iso` / `.cue` / `.bin` disc image to mount during `--boot-bios`.
+    /// Optional `.iso` / `.cue` / `.bin` / `.cso` / `.zso` / `.chd` disc image to mount during `--boot-bios`.
     #[arg(long, value_name = "DISC_PATH")]
     disc: Option<PathBuf>,
 
@@ -187,6 +187,7 @@ pub struct IrxRunReport {
 pub fn run_irx_bytes(irx_bytes: &[u8], max_ee_cycles: u64) -> Result<IrxRunReport, IrxError> {
     let mut iop = IopCpuState::new();
     let mut bus = Bus::new();
+    let mut hle = IopHleState::new();
 
     let loaded = load_irx(irx_bytes, &mut iop, &mut bus)?;
     let max_iop_cycles = (max_ee_cycles / 8).max(1);
@@ -195,7 +196,7 @@ pub fn run_irx_bytes(irx_bytes: &[u8], max_ee_cycles: u64) -> Result<IrxRunRepor
         if iop_cycles >= max_iop_cycles {
             break RunStopReason::MaxCyclesReached(bus.scheduler.current_ee_cycle);
         }
-        let step_res = iop.step_hle(&mut bus);
+        let step_res = iop.step_hle(&mut bus, &mut hle);
         if matches!(step_res, IopStepResult::Exited(_)) {
             if let IopStepResult::Exited(code) = step_res {
                 break RunStopReason::Exited(code);
@@ -436,6 +437,38 @@ pub const PHASE2A_HW_GATE_SUITES: [&str; 17] = [
     "gs/signal.elf",
 ];
 
+/// Canonical list of all 26 Phase 3a Step 5a Kernel HLE Gate suites (`10` `kernel/ee/*` + `16` `kernel/iop/*`).
+pub const PHASE3A_KERNEL_GATE_SUITES: [&str; 26] = [
+    // 10 EE kernel interrupt & thread suites
+    "kernel/ee/interrupt/dmac_order.elf",
+    "kernel/ee/interrupt/intc_order.elf",
+    "kernel/ee/thread/delete.elf",
+    "kernel/ee/thread/exit.elf",
+    "kernel/ee/thread/resume.elf",
+    "kernel/ee/thread/sleep.elf",
+    "kernel/ee/thread/stat.elf",
+    "kernel/ee/thread/suspend.elf",
+    "kernel/ee/thread/terminate.elf",
+    "kernel/ee/thread/wakeup.elf",
+    // 16 IOP kernel eventflag, interrupt, libc, messagebox, thread, and vpool suites
+    "kernel/iop/eventflag/delete.irx",
+    "kernel/iop/eventflag/poll.irx",
+    "kernel/iop/interrupt/register.irx",
+    "kernel/iop/interrupt/release.irx",
+    "kernel/iop/libc/sprintf.irx",
+    "kernel/iop/libc/strtok.irx",
+    "kernel/iop/messagebox/poll.irx",
+    "kernel/iop/messagebox/receive.irx",
+    "kernel/iop/messagebox/send.irx",
+    "kernel/iop/thread/cancelwakeup.irx",
+    "kernel/iop/thread/create.irx",
+    "kernel/iop/thread/delete.irx",
+    "kernel/iop/thread/releasewait.irx",
+    "kernel/iop/thread/stat.irx",
+    "kernel/iop/vpool/create.irx",
+    "kernel/iop/vpool/pallocate.irx",
+];
+
 /// Checked-in list of gate suites explicitly deferred from blocking CI / gate exit code.
 pub const DEFERRED_GATE_SUITES: [(&str, &str); 1] = [(
     "vu/lower/efu.elf",
@@ -567,20 +600,23 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64) -> ExitCode {
     let start_time = Instant::now();
     let mut passed_count = 0usize;
     let mut deferred_count = 0usize;
-    let total_count = PHASE1_HW_GATE_SUITES.len() + PHASE2A_HW_GATE_SUITES.len();
+    let total_count = PHASE1_HW_GATE_SUITES.len()
+        + PHASE2A_HW_GATE_SUITES.len()
+        + PHASE3A_KERNEL_GATE_SUITES.len();
     let mut failure_diffs: Vec<(String, String)> = Vec::new();
 
     println!(
-        "| {:>2} | {:<32} | {:<6} | {:<8} | {:>12} | {:<18} |",
+        "| {:>2} | {:<36} | {:<6} | {:<8} | {:>12} | {:<18} |",
         "#", "Suite", "Target", "Status", "Cycles", "Stop Reason"
     );
     println!(
-        "|---:|:---------------------------------|:-------|:---------|-------------:|:-------------------|"
+        "|---:|:-------------------------------------|:-------|:---------|-------------:|:-------------------|"
     );
 
     let all_suites = PHASE1_HW_GATE_SUITES
         .iter()
-        .chain(PHASE2A_HW_GATE_SUITES.iter());
+        .chain(PHASE2A_HW_GATE_SUITES.iter())
+        .chain(PHASE3A_KERNEL_GATE_SUITES.iter());
 
     for (idx, rel_path) in all_suites.enumerate() {
         let full_path = suite_dir.join(rel_path);
@@ -590,7 +626,7 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64) -> ExitCode {
             Ok(b) => b,
             Err(err) => {
                 println!(
-                    "| {:>2} | {:<32} | {:<6} | {:<8} | {:>12} | {:<18} |",
+                    "| {:>2} | {:<36} | {:<6} | {:<8} | {:>12} | {:<18} |",
                     idx + 1,
                     rel_path,
                     "N/A",
@@ -610,7 +646,7 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64) -> ExitCode {
             Ok(s) => s,
             Err(err) => {
                 println!(
-                    "| {:>2} | {:<32} | {:<6} | {:<8} | {:>12} | {:<18} |",
+                    "| {:>2} | {:<36} | {:<6} | {:<8} | {:>12} | {:<18} |",
                     idx + 1,
                     rel_path,
                     "N/A",
@@ -646,7 +682,7 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64) -> ExitCode {
         };
 
         println!(
-            "| {:>2} | {:<32} | {:<6} | {:<8} | {:>12} | {:<18} |",
+            "| {:>2} | {:<36} | {:<6} | {:<8} | {:>12} | {:<18} |",
             idx + 1,
             rel_path,
             summary.target_label,
@@ -1555,7 +1591,9 @@ fn run_bios_boot(
     if let Some(frame) = report.bus.gs.core.readout_pcrtc_frame(field) {
         let non_black = frame
             .rgb
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
             .count();
         println!(
@@ -1897,10 +1935,12 @@ mod tests {
     }
 
     #[test]
-    fn hardware_gate_lists_52_suites_and_ignores_only_deferred_efu_failure() {
+    fn hardware_gate_lists_78_suites_and_ignores_only_deferred_efu_failure() {
         assert_eq!(
-            PHASE1_HW_GATE_SUITES.len() + PHASE2A_HW_GATE_SUITES.len(),
-            52
+            PHASE1_HW_GATE_SUITES.len()
+                + PHASE2A_HW_GATE_SUITES.len()
+                + PHASE3A_KERNEL_GATE_SUITES.len(),
+            78
         );
         assert_eq!(
             DEFERRED_GATE_SUITES,

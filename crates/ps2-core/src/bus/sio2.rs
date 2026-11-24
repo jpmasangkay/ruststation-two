@@ -20,8 +20,29 @@
 //! - `Play!` (`BSD-2-Clause`, `Source/iop/Iop_Sio2.cpp`): confirms 9-bit `src_size`/`dst_size`
 //!   descriptor masks (`0x1FF`), DualShock 2 command bytes (`0x40..=0x4F`), and stick order.
 
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
 /// Maximum byte capacity of the SIO2 TX (`FIFO_IN`) and RX (`FIFO_OUT`) inline queues.
 pub const SIO2_FIFO_CAPACITY: usize = 2048;
+
+/// Standard PS2 Memory Card user data size per page (`512` bytes, `ps2tek` L3608 & `ps2sdk` `mcsio2.c`).
+pub const MC_PAGE_DATA_SIZE: usize = 512;
+/// Standard PS2 Memory Card ECC / spare area per page (`16` bytes: 4 × 3-byte Hamming ECC + 4 spare).
+pub const MC_PAGE_ECC_SIZE: usize = 16;
+/// Raw page stride in a standard `.ps2` memory card image (`512 + 16 = 528` bytes).
+pub const MC_PAGE_RAW_SIZE: usize = MC_PAGE_DATA_SIZE + MC_PAGE_ECC_SIZE;
+/// Pages per erase block (`16` pages = `8,448` raw bytes).
+pub const MC_PAGES_PER_BLOCK: usize = 16;
+/// Total pages on a standard 8 MiB PS2 Memory Card (`16,384` pages = `1,024` erase blocks).
+pub const MC_TOTAL_PAGES: usize = 16_384;
+/// Exact byte size of a standard 8 MiB `.ps2` Memory Card image (`16,384 * 528 = 8,650,752` bytes).
+pub const MC_IMAGE_SIZE: usize = MC_TOTAL_PAGES * MC_PAGE_RAW_SIZE;
+/// Default PS2 Memory Card capability flags byte returned by `0x26` (`CF_USE_ECC | 0x02 | CF_BAD_BLOCK | 0x20`).
+pub const MC_CARD_FLAGS: u8 = 0x2B;
+/// Error terminator byte returned by a PS2 Memory Card on checksum/range/mode failure (`mcsio2.c`).
+pub const MC_ERROR_TERMINATOR: u8 = 0x66;
 
 /// `RECV1` (`0x1F80_826C`) value when the addressed peripheral responded (`ps2tek` L3536).
 pub const SIO2_RECV1_CONNECTED: u32 = 0x0000_1100;
@@ -264,14 +285,123 @@ impl DualShock2State {
     }
 }
 
-/// Clean-room 8 MiB PS2 Memory Card slot probe responder (empty by default in Step 2 per
-/// Decision #2 Option A; ready for Step 3 backing storage & MagicGate).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// Error returned when loading, validating, or saving an 8 MiB `.ps2` Memory Card image.
+#[derive(Debug)]
+pub enum MemCardError {
+    /// Image file size did not match the standard 8 MiB raw `.ps2` card size (`8,650,752` bytes).
+    InvalidImageSize { actual: usize, expected: usize },
+    /// Attempted to save an empty memory card slot.
+    EmptySlot,
+    /// Underlying filesystem I/O error.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for MemCardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidImageSize { actual, expected } => write!(
+                f,
+                "invalid PS2 memory card image size: expected {expected} bytes, got {actual} bytes"
+            ),
+            Self::EmptySlot => write!(f, "cannot save an empty memory card slot"),
+            Self::Io(err) => write!(f, "memory card I/O error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for MemCardError {}
+
+impl From<std::io::Error> for MemCardError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Active SIO2 flash operation prepared by `0x21` (Erase), `0x22` (Write), or `0x23` (Read).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum McOpMode {
+    #[default]
+    Idle,
+    Erase,
+    Write,
+    Read,
+}
+
+/// Compute XOR checksum (EDC) over a slice (`ps2sdk` `mcman_calcEDC`, `FETCHED`).
+#[inline]
+pub fn compute_mc_xor(bytes: &[u8]) -> u8 {
+    let mut acc = 0u8;
+    for &b in bytes {
+        acc ^= b;
+    }
+    acc
+}
+
+/// Compute the 3-byte PS2 Memory Card Hamming ECC triple for a 128-byte data slice
+/// (`ps2sdk` `iop/memorycard/mcman/src/main.c` `McDataChecksum`, `FETCHED`).
+pub fn compute_mc_ecc_128(chunk: &[u8; 128]) -> [u8; 3] {
+    let mut cp = 0u8;
+    let mut rp0 = 0u8;
+    let mut rp1 = 0u8;
+    for (i, &byte) in chunk.iter().enumerate() {
+        let parity_byte = byte.count_ones() as u8;
+        let cp_bits = (if (byte & 0x55).count_ones() & 1 != 0 {
+            0x01
+        } else {
+            0
+        }) | (if (byte & 0x33).count_ones() & 1 != 0 {
+            0x02
+        } else {
+            0
+        }) | (if (byte & 0x0F).count_ones() & 1 != 0 {
+            0x04
+        } else {
+            0
+        }) | (if (byte & 0xAA).count_ones() & 1 != 0 {
+            0x10
+        } else {
+            0
+        }) | (if (byte & 0xCC).count_ones() & 1 != 0 {
+            0x20
+        } else {
+            0
+        }) | (if (byte & 0xF0).count_ones() & 1 != 0 {
+            0x40
+        } else {
+            0
+        });
+        cp ^= cp_bits;
+        if (parity_byte & 1) != 0 {
+            rp0 ^= !(i as u8);
+            rp1 ^= i as u8;
+        }
+    }
+    [!cp & 0x77, !rp0 & 0x7F, !rp1 & 0x7F]
+}
+
+/// Clean-room 8 MiB PS2 Memory Card slot (`512` B data + `16` B ECC spare per page, `16` pages
+/// per erase block, `16,384` pages = `8,650,752` bytes).
+///
+/// Empty by default (zero heap allocation until a card is explicitly attached via
+/// [`Self::new_blank_8mb`], [`Self::from_raw_image`], or [`Self::load_from_file`]).
+///
+/// Primary clean-room sources (`FETCHED`):
+/// - `local/ps2tek/index.html` (`#sio2ps2memcards` L3557–3690)
+/// - `ps2sdk` (`AFL-2.0`, `iop/memorycard/mcman/src/mcsio2.c` & `main.c`)
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sio2MemCardSlot {
-    /// Whether an 8 MiB PS2 memory card is inserted (`false` by default in Step 2).
-    pub inserted: bool,
-    /// Protocol terminator byte (`0x55` on reset, updated by command `0x27`, `ps2tek` L3575).
+    /// Raw 8 MiB flash image (`None` when slot is empty).
+    data: Option<Box<[u8]>>,
+    /// Protocol terminator byte (`0x55` on reset, updated by command `0x27`).
     pub terminator: u8,
+    /// Latched 32-bit page address from `0x21`/`0x22`/`0x23`.
+    sector: u32,
+    /// Running byte offset within the active `528`-byte page during `0x42`/`0x43` chunks.
+    byte_offset: usize,
+    /// Active flash command phase (`Idle`, `Erase`, `Write`, `Read`).
+    op_mode: McOpMode,
+    /// `true` if any erase or write modified the backing flash image since attach/save.
+    dirty: bool,
 }
 
 impl Default for Sio2MemCardSlot {
@@ -281,74 +411,270 @@ impl Default for Sio2MemCardSlot {
 }
 
 impl Sio2MemCardSlot {
-    /// Create an empty memory card slot (`RECV1 = 0x1D100`, replies `0xFF`).
+    /// Create an empty memory card slot (`RECV1 = 0x1D100`, replies `0xFF`, zero allocation).
     pub const fn new_empty() -> Self {
         Self {
-            inserted: false,
+            data: None,
             terminator: 0x55,
+            sector: 0,
+            byte_offset: 0,
+            op_mode: McOpMode::Idle,
+            dirty: false,
         }
     }
 
-    /// Create a connected 8 MiB PS2 memory card slot probe responder.
-    pub const fn new_blank_8mb() -> Self {
+    /// Create a freshly erased (`0xFF`-filled) 8 MiB PS2 Memory Card (`8,650,752` bytes).
+    pub fn new_blank_8mb() -> Self {
         Self {
-            inserted: true,
+            data: Some(vec![0xFFu8; MC_IMAGE_SIZE].into_boxed_slice()),
             terminator: 0x55,
+            sector: 0,
+            byte_offset: 0,
+            op_mode: McOpMode::Idle,
+            dirty: false,
         }
+    }
+
+    /// Attach a raw 8 MiB `.ps2` memory card image after verifying its exact `8,650,752`-byte size.
+    pub fn from_raw_image(bytes: Vec<u8>) -> Result<Self, MemCardError> {
+        if bytes.len() != MC_IMAGE_SIZE {
+            return Err(MemCardError::InvalidImageSize {
+                actual: bytes.len(),
+                expected: MC_IMAGE_SIZE,
+            });
+        }
+        Ok(Self {
+            data: Some(bytes.into_boxed_slice()),
+            terminator: 0x55,
+            sector: 0,
+            byte_offset: 0,
+            op_mode: McOpMode::Idle,
+            dirty: false,
+        })
+    }
+
+    /// Load an 8 MiB `.ps2` memory card image from disk.
+    pub fn load_from_file(path: &Path) -> Result<Self, MemCardError> {
+        let bytes = fs::read(path)?;
+        Self::from_raw_image(bytes)
+    }
+
+    /// Persist the current 8 MiB `.ps2` memory card image to disk and clear the dirty flag.
+    pub fn save_to_file(&mut self, path: &Path) -> Result<(), MemCardError> {
+        let Some(ref data) = self.data else {
+            return Err(MemCardError::EmptySlot);
+        };
+        fs::write(path, data.as_ref())?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Remove any inserted memory card and reset transient state.
+    pub fn eject(&mut self) {
+        self.data = None;
+        self.terminator = 0x55;
+        self.sector = 0;
+        self.byte_offset = 0;
+        self.op_mode = McOpMode::Idle;
+        self.dirty = false;
+    }
+
+    /// Return `true` when an 8 MiB memory card is currently inserted.
+    #[inline]
+    pub const fn is_inserted(&self) -> bool {
+        self.data.is_some()
+    }
+
+    /// Return `true` if flash contents have been modified since load/create/save.
+    #[inline]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Borrow the raw `8,650,752`-byte backing flash image if a card is inserted.
+    #[inline]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        self.data.as_deref()
     }
 
     /// Process a single SIO2 memory card command (`0x81`, `cmd`, ...).
     /// Returns `true` if a card is inserted and responded.
     pub fn handle_packet(&mut self, tx: &[u8], out: &mut [u8]) -> bool {
         out.fill(0xFF);
-        if !self.inserted || tx.len() < 2 || out.len() < 4 {
+        if self.data.is_none() || tx.len() < 2 || out.len() < 4 {
             return false;
         }
         let cmd = tx[1];
         match cmd {
-            // 0x11 Probe / 0x12 Unk12 / 0x81 ReadWriteEnd / 0x82 EraseBlock (`ps2tek` L3568–3655)
-            0x11 | 0x12 | 0x81 | 0x82 => {
-                out[2] = 0x2B;
+            // 0x11 Probe / 0x12 Flush (`ps2tek` L3568–3583, `mcsio2.c` `mcman_cmdtable[0..=1]`)
+            0x11 | 0x12 => {
+                out[2] = MC_CARD_FLAGS;
                 out[3] = self.terminator;
             }
-            // 0x26 GetSpecs: 512 B/page, 16 pages/erase block, 16384 pages (8 MiB), XOR=0x52 (`ps2tek` L3606)
+            // 0x21 Start Erase / 0x22 Start Write / 0x23 Start Read (`mcsio2.c` `sio2packet_add_wdma_u32`):
+            // 9-byte frame: TX [0x81, cmd, sector_le[4], xor(sector_le), 0x00, 0x00]
+            //               RX [0xFF; 7, 0x2B, terminator] (or 0x66 on checksum/range error)
+            0x21..=0x23 => {
+                if tx.len() >= 9 && out.len() >= 9 {
+                    let sector = u32::from_le_bytes([tx[2], tx[3], tx[4], tx[5]]);
+                    let expected_edc = compute_mc_xor(&tx[2..6]);
+                    out[7] = MC_CARD_FLAGS;
+                    if tx[6] == expected_edc && (sector as usize) < MC_TOTAL_PAGES {
+                        self.sector = sector;
+                        self.byte_offset = 0;
+                        self.op_mode = match cmd {
+                            0x21 => McOpMode::Erase,
+                            0x22 => McOpMode::Write,
+                            _ => McOpMode::Read,
+                        };
+                        out[8] = self.terminator;
+                    } else {
+                        self.op_mode = McOpMode::Idle;
+                        out[8] = MC_ERROR_TERMINATOR;
+                    }
+                } else {
+                    let last = out.len() - 1;
+                    out[last - 1] = MC_CARD_FLAGS;
+                    out[last] = MC_ERROR_TERMINATOR;
+                }
+            }
+            // 0x26 GetSpecs: 512 B/page, 16 pages/erase block, 16384 pages (8 MiB), XOR=0x52 (`mcsio2.c` L910)
             0x26 => {
                 if out.len() >= 13 {
-                    let specs: [u8; 10] =
-                        [0x2B, 0x00, 0x02, 0x10, 0x00, 0x00, 0x40, 0x00, 0x00, 0x52];
+                    let specs: [u8; 10] = [
+                        MC_CARD_FLAGS,
+                        0x00,
+                        0x02,
+                        0x10,
+                        0x00,
+                        0x00,
+                        0x40,
+                        0x00,
+                        0x00,
+                        0x52,
+                    ];
                     out[2..12].copy_from_slice(&specs);
                     out[12] = self.terminator;
                 }
             }
-            // 0x27 SetTerminator (`ps2tek` L3610)
+            // 0x27 SetTerminator (`mcsio2.c` L993: `mcman_probePS2Card` sends `0x5A` and checks `p[4] == 0x5A`)
             0x27 => {
                 if out.len() >= 5 {
-                    let old = self.terminator;
                     if let Some(&new_term) = tx.get(2) {
                         self.terminator = new_term;
                     }
-                    out[3] = 0x2B;
-                    out[4] = old;
+                    out[3] = MC_CARD_FLAGS;
+                    out[4] = self.terminator;
                 }
             }
-            // 0x28 GetTerminator (`ps2tek` L3617)
+            // 0x28 GetTerminator (`ps2tek` L3617, `mcsio2.c` L957)
             0x28 => {
                 if out.len() >= 5 {
-                    out[2] = 0x2B;
+                    out[2] = MC_CARD_FLAGS;
                     out[3] = self.terminator;
                     out[4] = 0x55;
                 }
             }
-            // 0xBF UnkBF (`ps2tek` L3658)
-            0xBF => {
+            // 0x42 WriteData (`mcsio2.c` `sio2packet_add_pagedata_in` / `sio2packet_add_ecc_in`):
+            // TX: [0x81, 0x42, N (1..=128), data[0..N], xor(data), 0x00, 0x00] (len = N + 6)
+            // RX: [0xFF, 0xFF, 0x2B, term, 0xFF; N+1, term] (`out[N + 5] = term` or `0x66`)
+            0x42 => {
+                let n = tx.get(2).copied().unwrap_or(0) as usize;
+                let frame_len = n + 6;
+                if (1..=128).contains(&n) && tx.len() >= frame_len && out.len() >= frame_len {
+                    let payload = &tx[3..3 + n];
+                    let expected_edc = compute_mc_xor(payload);
+                    let base = (self.sector as usize)
+                        .saturating_mul(MC_PAGE_RAW_SIZE)
+                        .saturating_add(self.byte_offset);
+                    let end = base.saturating_add(n);
+                    out[2] = MC_CARD_FLAGS;
+                    out[3] = self.terminator;
+                    if self.op_mode == McOpMode::Write
+                        && tx[3 + n] == expected_edc
+                        && end <= MC_IMAGE_SIZE
+                    {
+                        if let Some(ref mut data) = self.data {
+                            data[base..end].copy_from_slice(payload);
+                        }
+                        self.byte_offset = self.byte_offset.saturating_add(n);
+                        self.dirty = true;
+                        out[n + 5] = self.terminator;
+                    } else {
+                        out[n + 5] = MC_ERROR_TERMINATOR;
+                    }
+                } else {
+                    let last = out.len() - 1;
+                    out[last - 1] = MC_CARD_FLAGS;
+                    out[last] = MC_ERROR_TERMINATOR;
+                }
+            }
+            // 0x43 ReadData (`mcsio2.c` `mcman_readpage`):
+            // TX: [0x81, 0x43, N (1..=128), 0x00; N + 3] (len = N + 6)
+            // RX: [0xFF, 0xFF, 0x2B, term, data[0..N], xor(data), term]
+            0x43 => {
+                let n = tx.get(2).copied().unwrap_or(0) as usize;
+                let frame_len = n + 6;
+                if (1..=128).contains(&n) && out.len() >= frame_len {
+                    let base = (self.sector as usize)
+                        .saturating_mul(MC_PAGE_RAW_SIZE)
+                        .saturating_add(self.byte_offset);
+                    let end = base.saturating_add(n);
+                    out[2] = MC_CARD_FLAGS;
+                    out[3] = self.terminator;
+                    if self.op_mode == McOpMode::Read && end <= MC_IMAGE_SIZE {
+                        if let Some(ref data) = self.data {
+                            let slice = &data[base..end];
+                            out[4..4 + n].copy_from_slice(slice);
+                            out[4 + n] = compute_mc_xor(slice);
+                        }
+                        self.byte_offset = self.byte_offset.saturating_add(n);
+                        out[5 + n] = self.terminator;
+                    } else {
+                        out[5 + n] = MC_ERROR_TERMINATOR;
+                    }
+                } else {
+                    let last = out.len() - 1;
+                    out[last - 1] = MC_CARD_FLAGS;
+                    out[last] = MC_ERROR_TERMINATOR;
+                }
+            }
+            // 0x81 Read/Write End (`ps2tek` L3641, `mcsio2.c` cmd `0x0C`)
+            0x81 => {
+                self.op_mode = McOpMode::Idle;
+                self.byte_offset = 0;
+                out[2] = MC_CARD_FLAGS;
+                out[3] = self.terminator;
+            }
+            // 0x82 Erase Block (`ps2tek` L3649, `mcsio2.c` cmd `0x0D`): erases 16-page block (`8,448` B) to `0xFF`.
+            0x82 => {
+                out[2] = MC_CARD_FLAGS;
+                if self.op_mode == McOpMode::Erase && (self.sector as usize) < MC_TOTAL_PAGES {
+                    let block_start_page = (self.sector as usize) & !(MC_PAGES_PER_BLOCK - 1);
+                    let start = block_start_page * MC_PAGE_RAW_SIZE;
+                    let end = start + MC_PAGES_PER_BLOCK * MC_PAGE_RAW_SIZE;
+                    if let Some(ref mut data) = self.data {
+                        data[start..end].fill(0xFF);
+                    }
+                    self.dirty = true;
+                    self.op_mode = McOpMode::Idle;
+                    self.byte_offset = 0;
+                    out[3] = self.terminator;
+                } else {
+                    out[3] = MC_ERROR_TERMINATOR;
+                }
+            }
+            // 0xBF UnkBF / 0xF3 AuthReset / 0xF7 AuthF7 (`ps2tek` L3658–3689, `H-MC-01` MagicGate boundary)
+            0xBF | 0xF3 | 0xF7 => {
                 if out.len() >= 5 {
-                    out[3] = 0x2B;
+                    out[3] = MC_CARD_FLAGS;
                     out[4] = self.terminator;
                 }
             }
+            // 0xF0 MagicGate AuthXorF0 (`H-MC-01`: clean-room boundary; proprietary DES keys unimplemented)
             _ => {
                 let last = out.len() - 1;
-                out[last - 1] = 0x2B;
+                out[last - 1] = MC_CARD_FLAGS;
                 out[last] = self.terminator;
             }
         }
@@ -666,8 +992,13 @@ mod tests {
         assert_eq!(r1, SIO2_RECV1_DISCONNECTED);
         assert_eq!(rep, vec![0xFF; 4]);
 
-        // Attach blank 8 MiB card probe responder and verify 0x11 / 0x26 / 0x27.
+        // Attach blank 8 MiB card and verify 0x11 / 0x26 / 0x28 / 0x27.
         sio2.memcards[0] = Sio2MemCardSlot::new_blank_8mb();
+        assert!(sio2.memcards[0].is_inserted());
+        assert_eq!(
+            sio2.memcards[0].as_bytes().map(<[u8]>::len),
+            Some(MC_IMAGE_SIZE)
+        );
         let (r1, rep) = send_single_packet(&mut sio2, 0, &[0x81, 0x11, 0x00, 0x00]);
         assert_eq!(r1, SIO2_RECV1_CONNECTED);
         assert_eq!(&rep[2..4], &[0x2B, 0x55]);
@@ -687,5 +1018,199 @@ mod tests {
         assert_ne!(stat, 0);
         sio2.write32(0x1F80_8280, stat);
         assert_eq!(sio2.read32(0x1F80_8280), 0);
+    }
+
+    #[test]
+    fn memcard_8mb_page_write_read_ecc_erase_error_and_file_persistence() {
+        // Invalid raw image size is rejected fail-fast.
+        assert!(matches!(
+            Sio2MemCardSlot::from_raw_image(vec![0u8; 1024]),
+            Err(MemCardError::InvalidImageSize {
+                actual: 1024,
+                expected: MC_IMAGE_SIZE
+            })
+        ));
+
+        let mut sio2 = Sio2Controller::new();
+        sio2.memcards[0] = Sio2MemCardSlot::new_blank_8mb();
+        assert!(!sio2.memcards[0].is_dirty());
+
+        // 0x28 GetTerminator returns 0x55 before 0x27, then 0x27 SetTerminator(0x5A) matches `mcman_probePS2Card`.
+        let (_, rep) = send_single_packet(&mut sio2, 0, &[0x81, 0x28, 0x00, 0x00, 0x00]);
+        assert_eq!(&rep[2..5], &[0x2B, 0x55, 0x55]);
+        let (_, rep) = send_single_packet(&mut sio2, 0, &[0x81, 0x27, 0x5A, 0x00, 0x00]);
+        assert_eq!(&rep[3..5], &[0x2B, 0x5A]);
+
+        // Prepare a 512-byte page + 16-byte Hamming ECC spare for page 17 (block 1, page 1)
+        // and also write page 32 (block 2, page 0) to prove block 1 erase does not clobber block 2.
+        let mut page_data = [0u8; MC_PAGE_DATA_SIZE];
+        for (i, b) in page_data.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(29) ^ 0xA5) & 0xFF) as u8;
+        }
+        let mut page_ecc = [0xFFu8; MC_PAGE_ECC_SIZE];
+        for c in 0..4 {
+            let chunk: &[u8; 128] = page_data[c * 128..(c + 1) * 128]
+                .try_into()
+                .expect("128-byte chunk");
+            let ecc = compute_mc_ecc_128(chunk);
+            page_ecc[c * 3..c * 3 + 3].copy_from_slice(&ecc);
+        }
+
+        let write_page =
+            |sio2: &mut Sio2Controller, page: u32, data: &[u8; 512], ecc: &[u8; 16]| {
+                let le = page.to_le_bytes();
+                let edc = compute_mc_xor(&le);
+                let (_, rep) = send_single_packet(
+                    sio2,
+                    0,
+                    &[0x81, 0x22, le[0], le[1], le[2], le[3], edc, 0x00, 0x00],
+                );
+                assert_eq!(&rep[7..9], &[0x2B, 0x5A]);
+
+                for c in 0..4 {
+                    let mut tx = vec![0u8; 134];
+                    tx[0] = 0x81;
+                    tx[1] = 0x42;
+                    tx[2] = 128;
+                    tx[3..131].copy_from_slice(&data[c * 128..(c + 1) * 128]);
+                    tx[131] = compute_mc_xor(&tx[3..131]);
+                    let (_, rep) = send_single_packet(sio2, 0, &tx);
+                    assert_eq!(rep[2], 0x2B);
+                    assert_eq!(rep[3], 0x5A);
+                    assert_eq!(rep[133], 0x5A);
+                }
+                let mut ecc_tx = vec![0u8; 22];
+                ecc_tx[0] = 0x81;
+                ecc_tx[1] = 0x42;
+                ecc_tx[2] = 16;
+                ecc_tx[3..19].copy_from_slice(ecc);
+                ecc_tx[19] = compute_mc_xor(ecc);
+                let (_, rep) = send_single_packet(sio2, 0, &ecc_tx);
+                assert_eq!(rep[21], 0x5A);
+
+                let (_, rep) = send_single_packet(sio2, 0, &[0x81, 0x81, 0x00, 0x00]);
+                assert_eq!(&rep[2..4], &[0x2B, 0x5A]);
+            };
+
+        let read_page = |sio2: &mut Sio2Controller, page: u32| -> ([u8; 512], [u8; 16]) {
+            let le = page.to_le_bytes();
+            let edc = compute_mc_xor(&le);
+            let (_, rep) = send_single_packet(
+                sio2,
+                0,
+                &[0x81, 0x23, le[0], le[1], le[2], le[3], edc, 0x00, 0x00],
+            );
+            assert_eq!(&rep[7..9], &[0x2B, 0x5A]);
+
+            let mut out_data = [0u8; 512];
+            for c in 0..4 {
+                let mut tx = vec![0u8; 134];
+                tx[0] = 0x81;
+                tx[1] = 0x43;
+                tx[2] = 128;
+                let (_, rep) = send_single_packet(sio2, 0, &tx);
+                assert_eq!(rep[2], 0x2B);
+                assert_eq!(rep[3], 0x5A);
+                assert_eq!(rep[132], compute_mc_xor(&rep[4..132]));
+                assert_eq!(rep[133], 0x5A);
+                out_data[c * 128..(c + 1) * 128].copy_from_slice(&rep[4..132]);
+            }
+            let mut ecc_tx = vec![0u8; 22];
+            ecc_tx[0] = 0x81;
+            ecc_tx[1] = 0x43;
+            ecc_tx[2] = 16;
+            let (_, rep) = send_single_packet(sio2, 0, &ecc_tx);
+            assert_eq!(rep[20], compute_mc_xor(&rep[4..20]));
+            assert_eq!(rep[21], 0x5A);
+            let mut out_ecc = [0u8; 16];
+            out_ecc.copy_from_slice(&rep[4..20]);
+
+            let (_, rep) = send_single_packet(sio2, 0, &[0x81, 0x81, 0x00, 0x00]);
+            assert_eq!(&rep[2..4], &[0x2B, 0x5A]);
+            (out_data, out_ecc)
+        };
+
+        write_page(&mut sio2, 17, &page_data, &page_ecc);
+        write_page(&mut sio2, 32, &page_data, &page_ecc);
+        assert!(sio2.memcards[0].is_dirty());
+
+        let (got_data, got_ecc) = read_page(&mut sio2, 17);
+        assert_eq!(got_data, page_data);
+        assert_eq!(got_ecc, page_ecc);
+
+        // Save to temp file, reload into a fresh slot, and verify persistence & dirty clear.
+        let tmp_path = std::env::temp_dir().join("ps2_emu_test_memcard_8mb.ps2");
+        sio2.memcards[0]
+            .save_to_file(&tmp_path)
+            .expect("save 8MB memcard");
+        assert!(!sio2.memcards[0].is_dirty());
+
+        let mut sio2_reloaded = Sio2Controller::new();
+        sio2_reloaded.memcards[0] =
+            Sio2MemCardSlot::load_from_file(&tmp_path).expect("reload 8MB memcard");
+        let _ = std::fs::remove_file(&tmp_path);
+        let (_, _) = send_single_packet(&mut sio2_reloaded, 0, &[0x81, 0x27, 0x5A, 0x00, 0x00]);
+        let (reloaded_data, reloaded_ecc) = read_page(&mut sio2_reloaded, 17);
+        assert_eq!(reloaded_data, page_data);
+        assert_eq!(reloaded_ecc, page_ecc);
+
+        // Erase block 1 (`0x21` page 17 -> `0x82`): erases pages 16..32 to 0xFF, keeps page 32 intact!
+        let le17 = 17u32.to_le_bytes();
+        let (_, rep) = send_single_packet(
+            &mut sio2_reloaded,
+            0,
+            &[
+                0x81,
+                0x21,
+                le17[0],
+                le17[1],
+                le17[2],
+                le17[3],
+                compute_mc_xor(&le17),
+                0x00,
+                0x00,
+            ],
+        );
+        assert_eq!(&rep[7..9], &[0x2B, 0x5A]);
+        let (_, rep) = send_single_packet(&mut sio2_reloaded, 0, &[0x81, 0x82, 0x00, 0x00]);
+        assert_eq!(&rep[2..4], &[0x2B, 0x5A]);
+
+        let (erased_data, erased_ecc) = read_page(&mut sio2_reloaded, 17);
+        assert_eq!(erased_data, [0xFFu8; 512]);
+        assert_eq!(erased_ecc, [0xFFu8; 16]);
+        let (kept_data, kept_ecc) = read_page(&mut sio2_reloaded, 32);
+        assert_eq!(kept_data, page_data);
+        assert_eq!(kept_ecc, page_ecc);
+
+        // Bad XOR EDC and out-of-range page return error terminator 0x66 cleanly.
+        let (_, bad_edc) = send_single_packet(
+            &mut sio2_reloaded,
+            0,
+            &[0x81, 0x23, 0x01, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00],
+        );
+        assert_eq!(bad_edc[8], MC_ERROR_TERMINATOR);
+        let oob = (MC_TOTAL_PAGES as u32).to_le_bytes();
+        let (_, bad_oob) = send_single_packet(
+            &mut sio2_reloaded,
+            0,
+            &[
+                0x81,
+                0x23,
+                oob[0],
+                oob[1],
+                oob[2],
+                oob[3],
+                compute_mc_xor(&oob),
+                0x00,
+                0x00,
+            ],
+        );
+        assert_eq!(bad_oob[8], MC_ERROR_TERMINATOR);
+
+        // Ejecting returns slot to empty disconnected state.
+        sio2_reloaded.memcards[0].eject();
+        assert!(!sio2_reloaded.memcards[0].is_inserted());
+        let (r1, _) = send_single_packet(&mut sio2_reloaded, 0, &[0x81, 0x11, 0x00, 0x00]);
+        assert_eq!(r1, SIO2_RECV1_DISCONNECTED);
     }
 }

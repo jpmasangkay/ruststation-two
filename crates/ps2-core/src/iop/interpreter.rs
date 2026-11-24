@@ -15,7 +15,7 @@
 //!     R3000A `HI`/`LO` bit patterns verified by `muldiv.expected`.
 
 use crate::bus::{Bus, UnimplementedIopRegister};
-use crate::iop::hle::{try_handle_iop_import_stub, UnimplementedIopImport, MIPS_JR_RA};
+use crate::iop::hle::{IopHleState, IopImportOutcome, UnimplementedIopImport, MIPS_JR_RA};
 use crate::iop::state::{
     IopCpuState, IopExceptionCode, PendingLoad, EE_CYCLES_PER_IOP_CYCLE, IOP_HLE_EXIT_RA,
 };
@@ -39,29 +39,68 @@ impl IopCpuState {
     /// Execute a single R3000A instruction in pure LLE mode and advance the central [`Bus`]
     /// scheduler by `EE_CYCLES_PER_IOP_CYCLE` (`8` EE cycles = `1` IOP cycle).
     pub fn step(&mut self, bus: &mut Bus) {
-        let _ = self.execute_cycle(bus, false, true);
+        let _ = self.execute_cycle(bus, None, true);
     }
 
     /// Execute a single R3000A instruction in coupled `(EE + IOP)` LLE mode (where the EE loop
     /// already advances [`Bus::step_timers`] by `8` EE cycles per IOP cycle) and return any
     /// unimplemented-register or unimplemented-instruction diagnostic.
     pub fn step_coupled(&mut self, bus: &mut Bus) -> IopStepResult {
-        let res = self.execute_cycle(bus, false, false);
+        let res = self.execute_cycle(bus, None, false);
         if let Some(reg_err) = bus.pending_iop_mmio_error.take() {
             return IopStepResult::UnimplementedRegister(reg_err);
         }
         res
     }
 
-    /// Execute a single R3000A instruction with `.irx` import stub HLE and exit detection,
-    /// advancing the central [`Bus`] scheduler by `EE_CYCLES_PER_IOP_CYCLE` (`8` EE cycles).
-    pub fn step_hle(&mut self, bus: &mut Bus) -> IopStepResult {
-        if self.pc == IOP_HLE_EXIT_RA {
-            return IopStepResult::Exited(self.read_gpr(2) as i32);
+    /// Execute a single R3000A instruction with `.irx` import stub HLE, multi-threading,
+    /// `intrman` IRQ dispatch, and exit detection, advancing the central [`Bus`] scheduler
+    /// by `EE_CYCLES_PER_IOP_CYCLE` (`8` EE cycles).
+    pub fn step_hle(&mut self, bus: &mut Bus, hle: &mut IopHleState) -> IopStepResult {
+        if hle.exited {
+            return IopStepResult::Exited(hle.exit_code);
         }
-        let res = self.execute_cycle(bus, true, true);
+        if hle.check_sentinel_return(self) {
+            if hle.exited {
+                return IopStepResult::Exited(hle.exit_code);
+            }
+            return IopStepResult::Continue;
+        }
+
+        hle.wake_expired_delays(self, bus.scheduler.current_ee_cycle);
+        if hle.try_dispatch_hle_irq(self, bus) {
+            return IopStepResult::Continue;
+        }
+
+        // When all IOP HLE threads are waiting (`DelayThread`/`WaitSema`/etc.), fast-forward the
+        // central scheduler directly to the earliest delay deadline or hardware event (`VBlankStart`).
+        if hle.is_idle() {
+            let now = bus.scheduler.current_ee_cycle;
+            let next_hw = bus.scheduler.next_event_cycle;
+            let target = match hle.next_delay_ee_cycle() {
+                Some(d) => d.min(next_hw),
+                None => next_hw,
+            };
+            let delta = target.saturating_sub(now).clamp(8, 10_000_000);
+            self.cycle_count = self.cycle_count.wrapping_add(delta / 8);
+            bus.step_timers(delta as u32);
+            hle.wake_expired_delays(self, bus.scheduler.current_ee_cycle);
+            let _ = hle.try_dispatch_hle_irq(self, bus);
+            return IopStepResult::Continue;
+        }
+
+        if self.pc == IOP_HLE_EXIT_RA {
+            hle.exited = true;
+            hle.exit_code = self.read_gpr(2) as i32;
+            return IopStepResult::Exited(hle.exit_code);
+        }
+
+        let res = self.execute_cycle(bus, Some(hle), true);
         if let Some(reg_err) = bus.pending_iop_mmio_error.take() {
             return IopStepResult::UnimplementedRegister(reg_err);
+        }
+        if hle.exited {
+            return IopStepResult::Exited(hle.exit_code);
         }
         res
     }
@@ -69,7 +108,7 @@ impl IopCpuState {
     fn execute_cycle(
         &mut self,
         bus: &mut Bus,
-        enable_hle: bool,
+        hle: Option<&mut IopHleState>,
         advance_bus_timers: bool,
     ) -> IopStepResult {
         // Synchronize IOP INTC output line (`I_CTRL && (I_STAT & I_MASK)`) into `COP0.Cause.IP2`
@@ -80,8 +119,9 @@ impl IopCpuState {
             self.cop0.cause &= !(1 << 10);
         }
 
-        // Check for pending hardware/software interrupts before fetching.
-        if self.cop0.is_interrupt_pending() {
+        // Check for pending hardware/software interrupts before fetching (LLE mode only; HLE mode
+        // dispatches registered `intrman` handlers via `IopHleState::try_dispatch_hle_irq`).
+        if hle.is_none() && self.cop0.is_interrupt_pending() {
             let (vec_pc, vec_next) = self.cop0.raise_exception(
                 IopExceptionCode::Interrupt,
                 self.pc,
@@ -117,23 +157,29 @@ impl IopCpuState {
         let instr = bus.iop_read32(inst_pc);
 
         // In HLE mode, check if `inst_pc` is an IOP `.iop.import` stub (`jr $ra; addiu $zero, $zero, idx`).
-        if enable_hle && instr == MIPS_JR_RA {
-            match try_handle_iop_import_stub(self, bus, inst_pc) {
-                Ok(true) => {
-                    // `try_handle_iop_import_stub` updated `$v0`; if a previous load was targeting `$v0`,
-                    // cancel it so the HLE return value is preserved, then execute `jr $ra` normally.
-                    if let Some(prev) = self.pending_load {
-                        if prev.reg == 2 {
-                            self.pending_load = None;
+        if let Some(hle_state) = hle {
+            if instr == MIPS_JR_RA {
+                match hle_state.try_handle_import_stub(self, bus, inst_pc) {
+                    Ok(IopImportOutcome::Handled) => {
+                        // `try_handle_import_stub` updated `$v0`; if a previous load was targeting `$v0`,
+                        // cancel it so the HLE return value is preserved, then execute `jr $ra` normally.
+                        if let Some(prev) = self.pending_load {
+                            if prev.reg == 2 {
+                                self.pending_load = None;
+                            }
                         }
                     }
-                }
-                Ok(false) => {}
-                Err(unimp) => {
-                    self.pc = inst_pc;
-                    self.next_pc = inst_pc.wrapping_add(4);
-                    self.in_delay_slot = inst_in_delay_slot;
-                    return IopStepResult::UnimplementedImport(unimp);
+                    Ok(IopImportOutcome::Switched) => {
+                        self.finish_cycle(bus, advance_bus_timers);
+                        return IopStepResult::Continue;
+                    }
+                    Ok(IopImportOutcome::NotAStub) => {}
+                    Err(unimp) => {
+                        self.pc = inst_pc;
+                        self.next_pc = inst_pc.wrapping_add(4);
+                        self.in_delay_slot = inst_in_delay_slot;
+                        return IopStepResult::UnimplementedImport(unimp);
+                    }
                 }
             }
         }

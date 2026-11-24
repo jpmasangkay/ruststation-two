@@ -46,7 +46,7 @@ pub use iop_timers::IopTimers;
 pub use ipu::{IpuCmdOutcome, IpuUnit};
 pub use rdram_mch::RdramMch;
 pub use sif::SifRegs;
-pub use sio2::{DualShock2State, Sio2Controller, Sio2MemCardSlot};
+pub use sio2::{DualShock2State, MemCardError, Sio2Controller, Sio2MemCardSlot, MC_IMAGE_SIZE};
 pub use timers::EeTimers;
 
 /// 32 MB Main RDRAM size in bytes (`ps2tek` `#memorymap`, `FETCHED`).

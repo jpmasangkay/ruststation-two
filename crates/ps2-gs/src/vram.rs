@@ -323,8 +323,8 @@ impl GsVram {
         if dst.len() != VRAM_SIZE_BYTES {
             return false;
         }
-        for (&word, chunk) in self.words.iter().zip(dst.chunks_exact_mut(4)) {
-            chunk.copy_from_slice(&word.to_le_bytes());
+        for (&word, chunk) in self.words.iter().zip(dst.as_chunks_mut::<4>().0) {
+            *chunk = word.to_le_bytes();
         }
         true
     }
@@ -336,8 +336,8 @@ impl GsVram {
         if src.len() != VRAM_SIZE_BYTES {
             return false;
         }
-        for (dst_word, chunk) in self.words.iter_mut().zip(src.chunks_exact(4)) {
-            *dst_word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (dst_word, chunk) in self.words.iter_mut().zip(src.as_chunks::<4>().0) {
+            *dst_word = u32::from_le_bytes(*chunk);
         }
         true
     }

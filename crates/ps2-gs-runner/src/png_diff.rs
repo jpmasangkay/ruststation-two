@@ -200,12 +200,12 @@ pub fn decode_png_rgb<R: Read>(reader: R, label: &str) -> Result<RgbImage, PngDi
     let mut pixels = Vec::with_capacity(pixel_count);
     match info.color_type {
         png::ColorType::Rgb => {
-            for chunk in raw.chunks_exact(3) {
+            for chunk in raw.as_chunks::<3>().0 {
                 pixels.push([chunk[0], chunk[1], chunk[2]]);
             }
         }
         png::ColorType::Rgba => {
-            for chunk in raw.chunks_exact(4) {
+            for chunk in raw.as_chunks::<4>().0 {
                 pixels.push([chunk[0], chunk[1], chunk[2]]);
             }
         }
@@ -215,7 +215,7 @@ pub fn decode_png_rgb<R: Read>(reader: R, label: &str) -> Result<RgbImage, PngDi
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for chunk in raw.chunks_exact(2) {
+            for chunk in raw.as_chunks::<2>().0 {
                 pixels.push([chunk[0], chunk[0], chunk[0]]);
             }
         }
@@ -358,7 +358,9 @@ fn normalize_reference_image(
     }
 
     // 1. Exact integer multiple: check uniform block replication.
-    if reference.width % expected.width == 0 && reference.height % expected.height == 0 {
+    if reference.width.is_multiple_of(expected.width)
+        && reference.height.is_multiple_of(expected.height)
+    {
         let sx = reference.width / expected.width;
         let sy = reference.height / expected.height;
         if let Some(downsampled) =
@@ -462,7 +464,7 @@ fn find_best_shift_hint(
                     }
                 }
             }
-            if count < direct_mismatches && best.map_or(true, |b| count < b.2) {
+            if count < direct_mismatches && best.is_none_or(|b| count < b.2) {
                 best = Some((dx, dy, count));
             }
         }

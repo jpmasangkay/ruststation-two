@@ -16,7 +16,11 @@
 #![forbid(unsafe_code)]
 
 pub mod bios;
+#[cfg(feature = "chd")]
+pub mod chd;
 pub mod controller;
+#[cfg(feature = "cso")]
+pub mod cso;
 pub mod cue;
 pub mod disc;
 pub mod iso9660;
@@ -28,7 +32,11 @@ pub use bios::{
     parse_bios_info_from_slice, BiosCompanionPaths, BiosCompanions, BiosGeneration, BiosInfo,
     BiosRegion, RomDirEntry, VideoMode, BIOS_ROM_SIZE,
 };
+#[cfg(feature = "chd")]
+pub use chd::ChdImage;
 pub use controller::{CdvdController, CdvdWriteEffect};
+#[cfg(feature = "cso")]
+pub use cso::{CsoCompression, CsoImage};
 pub use cue::{BinCueImage, CueSheet, CueTrack, CueTrackMode};
 pub use disc::{open_disc_image, CachedDiscImage, DiscImage, DiscType, IsoImage};
 pub use iso9660::{
@@ -107,6 +115,20 @@ pub enum CdvdError {
         offset: u8,
         is_write: bool,
         value: u8,
+    },
+
+    /// Compressed disc image (`.cso`, `.zso`, or `.chd`) failed header/codec validation.
+    #[error("invalid {format} disc image: {reason}")]
+    InvalidCompressedImage {
+        format: &'static str,
+        reason: String,
+    },
+
+    /// Disc image requires an optional compression codec feature that was disabled at compile time.
+    #[error("disc format '{format}' requires Cargo feature '{feature}' on ps2-cdvd")]
+    UnsupportedCodec {
+        format: &'static str,
+        feature: &'static str,
     },
 
     /// Underlying filesystem or stream I/O error.
