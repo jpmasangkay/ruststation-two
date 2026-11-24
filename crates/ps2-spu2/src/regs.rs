@@ -19,9 +19,15 @@ use crate::reverb::{rev_addr, rev_coef};
 use crate::Spu2;
 
 impl Spu2 {
-    /// Read a 16-bit SPU2 register at byte offset `offset & 0x7FE` within `0x1F90_0000..=0x1F90_07FF`.
+    /// Read a 16-bit SPU2 register at byte offset `offset` within `0x1F90_0000..=0x1F90_0FFF`.
+    /// Offsets `>= 0x0800` (second 2 KB `SSBUS` window `0x1F90_0800..=0x1F90_0FFF` mapped by
+    /// `InitSpu2()` in `ps2sdk` `freesd.c` L115, `FETCHED`) return `0` without aliasing Core 0
+    /// (`Play!` `CSpu2::ProcessRegisterAccess`, `FETCHED`).
     /// Strictly pure `&self` (never mutates state or advances audio time).
     pub fn read16(&self, offset: u16) -> u16 {
+        if offset >= 0x0800 {
+            return 0;
+        }
         let off = offset & 0x07FE;
         if off < 0x0760 {
             let core_idx = usize::from((off >> 10) & 1);
@@ -61,9 +67,13 @@ impl Spu2 {
         lo | (hi << 16)
     }
 
-    /// Write a 16-bit SPU2 register at byte offset `offset & 0x7FE`.
+    /// Write a 16-bit SPU2 register at byte offset `offset` within `0x1F90_0000..=0x1F90_0FFF`.
+    /// Offsets `>= 0x0800` are ignored without aliasing Core 0 (`Play!` `Iop_Spu2.cpp`, `FETCHED`).
     /// Returns `true` if the write triggered a new `IRQA` interrupt edge (`IopIrqFlags::SPU2`).
     pub fn write16(&mut self, offset: u16, val: u16) -> bool {
+        if offset >= 0x0800 {
+            return false;
+        }
         let off = offset & 0x07FE;
         if off < 0x0760 {
             let core_idx = usize::from((off >> 10) & 1);

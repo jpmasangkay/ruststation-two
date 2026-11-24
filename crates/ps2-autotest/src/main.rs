@@ -64,6 +64,10 @@ struct Args {
     #[arg(long, value_name = "PNG_PATH")]
     dump_frame: Option<PathBuf>,
 
+    /// Stop `--boot-bios` deterministically once PCRTC display scanout (`EN1`/`EN2`) has been active for `N` VBlanks.
+    #[arg(long, value_name = "N")]
+    stop_after_pcrtc_vblanks: Option<u64>,
+
     /// Path to the `ps2autotests` repository root or its `tests/` directory.
     #[arg(
         long = "tests-dir",
@@ -88,6 +92,8 @@ pub enum RunStopReason {
     Exited(i32),
     /// Hit `--max-cycles` limit before exiting.
     MaxCyclesReached(u64),
+    /// Reached `--stop-after-pcrtc-vblanks <N>` active PCRTC VBlanks during `--boot-bios`.
+    PcrtVblanksReached { vblanks: u64, ee_cycles: u64 },
     /// Hit an unimplemented EE kernel syscall (`$v1`).
     UnimplementedSyscall { pc: u32, syscall: i16 },
     /// Hit an instruction from a deferred ISA extension (`MMI`, `COP1`, `COP2`).
@@ -111,6 +117,10 @@ impl std::fmt::Display for RunStopReason {
         match self {
             Self::Exited(code) => write!(f, "Exited({code})"),
             Self::MaxCyclesReached(max) => write!(f, "MaxCyclesReached({max})"),
+            Self::PcrtVblanksReached { vblanks, ee_cycles } => write!(
+                f,
+                "PcrtVblanksReached(vblanks={vblanks}, ee_cycles={ee_cycles})"
+            ),
             Self::UnimplementedSyscall { pc, syscall } => write!(
                 f,
                 "UnimplementedSyscall(pc=0x{pc:08X}, syscall={syscall} / 0x{:02X})",
@@ -1163,6 +1173,7 @@ struct BiosBootReport {
     iop_cycles: u64,
     ee_pc: u32,
     iop_pc: u32,
+    pcrtc_active_vblanks: u64,
     bus: Bus,
 }
 
@@ -1170,6 +1181,7 @@ fn run_bios_boot_with_options(
     bios_bytes: &[u8],
     companions: Option<&BiosCompanions>,
     disc: Option<Box<dyn ps2_cdvd::DiscImage>>,
+    stop_after_pcrtc_vblanks: Option<u64>,
     max_ee_cycles: u64,
 ) -> Result<BiosBootReport, &'static str> {
     let mut ee = EeCpuState::new();
@@ -1185,6 +1197,8 @@ fn run_bios_boot_with_options(
 
     let mut ee_cycles = 0u64;
     let mut iop_cycles = 0u64;
+    let mut last_vblank_count = bus.gs.vblank_count;
+    let mut pcrtc_active_vblanks = 0u64;
 
     let (stop_cpu, stop_pc, stop_reason) = 'outer: loop {
         if ee_cycles >= max_ee_cycles {
@@ -1209,6 +1223,24 @@ fn run_bios_boot_with_options(
                     ee_pc_before,
                     RunStopReason::UnimplementedDmaTransfer(dma_err),
                 );
+            }
+            if bus.gs.vblank_count != last_vblank_count {
+                last_vblank_count = bus.gs.vblank_count;
+                if bus.gs.core.is_pcrtc_active() {
+                    pcrtc_active_vblanks += 1;
+                    if let Some(target_vblanks) = stop_after_pcrtc_vblanks {
+                        if pcrtc_active_vblanks >= target_vblanks.max(1) {
+                            break 'outer (
+                                "EE/IOP",
+                                ee.pc,
+                                RunStopReason::PcrtVblanksReached {
+                                    vblanks: pcrtc_active_vblanks,
+                                    ee_cycles,
+                                },
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -1253,6 +1285,7 @@ fn run_bios_boot_with_options(
         iop_cycles,
         ee_pc: ee.pc,
         iop_pc: iop.pc,
+        pcrtc_active_vblanks,
         bus,
     })
 }
@@ -1283,6 +1316,7 @@ fn run_bios_boot(
     disc_path: Option<&Path>,
     no_companions: bool,
     dump_frame: Option<&Path>,
+    stop_after_pcrtc_vblanks: Option<u64>,
     max_ee_cycles: u64,
 ) -> ExitCode {
     let resolved_path = if bios_path.is_dir() {
@@ -1344,8 +1378,13 @@ fn run_bios_boot(
         None
     };
 
-    let report =
-        match run_bios_boot_with_options(&bios_bytes, companions.as_ref(), disc, max_ee_cycles) {
+    let report = match run_bios_boot_with_options(
+        &bios_bytes,
+        companions.as_ref(),
+        disc,
+        stop_after_pcrtc_vblanks,
+        max_ee_cycles,
+    ) {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("ERROR: {err}");
@@ -1413,6 +1452,16 @@ fn run_bios_boot(
         "Progress: ee_cycles = {}, iop_cycles = {} (current EE PC = 0x{:08X}, IOP PC = 0x{:08X})",
         report.ee_cycles, report.iop_cycles, report.ee_pc, report.iop_pc
     );
+    println!(
+        "SIF: mscom=0x{:08X} smcom=0x{:08X} msflg=0x{:08X} smflg=0x{:08X} ctrl=0x{:08X} sif0={}w sif1={}w",
+        report.bus.sif.mscom,
+        report.bus.sif.smcom,
+        report.bus.sif.msflg,
+        report.bus.sif.smflg,
+        report.bus.sif.ctrl,
+        report.bus.sif.sif0_len(),
+        report.bus.sif.sif1_len()
+    );
     if report.stop_cpu == "EE" || report.stop_cpu == "EE/IOP" {
         println!("EE Disassembly around 0x{:08X}:", report.stop_pc);
         print_disasm_window(&report.bus, false, report.stop_pc);
@@ -1437,8 +1486,14 @@ fn run_bios_boot(
             .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
             .count();
         println!(
-            "PCRTC: ACTIVE (EN1={}, EN2={}, {}x{}, non_black_px={}, gs_writes={})",
-            en1, en2, frame.width, frame.height, non_black, report.bus.gs.internal_write_count
+            "PCRTC: ACTIVE (EN1={}, EN2={}, {}x{}, non_black_px={}, pcrtc_vblanks={}, gs_writes={})",
+            en1,
+            en2,
+            frame.width,
+            frame.height,
+            non_black,
+            report.pcrtc_active_vblanks,
+            report.bus.gs.internal_write_count
         );
         if let Some(out_path) = dump_frame {
             match write_rgb_png(out_path, frame.width, frame.height, &frame.rgb) {
@@ -1451,8 +1506,8 @@ fn run_bios_boot(
         }
     } else {
         println!(
-            "PCRTC: inactive (EN1={}, EN2={}, gs_writes={})",
-            en1, en2, report.bus.gs.internal_write_count
+            "PCRTC: inactive (EN1={}, EN2={}, pcrtc_vblanks={}, gs_writes={})",
+            en1, en2, report.pcrtc_active_vblanks, report.bus.gs.internal_write_count
         );
         if let Some(out_path) = dump_frame {
             println!(
@@ -1487,6 +1542,7 @@ fn main() -> ExitCode {
             args.disc.as_deref(),
             args.no_companions,
             args.dump_frame.as_deref(),
+            args.stop_after_pcrtc_vblanks,
             args.max_cycles,
         );
     }
@@ -1717,17 +1773,26 @@ mod tests {
             return;
         };
 
-        let report = run_bios_boot_with_options(&bytes, None, None, 5_000_000)
+        let report = run_bios_boot_with_options(&bytes, None, None, None, 20_000_000)
             .expect("4 MB BIOS image should load cleanly");
         assert!(
-            report.ee_cycles > 2_180_464,
-            "expected BIOS boot to advance past old EECONF blocker (2,180,464 EE cycles), got {}",
+            report.ee_cycles > 15_444_030,
+            "expected BIOS boot to advance past old 0x1000_F510 blocker (15,444,030 EE cycles), got {}",
             report.ee_cycles
         );
         assert!(
-            report.iop_cycles > 272_558,
-            "expected BIOS boot to advance past old EECONF blocker (272,558 IOP cycles), got {}",
+            report.iop_cycles > 1_930_503,
+            "expected BIOS boot to advance past old 0x1000_F510 blocker (1,930,503 IOP cycles), got {}",
             report.iop_cycles
+        );
+        assert_ne!(
+            report.stop_reason,
+            RunStopReason::UnimplementedEeRegister(UnimplementedEeRegister {
+                paddr: 0x1000_F510,
+                width: 4,
+                is_write: true,
+                value: 0,
+            })
         );
         assert_ne!(
             report.stop_reason,
@@ -1814,6 +1879,8 @@ mod tests {
             "--boot-bios",
             "local/bios/SCPH-70012.BIN",
             "--no-companions",
+            "--stop-after-pcrtc-vblanks",
+            "12",
             "--dump-frame",
             "local/frame.png",
         ])
@@ -1823,6 +1890,7 @@ mod tests {
             Some(Some(PathBuf::from("local/bios/SCPH-70012.BIN")))
         );
         assert!(direct_bios.no_companions);
+        assert_eq!(direct_bios.stop_after_pcrtc_vblanks, Some(12));
         assert_eq!(
             direct_bios.dump_frame,
             Some(PathBuf::from("local/frame.png"))
@@ -1890,6 +1958,9 @@ mod tests {
             .expect("PNG encode should succeed");
         let bytes = fs::read(&out_path).expect("PNG file should exist");
         assert_eq!(&bytes[0..8], &[137, b'P', b'N', b'G', 13, 10, 26, 10]);
+        assert!(gs.is_pcrtc_active());
+        gs.write_privileged_display(0x0000, 0); // PMODE = 0 (EN1=0, EN2=0)
+        assert!(!gs.is_pcrtc_active());
         let _ = fs::remove_file(&out_path);
     }
 }

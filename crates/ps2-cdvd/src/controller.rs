@@ -18,6 +18,9 @@ use crate::CdvdError;
 /// Capacity of the N-command parameter, S-command parameter, and S-command result FIFOs.
 pub const CDVD_FIFO_CAPACITY: usize = 16;
 
+/// Standard CD-ROM ToC DMA transfer payload size (`32 * 8 * 4 = 1024` bytes; `ps2sdk` `cdvdman.c` L6331–6332, `FETCHED`).
+pub const CD_TOC_BYTES: usize = 1024;
+
 /// Maximum sectors buffered by a single N-command read in Step 1 (`256 * 2352 B ~= 602 KiB`).
 pub const MAX_NCMD_SECTORS: u32 = 256;
 
@@ -145,6 +148,12 @@ pub struct CdvdController {
     current_lsn: u32,
     /// Staged sector payload populated by `ReadCd`, `ReadDvd`, or `GetToc`.
     sector_buffer: Vec<u8>,
+    /// Current byte read cursor within `sector_buffer` for multi-chunk IOP DMA Ch 3 transfers.
+    sector_read_offset: usize,
+    /// Mechacon v5+ wake-up alarm latch (`S-cmd 0x21/0x22`, `ps2sdk` `cdvdman.c` L7755–7817, `FETCHED`).
+    wakeup_time: [u8; 8],
+    /// Mechacon v5+ IR remote bypass latch (`S-cmd 0x24 RcBypassCtl`, `ps2sdk` `cdvdman.c` L7873, `FETCHED`).
+    rc_bypass_mode: u8,
     /// NVM EEPROM + Mechacon version manager.
     pub nvm: NvmState,
     /// Injectable deterministic RTC clock.
@@ -186,6 +195,9 @@ impl CdvdController {
             pending_ncmd: None,
             current_lsn: 0,
             sector_buffer: Vec::new(),
+            sector_read_offset: 0,
+            wakeup_time: [0xFF, 0, 0, 0, 0, 0, 0, 0],
+            rc_bypass_mode: 0,
             nvm: NvmState::new_default(),
             rtc: Box::new(FixedRtcClock::default()),
             disc: None,
@@ -218,13 +230,57 @@ impl CdvdController {
     pub fn eject_disc(&mut self) {
         self.disc = None;
         self.disc_type = DiscType::NoDisc;
-        self.sector_buffer.clear();
+        self.clear_staged_sectors();
         self.set_drive_status(drive_stat::STOP);
     }
 
-    /// Access the staged sector bytes produced by the most recent `ReadCd`/`ReadDvd`/`GetToc`.
+    /// Clear any staged sector/ToC payload and reset the DMA read cursor.
+    #[inline]
+    pub fn clear_staged_sectors(&mut self) {
+        self.sector_buffer.clear();
+        self.sector_read_offset = 0;
+    }
+
+    /// Access the unread staged sector bytes produced by the most recent `ReadCd`/`ReadDvd`/`GetToc`.
     pub fn staged_sector_bytes(&self) -> &[u8] {
-        &self.sector_buffer
+        &self.sector_buffer[self.sector_read_offset..]
+    }
+
+    /// Number of unread staged bytes currently available for IOP DMA Channel 3 (`0x1F80_10B0`).
+    #[inline]
+    pub fn staged_remaining(&self) -> usize {
+        debug_assert!(self.sector_read_offset <= self.sector_buffer.len());
+        self.sector_buffer
+            .len()
+            .saturating_sub(self.sector_read_offset)
+    }
+
+    /// Pop up to 4 staged bytes as a little-endian 32-bit word for IOP DMA Channel 3, advancing
+    /// `sector_read_offset` so multi-chunk `intrh_dma_3` re-arms (`ps2sdk` `cdvdman.c` L5590–5601)
+    /// stream consecutive chunks without re-issuing an N-command.
+    #[inline]
+    pub fn read_dma_word(&mut self) -> Option<u32> {
+        debug_assert!(self.sector_read_offset <= self.sector_buffer.len());
+        let rem = self.staged_remaining();
+        if rem == 0 {
+            return None;
+        }
+        let take = rem.min(4);
+        let mut bytes = [0u8; 4];
+        bytes[..take].copy_from_slice(
+            &self.sector_buffer[self.sector_read_offset..self.sector_read_offset + take],
+        );
+        self.sector_read_offset += take;
+        if self.sector_read_offset >= self.sector_buffer.len() {
+            self.clear_staged_sectors();
+        }
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    /// Last CDVD error code (`0x00` = `SCECdErNO`, `0x12` = `SCECdErNODISC`, etc.).
+    #[inline]
+    pub const fn last_error(&self) -> u8 {
+        self.error
     }
 
     /// Current optical head LSN position.
@@ -310,11 +366,17 @@ impl CdvdController {
             }
             0x06 => {
                 self.howto = val;
+                if self.pending_ncmd.is_none() {
+                    // `cdvdman_setdma3` (`cdvdman.c` L5640, `FETCHED`) writes `HOWTO` right before
+                    // pre-arming Ch 3 for a new N-command; drop any unconsumed bytes from an older read.
+                    self.clear_staged_sectors();
+                }
             }
             0x07 => {
                 // BREAK (`ps2tek` L3186, `ps2sdk` `iop_regs.h` L35): aborts active N-cmd and raises IRQ.
                 self.pending_ncmd = None;
                 self.n_param_len = 0;
+                self.clear_staged_sectors();
                 self.n_status = n_status::READY;
                 self.error = 0x01; // SCECdErABRT
                 self.i_stat |= cdvd_istat::NCMD_COMPLETE;
@@ -361,6 +423,7 @@ impl CdvdController {
         let mut params = [0u8; CDVD_FIFO_CAPACITY];
         params[..params_len].copy_from_slice(&self.n_param_fifo[..params_len]);
         self.n_param_len = 0;
+        self.clear_staged_sectors();
 
         self.error = 0;
         self.n_status = n_status::BUSY;
@@ -460,9 +523,24 @@ impl CdvdController {
                 is_data_read = self.perform_dvd_read(lsn, count);
             }
             PendingNcmd::GetToc => {
-                self.sector_buffer.clear();
-                self.sector_buffer.resize(DVD_FRAMED_SECTOR_SIZE, 0);
-                if self.disc.is_some() {
+                self.clear_staged_sectors();
+                if let Some(ref disc) = self.disc {
+                    let toc_len = if self.disc_type.is_dvd() {
+                        DVD_FRAMED_SECTOR_SIZE
+                    } else {
+                        CD_TOC_BYTES
+                    };
+                    self.sector_buffer.resize(toc_len, 0);
+                    // Populate DVD dual-layer PTP descriptor when present (`ps2sdk` `cdvdman.c` L4361, L4384, `FETCHED`).
+                    if self.disc_type.is_dvd() {
+                        if let Some(l1_lsn) = disc.layer1_start_lsn() {
+                            let encoded = l1_lsn.saturating_add(0x3_0000).saturating_sub(1);
+                            self.sector_buffer[14] = 0x20;
+                            self.sector_buffer[21] = ((encoded >> 16) & 0xFF) as u8;
+                            self.sector_buffer[22] = ((encoded >> 8) & 0xFF) as u8;
+                            self.sector_buffer[23] = (encoded & 0xFF) as u8;
+                        }
+                    }
                     self.set_drive_status(drive_stat::PAUSE);
                     is_data_read = true;
                 } else {
@@ -504,6 +582,7 @@ impl CdvdController {
             _ => USER_SECTOR_SIZE,
         };
         self.sector_buffer.clear();
+        self.sector_read_offset = 0;
         self.sector_buffer
             .reserve((clamped_count as usize) * block_size);
 
@@ -528,6 +607,8 @@ impl CdvdController {
                 })
             };
             if res.is_err() {
+                self.sector_buffer.clear();
+                self.sector_read_offset = 0;
                 self.error = 0x20; // SCECdErIPI
                 self.set_drive_status(drive_stat::PAUSE);
                 return false;
@@ -546,6 +627,7 @@ impl CdvdController {
         };
         let clamped_count = count.min(MAX_NCMD_SECTORS);
         self.sector_buffer.clear();
+        self.sector_read_offset = 0;
         self.sector_buffer
             .reserve((clamped_count as usize) * DVD_FRAMED_SECTOR_SIZE);
 
@@ -553,6 +635,8 @@ impl CdvdController {
         for idx in 0..clamped_count {
             let cur = lsn.saturating_add(idx);
             if disc.read_raw_sector(cur, &mut framed).is_err() {
+                self.sector_buffer.clear();
+                self.sector_read_offset = 0;
                 self.error = 0x20; // SCECdErIPI
                 self.set_drive_status(drive_stat::PAUSE);
                 return false;
@@ -744,6 +828,32 @@ impl CdvdController {
             0x1B => {
                 self.push_s_result(&[0x00]);
             }
+            // 0x21 WriteWakeUpTime (`cdvdman.c` L7755–7782, `FETCHED`): 8-byte alarm -> [stat]
+            0x21 => {
+                if plen >= 8 {
+                    self.wakeup_time.copy_from_slice(&params[..8]);
+                    self.push_s_result(&[0x00]);
+                } else {
+                    self.push_s_result(&[0x80]);
+                }
+            }
+            // 0x22 ReadWakeUpTime (`cdvdman.c` L7785–7817, `FETCHED`): [] -> [stat, reason, alarm[8]]
+            0x22 => {
+                let mut out = [0u8; 10];
+                out[0] = 0x00; // stat = OK
+                out[1] = 0x00; // wakeupreason = normal power-on
+                out[2..10].copy_from_slice(&self.wakeup_time);
+                self.push_s_result(&out);
+            }
+            // 0x24 RcBypassCtl (`cdvdman.c` L7873, `FETCHED`): [mode] -> [stat]
+            0x24 => {
+                if plen >= 1 {
+                    self.rc_bypass_mode = params[0];
+                    self.push_s_result(&[0x00]);
+                } else {
+                    self.push_s_result(&[0x80]);
+                }
+            }
             // 0x36 ReadRegionParams (`cdvdman.c` L7890, `H-CDVD-03` `GUESS`)
             0x36 => {
                 let rp = self.nvm.read_region_params();
@@ -832,6 +942,24 @@ mod tests {
         // 0x09 WriteRTC (7-byte ps2sdk payload) & read back
         let w = send_scmd(&mut ctrl, 0x09, &[0x59, 0x58, 0x23, 0x00, 0x15, 0x11, 0x26]);
         assert_eq!(w, vec![0x00]);
+
+        // 0x22 ReadWakeUpTime default (10 bytes, disabled alarm 0xFF) + 0x21 WriteWakeUpTime round-trip
+        let wu0 = send_scmd(&mut ctrl, 0x22, &[]);
+        assert_eq!(wu0, vec![0x00, 0x00, 0xFF, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            send_scmd(
+                &mut ctrl,
+                0x21,
+                &[0x30, 0x15, 0x08, 0x24, 0x11, 0x26, 0x34, 0x12]
+            ),
+            vec![0x00]
+        );
+        assert_eq!(
+            send_scmd(&mut ctrl, 0x22, &[]),
+            vec![0x00, 0x00, 0x30, 0x15, 0x08, 0x24, 0x11, 0x26, 0x34, 0x12]
+        );
+        assert_eq!(send_scmd(&mut ctrl, 0x24, &[0x01]), vec![0x00]);
+        assert_eq!(w, vec![0x00]);
         assert_eq!(
             send_scmd(&mut ctrl, 0x08, &[]),
             vec![0x00, 0x59, 0x58, 0x23, 0x00, 0x15, 0x11, 0x26]
@@ -907,5 +1035,52 @@ mod tests {
                 value: 0,
             })
         ));
+    }
+
+    #[test]
+    fn get_toc_sizes_nodisc_error_and_multichunk_dma_cursor() {
+        let mut ctrl = CdvdController::new();
+
+        // 1. GetToc with NoDisc reports SCECdErNODISC (0x12), N_STATUS = 0x41, and stages 0 bytes.
+        let _ = ctrl.write_reg(0x04, 0x09).unwrap();
+        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.last_error(), 0x12);
+        assert_eq!(ctrl.read_reg(0x05).unwrap(), 0x41);
+        assert_eq!(ctrl.read_reg(0x08).unwrap(), cdvd_istat::NCMD_COMPLETE);
+        assert_eq!(ctrl.staged_remaining(), 0);
+        ctrl.write_reg(0x08, 0x1F).unwrap();
+
+        // 2. Mount DVD -> GetToc stages 2064 bytes; HOWTO write when idle clears stale buffer.
+        let mut raw = vec![0u8; 2 * USER_SECTOR_SIZE];
+        raw[0..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        raw[USER_SECTOR_SIZE..USER_SECTOR_SIZE + 4].copy_from_slice(&0x1357_2468u32.to_le_bytes());
+        ctrl.attach_disc(Box::new(
+            IsoImage::from_reader(Cursor::new(raw)).expect("iso"),
+        ));
+        let _ = ctrl.write_reg(0x04, 0x09).unwrap();
+        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.last_error(), 0);
+        assert_eq!(ctrl.staged_remaining(), DVD_FRAMED_SECTOR_SIZE);
+        ctrl.write_reg(0x06, 128).unwrap(); // HOWTO write before next pre-arm clears stale bytes
+        assert_eq!(ctrl.staged_remaining(), 0);
+
+        // 3. ReadCd 2 sectors (4096 B) -> drain sector 0 via read_dma_word, then sector 1.
+        for &b in &[0u8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0] {
+            ctrl.write_reg(0x05, b).unwrap();
+        }
+        let _ = ctrl.write_reg(0x04, 0x06).unwrap();
+        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.staged_remaining(), 2 * USER_SECTOR_SIZE);
+        assert_eq!(ctrl.read_dma_word(), Some(0xCAFE_BABE));
+        for _ in 1..(USER_SECTOR_SIZE / 4) {
+            assert!(ctrl.read_dma_word().is_some());
+        }
+        assert_eq!(ctrl.staged_remaining(), USER_SECTOR_SIZE);
+        assert_eq!(ctrl.read_dma_word(), Some(0x1357_2468));
+        for _ in 1..(USER_SECTOR_SIZE / 4) {
+            assert!(ctrl.read_dma_word().is_some());
+        }
+        assert_eq!(ctrl.staged_remaining(), 0);
+        assert_eq!(ctrl.read_dma_word(), None);
     }
 }

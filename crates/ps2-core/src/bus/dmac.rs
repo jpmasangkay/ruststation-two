@@ -296,13 +296,15 @@ impl DmaFifoSink for SifRegs {
 
     #[inline(always)]
     fn can_accept_tte(&self) -> bool {
-        self.sif1_free() >= 2
+        self.sif1_free() >= 4
     }
 
     #[inline(always)]
     fn push_dma_tte(&mut self, lo: u32, hi: u32) {
         let _ = self.sif1_push_word(lo);
         let _ = self.sif1_push_word(hi);
+        let _ = self.sif1_push_word(0);
+        let _ = self.sif1_push_word(0);
     }
 }
 
@@ -344,6 +346,9 @@ pub struct EeDmac {
     // TODO(verify): `ps2tek` (`#dmacio`) documents `0x1000_F520` (`D_ENABLER`) and `0x1000_F590` (`D_ENABLEW`)
     // in the `0x1000_F5xx` block, but omits `0x1000_F500`; verify exact bit semantics on silicon.
     pub d_f500: u32,
+    /// `0x1000_F510`: EE `VU0` watchdog / core-coprocessor control latch (`H-EE-F510-01`, `GUESS`).
+    /// Written with `0` alongside clearing `INTC` bit 14 (`VU0WD`, `ps2tek` `#eeintc` L3122) during `# Initialize VU0 ...`.
+    pub d_f510: u32,
     /// `0x1000_F520` (`D_ENABLER`) / `0x1000_F590` (`D_ENABLEW`): Master DMA hold/suspend register
     /// (initialized to `0x1201` per `ps2tek` `https://psi-rockin.github.io/ps2tek/#dmacio`).
     pub d_enable: u32,
@@ -380,6 +385,7 @@ impl EeDmac {
             d_rbor: 0,
             d_stadr: 0,
             d_f500: 0,
+            d_f510: 0,
             d_enable: 0x1201,
             unimplemented_transfer: None,
             fifo_dma: [FifoDmaState {
@@ -479,12 +485,13 @@ impl EeDmac {
             0x1000_E050 => self.d_rbor,
             0x1000_E060 => self.d_stadr,
             0x1000_F500 => self.d_f500,
+            0x1000_F510 => self.d_f510,
             0x1000_F520 | 0x1000_F590 => self.d_enable,
             _ => 0,
         }
     }
 
-    /// Write a 32-bit DMAC register at `paddr` (`0x1000_8000..=0x1000_E060` or `0x1000_F500` / `0x1000_F590`),
+    /// Write a 32-bit DMAC register at `paddr` (`0x1000_8000..=0x1000_E060` or `0x1000_F500` / `0x1000_F510` / `0x1000_F590`),
     /// starting and scheduling any triggered DMA transfer.
     pub fn write32(
         &mut self,
@@ -501,7 +508,11 @@ impl EeDmac {
                 }
             }
             0x1000_E000 => {
+                let was_enabled = self.dma_enabled();
                 self.d_ctrl = val;
+                if !was_enabled && self.dma_enabled() {
+                    self.resume_suspended_channels(ram, scratchpad, scheduler);
+                }
             }
             0x1000_E010 => {
                 // Low 16 bits (`0xE3FF`) are Write-1-to-Clear; high 16 bits (`0x63FF_0000`) are Write-1-to-Toggle
@@ -530,13 +541,43 @@ impl EeDmac {
             0x1000_F500 => {
                 self.d_f500 = val;
             }
+            0x1000_F510 => {
+                self.d_f510 = val;
+            }
             0x1000_F520 => {
                 // `D_ENABLER` is read-only (`ps2tek` `#dmacio`).
             }
             0x1000_F590 => {
+                let was_enabled = self.dma_enabled();
                 self.d_enable = val;
+                if !was_enabled && self.dma_enabled() {
+                    self.resume_suspended_channels(ram, scratchpad, scheduler);
+                }
             }
             _ => {}
+        }
+    }
+
+    /// Kick any channels whose `CHCR.STR` was set while DMAC was globally disabled/suspended,
+    /// without resetting the cursor of FIFO channels paused mid-transfer (`phase != Idle`).
+    fn resume_suspended_channels(
+        &mut self,
+        ram: &mut [u8],
+        scratchpad: &mut [u8],
+        scheduler: &mut Scheduler,
+    ) {
+        for ch_idx in 0..DMAC_CHANNEL_COUNT {
+            if (self.channels[ch_idx].chcr & chcr_bits::STR) == 0 {
+                continue;
+            }
+            let is_fifo_ch =
+                ch_idx <= dmac_ch::GIF || ch_idx == dmac_ch::SIF0 || ch_idx == dmac_ch::SIF1;
+            if is_fifo_ch && self.fifo_dma[ch_idx].phase != FifoDmaPhase::Idle {
+                scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
+                scheduler.schedule(2, HardwareEventKind::DmacTick);
+            } else {
+                self.start_channel_transfer(ch_idx, ram, scratchpad, scheduler);
+            }
         }
     }
 
@@ -683,7 +724,7 @@ impl EeDmac {
             return ch.qwc == 0 || sif.sif0_len() >= 4;
         }
         match self.fifo_dma[dmac_ch::SIF0].phase {
-            FifoDmaPhase::Idle | FifoDmaPhase::ReadTag => sif.sif0_len() >= 2,
+            FifoDmaPhase::Idle | FifoDmaPhase::ReadTag => sif.sif0_len() >= 4,
             FifoDmaPhase::TransferData => ch.qwc == 0 || sif.sif0_len() >= 4,
             FifoDmaPhase::SendTte { .. } => false,
         }
@@ -740,11 +781,15 @@ impl EeDmac {
         match self.fifo_dma[ch_idx].phase {
             FifoDmaPhase::Idle | FifoDmaPhase::SendTte { .. } => false,
             FifoDmaPhase::ReadTag => {
-                if sif.sif0_len() < 2 {
+                if sif.sif0_len() < 4 {
                     return false;
                 }
-                let (Some(tag_lo), Some(tag_addr)) = (sif.sif0_pop_word(), sif.sif0_pop_word())
-                else {
+                let (Some(tag_lo), Some(tag_addr), Some(_pad0), Some(_pad1)) = (
+                    sif.sif0_pop_word(),
+                    sif.sif0_pop_word(),
+                    sif.sif0_pop_word(),
+                    sif.sif0_pop_word(),
+                ) else {
                     return false;
                 };
                 let qwc = tag_lo & 0xFFFF;

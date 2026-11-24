@@ -63,9 +63,10 @@ pub struct PcrtFrame {
 
 /// Compute the active display rectangle for a single PCRTC read circuit (`DISPLAY1` or `DISPLAY2`).
 ///
-/// Follows `Play!` (`Source/gs/GSHandler.cpp:1341-1370`, `FETCHED`):
-/// `width = (DW + 1) / (MAGH + 1)`, `height = (DH + 1) / (MAGV + 1)`, halving `y` and `height`
-/// when `SMODE2.INT == 1 && SMODE2.FFMD == 1` (interlaced frame-mode field readout).
+/// Follows `ps2sdk` (`GS_SET_SMODE2`, `FETCHED`) and `Play!` (`Source/gs/GSHandler.cpp:1341-1370`,
+/// `FETCHED`): `width = (DW + 1) / (MAGH + 1)`, `height = (DH + 1) / (MAGV + 1)`, halving `y` and
+/// `height` per CRT field when `SMODE2.INT == 1` (`FFMD = 0` Field mode reads every other VRAM line
+/// `ly * 2 + field`; `FFMD = 1` Frame mode reads every VRAM line `ly` sequentially).
 pub const fn circuit_rect(display: DisplayReg, smode2: Smode2Reg) -> Option<PcrtCircuitRect> {
     let magh = (display.magh() as u32) + 1;
     let magv = (display.magv() as u32) + 1;
@@ -74,7 +75,7 @@ pub const fn circuit_rect(display: DisplayReg, smode2: Smode2Reg) -> Option<Pcrt
     let width = ((display.dw() as u32) + 1) / magh;
     let mut height = ((display.dh() as u32) + 1) / magv;
 
-    if smode2.interlaced() && smode2.ffmd() {
+    if smode2.interlaced() {
         y /= 2;
         height /= 2;
     }
@@ -109,14 +110,14 @@ fn sample_circuit_rgba(
     dispfb: DispFbReg,
     lx: u32,
     ly: u32,
-    interlaced_frame: bool,
+    interlaced_field: bool,
     field: VsyncField,
 ) -> [u8; 4] {
     let Some(psm) = PixelFormat::from_raw(dispfb.psm_raw()) else {
         return [0, 0, 0, 0];
     };
     let sx = u32::from(dispfb.dbx()).wrapping_add(lx);
-    let row_off = if interlaced_frame {
+    let row_off = if interlaced_field {
         ly.wrapping_mul(2).wrapping_add(field as u32)
     } else {
         ly
@@ -162,6 +163,17 @@ fn merge_rgb_with_alpha(rc1: [u8; 3], secondary: [u8; 3], alpha_raw: u8) -> [u8;
     ]
 }
 
+/// Return `true` when at least one PCRTC read circuit (`EN1` or `EN2`) is enabled with non-zero
+/// output dimensions (pure `&self`, zero heap allocation).
+#[inline]
+pub const fn is_active(priv_display: &PrivilegedDisplayRegs) -> bool {
+    let pmode = priv_display.pmode;
+    let smode2 = priv_display.smode2;
+    let en1_ok = pmode.en1() && circuit_rect(priv_display.display1, smode2).is_some();
+    let en2_ok = pmode.en2() && circuit_rect(priv_display.display2, smode2).is_some();
+    en1_ok || en2_ok
+}
+
 /// Resolve the displayed RGB888 PCRTC frame from `priv_display` registers and 4 MB `vram`.
 ///
 /// Returns `None` if neither `PMODE.EN1` nor `PMODE.EN2` is enabled or if all active display
@@ -173,7 +185,8 @@ pub fn readout_frame(
 ) -> Option<PcrtFrame> {
     let pmode = priv_display.pmode;
     let smode2 = priv_display.smode2;
-    let interlaced_frame = smode2.interlaced() && smode2.ffmd();
+    // `SMODE2.FFMD`: `0 = FIELD` (read every other line `ly * 2 + field`), `1 = FRAME` (read every line `ly`).
+    let interlaced_field = smode2.interlaced() && !smode2.ffmd();
 
     let rect1 = if pmode.en1() {
         circuit_rect(priv_display.display1, smode2)
@@ -238,7 +251,7 @@ pub fn readout_frame(
                         priv_display.dispfb1,
                         sx - r1.x,
                         sy - r1.y,
-                        interlaced_frame,
+                        interlaced_field,
                         field,
                     ))
                 } else {
@@ -257,7 +270,7 @@ pub fn readout_frame(
                         priv_display.dispfb2,
                         sx - r2.x,
                         sy - r2.y,
-                        interlaced_frame,
+                        interlaced_field,
                         field,
                     ))
                 } else {
@@ -392,25 +405,41 @@ mod tests {
     }
 
     #[test]
-    fn pcrtc_interlaced_frame_mode_selects_even_and_odd_scanlines_and_handles_16_24bit() {
+    fn pcrtc_interlaced_field_and_frame_modes_select_correct_scanlines_and_handle_16_24bit() {
         let mut gs = GsState::new();
-        // Write row 0 (even) = red, row 1 (odd) = green in PSMCT16 (0x801F red, 0x83E0 green).
+        // Write row 0 = red, row 1 = green, row 2 = blue in PSMCT16.
         gs.vram
             .write_pixel_raw(PixelFormat::Psmct16, 0, 1, 0, 0, 0x801F);
         gs.vram
             .write_pixel_raw(PixelFormat::Psmct16, 0, 1, 0, 1, 0x83E0);
+        gs.vram
+            .write_pixel_raw(PixelFormat::Psmct16, 0, 1, 0, 2, 0xFC00);
 
+        // Case 1: INT=1, FFMD=0 (FIELD mode: read every other line `ly * 2 + field`).
+        // DH=3 (4 CRT lines -> 2 lines per field): Even reads rows (0, 2), Odd reads rows (1, 3).
         gs.write_privileged_display(0x0000, make_pmode(true, false, true, true, 0xFF));
-        gs.write_privileged_display(0x0020, 0x3); // INT=1, FFMD=1 (Frame interlace)
+        gs.write_privileged_display(0x0020, 0x1); // INT=1, FFMD=0 (Field interlace)
         gs.write_privileged_display(0x0070, make_dispfb(0, 1, PixelFormat::Psmct16, 0, 0));
-        gs.write_privileged_display(0x0080, make_display(0, 0, 0, 0, 0, 1)); // 1x2 -> 1x1 per field
+        gs.write_privileged_display(0x0080, make_display(0, 0, 0, 0, 0, 3)); // 1x4 -> 1x2 per field
 
-        let even = gs.readout_pcrtc_frame(VsyncField::Even).expect("even");
-        let odd = gs.readout_pcrtc_frame(VsyncField::Odd).expect("odd");
-        assert_eq!((even.width, even.height), (1, 1));
-        assert_eq!((odd.width, odd.height), (1, 1));
-        assert_eq!(&even.rgb[0..3], &[0xF8, 0x00, 0x00]); // 31 << 3 = 0xF8
-        assert_eq!(&odd.rgb[0..3], &[0x00, 0xF8, 0x00]);
+        let even_field = gs.readout_pcrtc_frame(VsyncField::Even).expect("even field");
+        let odd_field = gs.readout_pcrtc_frame(VsyncField::Odd).expect("odd field");
+        assert_eq!((even_field.width, even_field.height), (1, 2));
+        assert_eq!((odd_field.width, odd_field.height), (1, 2));
+        assert_eq!(&even_field.rgb[0..3], &[0xF8, 0x00, 0x00]); // row 0 = red
+        assert_eq!(&even_field.rgb[3..6], &[0x00, 0x00, 0xF8]); // row 2 = blue
+        assert_eq!(&odd_field.rgb[0..3], &[0x00, 0xF8, 0x00]); // row 1 = green
+
+        // Case 2: INT=1, FFMD=1 (FRAME mode: read every line `ly` sequentially from half-height buffer).
+        // Used by retail BIOS `OSDSYS` (`640x224` NTSC / `640x256` PAL double-buffered in VRAM).
+        gs.write_privileged_display(0x0020, 0x3); // INT=1, FFMD=1 (Frame interlace)
+        let even_frame = gs.readout_pcrtc_frame(VsyncField::Even).expect("even frame");
+        let odd_frame = gs.readout_pcrtc_frame(VsyncField::Odd).expect("odd frame");
+        assert_eq!((even_frame.width, even_frame.height), (1, 2));
+        assert_eq!((odd_frame.width, odd_frame.height), (1, 2));
+        assert_eq!(&even_frame.rgb[0..3], &[0xF8, 0x00, 0x00]); // row 0 = red
+        assert_eq!(&even_frame.rgb[3..6], &[0x00, 0xF8, 0x00]); // row 1 = green (NOT row 2!)
+        assert_eq!(even_frame.rgb, odd_frame.rgb);
 
         // Verify PSMCT24 scanout with MMOD=0 uses unity alpha 0x80 (undimmed).
         gs.vram

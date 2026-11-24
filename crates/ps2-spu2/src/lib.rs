@@ -317,6 +317,13 @@ mod tests {
         assert_ne!(spu.read16(0x0344) & statx_bits::DMA_READY, 0);
         spu.write16(0x019A, core_attr::CORE_ENABLE | core_attr::UNMUTE);
         assert_eq!(spu.read16(0x0344) & 0x7FF, 0);
+
+        // Second 2 KB SSBUS SPU2 window (`0x0800..=0x0FFF`, e.g. `scph10000` `LIBSD` `0x0B60`/`0x0B62`)
+        // ignores writes and reads `0` without aliasing Core 0 registers (`0x0360` / `0x0760`).
+        spu.write16(0x0B60, 0x1234);
+        spu.write16(0x0B62, 0x5678);
+        assert_eq!(spu.read16(0x0B60), 0);
+        assert_eq!(spu.read16(0x0760), 0x3FFF);
     }
 
     #[test]

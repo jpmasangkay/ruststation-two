@@ -5,3 +5,23 @@
 *.gs.xz
 *.gs.zst
 *.p2s
+
+# Defensive guardrails against accidental BIOS, disc, or memory-card drops outside local/
+*.bin
+*.rom0
+*.rom1
+*.rom2
+*.erom
+*.nvm
+*.mec
+*.iso
+*.cue
+*.chd
+*.cso
+*.ps2
+*.mcd
+
+# OS metadata
+.DS_Store
+Thumbs.db
+

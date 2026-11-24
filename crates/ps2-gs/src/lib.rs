@@ -127,6 +127,12 @@ impl GsState {
         self.regs.load_privileged_snapshot(regs_8k)
     }
 
+    /// Return `true` if PCRTC display scanout (`EN1` or `EN2`) is active with non-zero dimensions.
+    #[inline]
+    pub const fn is_pcrtc_active(&self) -> bool {
+        pcrtc::is_active(&self.regs.priv_display)
+    }
+
     /// Resolve the displayed RGB888 PCRTC frame from `PMODE`/`SMODE2`/`DISPFB`/`DISPLAY`/`BGCOLOR`.
     pub fn readout_pcrtc_frame(&self, field: VsyncField) -> Option<PcrtFrame> {
         pcrtc::readout_frame(&self.regs.priv_display, &self.vram, field)

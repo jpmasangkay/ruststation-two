@@ -68,6 +68,8 @@ pub struct GsPrivilegedStub {
     pub internal_write_count: u64,
     /// Total `HWREG` (`0x54`) writes accepted (`IMAGE` mode).
     pub hwreg_write_count: u64,
+    /// Monotonic count of `VBlankStart` boundaries observed by the GS (`on_vblank_start`).
+    pub vblank_count: u64,
 }
 
 impl Default for GsPrivilegedStub {
@@ -101,6 +103,7 @@ impl GsPrivilegedStub {
             core: ps2_gs::GsState::new(),
             internal_write_count: 0,
             hwreg_write_count: 0,
+            vblank_count: 0,
         }
     }
 
@@ -194,6 +197,7 @@ impl GsPrivilegedStub {
     pub fn on_vblank_start(&mut self) {
         self.csr ^= 1 << 13;
         self.csr |= 1 << 3;
+        self.vblank_count = self.vblank_count.wrapping_add(1);
     }
 
     /// Set `GS_CSR.HSINT` (bit 2) on HBlank (`ps2sdk` `ee/libgs/include/libgs.h`, `FETCHED`).
