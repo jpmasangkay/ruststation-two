@@ -23,6 +23,7 @@
 //!     on `MADR` after every slice, including the final slice).
 
 use crate::bus::gs_stub::GsPrivilegedStub;
+use crate::bus::ipu::IpuUnit;
 use crate::bus::sif::SifRegs;
 use crate::gif::GifUnit;
 use crate::scheduler::{HardwareEventKind, Scheduler};
@@ -308,6 +309,31 @@ impl DmaFifoSink for SifRegs {
     }
 }
 
+impl DmaFifoSink for IpuUnit {
+    #[inline(always)]
+    fn supports_tte(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn can_accept_qwc(&self) -> bool {
+        self.in_fifo_free_qwc() > 0
+    }
+
+    #[inline(always)]
+    fn push_dma_qwc(&mut self, qwc: ps2_common::Reg128) {
+        self.push_in_fifo_qwc(qwc);
+    }
+
+    #[inline(always)]
+    fn can_accept_tte(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn push_dma_tte(&mut self, _lo: u32, _hi: u32) {}
+}
+
 /// Outcome of advancing one Source Chain tag via [`EeDmac::step_source_chain_tag`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SourceChainTagStep {
@@ -570,8 +596,7 @@ impl EeDmac {
             if (self.channels[ch_idx].chcr & chcr_bits::STR) == 0 {
                 continue;
             }
-            let is_fifo_ch =
-                ch_idx <= dmac_ch::GIF || ch_idx == dmac_ch::SIF0 || ch_idx == dmac_ch::SIF1;
+            let is_fifo_ch = ch_idx <= dmac_ch::SIF1;
             if is_fifo_ch && self.fifo_dma[ch_idx].phase != FifoDmaPhase::Idle {
                 scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
                 scheduler.schedule(2, HardwareEventKind::DmacTick);
@@ -641,12 +666,15 @@ impl EeDmac {
         ch_idx < DMAC_CHANNEL_COUNT && (self.channels[ch_idx].chcr & chcr_bits::STR) != 0
     }
 
-    /// Return `true` when any FIFO channel (`VIF0`, `VIF1`, `GIF`, `SIF0`, or `SIF1`) currently has `CHCR.STR == 1`.
+    /// Return `true` when any FIFO channel (`VIF0`, `VIF1`, `GIF`, `fromIPU`, `toIPU`, `SIF0`, or `SIF1`)
+    /// currently has `CHCR.STR == 1`.
     #[inline(always)]
     pub const fn has_active_fifo_transfer(&self) -> bool {
         ((self.channels[dmac_ch::VIF0].chcr
             | self.channels[dmac_ch::VIF1].chcr
             | self.channels[dmac_ch::GIF].chcr
+            | self.channels[dmac_ch::FROM_IPU].chcr
+            | self.channels[dmac_ch::TO_IPU].chcr
             | self.channels[dmac_ch::SIF0].chcr
             | self.channels[dmac_ch::SIF1].chcr)
             & chcr_bits::STR)
@@ -708,6 +736,102 @@ impl EeDmac {
             return false;
         }
         self.fifo_channel_can_step_inner(dmac_ch::GIF, gif)
+    }
+
+    /// Return `true` if `D3` (`fromIPU`, `IPU_out_FIFO -> EE RAM/SPR`) is active and can pull a QWC.
+    pub fn from_ipu_channel_can_step(&self, ipu: &IpuUnit) -> bool {
+        if !self.dma_enabled() {
+            return false;
+        }
+        let ch = &self.channels[dmac_ch::FROM_IPU];
+        if (ch.chcr & chcr_bits::STR) == 0 || ch.mode() != 0 {
+            return false;
+        }
+        ch.qwc == 0 || ipu.out_fifo_qwc() > 0
+    }
+
+    /// Return `true` if `D4` (`toIPU`, `EE RAM/SPR -> IPU_in_FIFO`) is active and can push a tag/QWC.
+    pub fn to_ipu_channel_can_step(&self, ipu: &IpuUnit) -> bool {
+        if !self.dma_enabled() {
+            return false;
+        }
+        let ch = &self.channels[dmac_ch::TO_IPU];
+        if (ch.chcr & chcr_bits::STR) == 0 || ch.mode() > 1 {
+            return false;
+        }
+        self.fifo_channel_can_step_inner(dmac_ch::TO_IPU, ipu)
+    }
+
+    /// Advance `D3` (`fromIPU`, `0x1000_B000`) by at most one BUSCLK beat (`1` QWC from `IPU_out_FIFO`
+    /// into EE RDRAM or Scratchpad via bit 31). Updates `D_STADR` when `D_CTRL.STS == 3` (`fromIPU`)
+    /// and sets `D_STAT.CIS3` on completion (`ps2tek` `#dmacio`, `ps2sdk` `libmpeg_core.c` L618).
+    pub fn step_from_ipu_channel(
+        &mut self,
+        ipu: &mut IpuUnit,
+        ram: &mut [u8],
+        scratchpad: &mut [u8],
+    ) -> bool {
+        if !self.dma_enabled() {
+            return false;
+        }
+        let ch_idx = dmac_ch::FROM_IPU;
+        if (self.channels[ch_idx].chcr & chcr_bits::STR) == 0 {
+            self.fifo_dma[ch_idx] = FifoDmaState::default();
+            return false;
+        }
+        if self.channels[ch_idx].mode() != 0 {
+            return false;
+        }
+        let qwc_left = self.channels[ch_idx].qwc;
+        if qwc_left == 0 {
+            self.complete_channel(ch_idx);
+            self.fifo_dma[ch_idx] = FifoDmaState::default();
+            return true;
+        }
+        let Some(qwc) = ipu.pop_out_fifo_qwc() else {
+            return false;
+        };
+        let dst_addr = self.channels[ch_idx].madr;
+        write_dest_qwc(ram, scratchpad, dst_addr, qwc);
+
+        let update_stadr_sts = ((self.d_ctrl & d_ctrl_bits::STS_MASK) >> 4) == 3;
+        let (new_madr, done_qwc) = {
+            let ch = &mut self.channels[ch_idx];
+            let spr_bit = dst_addr & 0x8000_0000;
+            ch.madr = spr_bit | (dst_addr.wrapping_add(16) & 0x7FFF_FFF0);
+            ch.qwc = qwc_left - 1;
+            (ch.madr & 0x7FFF_FFF0, ch.qwc == 0)
+        };
+        if update_stadr_sts {
+            self.d_stadr = new_madr;
+        }
+        if done_qwc {
+            self.complete_channel(ch_idx);
+            self.fifo_dma[ch_idx] = FifoDmaState::default();
+        }
+        true
+    }
+
+    /// Advance `D4` (`toIPU`, `0x1000_B400`) by at most one BUSCLK beat (`1` source-chain tag or
+    /// `1` QWC into `IPU_in_FIFO`), raising `D_STAT.CIS4` on completion.
+    pub fn step_to_ipu_channel(
+        &mut self,
+        ipu: &mut IpuUnit,
+        ram: &[u8],
+        scratchpad: &[u8],
+    ) -> bool {
+        if !self.dma_enabled() {
+            return false;
+        }
+        let ch = &self.channels[dmac_ch::TO_IPU];
+        if (ch.chcr & chcr_bits::STR) == 0 {
+            self.fifo_dma[dmac_ch::TO_IPU] = FifoDmaState::default();
+            return false;
+        }
+        if ch.mode() > 1 {
+            return false;
+        }
+        self.step_fifo_channel_inner(dmac_ch::TO_IPU, ipu, ram, scratchpad)
     }
 
     /// Return `true` if `D5` (`SIF0`, `IOP -> EE`) is active and has enough words in `sif0_fifo`
@@ -1081,7 +1205,7 @@ impl EeDmac {
         scratchpad: &mut [u8],
         scheduler: &mut Scheduler,
     ) {
-        if ch_idx <= dmac_ch::GIF || ch_idx == dmac_ch::SIF0 || ch_idx == dmac_ch::SIF1 {
+        if ch_idx <= dmac_ch::SIF1 {
             let is_chain = self.channels[ch_idx].mode() == 1;
             self.fifo_dma[ch_idx] = FifoDmaState {
                 phase: if is_chain {
@@ -1141,6 +1265,42 @@ impl EeDmac {
                 scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
                 scheduler.schedule(2, HardwareEventKind::DmacTick);
             }
+            dmac_ch::FROM_IPU => {
+                let ch = &self.channels[ch_idx];
+                // `fromIPU` (`D3`) supports Normal mode (`MOD == 0`) only (`ps2tek` `#dmacio`,
+                // `libmpeg_core.c` L620, `Play!` `DMAC.cpp`).
+                if ch.mode() != 0 {
+                    self.fifo_dma[ch_idx] = FifoDmaState::default();
+                    self.unimplemented_transfer = Some(UnimplementedDmaTransfer {
+                        channel: ch_idx as u8,
+                        channel_name: DmaChannel::name(ch_idx),
+                        chcr: ch.chcr,
+                        madr: ch.madr,
+                        qwc: ch.qwc,
+                        tadr: ch.tadr,
+                    });
+                    return;
+                }
+                scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
+                scheduler.schedule(2, HardwareEventKind::DmacTick);
+            }
+            dmac_ch::TO_IPU => {
+                let ch = &self.channels[ch_idx];
+                if ch.mode() > 1 {
+                    self.fifo_dma[ch_idx] = FifoDmaState::default();
+                    self.unimplemented_transfer = Some(UnimplementedDmaTransfer {
+                        channel: ch_idx as u8,
+                        channel_name: DmaChannel::name(ch_idx),
+                        chcr: ch.chcr,
+                        madr: ch.madr,
+                        qwc: ch.qwc,
+                        tadr: ch.tadr,
+                    });
+                    return;
+                }
+                scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
+                scheduler.schedule(2, HardwareEventKind::DmacTick);
+            }
             dmac_ch::SIF0 | dmac_ch::SIF1 => {
                 let ch = &self.channels[ch_idx];
                 if ch.mode() > 1 {
@@ -1180,8 +1340,7 @@ impl EeDmac {
                 }
             }
             _ => {
-                // Channels 3..=7 (`fromIPU`, `toIPU`, `SIF0`, `SIF1`, `SIF2`)
-                // are not yet wired in Step 4; record an explicit unimplemented-transfer error.
+                // Channel 7 (`SIF2`) is not yet wired; record an explicit unimplemented-transfer error.
                 let ch = &self.channels[ch_idx];
                 self.unimplemented_transfer = Some(UnimplementedDmaTransfer {
                     channel: ch_idx as u8,
@@ -1658,17 +1817,40 @@ mod tests {
         let mut spr = vec![0u8; SCRATCHPAD_SIZE];
         let mut sched = Scheduler::new();
 
-        // Attempt to start a fromIPU (channel 3, 0x1000_B000) transfer.
+        // Attempt to start a SIF2 (channel 7, 0x1000_C800) transfer.
+        dmac.write32(0x1000_C810, 0x0010_0000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_C820, 4, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_C800, chcr_bits::STR, &mut ram, &mut spr, &mut sched);
+
+        assert_eq!(
+            dmac.unimplemented_transfer,
+            Some(UnimplementedDmaTransfer {
+                channel: 7,
+                channel_name: "SIF2",
+                chcr: chcr_bits::STR,
+                madr: 0x0010_0000,
+                qwc: 4,
+                tadr: 0,
+            })
+        );
+
+        // `fromIPU` (channel 3) Chain mode (`MOD == 1`) is hardware-unsupported and stays fail-fast.
+        dmac.unimplemented_transfer = None;
         dmac.write32(0x1000_B010, 0x0010_0000, &mut ram, &mut spr, &mut sched);
         dmac.write32(0x1000_B020, 4, &mut ram, &mut spr, &mut sched);
-        dmac.write32(0x1000_B000, chcr_bits::STR, &mut ram, &mut spr, &mut sched);
-
+        dmac.write32(
+            0x1000_B000,
+            (1 << 2) | chcr_bits::STR,
+            &mut ram,
+            &mut spr,
+            &mut sched,
+        );
         assert_eq!(
             dmac.unimplemented_transfer,
             Some(UnimplementedDmaTransfer {
                 channel: 3,
                 channel_name: "fromIPU",
-                chcr: chcr_bits::STR,
+                chcr: (1 << 2) | chcr_bits::STR,
                 madr: 0x0010_0000,
                 qwc: 4,
                 tadr: 0,

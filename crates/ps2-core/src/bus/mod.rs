@@ -43,7 +43,7 @@ pub use dmac::{DmaChannel, EeDmac, UnimplementedDmaTransfer};
 pub use gs_stub::GsPrivilegedStub;
 pub use intc::{EeIntc, IntcFlags, IopIntc, IopIrqFlags};
 pub use iop_timers::IopTimers;
-pub use ipu::{IpuCmdOutcome, IpuUnit};
+pub use ipu::{IpuCmdOutcome, IpuStepResult, IpuUnit};
 pub use rdram_mch::RdramMch;
 pub use sif::SifRegs;
 pub use sio2::{DualShock2State, MemCardError, Sio2Controller, Sio2MemCardSlot, MC_IMAGE_SIZE};
@@ -895,6 +895,12 @@ impl Bus {
                         }
                         Reg128::ZERO
                     }
+                    0x1000_7000 => {
+                        let qwc = self.ipu.pop_out_fifo_qwc().unwrap_or(Reg128::ZERO);
+                        let _ = self.step_ipu();
+                        self.schedule_dmac_tick_if_needed();
+                        qwc
+                    }
                     _ => {
                         let lo = self.read_mmio64(addr);
                         let hi = self.read_mmio64(addr.wrapping_add(8));
@@ -1103,6 +1109,8 @@ impl Bus {
                     }
                     0x1000_7010 => {
                         self.ipu.push_in_fifo_qwc(val);
+                        let _ = self.step_ipu();
+                        self.schedule_dmac_tick_if_needed();
                     }
                     _ => {
                         self.write_mmio64(addr, val.lo_u64());
@@ -1829,7 +1837,21 @@ impl Bus {
         }
     }
 
-    /// Advance scheduler-driven peripheral DMAC channels (`VIF0`, `VIF1`, `GIF`, `SIF0`, `SIF1`) by 1 BUSCLK beat.
+    /// Advance any active incremental `IPU` command, asserting `IntcFlags::IPU` on completion.
+    #[inline]
+    fn step_ipu(&mut self) -> bool {
+        match self.ipu.step() {
+            IpuStepResult::Idle => false,
+            IpuStepResult::InProgress { progressed } => progressed,
+            IpuStepResult::Completed => {
+                self.intc.raise_irq(IntcFlags::IPU);
+                true
+            }
+        }
+    }
+
+    /// Advance scheduler-driven peripheral DMAC channels (`VIF0`, `VIF1`, `GIF`, `fromIPU`, `toIPU`,
+    /// `SIF0`, `SIF1`) and active `IPU` decoding by 1 BUSCLK beat.
     #[inline]
     fn tick_dmac_once(&mut self) -> bool {
         let mut progressed = false;
@@ -1850,6 +1872,14 @@ impl Bus {
         progressed |= self
             .dmac
             .step_gif_channel(&mut self.gif, &self.ram, &self.scratchpad);
+        progressed |= self
+            .dmac
+            .step_to_ipu_channel(&mut self.ipu, &self.ram, &self.scratchpad);
+        progressed |= self.step_ipu();
+        progressed |=
+            self.dmac
+                .step_from_ipu_channel(&mut self.ipu, &mut self.ram, &mut self.scratchpad);
+        progressed |= self.step_ipu();
         progressed |= self.step_iop_sif0();
         progressed |=
             self.dmac
@@ -1870,6 +1900,9 @@ impl Bus {
                 .dmac
                 .vif_channel_can_step(dmac::dmac_ch::VIF1, &self.vif1, &self.gs)
             || self.dmac.gif_channel_can_step(&self.gif)
+            || self.dmac.from_ipu_channel_can_step(&self.ipu)
+            || self.dmac.to_ipu_channel_can_step(&self.ipu)
+            || self.ipu.can_step()
             || self.iop_sif0_can_step()
             || self.dmac.sif0_channel_can_step(&self.sif)
             || self.dmac.sif1_channel_can_step(&self.sif)
@@ -2161,6 +2194,12 @@ impl Bus {
                 }
                 0
             }
+            0x1000_7000..=0x1000_700C => {
+                let val = self.ipu.pop_out_fifo_u32();
+                let _ = self.step_ipu();
+                self.schedule_dmac_tick_if_needed();
+                val
+            }
             0x1000_8000..=0x1000_E060 | 0x1000_F500 | 0x1000_F510 | 0x1000_F520 | 0x1000_F590 => {
                 self.dmac.read32(paddr)
             }
@@ -2203,6 +2242,12 @@ impl Bus {
     fn read_mmio64(&mut self, paddr: u32) -> u64 {
         match paddr {
             0x1000_2000..=0x1000_203F => self.ipu.read64(paddr),
+            0x1000_7000 | 0x1000_7008 => {
+                let val = self.ipu.pop_out_fifo_u64();
+                let _ = self.step_ipu();
+                self.schedule_dmac_tick_if_needed();
+                val
+            }
             0x1200_0000..=0x1200_1FFF => self.gs.read64(paddr),
             _ => {
                 let lo = u64::from(self.read_mmio32(paddr));
@@ -2351,13 +2396,23 @@ impl Bus {
         match paddr {
             0x1000_0000..=0x1000_1FFF => self.timers.write32(paddr, val),
             0x1000_2000..=0x1000_203F => match paddr & 0x3C {
-                0x00 => {
-                    if let IpuCmdOutcome::UnimplementedOpcode(_) = self.ipu.write_cmd(val) {
+                0x00 => match self.ipu.write_cmd(val) {
+                    IpuCmdOutcome::Completed => {
+                        self.intc.raise_irq(IntcFlags::IPU);
+                        self.schedule_dmac_tick_if_needed();
+                    }
+                    IpuCmdOutcome::Pending => {
+                        self.schedule_dmac_tick_if_needed();
+                    }
+                    IpuCmdOutcome::UnimplementedOpcode(_) => {
                         self.record_unimplemented_ee_reg(paddr, 4, true, val);
                     }
-                }
-                0x10 if self.ipu.write_ctrl(val) => {
-                    self.intc.raise_irq(IntcFlags::IPU);
+                },
+                0x10 => {
+                    if self.ipu.write_ctrl(val) {
+                        self.intc.raise_irq(IntcFlags::IPU);
+                    }
+                    self.schedule_dmac_tick_if_needed();
                 }
                 _ => {}
             },
@@ -2400,6 +2455,8 @@ impl Bus {
             }
             0x1000_7010..=0x1000_701C => {
                 self.ipu.push_in_fifo_u32(val);
+                let _ = self.step_ipu();
+                self.schedule_dmac_tick_if_needed();
             }
             0x1000_8000..=0x1000_E060 | 0x1000_F500 | 0x1000_F510 | 0x1000_F520 | 0x1000_F590 => {
                 self.dmac.write32(
@@ -2411,7 +2468,13 @@ impl Bus {
                 );
                 if matches!(
                     paddr,
-                    0x1000_8000 | 0x1000_9000 | 0x1000_A000 | 0x1000_C000 | 0x1000_C400
+                    0x1000_8000
+                        | 0x1000_9000
+                        | 0x1000_A000
+                        | 0x1000_B000
+                        | 0x1000_B400
+                        | 0x1000_C000
+                        | 0x1000_C400
                 ) && (val & dmac::chcr_bits::STR) != 0
                 {
                     self.scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
@@ -2468,18 +2531,30 @@ impl Bus {
     fn write_mmio64(&mut self, paddr: u32, val: u64) {
         match paddr {
             0x1000_2000..=0x1000_203F => match paddr & 0x38 {
-                0x00 => {
-                    if let IpuCmdOutcome::UnimplementedOpcode(_) = self.ipu.write_cmd(val as u32) {
+                0x00 => match self.ipu.write_cmd(val as u32) {
+                    IpuCmdOutcome::Completed => {
+                        self.intc.raise_irq(IntcFlags::IPU);
+                        self.schedule_dmac_tick_if_needed();
+                    }
+                    IpuCmdOutcome::Pending => {
+                        self.schedule_dmac_tick_if_needed();
+                    }
+                    IpuCmdOutcome::UnimplementedOpcode(_) => {
                         self.record_unimplemented_ee_reg(paddr, 8, true, val as u32);
                     }
-                }
-                0x10 if self.ipu.write_ctrl(val as u32) => {
-                    self.intc.raise_irq(IntcFlags::IPU);
+                },
+                0x10 => {
+                    if self.ipu.write_ctrl(val as u32) {
+                        self.intc.raise_irq(IntcFlags::IPU);
+                    }
+                    self.schedule_dmac_tick_if_needed();
                 }
                 _ => {}
             },
             0x1000_7010..=0x1000_7018 => {
                 self.ipu.push_in_fifo_u64(val);
+                let _ = self.step_ipu();
+                self.schedule_dmac_tick_if_needed();
             }
             0x1200_0000..=0x1200_1FFF => {
                 self.gs.write64(paddr, val);
@@ -5394,5 +5469,264 @@ mod tests {
         assert_eq!(bus.vtlb.translate(0x4100_0000).target, VtlbTarget::Ram);
         assert_eq!(bus.vtlb.translate(0x4100_0000).offset, 0x0030_0000);
         assert_eq!(bus.vtlb.translate(0x4000_0000).target, VtlbTarget::Ram);
+    }
+
+    /// Encode a clean-room synthetic 2-macroblock `IDEC` MPEG-2 slice bitstream:
+    /// MB 0 -> `Y = 235` (studio white `255, 255, 255`), MB 1 -> `Y = 16` (studio black `0, 0, 0`),
+    /// followed by `0x0000_01B7` start code, padded to 16-byte QWCs.
+    fn build_synthetic_idec_two_mb_stream() -> Vec<u8> {
+        struct Bw {
+            bytes: Vec<u8>,
+            cur: u8,
+            used: u8,
+        }
+        impl Bw {
+            fn push(&mut self, val: u32, bits: u8) {
+                for s in (0..bits).rev() {
+                    self.cur = (self.cur << 1) | (((val >> s) & 1) as u8);
+                    self.used += 1;
+                    if self.used == 8 {
+                        self.bytes.push(self.cur);
+                        self.cur = 0;
+                        self.used = 0;
+                    }
+                }
+            }
+            fn push_dc(&mut self, is_luma: bool, diff: i16) {
+                let size = if diff == 0 {
+                    0u8
+                } else {
+                    (16 - diff.unsigned_abs().leading_zeros()) as u8
+                };
+                let table = if is_luma {
+                    ipu::tables::DC_SIZE_LUMA_TABLE
+                } else {
+                    ipu::tables::DC_SIZE_CHROMA_TABLE
+                };
+                let entry = table.iter().find(|e| e.value == u32::from(size)).unwrap();
+                self.push(u32::from(entry.code), entry.bits);
+                if size > 0 {
+                    let raw = if diff > 0 {
+                        diff as u32
+                    } else {
+                        (i32::from(diff) + (1 << size) - 1) as u32
+                    };
+                    self.push(raw, size);
+                }
+            }
+        }
+        let mut bw = Bw {
+            bytes: Vec::new(),
+            cur: 0,
+            used: 0,
+        };
+
+        // MB 0: MBTYPE(I)=`1`, Y0..Y3 = 235 (+107 from 128), Cb/Cr = 128 (0)
+        bw.push(0b1, 1);
+        for d in [107i16, 0, 0, 0] {
+            bw.push_dc(true, d);
+            bw.push(0b10, 2); // Table 0 EOB
+        }
+        for _ in 0..2 {
+            bw.push_dc(false, 0);
+            bw.push(0b10, 2);
+        }
+
+        // MBAI = 1 (`1`), MB 1: MBTYPE(I)=`1`, Y0..Y3 = 16 (-219 from 235), Cb/Cr = 128 (0)
+        bw.push(0b1, 1);
+        bw.push(0b1, 1);
+        for d in [-219i16, 0, 0, 0] {
+            bw.push_dc(true, d);
+            bw.push(0b10, 2);
+        }
+        for _ in 0..2 {
+            bw.push_dc(false, 0);
+            bw.push(0b10, 2);
+        }
+
+        // Align to byte boundary and emit `0x0000_01B7` start code.
+        if bw.used != 0 {
+            let pad = 8 - bw.used;
+            bw.push(0, pad);
+        }
+        bw.push(0x0000_01B7, 32);
+        while !bw.bytes.len().is_multiple_of(16) {
+            bw.bytes.push(0);
+        }
+        bw.bytes
+    }
+
+    #[test]
+    fn ee_dmac_d4_source_chain_ipu_idec_and_d3_from_ipu_end_to_end() {
+        let mut bus = Bus::new();
+        let stream = build_synthetic_idec_two_mb_stream();
+        let total_qwc = (stream.len() / 16) as u16;
+        assert!(total_qwc >= 1);
+
+        // Place bitstream in RDRAM split across two Source Chain tags (`REF` + `END`) to exercise
+        // D4 (`toIPU`) Source Chain mode alongside multi-QWC FIFO backpressure on D3 (`fromIPU`).
+        let payload_addr = 0x0010_0000u32;
+        let chain_addr = 0x0011_0000u32;
+        let dst_addr = 0x0012_0000u32;
+        let first_qwc = (total_qwc / 2).max(1);
+        let second_qwc = total_qwc.saturating_sub(first_qwc);
+
+        bus.ram[payload_addr as usize..payload_addr as usize + stream.len()]
+            .copy_from_slice(&stream);
+
+        // Tag 0 (`REF` = ID 3) at `chain_addr`: points to first slice of bitstream.
+        let tag0_lo = u32::from(first_qwc) | (3u32 << 28);
+        write_le_u32(&mut bus.ram, chain_addr as usize, tag0_lo);
+        write_le_u32(&mut bus.ram, chain_addr as usize + 4, payload_addr);
+
+        // Tag 1 (`END` = ID 7) at `chain_addr + 16`: inline remaining QWCs (if any) + trailing padding QWC.
+        let end_qwc = second_qwc.max(1);
+        let tag1_lo = u32::from(end_qwc) | (7u32 << 28);
+        write_le_u32(&mut bus.ram, chain_addr as usize + 16, tag1_lo);
+        write_le_u32(&mut bus.ram, chain_addr as usize + 20, 0);
+        if second_qwc > 0 {
+            let off = usize::from(first_qwc) * 16;
+            bus.ram
+                [chain_addr as usize + 32..chain_addr as usize + 32 + usize::from(second_qwc) * 16]
+                .copy_from_slice(&stream[off..off + usize::from(second_qwc) * 16]);
+        }
+
+        // Enable DMAC with `STS = 3` (`fromIPU` updates `D_STADR`).
+        bus.write32(0x1000_E000, dmac::d_ctrl_bits::DMAE | (3 << 4));
+        // Clear any pending INTC/DMAC flags and reset IPU.
+        bus.write32(0x1000_2010, 1 << 30);
+        bus.write32(0x1000_F000, IntcFlags::IPU.bits());
+
+        // Arm DMAC Ch 3 (`fromIPU`): 128 QWCs (2 RGBA32 macroblocks = 2048 B -> 16× the 8-QWC out_fifo).
+        bus.write32(0x1000_B010, dst_addr);
+        bus.write32(0x1000_B020, 128);
+        bus.write32(0x1000_B000, dmac::chcr_bits::STR);
+
+        // Arm DMAC Ch 4 (`toIPU`): Source Chain (`MOD = 1`, `DIR = 1`).
+        bus.write32(0x1000_B430, chain_addr);
+        bus.write32(0x1000_B420, 0);
+        bus.write32(
+            0x1000_B400,
+            dmac::chcr_bits::STR | dmac::chcr_bits::DIR | (1 << 2),
+        );
+
+        // Issue `IDEC` (RGB32, QSC=4, FB=0).
+        bus.write32(0x1000_2000, 0x1004_0000);
+
+        // Step EE cycles via scheduler (`2` EE cycles per BUSCLK QWC beat).
+        for _ in 0..400 {
+            bus.step_timers(4);
+            if (bus.read32(0x1000_B000) & dmac::chcr_bits::STR) == 0
+                && (bus.read32(0x1000_2010) & (1 << 31)) == 0
+            {
+                break;
+            }
+        }
+
+        assert!(bus.pending_ee_mmio_error.is_none());
+        assert!(bus.dmac.unimplemented_transfer.is_none());
+        assert_eq!(bus.read32(0x1000_B000) & dmac::chcr_bits::STR, 0);
+        assert_eq!(bus.read32(0x1000_B400) & dmac::chcr_bits::STR, 0);
+        let d_stat = bus.read32(0x1000_E010);
+        assert_ne!(d_stat & (1 << 3), 0, "D_STAT.CIS3 must be set");
+        assert_ne!(d_stat & (1 << 4), 0, "D_STAT.CIS4 must be set");
+        assert_eq!(
+            bus.read32(0x1000_E060),
+            dst_addr + 2048,
+            "D_CTRL.STS == 3 must advance D_STADR with fromIPU MADR"
+        );
+        assert_ne!(bus.intc.read_stat() & IntcFlags::IPU.bits(), 0);
+        assert_ne!(bus.read32(0x1000_2010) & (1 << 15), 0, "IPU_CTRL.SCD set");
+
+        // Verify all 256 pixels of MB 0 are studio white `(255,255,255,0x80)` and MB 1 are black `(0,0,0,0x80)`.
+        for px in 0..256usize {
+            let off0 = dst_addr as usize + px * 4;
+            assert_eq!(&bus.ram[off0..off0 + 4], &[255, 255, 255, 0x80]);
+            let off1 = dst_addr as usize + 1024 + px * 4;
+            assert_eq!(&bus.ram[off1..off1 + 4], &[0, 0, 0, 0x80]);
+        }
+    }
+
+    #[test]
+    fn ee_dmac_d3_from_ipu_bdec_to_scratchpad_and_cpu_out_fifo_reads() {
+        let mut bus = Bus::new();
+        bus.write32(0x1000_E000, dmac::d_ctrl_bits::DMAE);
+
+        // Build a single intra BDEC block stream with Y = 128, Cb = 128, Cr = 128 (IDP=0, Table 0):
+        // Luma DC diff 0 (`100`) + EOB (`10`) × 4, Chroma DC diff 0 (`00`) + EOB (`10`) × 2.
+        // Bits: `10010` × 4 (20 bits) + `0010` × 2 (8 bits) = 28 bits = 0x94A5_2200_0000...
+        let mut src = [0u8; 16];
+        let bits28: u32 = (0b10010 << 23)
+            | (0b10010 << 18)
+            | (0b10010 << 13)
+            | (0b10010 << 8)
+            | (0b0010 << 4)
+            | 0b0010;
+        let word0 = bits28 << 4;
+        src[0..4].copy_from_slice(&word0.to_be_bytes());
+        let src_addr = 0x0014_0000u32;
+        bus.ram[src_addr as usize..src_addr as usize + 16].copy_from_slice(&src);
+
+        // Mirror `ps2sdk` `libmpeg_core.c` `_MPEG_BDEC`: D3 writes `0x30` QWCs into Scratchpad `0x8000_0100`.
+        let spr_off = 0x0100u32;
+        bus.write32(0x1000_B010, 0x8000_0000 | spr_off);
+        bus.write32(0x1000_B020, 0x30);
+        bus.write32(0x1000_B000, dmac::chcr_bits::STR);
+
+        // Feed bitstream via D4 (`toIPU` Normal mode).
+        bus.write32(0x1000_B410, src_addr);
+        bus.write32(0x1000_B420, 1);
+        bus.write32(0x1000_B400, dmac::chcr_bits::STR | dmac::chcr_bits::DIR);
+
+        // Issue `BDEC`: MBI=1, DCR=1, DT=0, QSC=4.
+        bus.write32(0x1000_2000, 0x2C04_0000);
+
+        for _ in 0..200 {
+            bus.step_timers(4);
+            if (bus.read32(0x1000_B000) & dmac::chcr_bits::STR) == 0 {
+                break;
+            }
+        }
+        assert_eq!(bus.read32(0x1000_B000) & dmac::chcr_bits::STR, 0);
+        assert_ne!(bus.read32(0x1000_E010) & (1 << 3), 0);
+        for i in 0..384usize {
+            let off = spr_off as usize + i * 2;
+            let val = i16::from_le_bytes([bus.scratchpad[off], bus.scratchpad[off + 1]]);
+            assert_eq!(val, 128, "Scratchpad BDEC sample {i} mismatch");
+        }
+
+        // Verify direct EE CPU `LQ` (`read128`) & `LW` (`read32`) pops from `0x1000_7000` (`IPU_out_FIFO`),
+        // and confirm pure `&self` reads on `0x1000_2000..=0x1000_203F` never pop `out_fifo`.
+        bus.write32(0x1000_2010, 1 << 30); // RST
+        bus.write32(0x1000_2000, 0x7000_0001); // CSC RGB32, MBC=1
+                                               // Feed 384 bytes (24 QWCs) via CPU `SQ` (`write128`) to `0x1000_7010`: Y=235, Cb=128, Cr=128.
+        let mut ycbcr = [0u8; 384];
+        ycbcr[0..256].fill(235);
+        ycbcr[256..384].fill(128);
+        for &chunk in ycbcr.as_chunks::<16>().0 {
+            let q = Reg128::from_u128(u128::from_le_bytes(chunk));
+            bus.write128(0x1000_7010, q);
+        }
+        let ofc_before = (bus.read32(0x1000_2010) >> 4) & 0xF;
+        assert_eq!(ofc_before, 8);
+        // Pure control reads must NOT alter `OFC`.
+        let _ = bus.read64(0x1000_2000);
+        let _ = bus.read32(0x1000_2020);
+        let _ = bus.read64(0x1000_2030);
+        assert_eq!((bus.read32(0x1000_2010) >> 4) & 0xF, 8);
+
+        // Drain all 64 QWCs (`1024` bytes) via EE CPU loads: first 63 via `LQ`, final QWC via 4× `LW`.
+        for _ in 0..63 {
+            let q = bus.read128(0x1000_7000);
+            for lane in q.u32_lanes() {
+                assert_eq!(*lane, 0x80FF_FFFF); // RGBA32 studio white (R=255, G=255, B=255, A=0x80)
+            }
+        }
+        for _ in 0..4 {
+            assert_eq!(bus.read32(0x1000_7000), 0x80FF_FFFF);
+        }
+        assert_eq!((bus.read32(0x1000_2010) >> 4) & 0xF, 0);
+        assert_eq!(bus.read32(0x1000_2010) & (1 << 31), 0);
+        assert!(bus.pending_ee_mmio_error.is_none());
     }
 }
