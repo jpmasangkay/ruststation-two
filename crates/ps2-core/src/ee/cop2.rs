@@ -33,6 +33,32 @@ impl EeCpuState {
         true
     }
 
+    /// Proportional `COP2` interlock (`.I` bit 0 on `QMFC2`/`CFC2`/`QMTC2`/`CTC2`).
+    ///
+    /// Advances EE `COP0.Count`, EE timers, `Scheduler`, and `VU0`/`VU1` 1:1 until `VU0` halts
+    /// (or hits `UPPER_BIT_M` on write interlocks `QMTC2.I`/`CTC2.I`, `ps2tek` L2840, `FETCHED`).
+    fn wait_vu0_interlock(&mut self, bus: &mut Bus, allow_m_bit: bool) {
+        const MAX_VU0_INTERLOCK_CYCLES: u32 = 65_536;
+        if !bus.vu0.running {
+            return;
+        }
+        self.flush_batch_before_io(bus);
+        let mut waited = 0u32;
+        while bus.vu0.running && waited < MAX_VU0_INTERLOCK_CYCLES {
+            self.advance_cop0_count(1);
+            bus.step_timers(1);
+            waited += 1;
+            if allow_m_bit && bus.last_vu0_m_bit_hit {
+                break;
+            }
+        }
+        if self.batch_start_countdown > 0 {
+            self.batch_extra_cycles = self.batch_extra_cycles.saturating_add(waited);
+        } else {
+            self.cycle_countdown = self.cycle_countdown.saturating_sub(waited as i32);
+        }
+    }
+
     /// Execute `LQC2 vt, offset(base)` (`opcode == 0x36`).
     pub(super) fn execute_lqc2(
         &mut self,
@@ -45,6 +71,7 @@ impl EeCpuState {
             return StepOutcome::ExceptionOrEret;
         }
         let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32) & !0xF;
+        self.flush_batch_if_io(vaddr, bus);
         let val = bus.read128(vaddr);
         bus.vu0.write_vf(vt, val);
         StepOutcome::Normal
@@ -62,6 +89,7 @@ impl EeCpuState {
             return StepOutcome::ExceptionOrEret;
         }
         let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32) & !0xF;
+        self.flush_batch_if_io(vaddr, bus);
         let val = bus.vu0.read_vf(vt);
         bus.write128(vaddr, val);
         StepOutcome::Normal
@@ -75,6 +103,7 @@ impl EeCpuState {
         simm16: i32,
         bus: &mut Bus,
     ) -> StepOutcome {
+        self.flush_batch_before_io(bus);
         if !self.check_cop2_usable() {
             return StepOutcome::ExceptionOrEret;
         }
@@ -88,7 +117,7 @@ impl EeCpuState {
             // QMFC2[.I] rt, fs
             0x01 => {
                 if interlock {
-                    bus.finish_vu0_micro();
+                    self.wait_vu0_interlock(bus, false);
                 }
                 let val = bus.vu0.read_vf(fs);
                 self.set_gpr_128(rt, val);
@@ -97,7 +126,7 @@ impl EeCpuState {
             // CFC2[.I] rt, fs
             0x02 => {
                 if interlock {
-                    bus.finish_vu0_micro();
+                    self.wait_vu0_interlock(bus, false);
                 }
                 let val = bus.read_cfc2(fs);
                 self.set_gpr_sext32(rt, val as i32);
@@ -106,7 +135,7 @@ impl EeCpuState {
             // QMTC2[.I] rt, fs
             0x05 => {
                 if interlock {
-                    bus.finish_vu0_micro();
+                    self.wait_vu0_interlock(bus, true);
                 }
                 let val = self.gpr_128(rt);
                 bus.vu0.write_vf(fs, val);
@@ -115,7 +144,7 @@ impl EeCpuState {
             // CTC2[.I] rt, fs
             0x06 => {
                 if interlock {
-                    bus.finish_vu0_micro();
+                    self.wait_vu0_interlock(bus, true);
                 }
                 let val = self.gpr_u32(rt);
                 bus.write_ctc2(fs, val);
@@ -265,5 +294,71 @@ mod tests {
         // SQC2 from $vf1 to unaligned $4 + 0x10
         cpu.execute_sqc2(4, 1, 16, &mut bus);
         assert_eq!(bus.read128(0x0010_0110), pattern);
+    }
+
+    #[test]
+    fn cop2_interlock_advances_ee_cycles_proportionally_and_releases_write_on_m_bit() {
+        let mut cpu = EeCpuState::new();
+        let mut bus = Bus::new();
+
+        // Program 1 at VU0 TPC=0 (byte offset 0x00):
+        // 4 NOP/NOP LIWs, LIW 2 has E-bit (`1 << 30`), LIW 3 is E-bit delay slot -> 4 cycles total.
+        // Upper NOP = 0x0000_02FF, Lower NOP = 0x8000_033C.
+        let vu0_prog1 = [
+            (0x8000_033Cu32, 0x0000_02FFu32),
+            (0x8000_033C, 0x0000_02FF),
+            (0x8000_033C, 0x4000_02FF), // E-bit on LIW 2
+            (0x8000_033C, 0x0000_02FF), // delay slot -> halts after cycle 4
+        ];
+        for (i, &(lo, hi)) in vu0_prog1.iter().enumerate() {
+            let base = 0x1100_0000 + (i as u32) * 8;
+            bus.write32(base, lo);
+            bus.write32(base + 4, hi);
+        }
+
+        // EE code at 0x0010_0000:
+        //   0x00: VCALLMS 0        (0x4A00_0038)
+        //   0x04: CFC2.I $t0, vi26 (0x4848_D001: fmt=2, rt=8, fs=26, I=1)
+        let vcallms0 = (0x12 << 26) | (0x10 << 21) | 0x38;
+        let cfc2_i_tpc = (0x12 << 26) | (0x02 << 21) | (8 << 16) | (26 << 11) | 1;
+        bus.write32(0x0010_0000, vcallms0);
+        bus.write32(0x0010_0004, cfc2_i_tpc);
+        cpu.pc = 0x0010_0000;
+        cpu.next_pc = 0x0010_0004;
+
+        let ran = cpu.run_batch(&mut bus, 2);
+        // VCALLMS takes 1 cycle (VU0 executes LIW 0 during that cycle), then CFC2.I stalls for
+        // the remaining 3 VU0 cycles (LIWs 1, 2, 3) plus 1 cycle for CFC2.I itself = 5 total.
+        assert!(!bus.vu0.running);
+        assert_eq!(ran, 5);
+        assert_eq!(bus.scheduler.current_ee_cycle, 5);
+        assert_eq!(cpu.cop0_regs[cop0_reg::COUNT], 5);
+        assert_eq!(cpu.gpr_u32(8), 4); // TPC after 4 LIWs
+
+        // Program 2 at VU0 TPC=8 (byte offset 0x40):
+        // LIW 8: NOP, LIW 9: M-bit (`1 << 29`), LIW 10: E-bit, LIW 11: delay slot.
+        // QMTC2.I must release on M-bit (LIW 9) while VU0 is STILL running!
+        let vu0_prog2 = [
+            (0x8000_033Cu32, 0x0000_02FFu32),
+            (0x8000_033C, 0x2000_02FF), // M-bit on LIW 9
+            (0x8000_033C, 0x4000_02FF), // E-bit on LIW 10
+            (0x8000_033C, 0x0000_02FF), // delay slot
+        ];
+        for (i, &(lo, hi)) in vu0_prog2.iter().enumerate() {
+            let base = 0x1100_0040 + (i as u32) * 8;
+            bus.write32(base, lo);
+            bus.write32(base + 4, hi);
+        }
+
+        let payload = Reg128::from_u32x4(0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444);
+        cpu.set_gpr_128(9, payload);
+        bus.start_vu0_micro(8);
+        let qmtc2_i_vf5 = (0x12 << 26) | (0x05 << 21) | (9 << 16) | (5 << 11) | 1;
+        let cyc_before = bus.scheduler.current_ee_cycle;
+        cpu.execute_cop2(qmtc2_i_vf5, 0x0010_0008, 0, &mut bus);
+        // Released right after LIW 9 (2 VU cycles), while VU0 is still running LIW 10..11!
+        assert_eq!(bus.scheduler.current_ee_cycle - cyc_before, 2);
+        assert!(bus.vu0.running);
+        assert_eq!(bus.vu0.read_vf(5), payload);
     }
 }

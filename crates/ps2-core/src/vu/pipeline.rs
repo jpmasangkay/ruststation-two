@@ -36,14 +36,28 @@ pub struct VuPipeline {
     pub clip_queue: [u32; 3],
     /// Most recently computed 24-bit `CLIP` shift register value at the head of the 4-cycle pipeline.
     pub clip_latest: u32,
+    /// 3-stage shift queue carrying in-flight FMAC 16-bit `MAC` flag updates (`4`-cycle total
+    /// `MAC`/`Status` latency, `ps2tek` `#vuregisters` L2788–2815, `FETCHED`).
+    /// When stage 2 retires (`mac_valid[2] == true`), it writes `vu.mac_flag` and merges
+    /// non-sticky/sticky `(Z,S,U,O)` into `vu.status_flag` at writeback so intervening `FSSET`
+    /// and `FDIV` (`I`/`D`) updates are never clobbered.
+    pub mac_queue: [u16; 3],
+    /// Validity flags corresponding to each stage of [`Self::mac_queue`].
+    pub mac_valid: [bool; 3],
     /// Pending `Q` result computed by an in-flight `DIV`, `SQRT`, or `RSQRT` instruction.
     pub fdiv_pending_q: u32,
-    /// Remaining cycles until `fdiv_pending_q` commits to `vu.q` (`0` = idle).
+    /// Pending `Status.I` (bit 4) flag produced by the in-flight `FDIV` instruction.
+    pub fdiv_pending_i: bool,
+    /// Pending `Status.D` (bit 5) flag produced by the in-flight `FDIV` instruction.
+    pub fdiv_pending_d: bool,
+    /// Remaining cycles until `fdiv_pending_q` and `I`/`D` flags commit (`0` = idle).
     pub fdiv_cycles: u8,
     /// Pending `P` result computed by an in-flight `VU1` `EFU` instruction.
     pub efu_pending_p: u32,
     /// Remaining cycles until `efu_pending_p` commits to `vu.p` (`0` = idle).
     pub efu_cycles: u8,
+    /// Remaining pre-issue stall cycles for the current fetched LIW (`0` = ready to check/issue).
+    pub stall_cycles_remaining: u8,
 }
 
 impl Default for VuPipeline {
@@ -59,10 +73,15 @@ impl VuPipeline {
             fmac_pipe: [(0, 0); 3],
             clip_queue: [0; 3],
             clip_latest: 0,
+            mac_queue: [0; 3],
+            mac_valid: [false; 3],
             fdiv_pending_q: 0,
+            fdiv_pending_i: false,
+            fdiv_pending_d: false,
             fdiv_cycles: 0,
             efu_pending_p: 0,
             efu_cycles: 0,
+            stall_cycles_remaining: 0,
         }
     }
 
@@ -79,14 +98,54 @@ impl VuPipeline {
         self.clip_latest = masked;
     }
 
+    /// Clear any in-flight `MAC`/`Status` pipeline entries (used on micro start and COP2 macro updates).
+    #[inline(always)]
+    pub fn clear_mac_pipeline(&mut self) {
+        self.mac_queue = [0; 3];
+        self.mac_valid = [false; 3];
+    }
+
     /// Prepare pipeline state when starting a microprogram (`VCALLMS`, `VCALLMSR`, `CTC2 $31`).
     #[inline]
     pub fn on_start_micro(&mut self, initial_clip: u32) {
         self.fmac_pipe = [(0, 0); 3];
         self.set_clip_flag(initial_clip);
+        self.clear_mac_pipeline();
         self.fdiv_cycles = 0;
+        self.fdiv_pending_i = false;
+        self.fdiv_pending_d = false;
         self.efu_cycles = 0;
+        self.stall_cycles_remaining = 0;
     }
+}
+
+/// Derive non-sticky FMAC `Status` bits (`Z = 0, S = 1, U = 2, O = 3`) from 16-bit `MAC` flags
+/// (`ps2tek` `#vuregisters` L2810, `FETCHED`).
+#[inline(always)]
+pub const fn status_non_sticky_from_mac(mac: u16) -> u16 {
+    let z = ((mac & 0x000F) != 0) as u16;
+    let s = (((mac & 0x00F0) != 0) as u16) << 1;
+    let u = (((mac & 0x0F00) != 0) as u16) << 2;
+    let o = (((mac & 0xF000) != 0) as u16) << 3;
+    z | s | u | o
+}
+
+/// Merge an FMAC `MAC` update into an existing 12-bit `Status` value: replaces non-sticky `Z,S,U,O`
+/// (`bits 0..=3`), preserves `I,D` (`bits 4..=5`), and ORs new `Z,S,U,O` into sticky `ZS..OS` (`bits 6..=9`).
+#[inline(always)]
+pub const fn merge_mac_into_status(prev_status: u16, mac: u16) -> u16 {
+    let fmac_ns = status_non_sticky_from_mac(mac);
+    let preserved = prev_status & 0x0FF0; // Preserve I, D, and all sticky bits 6..=11
+    (preserved | fmac_ns | (fmac_ns << 6)) & 0x0FFF
+}
+
+/// Merge an `FDIV` (`DIV`/`SQRT`/`RSQRT`) `I`/`D` completion into an existing 12-bit `Status` value:
+/// replaces non-sticky `I,D` (`bits 4..=5`) and ORs them into sticky `IS,DS` (`bits 10..=11`).
+#[inline(always)]
+pub const fn merge_fdiv_into_status(prev_status: u16, i_flag: bool, d_flag: bool) -> u16 {
+    let id_ns = ((i_flag as u16) << 4) | ((d_flag as u16) << 5);
+    let preserved = prev_status & !0x0030; // Replace bits 4..=5, preserve Z..O and sticky 6..=11
+    (preserved | id_ns | (id_ns << 6)) & 0x0FFF
 }
 
 /// Snapshot of architectural registers captured immediately before an LIW executes.
@@ -95,6 +154,8 @@ pub struct PreLiwState {
     pub pre_q: u32,
     pub pre_p: u32,
     pub pre_clip: u32,
+    pub pre_mac: u16,
+    pub pre_status: u16,
 }
 
 /// Return the `(reg, dest)` `VF` write produced by an Upper FMAC instruction, or `(0, 0)` if none.
@@ -253,9 +314,9 @@ pub fn compute_stall_cycles(pipe: &VuPipeline, upper: u32, lower: u32, has_i_bit
     stall
 }
 
-/// Advance the VU pipeline by 1 cycle, shifting `fmac_write` into `fmac_pipe[0]`.
+/// Advance the VU pipeline by 1 cycle, shifting `fmac_write` and optional `new_mac` into stage 0.
 #[inline]
-pub fn advance_cycle_with_fmac(vu: &mut VuState, fmac_write: (u8, u8)) {
+pub fn advance_cycle_with_fmac(vu: &mut VuState, fmac_write: (u8, u8), new_mac: Option<u16>) {
     // 1. Shift FMAC writeback hazard window.
     vu.pipeline.fmac_pipe[2] = vu.pipeline.fmac_pipe[1];
     vu.pipeline.fmac_pipe[1] = vu.pipeline.fmac_pipe[0];
@@ -267,15 +328,31 @@ pub fn advance_cycle_with_fmac(vu: &mut VuState, fmac_write: (u8, u8)) {
     vu.pipeline.clip_queue[1] = vu.pipeline.clip_queue[0];
     vu.pipeline.clip_queue[0] = vu.pipeline.clip_latest;
 
-    // 3. Tick FDIV (`Q`) unit.
+    // 3. Retire stage-2 FMAC `MAC`/`Status` update at writeback (4 cycles after issue) and shift.
+    if vu.pipeline.mac_valid[2] {
+        let retired_mac = vu.pipeline.mac_queue[2];
+        vu.mac_flag = retired_mac;
+        vu.status_flag = merge_mac_into_status(vu.status_flag, retired_mac);
+    }
+    vu.pipeline.mac_queue[2] = vu.pipeline.mac_queue[1];
+    vu.pipeline.mac_valid[2] = vu.pipeline.mac_valid[1];
+    vu.pipeline.mac_queue[1] = vu.pipeline.mac_queue[0];
+    vu.pipeline.mac_valid[1] = vu.pipeline.mac_valid[0];
+    vu.pipeline.mac_queue[0] = new_mac.unwrap_or(0);
+    vu.pipeline.mac_valid[0] = new_mac.is_some();
+
+    // 4. Tick FDIV (`Q` + `Status.I`/`D`) unit.
     if vu.pipeline.fdiv_cycles > 0 {
         vu.pipeline.fdiv_cycles -= 1;
         if vu.pipeline.fdiv_cycles == 0 {
             vu.q = vu.pipeline.fdiv_pending_q;
+            let i_flag = vu.pipeline.fdiv_pending_i;
+            let d_flag = vu.pipeline.fdiv_pending_d;
+            vu.status_flag = merge_fdiv_into_status(vu.status_flag, i_flag, d_flag);
         }
     }
 
-    // 4. Tick EFU (`P`) unit.
+    // 5. Tick EFU (`P`) unit.
     if vu.pipeline.efu_cycles > 0 {
         vu.pipeline.efu_cycles -= 1;
         if vu.pipeline.efu_cycles == 0 {
@@ -287,20 +364,39 @@ pub fn advance_cycle_with_fmac(vu: &mut VuState, fmac_write: (u8, u8)) {
 /// Advance the VU pipeline by 1 stall cycle (no new FMAC write issued).
 #[inline]
 pub fn advance_stall_cycle(vu: &mut VuState) {
-    advance_cycle_with_fmac(vu, (0, 0));
+    advance_cycle_with_fmac(vu, (0, 0), None);
 }
 
-/// Run any pre-issue stall cycles for `(upper, lower)` and snapshot architectural `Q`, `P`, `CLIP`.
+/// Check pre-issue stall cycles for `(upper, lower)` and advance **at most 1 real VU cycle**.
+///
+/// Returns `true` if this cycle was consumed by an FMAC/FDIV/EFU pipeline stall (caller must NOT
+/// advance `tpc` or execute `(upper, lower)` on this cycle), or `false` if `(upper, lower)` is
+/// ready to issue immediately.
 #[inline]
-pub fn before_liw(vu: &mut VuState, upper: u32, lower: u32, has_i_bit: bool) -> PreLiwState {
-    let stall = compute_stall_cycles(&vu.pipeline, upper, lower, has_i_bit);
-    for _ in 0..stall {
+pub fn try_advance_stall_cycle(vu: &mut VuState, upper: u32, lower: u32, has_i_bit: bool) -> bool {
+    if vu.pipeline.stall_cycles_remaining > 0 {
+        vu.pipeline.stall_cycles_remaining -= 1;
         advance_stall_cycle(vu);
+        return true;
     }
+    let stall = compute_stall_cycles(&vu.pipeline, upper, lower, has_i_bit);
+    if stall > 0 {
+        vu.pipeline.stall_cycles_remaining = stall - 1;
+        advance_stall_cycle(vu);
+        return true;
+    }
+    false
+}
+
+/// Capture architectural registers immediately before an LIW issues.
+#[inline]
+pub const fn snapshot_pre_liw(vu: &VuState) -> PreLiwState {
     PreLiwState {
         pre_q: vu.q,
         pre_p: vu.p,
         pre_clip: vu.clip_flag,
+        pre_mac: vu.mac_flag,
+        pre_status: vu.status_flag,
     }
 }
 
@@ -313,12 +409,21 @@ pub fn prepare_upper_clip(vu: &mut VuState, upper: u32) {
     }
 }
 
-/// Commit `CLIP`, `FDIV`, `EFU`, and `FMAC` pipeline transitions after an LIW executes and
-/// advance the pipeline by 1 execution cycle.
+/// Commit `CLIP`, `MAC`, `Status`, `FDIV`, `EFU`, and `FMAC` pipeline transitions after an LIW
+/// executes and advance the pipeline by 1 execution cycle.
 #[inline]
-pub fn after_liw(vu: &mut VuState, upper: u32, lower: u32, has_i_bit: bool, pre: PreLiwState) {
+pub fn after_liw(
+    vu: &mut VuState,
+    upper: u32,
+    lower: u32,
+    has_i_bit: bool,
+    pre: PreLiwState,
+    upper_mac: Option<u16>,
+    fdiv_flags: Option<(bool, bool)>,
+) {
     let upper_is_clip = (upper & 0x7FF) == 0x1FF;
     let lower_is_fcset = !has_i_bit && (lower & 0x8000_0000) == 0 && ((lower >> 25) & 0x7F) == 0x11;
+    let lower_is_fsset = !has_i_bit && (lower & 0x8000_0000) == 0 && ((lower >> 25) & 0x7F) == 0x15;
 
     if lower_is_fcset {
         let fcset_val = lower & 0x00FF_FFFF;
@@ -336,16 +441,32 @@ pub fn after_liw(vu: &mut VuState, upper: u32, lower: u32, has_i_bit: bool, pre:
         vu.clip_flag = pre.pre_clip;
     }
 
+    if upper_mac.is_some() {
+        vu.mac_flag = pre.pre_mac;
+    }
+
+    if lower_is_fsset {
+        let sticky = ((((lower >> 21) & 1) << 11) | (lower & 0x7FF)) as u16 & 0x0FC0;
+        vu.status_flag = (pre.pre_status & 0x003F) | sticky;
+    } else if upper_mac.is_some() {
+        vu.status_flag = pre.pre_status;
+    }
+
     if !has_i_bit && (lower & 0x8000_0000) != 0 {
         let op11 = lower & 0x7FF;
+        let (fdiv_i, fdiv_d) = fdiv_flags.unwrap_or((false, false));
         match op11 {
             0x3BC | 0x3BD => {
                 vu.pipeline.fdiv_pending_q = vu.q;
+                vu.pipeline.fdiv_pending_i = fdiv_i;
+                vu.pipeline.fdiv_pending_d = fdiv_d;
                 vu.pipeline.fdiv_cycles = FDIV_LATENCY_DIV_SQRT;
                 vu.q = pre.pre_q;
             }
             0x3BE => {
                 vu.pipeline.fdiv_pending_q = vu.q;
+                vu.pipeline.fdiv_pending_i = fdiv_i;
+                vu.pipeline.fdiv_pending_d = fdiv_d;
                 vu.pipeline.fdiv_cycles = FDIV_LATENCY_RSQRT;
                 vu.q = pre.pre_q;
             }
@@ -360,5 +481,5 @@ pub fn after_liw(vu: &mut VuState, upper: u32, lower: u32, has_i_bit: bool, pre:
     }
 
     let fmac_write = upper_fmac_vf_write(upper);
-    advance_cycle_with_fmac(vu, fmac_write);
+    advance_cycle_with_fmac(vu, fmac_write, upper_mac);
 }

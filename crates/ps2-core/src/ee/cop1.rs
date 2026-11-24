@@ -76,6 +76,7 @@ impl EeCpuState {
             self.raise_address_error(vaddr, false);
             return StepOutcome::ExceptionOrEret;
         }
+        self.flush_batch_if_io(vaddr, bus);
         self.fpr[ft & 31] = bus.read32(vaddr);
         StepOutcome::Normal
     }
@@ -98,6 +99,7 @@ impl EeCpuState {
             self.raise_address_error(vaddr, true);
             return StepOutcome::ExceptionOrEret;
         }
+        self.flush_batch_if_io(vaddr, bus);
         bus.write32(vaddr, self.fpr[ft & 31]);
         StepOutcome::Normal
     }

@@ -238,6 +238,67 @@ pub fn mul(a: u32, b: u32) -> Ps2FloatResult {
     )
 }
 
+/// VU / EFU single-precision truncated multiplication (`a * b`) without R5900 EE COP1 Radix-4
+/// Booth `-1` subtraction (`H-VU-MUL-01`, `docs/HARDWARE_NOTES.md`).
+///
+/// Shares PS2 non-IEEE exponent `0xFF` finite normal semantics, denormal flush-to-zero,
+/// round-toward-zero truncation, and exact `O`/`U` overflow/underflow flag reporting.
+#[inline]
+pub fn mul_vu_rtz(a: u32, b: u32) -> Ps2FloatResult {
+    let res_sign = (a ^ b) & 0x8000_0000;
+    let e1 = ((a >> 23) & 0xFF) as i32;
+    let e2 = ((b >> 23) & 0xFF) as i32;
+
+    if e1 == 0 || e2 == 0 {
+        return Ps2FloatResult::new(res_sign, Fcr31Flags::empty());
+    }
+
+    let sig1 = 0x80_0000u64 | u64::from(a & 0x7F_FFFF);
+    let sig2 = 0x80_0000u64 | u64::from(b & 0x7F_FFFF);
+    let prod = sig1 * sig2;
+    let carry = ((prod >> 47) & 1) as i32;
+    let res_exp = e1 + e2 - 127 + carry;
+
+    if res_exp > 255 {
+        return Ps2FloatResult::new(res_sign | 0x7FFF_FFFF, Fcr31Flags::O | Fcr31Flags::SO);
+    }
+    if res_exp <= 0 {
+        return Ps2FloatResult::new(res_sign, Fcr31Flags::U | Fcr31Flags::SU);
+    }
+
+    let res_mant = ((prod >> (23 + carry)) & 0x7F_FFFF) as u32;
+    Ps2FloatResult::new(
+        res_sign | ((res_exp as u32) << 23) | res_mant,
+        Fcr31Flags::empty(),
+    )
+}
+
+/// VU FMAC multiply-accumulate (`acc + (s * t)`) using [`mul_vu_rtz`] (`H-VU-MUL-01`).
+#[inline]
+pub fn madd_vu_rtz(acc: u32, s: u32, t: u32) -> Ps2FloatResult {
+    let prod = mul_vu_rtz(s, t);
+    if prod.flags.contains(Fcr31Flags::O) {
+        return prod;
+    }
+    let sum = add(acc, prod.bits);
+    let sticky = (prod.flags | sum.flags) & Fcr31Flags::STICKY_MASK;
+    let cause = sum.flags & Fcr31Flags::CAUSE_MASK;
+    Ps2FloatResult::new(sum.bits, cause | sticky)
+}
+
+/// VU FMAC multiply-subtract (`acc - (s * t)`) using [`mul_vu_rtz`] (`H-VU-MUL-01`).
+#[inline]
+pub fn msub_vu_rtz(acc: u32, s: u32, t: u32) -> Ps2FloatResult {
+    let prod = mul_vu_rtz(s, t);
+    if prod.flags.contains(Fcr31Flags::O) {
+        return Ps2FloatResult::new(prod.bits ^ 0x8000_0000, prod.flags);
+    }
+    let diff = sub(acc, prod.bits);
+    let sticky = (prod.flags | diff.flags) & Fcr31Flags::STICKY_MASK;
+    let cause = diff.flags & Fcr31Flags::CAUSE_MASK;
+    Ps2FloatResult::new(diff.bits, cause | sticky)
+}
+
 /// PS2 `MADD.S` / `MADDA.S`: multiply-accumulate (`acc + (s * t)`).
 ///
 /// Reference: `ps2tek` ("EE FPU -> MADD.S") & `ps2autotests` (`local/ps2autotests/tests/cpu/ee_fpu/muldiv.expected`

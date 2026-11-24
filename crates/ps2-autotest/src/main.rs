@@ -246,8 +246,9 @@ pub fn run_elf_bytes(elf_bytes: &[u8], max_cycles: u64) -> Result<ElfRunReport, 
         if cycles >= max_cycles {
             break RunStopReason::MaxCyclesReached(cycles);
         }
-        let step_res = cpu.step_hle(&mut bus, &mut hle);
-        cycles += 1;
+        let chunk = (max_cycles - cycles).min(65_536) as u32;
+        let (ran, step_res) = cpu.run_batch_hle(&mut bus, &mut hle, chunk);
+        cycles += u64::from(ran);
         match step_res {
             HleStepResult::Continue => {}
             HleStepResult::Exited(code) => break RunStopReason::Exited(code),
@@ -1304,8 +1305,11 @@ fn run_bios_boot_with_options(
         bus.cdvd.attach_disc(img);
     }
 
+    bus.enable_iop_timeslice();
+
     let mut ee_cycles = 0u64;
     let mut iop_cycles = 0u64;
+    let mut last_iop_sync_ee_cycle = bus.scheduler.current_ee_cycle;
     let mut last_vblank_count = bus.gs.vblank_count;
     let mut pcrtc_active_vblanks = 0u64;
 
@@ -1314,74 +1318,80 @@ fn run_bios_boot_with_options(
             break ("EE/IOP", ee.pc, RunStopReason::MaxCyclesReached(ee_cycles));
         }
 
-        for _ in 0..8 {
-            let ee_pc_before = ee.pc;
-            ee.step(&mut bus);
-            ee_cycles += 1;
+        let remaining_ee = (max_ee_cycles - ee_cycles).min(65_536) as u32;
+        let ran_ee = ee.run_batch(&mut bus, remaining_ee);
+        ee_cycles += u64::from(ran_ee);
 
-            if let Some(reg_err) = bus.pending_ee_mmio_error.take() {
-                break 'outer (
-                    "EE",
-                    ee_pc_before,
-                    RunStopReason::UnimplementedEeRegister(reg_err),
-                );
-            }
-            if let Some(dma_err) = bus.dmac.unimplemented_transfer.take() {
-                break 'outer (
-                    "EE",
-                    ee_pc_before,
-                    RunStopReason::UnimplementedDmaTransfer(dma_err),
-                );
-            }
-            if bus.gs.vblank_count != last_vblank_count {
-                last_vblank_count = bus.gs.vblank_count;
-                if bus.gs.core.is_pcrtc_active() {
-                    pcrtc_active_vblanks += 1;
-                    if let Some(target_vblanks) = stop_after_pcrtc_vblanks {
-                        if pcrtc_active_vblanks >= target_vblanks.max(1) {
-                            break 'outer (
-                                "EE/IOP",
-                                ee.pc,
-                                RunStopReason::PcrtVblanksReached {
-                                    vblanks: pcrtc_active_vblanks,
-                                    ee_cycles,
-                                },
-                            );
-                        }
+        if let Some(reg_err) = bus.pending_ee_mmio_error.take() {
+            break 'outer (
+                "EE",
+                ee.last_error_pc,
+                RunStopReason::UnimplementedEeRegister(reg_err),
+            );
+        }
+        if let Some(dma_err) = bus.dmac.unimplemented_transfer.take() {
+            break 'outer (
+                "EE",
+                ee.last_error_pc,
+                RunStopReason::UnimplementedDmaTransfer(dma_err),
+            );
+        }
+        if bus.gs.vblank_count != last_vblank_count {
+            last_vblank_count = bus.gs.vblank_count;
+            if bus.gs.core.is_pcrtc_active() {
+                pcrtc_active_vblanks += 1;
+                if let Some(target_vblanks) = stop_after_pcrtc_vblanks {
+                    if pcrtc_active_vblanks >= target_vblanks.max(1) {
+                        break 'outer (
+                            "EE/IOP",
+                            ee.pc,
+                            RunStopReason::PcrtVblanksReached {
+                                vblanks: pcrtc_active_vblanks,
+                                ee_cycles,
+                            },
+                        );
                     }
                 }
             }
         }
 
-        let iop_pc_before = iop.pc;
-        let iop_res = iop.step_coupled(&mut bus);
-        iop_cycles += 1;
-        match iop_res {
-            IopStepResult::Continue | IopStepResult::Exited(_) => {}
-            IopStepResult::UnimplementedImport(imp) => {
-                break 'outer (
-                    "IOP",
-                    iop_pc_before,
-                    RunStopReason::UnimplementedIopImport(imp),
-                );
-            }
-            IopStepResult::UnimplementedRegister(reg_err) => {
-                break 'outer (
-                    "IOP",
-                    iop_pc_before,
-                    RunStopReason::UnimplementedIopRegister(reg_err),
-                );
-            }
-            IopStepResult::UnimplementedInstruction { pc, instr } => {
-                break 'outer (
-                    "IOP",
-                    pc,
-                    RunStopReason::UnimplementedInstruction {
-                        pc,
-                        instr,
-                        category: "IOP_R3000A",
-                    },
-                );
+        if bus.iop_timeslice_due || bus.sif_wakeup_iop {
+            bus.iop_timeslice_due = false;
+            bus.sif_wakeup_iop = false;
+            let elapsed_ee = bus
+                .scheduler
+                .current_ee_cycle
+                .saturating_sub(last_iop_sync_ee_cycle);
+            let due_iop = (elapsed_ee / 8) as u32;
+            if due_iop > 0 {
+                let (ran_iop, err_pc, iop_res) = iop.run_batch_coupled(&mut bus, due_iop);
+                iop_cycles += u64::from(ran_iop);
+                last_iop_sync_ee_cycle =
+                    last_iop_sync_ee_cycle.saturating_add(u64::from(ran_iop) * 8);
+                match iop_res {
+                    IopStepResult::Continue | IopStepResult::Exited(_) => {}
+                    IopStepResult::UnimplementedImport(imp) => {
+                        break 'outer ("IOP", err_pc, RunStopReason::UnimplementedIopImport(imp));
+                    }
+                    IopStepResult::UnimplementedRegister(reg_err) => {
+                        break 'outer (
+                            "IOP",
+                            err_pc,
+                            RunStopReason::UnimplementedIopRegister(reg_err),
+                        );
+                    }
+                    IopStepResult::UnimplementedInstruction { pc, instr } => {
+                        break 'outer (
+                            "IOP",
+                            pc,
+                            RunStopReason::UnimplementedInstruction {
+                                pc,
+                                instr,
+                                category: "IOP_R3000A",
+                            },
+                        );
+                    }
+                }
             }
         }
     };

@@ -33,7 +33,10 @@ use ps2_spu2::Spu2;
 
 use crate::gif::GifUnit;
 use crate::mmu::{Tlb, TlbEntry, TranslatedAddr, Vtlb, VtlbTarget};
-use crate::scheduler::{HardwareEventKind, Scheduler, SPU2_BATCH_EE_CYCLES, SPU2_SAMPLE_EE_CYCLES};
+use crate::scheduler::{
+    HardwareEventKind, Scheduler, IOP_TIMESLICE_EE_CYCLES, SPU2_BATCH_EE_CYCLES,
+    SPU2_SAMPLE_EE_CYCLES,
+};
 use crate::vif::{VifKind, VifUnit};
 use crate::vu::micro::{exec_macro_op, step_micro_liw_with_io, VuMicroIo};
 use crate::vu::{VuState, VU0_TPC_MASK, VU1_TPC_MASK, VU_REVISION_ID};
@@ -598,6 +601,20 @@ pub struct Bus {
     dmac_tick_scheduled: bool,
     /// Tracks whether a `HardwareEventKind::GifTick` is currently queued in `scheduler`.
     gif_tick_scheduled: bool,
+    /// When `true` (coupled EE+IOP BIOS/game mode), [`HardwareEventKind::IopTimeslice`] recurs every
+    /// `IOP_TIMESLICE_EE_CYCLES` (`256` EE = `32` IOP cycles) and flags [`Self::iop_timeslice_due`].
+    pub iop_coupled_enabled: bool,
+    /// Set by [`HardwareEventKind::IopTimeslice`] when a coupled IOP timeslice is due.
+    pub iop_timeslice_due: bool,
+    /// Set when EE writes `SIF` control/FIFO registers (`0x1000_F200..=0x1000_F260`) to wake IOP early.
+    pub sif_wakeup_iop: bool,
+    /// Set during [`Self::step_timers`] when `VU0` executes an LIW with `UPPER_BIT_M` (`bit 29`).
+    pub last_vu0_m_bit_hit: bool,
+    /// Monotonic generation counter incremented by EE `CACHE` (`0x2F`) I-cache invalidation ops
+    /// (`0x07` `IXIN`, `0x0B` `IHIN`, `0x0C` `BFH`), ready for Phase 3b `ps2-jit` code-cache invalidation.
+    pub icache_invalidate_epoch: u64,
+    /// Most recent `(vaddr, cache_op)` passed to [`Self::notify_ee_icache_invalidate`].
+    pub last_icache_invalidate: (u32, u8),
     /// Captured EE/IOP serial & console stdout bytes (`KPUTCHAR` `0x1000_F180` + HLE stdout, `ps2tek` `#iomaps`, `FETCHED`).
     pub stdout_buffer: Vec<u8>,
     /// Diagnostic error set if the EE reads or writes an unimplemented EE MMIO register.
@@ -661,6 +678,12 @@ impl Bus {
             scheduler: Scheduler::new(),
             dmac_tick_scheduled: false,
             gif_tick_scheduled: false,
+            iop_coupled_enabled: false,
+            iop_timeslice_due: false,
+            sif_wakeup_iop: false,
+            last_vu0_m_bit_hit: false,
+            icache_invalidate_epoch: 0,
+            last_icache_invalidate: (0, 0),
             stdout_buffer: Vec::new(),
             pending_ee_mmio_error: None,
             pending_iop_mmio_error: None,
@@ -1124,12 +1147,56 @@ impl Bus {
         }
     }
 
-    /// Advance active EE hardware timers (`TIM0..TIM3`), running `VU0`/`VU1` microprograms,
-    /// and the central hardware [`Scheduler`] by `ee_cycles`, updating `self.intc` and
-    /// completing due DMAC channel events.
+    /// Fast-path test for whether an EE virtual address translates to an I/O-sensitive or unmapped
+    /// region (`Mmio`, `VuMem`, `IopRam`, or `Unmapped`) that must flush pending batch cycles
+    /// before executing the load/store.
+    #[inline(always)]
+    pub fn is_ee_io_vaddr(&self, vaddr: u32) -> bool {
+        if (vaddr & 0x5E00_0000) == 0 && !self.vtlb.has_low_non_ram_mapping() {
+            return false;
+        }
+        matches!(
+            self.vtlb.translate(vaddr).target,
+            VtlbTarget::Mmio | VtlbTarget::VuMem | VtlbTarget::IopRam | VtlbTarget::Unmapped
+        )
+    }
+
+    /// Enable recurring coupled-mode [`HardwareEventKind::IopTimeslice`] (`256` EE = `32` IOP cycles).
+    pub fn enable_iop_timeslice(&mut self) {
+        self.iop_coupled_enabled = true;
+        self.iop_timeslice_due = false;
+        self.scheduler
+            .cancel_by_kind(HardwareEventKind::IopTimeslice);
+        let next = self
+            .scheduler
+            .current_ee_cycle
+            .saturating_add(IOP_TIMESLICE_EE_CYCLES);
+        self.scheduler
+            .schedule_at(next, HardwareEventKind::IopTimeslice);
+    }
+
+    /// Zero-overhead EE `CACHE` (`0x2F`) invalidation hook for Phase 3b `ps2-jit` code-cache coherence.
+    ///
+    /// Primary clean-room sources:
+    /// - `ps2tek` (`local/ps2tek/index.html` `#eecop0caches` L1044–1079, `FETCHED`): 16 KB 2-way
+    ///   128-line 64B I-cache, 8 KB 2-way 64-line 64B D-cache.
+    /// - `ps2sdk` (`ee/kernel/src/kernel.S` L705–823, `FETCHED`): D-cache ops `0x10` (`DXLTG`),
+    ///   `0x14` (`DXWBIN`), `0x16` (`DXIN`), `0x18` (`DHWBIN`).
+    /// - R5900 ISA (`SEARCH-ONLY`): I-cache invalidation ops `0x07` (`IXIN`), `0x0B` (`IHIN`), `0x0C` (`BFH`).
+    #[inline]
+    pub fn notify_ee_icache_invalidate(&mut self, vaddr: u32, cache_op: u8) {
+        if matches!(cache_op, 0x07 | 0x0B | 0x0C) {
+            self.icache_invalidate_epoch = self.icache_invalidate_epoch.wrapping_add(1);
+            self.last_icache_invalidate = (vaddr, cache_op);
+        }
+    }
+
+    /// Advance active `VU0`/`VU1` microprograms and the central hardware [`Scheduler`] by
+    /// `ee_cycles`, dispatching due `EeTimer`, `IopTimer`, `DMAC`, `GIF`, `CDVD`, `SPU2`, `HBlank`,
+    /// `VBlank`, and `IopTimeslice` events.
     #[inline]
     pub fn step_timers(&mut self, ee_cycles: u32) {
-        self.timers.step_ee_cycles(ee_cycles, &mut self.intc);
+        self.last_vu0_m_bit_hit = false;
         if self.vu0.running || self.vu1.running {
             let vu0_was_running = self.vu0.running;
             let vu1_was_running = self.vu1.running;
@@ -1145,13 +1212,16 @@ impl Bus {
                         vif_itop: self.vif0.itop,
                         is_vu1: false,
                     };
-                    let _ = step_micro_liw_with_io(
+                    let out0 = step_micro_liw_with_io(
                         &mut self.vu0,
                         &vu0_code[..0x1000],
                         &mut rest[..0x1000],
                         VU0_TPC_MASK,
                         io0,
                     );
+                    if out0.m_bit_hit {
+                        self.last_vu0_m_bit_hit = true;
+                    }
                     stepped = true;
                 }
                 if self.vu1.running && !self.vu1.xgkick_stall {
@@ -1193,6 +1263,14 @@ impl Bus {
         self.scheduler.advance(u64::from(ee_cycles));
         while let Some(event) = self.scheduler.pop_due_event() {
             match event.kind {
+                HardwareEventKind::IopTimeslice => {
+                    if self.iop_coupled_enabled {
+                        self.iop_timeslice_due = true;
+                        let next = event.trigger_cycle.saturating_add(IOP_TIMESLICE_EE_CYCLES);
+                        self.scheduler
+                            .schedule_at(next, HardwareEventKind::IopTimeslice);
+                    }
+                }
                 HardwareEventKind::DmacChannelComplete(ch) => {
                     self.dmac.complete_channel(usize::from(ch));
                     if usize::from(ch) == dmac::dmac_ch::FROM_SPR {
@@ -1251,7 +1329,8 @@ impl Bus {
                         .schedule_at(next, HardwareEventKind::Spu2Batch);
                 }
                 HardwareEventKind::HBlank => {
-                    self.timers.on_hblank(&mut self.intc);
+                    self.timers
+                        .on_hblank(event.trigger_cycle, &mut self.intc, &mut self.scheduler);
                     self.iop_timers
                         .on_hblank(event.trigger_cycle, &mut self.iop_intc);
                     self.gs.on_hblank();
@@ -1264,6 +1343,11 @@ impl Bus {
                     self.scheduler.schedule_at(next, HardwareEventKind::HBlank);
                 }
                 HardwareEventKind::VBlankStart => {
+                    self.timers.on_vblank_start(
+                        event.trigger_cycle,
+                        &mut self.intc,
+                        &mut self.scheduler,
+                    );
                     self.gs.on_vblank_start();
                     if (self.gs.imr & (1 << 11)) == 0 {
                         self.intc.raise_irq(IntcFlags::GS);
@@ -1277,6 +1361,11 @@ impl Bus {
                         .schedule_at(next, HardwareEventKind::VBlankEnd);
                 }
                 HardwareEventKind::VBlankEnd => {
+                    self.timers.on_vblank_end(
+                        event.trigger_cycle,
+                        &mut self.intc,
+                        &mut self.scheduler,
+                    );
                     self.intc.raise_irq(IntcFlags::VBLANK_END);
                     self.iop_intc.raise_irq(IopIrqFlags::VBLANK_END);
                     let next = event
@@ -1284,6 +1373,14 @@ impl Bus {
                         .saturating_add(self.scheduler.active_frame_ee_cycles());
                     self.scheduler
                         .schedule_at(next, HardwareEventKind::VBlankStart);
+                }
+                HardwareEventKind::EeTimer(idx) => {
+                    self.timers.on_timer_event(
+                        usize::from(idx),
+                        event.trigger_cycle,
+                        &mut self.intc,
+                        &mut self.scheduler,
+                    );
                 }
                 HardwareEventKind::IopTimer(idx) => {
                     self.iop_timers.on_timer_event(
@@ -1961,28 +2058,6 @@ impl Bus {
         self.vu1.start_micro(start_tpc, VU1_TPC_MASK);
     }
 
-    /// Interlock helper (`CFC2.I`, `CTC2.I`, `QMFC2.I`, `QMTC2.I`): step `VU0` until idle.
-    #[inline]
-    pub fn finish_vu0_micro(&mut self) {
-        let mut guard = 0u32;
-        while self.vu0.running && guard < 65_536 {
-            let (vu0_code, rest) = self.vu_mem.split_at_mut(0x4000);
-            let io0 = VuMicroIo {
-                vif_top: 0,
-                vif_itop: self.vif0.itop,
-                is_vu1: false,
-            };
-            let _ = step_micro_liw_with_io(
-                &mut self.vu0,
-                &vu0_code[..0x1000],
-                &mut rest[..0x1000],
-                VU0_TPC_MASK,
-                io0,
-            );
-            guard += 1;
-        }
-    }
-
     /// Read a 32-bit `COP2` control register (`vi00..vi31`) via `CFC2`.
     #[inline]
     pub const fn read_cfc2(&self, reg: usize) -> u32 {
@@ -2015,7 +2090,10 @@ impl Bus {
         match reg & 0x1F {
             0 => {}
             r @ 1..=15 => self.vu0.vi[r] = val as u16,
-            16 => self.vu0.status_flag = (val as u16) & 0x0FC0,
+            16 => {
+                let sticky = (val as u16) & 0x0FC0;
+                self.vu0.status_flag = (self.vu0.status_flag & 0x003F) | sticky;
+            }
             17 => {}
             18 => {
                 self.vu0.clip_flag = val & 0x00FF_FFFF;
@@ -2182,7 +2260,9 @@ impl Bus {
             return self.read_ext_rom32(paddr);
         }
         match paddr {
-            0x1000_0000..=0x1000_1FFF => self.timers.read32(paddr),
+            0x1000_0000..=0x1000_1FFF => self
+                .timers
+                .read32_at(paddr, self.scheduler.current_ee_cycle),
             0x1000_2000..=0x1000_203F => self.ipu.read32(paddr),
             0x1000_3000..=0x1000_30FF => self.gif.read32(paddr, self.gs.busdir_gs_to_ee()),
             0x1000_3800..=0x1000_39FF => self.vif0.read32(paddr),
@@ -2394,7 +2474,13 @@ impl Bus {
             return;
         }
         match paddr {
-            0x1000_0000..=0x1000_1FFF => self.timers.write32(paddr, val),
+            0x1000_0000..=0x1000_1FFF => self.timers.write32_at(
+                paddr,
+                val,
+                self.scheduler.current_ee_cycle,
+                &mut self.intc,
+                &mut self.scheduler,
+            ),
             0x1000_2000..=0x1000_203F => match paddr & 0x3C {
                 0x00 => match self.ipu.write_cmd(val) {
                     IpuCmdOutcome::Completed => {
@@ -2494,6 +2580,7 @@ impl Bus {
             0x1000_F1C0 => self.sio.rxfifo = val,
             0x1000_F200..=0x1000_F260 => {
                 self.sif.write32_ee(paddr, val);
+                self.sif_wakeup_iop = true;
                 if paddr == 0x1000_F240 {
                     self.schedule_dmac_tick_if_needed();
                 }
@@ -3458,6 +3545,7 @@ impl Bus {
                 let old = self.iop_gm_if;
                 self.iop_gm_if = val;
                 if (old & 0x2) == 0 && (val & 0x2) != 0 {
+                    self.timers.on_sbus_irq(self.scheduler.current_ee_cycle);
                     self.intc.raise_irq(IntcFlags::SBUS);
                 }
             }
@@ -5391,7 +5479,8 @@ mod tests {
         bus.timers.channels[0].mode = timers::mode_bits::CUE | timers::mode_bits::EQUF;
         bus.write8(0xB000_0010, 0x81); // CLKS=1 | CUE
         assert_eq!(
-            bus.timers.read32(0x1000_0010),
+            bus.timers
+                .read32_at(0x1000_0010, bus.scheduler.current_ee_cycle),
             0x81 | timers::mode_bits::EQUF
         );
 

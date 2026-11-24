@@ -53,6 +53,28 @@ impl IopCpuState {
         res
     }
 
+    /// Execute up to `iop_cycles` R3000A instructions in coupled `(EE + IOP)` LLE mode, stopping
+    /// immediately on any non-[`IopStepResult::Continue`] diagnostic result.
+    ///
+    /// Returns `(executed_iop_cycles, last_result)` with `last_error_pc` recoverable from the
+    /// returned tuple or `self.pc`.
+    pub fn run_batch_coupled(
+        &mut self,
+        bus: &mut Bus,
+        iop_cycles: u32,
+    ) -> (u32, u32, IopStepResult) {
+        let mut ran = 0u32;
+        while ran < iop_cycles {
+            let pc_before = self.pc;
+            let res = self.step_coupled(bus);
+            ran += 1;
+            if res != IopStepResult::Continue {
+                return (ran, pc_before, res);
+            }
+        }
+        (ran, self.pc, IopStepResult::Continue)
+    }
+
     /// Execute a single R3000A instruction with `.irx` import stub HLE, multi-threading,
     /// `intrman` IRQ dispatch, and exit detection, advancing the central [`Bus`] scheduler
     /// by `EE_CYCLES_PER_IOP_CYCLE` (`8` EE cycles).

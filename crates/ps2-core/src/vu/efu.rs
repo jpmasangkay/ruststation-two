@@ -178,25 +178,7 @@ const ESIN_TERMS: [(u32, u8); 5] = [
 /// VU/EFU truncated multiply (`a * b`) without R5900 EE COP1 Radix-4 Booth `-1` subtraction.
 #[inline]
 fn vu_mul_rtz(a: u32, b: u32) -> u32 {
-    let res_sign = (a ^ b) & 0x8000_0000;
-    let e1 = ((a >> 23) & 0xFF) as i32;
-    let e2 = ((b >> 23) & 0xFF) as i32;
-    if e1 == 0 || e2 == 0 {
-        return res_sign;
-    }
-    let sig1 = 0x80_0000u64 | u64::from(a & 0x7F_FFFF);
-    let sig2 = 0x80_0000u64 | u64::from(b & 0x7F_FFFF);
-    let prod = sig1 * sig2;
-    let carry = ((prod >> 47) & 1) as i32;
-    let res_exp = e1 + e2 - 127 + carry;
-    if res_exp > 255 {
-        return res_sign | 0x7FFF_FFFF;
-    }
-    if res_exp <= 0 {
-        return res_sign;
-    }
-    let res_mant = ((prod >> (23 + carry)) & 0x7F_FFFF) as u32;
-    res_sign | ((res_exp as u32) << 23) | res_mant
+    ps2float::mul_vu_rtz(a, b).bits
 }
 
 /// Evaluate an odd-degree polynomial `sum_i (coeff_i * x^(2i+1))` via `x^2` stepping with

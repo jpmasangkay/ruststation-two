@@ -12,7 +12,7 @@
 //! - `ps2autotests` (`tests/vu/assemble/ops.cpp`, `tests/vu/games/triace.cpp`, `tests/vu/lower/{branch,integer,random}.cpp`, `FETCHED`):
 //!   * Exact opcode encodings and semantics for Upper Types 0–3 and Lower Types 1, 3, 4, 5, 7, 8, 9.
 
-use ps2_common::ps2float;
+use ps2_common::ps2float::{self, Fcr31Flags, Ps2FloatResult};
 use ps2_common::Reg128;
 
 use super::pipeline;
@@ -22,6 +22,9 @@ use super::state::{VuState, DEST_W, DEST_X, DEST_Y, DEST_Z};
 pub const UPPER_BIT_I: u32 = 1 << 31;
 /// Upper instruction bit 30: `E` (end microprogram after 1 delay-slot instruction).
 pub const UPPER_BIT_E: u32 = 1 << 30;
+/// Upper instruction bit 29: `M` (VU0 only: releases a single pending `QMTC2.I`/`CTC2.I` interlock,
+/// `ps2tek` `#vuinstructionformat` L2840, `FETCHED`).
+pub const UPPER_BIT_M: u32 = 1 << 29;
 
 /// External VIF/unit register inputs visible to a VU micro-mode LIW step (`XTOP`, `XITOP`, `XGKICK`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -47,10 +50,39 @@ impl VuMicroIo {
 pub struct VuMicroStepOutcome {
     /// Starting 10-bit QWC address in VU1 Data Memory when `VU1` executes `XGKICK is`.
     pub xgkick_addr: Option<u16>,
+    /// `true` when a `VU0` LIW with the `M` bit (`bit 29`) executed on this cycle.
+    pub m_bit_hit: bool,
+    /// `FDIV` (`DIV`/`SQRT`/`RSQRT`) `(I, D)` flags emitted by Lower execution (internal).
+    pub fdiv_flags: Option<(bool, bool)>,
 }
 
 impl VuMicroStepOutcome {
-    pub const NONE: Self = Self { xgkick_addr: None };
+    pub const NONE: Self = Self {
+        xgkick_addr: None,
+        m_bit_hit: false,
+        fdiv_flags: None,
+    };
+}
+
+/// Compute per-lane `MAC` flag bits (`Ox..Zw`) for one active FMAC result lane
+/// (`ps2tek` `#vuregisters` L2776–2790, `H-VU-MAC-01`).
+#[inline(always)]
+const fn lane_mac_flags(lane: usize, res: Ps2FloatResult) -> u16 {
+    let bit = 1u16 << (3 - (lane & 3));
+    let mut f = 0u16;
+    if (res.bits & 0x7FFF_FFFF) == 0 {
+        f |= bit; // Zx..Zw (bits 3..=0)
+    }
+    if (res.bits & 0x8000_0000) != 0 {
+        f |= bit << 4; // Sx..Sw (bits 7..=4)
+    }
+    if res.flags.contains(Fcr31Flags::U) {
+        f |= bit << 8; // Ux..Uw (bits 11..=8)
+    }
+    if res.flags.contains(Fcr31Flags::O) {
+        f |= bit << 12; // Ox..Ow (bits 15..=12)
+    }
+    f
 }
 
 /// Check whether `lane` (`0 = X, 1 = Y, 2 = Z, 3 = W`) is enabled in the 4-bit `dest` mask.
@@ -292,18 +324,22 @@ pub fn compute_clip_bits(fs: Reg128, ft_w: u32) -> u32 {
     bits
 }
 
-/// Execute a 32-bit Upper VU instruction on `vu`.
-pub fn exec_upper_op(vu: &mut VuState, instr: u32) {
+/// Execute a 32-bit Upper VU instruction on `vu`, returning `Some(mac_flags)` if an FMAC
+/// arithmetic instruction updated `MAC`/`Status` flags (`None` for `MAX`/`MINI`/`ABS`/`ITOF`/`FTOI`/`CLIP`/`NOP`).
+pub fn exec_upper_op(vu: &mut VuState, instr: u32) -> Option<u16> {
     let ft = ((instr >> 16) & 0x1F) as usize;
     let fs = ((instr >> 11) & 0x1F) as usize;
     let vs = vu.read_vf(fs).u32_lanes().to_owned();
     let vt = vu.read_vf(ft).u32_lanes().to_owned();
     let q_val = vu.q;
     let i_val = vu.i;
-    exec_upper_op_with_sources(vu, instr, vs, vt, q_val, i_val);
+    exec_upper_op_with_sources(vu, instr, vs, vt, q_val, i_val)
 }
 
 /// Execute a 32-bit Upper VU instruction on `vu` using pre-LIW source inputs.
+///
+/// Returns `Some(mac_flags)` for FMAC arithmetic ops (even when `fd == 0` or `dest == 0`),
+/// and `None` for non-FMAC ops (`MAX*`, `MINI*`, `ABS`, `ITOF*`, `FTOI*`, `CLIP`, `NOP`).
 #[allow(clippy::needless_range_loop)]
 pub fn exec_upper_op_with_sources(
     vu: &mut VuState,
@@ -312,7 +348,7 @@ pub fn exec_upper_op_with_sources(
     vt: [u32; 4],
     q_val: u32,
     i_val: u32,
-) {
+) -> Option<u16> {
     let dest = ((instr >> 21) & 0xF) as u8;
     let ft = ((instr >> 16) & 0x1F) as usize;
     let fd = ((instr >> 6) & 0x1F) as usize;
@@ -325,39 +361,51 @@ pub fn exec_upper_op_with_sources(
     match funct6 {
         // ADDbc (0x00..=0x03)
         0x00..=0x03 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
                     let r = ps2float::add(vs[lane], vt_bc);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // SUBbc (0x04..=0x07)
         0x04..=0x07 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
                     let r = ps2float::sub(vs[lane], vt_bc);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MADDbc (0x08..=0x0B)
         0x08..=0x0B => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::madd(acc[lane], vs[lane], vt_bc);
+                    let r = ps2float::madd_vu_rtz(acc[lane], vs[lane], vt_bc);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MSUBbc (0x0C..=0x0F)
         0x0C..=0x0F => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::msub(acc[lane], vs[lane], vt_bc);
+                    let r = ps2float::msub_vu_rtz(acc[lane], vs[lane], vt_bc);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MAXbc (0x10..=0x13)
         0x10..=0x13 => {
@@ -367,6 +415,7 @@ pub fn exec_upper_op_with_sources(
                     vu.write_vf_lane(fd, lane, r);
                 }
             }
+            None
         }
         // MINIbc (0x14..=0x17)
         0x14..=0x17 => {
@@ -376,24 +425,31 @@ pub fn exec_upper_op_with_sources(
                     vu.write_vf_lane(fd, lane, r);
                 }
             }
+            None
         }
         // MULbc (0x18..=0x1B)
         0x18..=0x1B => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::mul(vs[lane], vt_bc);
+                    let r = ps2float::mul_vu_rtz(vs[lane], vt_bc);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MULq (0x1C)
         0x1C => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::mul(vs[lane], q_val);
+                    let r = ps2float::mul_vu_rtz(vs[lane], q_val);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MAXi (0x1D)
         0x1D => {
@@ -403,15 +459,19 @@ pub fn exec_upper_op_with_sources(
                     vu.write_vf_lane(fd, lane, r);
                 }
             }
+            None
         }
         // MULi (0x1E)
         0x1E => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::mul(vs[lane], i_val);
+                    let r = ps2float::mul_vu_rtz(vs[lane], i_val);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MINIi (0x1F)
         0x1F => {
@@ -421,105 +481,139 @@ pub fn exec_upper_op_with_sources(
                     vu.write_vf_lane(fd, lane, r);
                 }
             }
+            None
         }
         // ADDq (0x20)
         0x20 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
                     let r = ps2float::add(vs[lane], q_val);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MADDq (0x21)
         0x21 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::madd(acc[lane], vs[lane], q_val);
+                    let r = ps2float::madd_vu_rtz(acc[lane], vs[lane], q_val);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // ADDi (0x22)
         0x22 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
                     let r = ps2float::add(vs[lane], i_val);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MADDi (0x23)
         0x23 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::madd(acc[lane], vs[lane], i_val);
+                    let r = ps2float::madd_vu_rtz(acc[lane], vs[lane], i_val);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // SUBq (0x24)
         0x24 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
                     let r = ps2float::sub(vs[lane], q_val);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MSUBq (0x25)
         0x25 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::msub(acc[lane], vs[lane], q_val);
+                    let r = ps2float::msub_vu_rtz(acc[lane], vs[lane], q_val);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // SUBi (0x26)
         0x26 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
                     let r = ps2float::sub(vs[lane], i_val);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MSUBi (0x27)
         0x27 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::msub(acc[lane], vs[lane], i_val);
+                    let r = ps2float::msub_vu_rtz(acc[lane], vs[lane], i_val);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // ADD (0x28)
         0x28 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
                     let r = ps2float::add(vs[lane], vt[lane]);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MADD (0x29)
         0x29 => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::madd(acc[lane], vs[lane], vt[lane]);
+                    let r = ps2float::madd_vu_rtz(acc[lane], vs[lane], vt[lane]);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MUL (0x2A)
         0x2A => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::mul(vs[lane], vt[lane]);
+                    let r = ps2float::mul_vu_rtz(vs[lane], vt[lane]);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MAX (0x2B)
         0x2B => {
@@ -529,39 +623,51 @@ pub fn exec_upper_op_with_sources(
                     vu.write_vf_lane(fd, lane, r);
                 }
             }
+            None
         }
         // SUB (0x2C)
         0x2C => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
                     let r = ps2float::sub(vs[lane], vt[lane]);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
         // MSUB (0x2D)
         0x2D => {
+            let mut mac = 0u16;
             for lane in 0..4 {
                 if lane_enabled(dest, lane) {
-                    let r = ps2float::msub(acc[lane], vs[lane], vt[lane]);
+                    let r = ps2float::msub_vu_rtz(acc[lane], vs[lane], vt[lane]);
+                    mac |= lane_mac_flags(lane, r);
                     vu.write_vf_lane(fd, lane, r.bits);
                 }
             }
+            Some(mac)
         }
-        // OPMSUB (0x2E)
+        // OPMSUB (0x2E) — active on XYZ lanes (`dest & 0b1110`; W lane always cleared in MAC).
         0x2E => {
-            let rx = ps2float::msub(acc[0], vs[1], vt[2]).bits;
-            let ry = ps2float::msub(acc[1], vs[2], vt[0]).bits;
-            let rz = ps2float::msub(acc[2], vs[0], vt[1]).bits;
+            let mut mac = 0u16;
+            let rx = ps2float::msub_vu_rtz(acc[0], vs[1], vt[2]);
+            let ry = ps2float::msub_vu_rtz(acc[1], vs[2], vt[0]);
+            let rz = ps2float::msub_vu_rtz(acc[2], vs[0], vt[1]);
             if lane_enabled(dest, 0) {
-                vu.write_vf_lane(fd, 0, rx);
+                mac |= lane_mac_flags(0, rx);
+                vu.write_vf_lane(fd, 0, rx.bits);
             }
             if lane_enabled(dest, 1) {
-                vu.write_vf_lane(fd, 1, ry);
+                mac |= lane_mac_flags(1, ry);
+                vu.write_vf_lane(fd, 1, ry.bits);
             }
             if lane_enabled(dest, 2) {
-                vu.write_vf_lane(fd, 2, rz);
+                mac |= lane_mac_flags(2, rz);
+                vu.write_vf_lane(fd, 2, rz.bits);
             }
+            Some(mac)
         }
         // MINI (0x2F)
         0x2F => {
@@ -571,6 +677,7 @@ pub fn exec_upper_op_with_sources(
                     vu.write_vf_lane(fd, lane, r);
                 }
             }
+            None
         }
         // UpperType2 / UpperType3 (0x3C..=0x3F)
         0x3C..=0x3F => {
@@ -578,37 +685,51 @@ pub fn exec_upper_op_with_sources(
             match op11 {
                 // ADDAbc (0x03C..=0x03F)
                 0x03C..=0x03F => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::add(vs[lane], vt_bc).bits;
+                            let r = ps2float::add(vs[lane], vt_bc);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // SUBAbc (0x07C..=0x07F)
                 0x07C..=0x07F => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::sub(vs[lane], vt_bc).bits;
+                            let r = ps2float::sub(vs[lane], vt_bc);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // MADDAbc (0x0BC..=0x0BF)
                 0x0BC..=0x0BF => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] =
-                                ps2float::madd(acc[lane], vs[lane], vt_bc).bits;
+                            let r = ps2float::madd_vu_rtz(acc[lane], vs[lane], vt_bc);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // MSUBAbc (0x0FC..=0x0FF)
                 0x0FC..=0x0FF => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] =
-                                ps2float::msub(acc[lane], vs[lane], vt_bc).bits;
+                            let r = ps2float::msub_vu_rtz(acc[lane], vs[lane], vt_bc);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // ITOF0 / ITOF4 / ITOF12 / ITOF15
                 0x13C..=0x13F => {
@@ -623,6 +744,7 @@ pub fn exec_upper_op_with_sources(
                             vu.write_vf_lane(ft, lane, vu_itof(vs[lane], shift));
                         }
                     }
+                    None
                 }
                 // FTOI0 / FTOI4 / FTOI12 / FTOI15
                 0x17C..=0x17F => {
@@ -637,22 +759,31 @@ pub fn exec_upper_op_with_sources(
                             vu.write_vf_lane(ft, lane, vu_ftoi(vs[lane], shift));
                         }
                     }
+                    None
                 }
                 // MULAbc (0x1BC..=0x1BF)
                 0x1BC..=0x1BF => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::mul(vs[lane], vt_bc).bits;
+                            let r = ps2float::mul_vu_rtz(vs[lane], vt_bc);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // MULAq (0x1FC)
                 0x1FC => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::mul(vs[lane], q_val).bits;
+                            let r = ps2float::mul_vu_rtz(vs[lane], q_val);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // ABS (0x1FD)
                 0x1FD => {
@@ -661,146 +792,200 @@ pub fn exec_upper_op_with_sources(
                             vu.write_vf_lane(ft, lane, vs[lane] & 0x7FFF_FFFF);
                         }
                     }
+                    None
                 }
                 // MULAi (0x1FE)
                 0x1FE => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::mul(vs[lane], i_val).bits;
+                            let r = ps2float::mul_vu_rtz(vs[lane], i_val);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // CLIP (0x1FF)
                 0x1FF => {
                     let bits =
                         compute_clip_bits(Reg128::from_u32x4(vs[0], vs[1], vs[2], vs[3]), vt[3]);
                     vu.clip_flag = ((vu.clip_flag << 6) | bits) & 0x00FF_FFFF;
+                    None
                 }
                 // ADDAq (0x23C)
                 0x23C => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::add(vs[lane], q_val).bits;
+                            let r = ps2float::add(vs[lane], q_val);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // MADDAq (0x23D)
                 0x23D => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] =
-                                ps2float::madd(acc[lane], vs[lane], q_val).bits;
+                            let r = ps2float::madd_vu_rtz(acc[lane], vs[lane], q_val);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // ADDAi (0x23E)
                 0x23E => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::add(vs[lane], i_val).bits;
+                            let r = ps2float::add(vs[lane], i_val);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // MADDAi (0x23F)
                 0x23F => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] =
-                                ps2float::madd(acc[lane], vs[lane], i_val).bits;
+                            let r = ps2float::madd_vu_rtz(acc[lane], vs[lane], i_val);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // SUBAq (0x27C)
                 0x27C => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::sub(vs[lane], q_val).bits;
+                            let r = ps2float::sub(vs[lane], q_val);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // MSUBAq (0x27D)
                 0x27D => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] =
-                                ps2float::msub(acc[lane], vs[lane], q_val).bits;
+                            let r = ps2float::msub_vu_rtz(acc[lane], vs[lane], q_val);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // SUBAi (0x27E)
                 0x27E => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::sub(vs[lane], i_val).bits;
+                            let r = ps2float::sub(vs[lane], i_val);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // MSUBAi (0x27F)
                 0x27F => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] =
-                                ps2float::msub(acc[lane], vs[lane], i_val).bits;
+                            let r = ps2float::msub_vu_rtz(acc[lane], vs[lane], i_val);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // ADDA (0x2BC)
                 0x2BC => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::add(vs[lane], vt[lane]).bits;
+                            let r = ps2float::add(vs[lane], vt[lane]);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // MADDA (0x2BD)
                 0x2BD => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] =
-                                ps2float::madd(acc[lane], vs[lane], vt[lane]).bits;
+                            let r = ps2float::madd_vu_rtz(acc[lane], vs[lane], vt[lane]);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // MULA (0x2BE)
                 0x2BE => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::mul(vs[lane], vt[lane]).bits;
+                            let r = ps2float::mul_vu_rtz(vs[lane], vt[lane]);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // SUBA (0x2FC)
                 0x2FC => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] = ps2float::sub(vs[lane], vt[lane]).bits;
+                            let r = ps2float::sub(vs[lane], vt[lane]);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
                 // MSUBA (0x2FD)
                 0x2FD => {
+                    let mut mac = 0u16;
                     for lane in 0..4 {
                         if lane_enabled(dest, lane) {
-                            vu.acc.u32_lanes_mut()[lane] =
-                                ps2float::msub(acc[lane], vs[lane], vt[lane]).bits;
+                            let r = ps2float::msub_vu_rtz(acc[lane], vs[lane], vt[lane]);
+                            mac |= lane_mac_flags(lane, r);
+                            vu.acc.u32_lanes_mut()[lane] = r.bits;
                         }
                     }
+                    Some(mac)
                 }
-                // OPMULA (0x2FE)
+                // OPMULA (0x2FE) — updates ACC.xyz & MAC/Status on XYZ lanes (`H-VU-MAC-01`).
                 0x2FE => {
-                    let rx = ps2float::mul(vs[1], vt[2]).bits;
-                    let ry = ps2float::mul(vs[2], vt[0]).bits;
-                    let rz = ps2float::mul(vs[0], vt[1]).bits;
+                    let rx = ps2float::mul_vu_rtz(vs[1], vt[2]);
+                    let ry = ps2float::mul_vu_rtz(vs[2], vt[0]);
+                    let rz = ps2float::mul_vu_rtz(vs[0], vt[1]);
+                    let mac = lane_mac_flags(0, rx) | lane_mac_flags(1, ry) | lane_mac_flags(2, rz);
                     let acc_lanes = vu.acc.u32_lanes_mut();
-                    acc_lanes[0] = rx;
-                    acc_lanes[1] = ry;
-                    acc_lanes[2] = rz;
+                    acc_lanes[0] = rx.bits;
+                    acc_lanes[1] = ry.bits;
+                    acc_lanes[2] = rz.bits;
+                    Some(mac)
                 }
                 // NOP (0x2FF)
-                _ => {}
+                _ => None,
             }
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -884,18 +1069,38 @@ pub fn exec_shared_lower_op_with_io(
                 0x3BC => {
                     let a = vu.read_vf_lane(fs, fsf);
                     let b = vu.read_vf_lane(ft, ftf);
-                    vu.q = ps2float::div(a, b).bits;
+                    let res = ps2float::div(a, b);
+                    vu.q = res.bits;
+                    outcome.fdiv_flags = Some((
+                        res.flags.contains(Fcr31Flags::I),
+                        res.flags.contains(Fcr31Flags::D),
+                    ));
                 }
                 // SQRT Q, ft[ftf]
                 0x3BD => {
                     let b = vu.read_vf_lane(ft, ftf);
-                    vu.q = ps2float::sqrt(b).bits;
+                    let res = ps2float::sqrt(b);
+                    vu.q = res.bits;
+                    outcome.fdiv_flags = Some((res.flags.contains(Fcr31Flags::I), false));
                 }
                 // RSQRT Q, fs[fsf], ft[ftf]
                 0x3BE => {
                     let a = vu.read_vf_lane(fs, fsf);
                     let b = vu.read_vf_lane(ft, ftf);
-                    vu.q = ps2float::rsqrt(a, b).bits;
+                    let res = ps2float::rsqrt(a, b);
+                    vu.q = res.bits;
+                    let exp_s = (a >> 23) & 0xFF;
+                    let exp_t = (b >> 23) & 0xFF;
+                    let (i_flag, d_flag) = if exp_t == 0 && exp_s == 0 {
+                        // `ps2tek` `#vuregisters` L2811–2812 (`FETCHED`): 0/0 sets I, not D.
+                        (true, false)
+                    } else {
+                        (
+                            res.flags.contains(Fcr31Flags::I),
+                            res.flags.contains(Fcr31Flags::D),
+                        )
+                    };
+                    outcome.fdiv_flags = Some((i_flag, d_flag));
                 }
                 // WAITQ
                 0x3BF => {}
@@ -1143,30 +1348,39 @@ pub fn exec_micro_lower_type789(
     }
 }
 
-/// Execute a single `COP2` macro-mode instruction (`Special1`/`Special2`) on `vu`.
+/// Execute a single `COP2` macro-mode instruction (`Special1`/`Special2`) on `vu`, committing
+/// `MAC`, `Status`, and `CLIP` flag changes immediately and keeping `vu.pipeline` synchronized.
 pub fn exec_macro_op(vu: &mut VuState, data_mem: &mut [u8], instr: u32) {
     let funct6 = instr & 0x3F;
-    match funct6 {
-        0x00..=0x2F => exec_upper_op(vu, instr),
-        0x30..=0x35 => exec_shared_lower_op(vu, data_mem, instr),
-        0x3C..=0x3F => {
-            let op11 = instr & 0x7FF;
-            if op11 < 0x300 {
-                exec_upper_op(vu, instr);
-            } else {
-                exec_shared_lower_op(vu, data_mem, instr);
-            }
+    let is_upper = match funct6 {
+        0x00..=0x2F => true,
+        0x3C..=0x3F => (instr & 0x7FF) < 0x300,
+        _ => false,
+    };
+
+    if is_upper {
+        if let Some(mac) = exec_upper_op(vu, instr) {
+            vu.mac_flag = mac;
+            vu.status_flag = pipeline::merge_mac_into_status(vu.status_flag, mac);
+            vu.pipeline.clear_mac_pipeline();
+        } else if (instr & 0x7FF) == 0x1FF {
+            vu.pipeline.set_clip_flag(vu.clip_flag);
         }
-        _ => {}
+    } else if matches!(funct6, 0x30..=0x35 | 0x3C..=0x3F) {
+        let outcome = exec_shared_lower_op_with_io(vu, data_mem, instr, VuMicroIo::NONE);
+        if let Some((i_flag, d_flag)) = outcome.fdiv_flags {
+            vu.status_flag = pipeline::merge_fdiv_into_status(vu.status_flag, i_flag, d_flag);
+        }
     }
 }
 
-/// Step one 64-bit LIW instruction on `vu` in micro mode.
+/// Step one VU cycle (`1` stall cycle or `1` 64-bit LIW issue) on `vu` in micro mode.
 pub fn step_micro_liw(vu: &mut VuState, code_mem: &[u8], data_mem: &mut [u8], tpc_mask: u16) {
     let _ = step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, VuMicroIo::NONE);
 }
 
-/// Step one 64-bit LIW instruction on `vu` in micro mode with VIF/GIF I/O (`XTOP`/`XITOP`/`XGKICK`).
+/// Step one VU cycle (`1` stall cycle or `1` 64-bit LIW issue) on `vu` in micro mode with
+/// VIF/GIF I/O (`XTOP`/`XITOP`/`XGKICK`).
 pub fn step_micro_liw_with_io(
     vu: &mut VuState,
     code_mem: &[u8],
@@ -1193,9 +1407,16 @@ pub fn step_micro_liw_with_io(
         code_mem[byte_offset + 7],
     ]);
 
+    let has_i_bit = (upper & UPPER_BIT_I) != 0;
+
+    // Consume 1 real VU cycle per FMAC/FDIV/EFU stall cycle before advancing `tpc` or issuing LIW.
+    if pipeline::try_advance_stall_cycle(vu, upper, lower, has_i_bit) {
+        return VuMicroStepOutcome::NONE;
+    }
+
     let was_finishing = vu.finish_after_slot;
     let has_e_bit = (upper & UPPER_BIT_E) != 0;
-    let has_i_bit = (upper & UPPER_BIT_I) != 0;
+    let has_m_bit = (upper & UPPER_BIT_M) != 0;
 
     let delay_slot_tpc = vu.tpc.wrapping_add(1) & tpc_mask;
     if vu.branch_delay_active {
@@ -1205,15 +1426,19 @@ pub fn step_micro_liw_with_io(
         vu.tpc = delay_slot_tpc;
     }
 
-    let pre = pipeline::before_liw(vu, upper, lower, has_i_bit);
+    let pre = pipeline::snapshot_pre_liw(vu);
     let mut outcome = VuMicroStepOutcome::NONE;
+    if has_m_bit && !io.is_vu1 {
+        outcome.m_bit_hit = true;
+    }
 
-    if has_i_bit {
+    let upper_mac = if has_i_bit {
         // Upper instruction reads the previous `I` register before `LOI` updates `I`
         // (`ps2autotests` `tests/vu/games/triace.cpp`, `FETCHED`).
         pipeline::prepare_upper_clip(vu, upper);
-        exec_upper_op(vu, upper);
+        let mac = exec_upper_op(vu, upper);
         vu.i = lower;
+        mac
     } else {
         // Both Upper and Lower read pre-LIW register values (`vs`, `vt`, `Q`, `I`),
         // and Upper wins on any same-cycle VF destination conflict (`ps2tek` `#vu`, `FETCHED`).
@@ -1226,17 +1451,27 @@ pub fn step_micro_liw_with_io(
 
         if (lower & 0x8000_0000) != 0 {
             if tpc_mask != super::VU1_TPC_MASK || !super::efu::exec_efu_op(vu, lower) {
-                outcome = exec_shared_lower_op_with_io(vu, data_mem, lower, io);
+                let lower_out = exec_shared_lower_op_with_io(vu, data_mem, lower, io);
+                outcome.xgkick_addr = lower_out.xgkick_addr;
+                outcome.fdiv_flags = lower_out.fdiv_flags;
             }
         } else {
             exec_micro_lower_type789(vu, data_mem, lower, delay_slot_tpc, tpc_mask);
         }
 
         pipeline::prepare_upper_clip(vu, upper);
-        exec_upper_op_with_sources(vu, upper, vs, vt, q_val, i_val);
-    }
+        exec_upper_op_with_sources(vu, upper, vs, vt, q_val, i_val)
+    };
 
-    pipeline::after_liw(vu, upper, lower, has_i_bit, pre);
+    pipeline::after_liw(
+        vu,
+        upper,
+        lower,
+        has_i_bit,
+        pre,
+        upper_mac,
+        outcome.fdiv_flags,
+    );
 
     if was_finishing {
         vu.running = false;

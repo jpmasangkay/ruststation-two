@@ -207,11 +207,18 @@ enum FifoDmaPhase {
     TransferData,
 }
 
-/// Resumable DMAC transfer cursor for `D0` (`VIF0`), `D1` (`VIF1`), and `D2` (`GIF`).
+/// Resumable DMAC transfer cursor for `D0` (`VIF0`), `D1` (`VIF1`), `D2` (`GIF`), `D3`/`D4` (`IPU`), and `D5`/`D6` (`SIF`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 struct FifoDmaState {
     phase: FifoDmaPhase,
     chain_end: bool,
+    /// `true` when the active Source Chain tag payload resides inside the MFIFO ring buffer
+    /// (`CNT`/`NEXT`/`CALL`/`RET`/`END`) and must wrap via `D_RBOR | (addr & D_RBSR)`; `false`
+    /// for external indirect payloads (`REF`/`REFE`/`REFS`) or non-MFIFO transfers.
+    madr_in_mfifo: bool,
+    /// `true` when this channel is paused on an MFIFO-empty (`MEIS`) or `REFS` (`SIS`) stall
+    /// so `can_step` returns `false` without spinning `DmacTick` until woken by `D8` or `D_STADR`.
+    stalled: bool,
 }
 
 /// Static-dispatch adapter for scheduler-driven 128-bit peripheral FIFO targets (`VIF0`, `VIF1`, `GIF`).
@@ -337,7 +344,7 @@ impl DmaFifoSink for IpuUnit {
 /// Outcome of advancing one Source Chain tag via [`EeDmac::step_source_chain_tag`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SourceChainTagStep {
-    /// `REFS` stall (`D_CTRL.STD` check failed against `D_STADR`; `D_STAT.SIS` asserted).
+    /// `REFS` (`D_STAT.SIS`) or MFIFO empty (`D_STAT.MEIS`) stall; channel remains active (`STR = 1`).
     Stalled,
     /// DMAtag parsed and channel `CHCR.TAG` / `QWC` / `MADR` / `TADR` / `ASR` updated.
     Advanced {
@@ -345,6 +352,7 @@ enum SourceChainTagStep {
         tte_hi: u32,
         qwc: u32,
         end_chain: bool,
+        madr_in_mfifo: bool,
     },
 }
 
@@ -417,7 +425,53 @@ impl EeDmac {
             fifo_dma: [FifoDmaState {
                 phase: FifoDmaPhase::Idle,
                 chain_end: false,
+                madr_in_mfifo: false,
+                stalled: false,
             }; DMAC_CHANNEL_COUNT],
+        }
+    }
+
+    /// Return the active MFIFO drain channel from `D_CTRL.MFD` (`bits 2..=3`: `2 = VIF1`, `3 = GIF`,
+    /// `0..=1 = None`, `ps2tek` `#dmacio` / `#dmacmfifo` L1609, L1777, `FETCHED`).
+    #[inline(always)]
+    pub const fn mfifo_drain_channel(&self) -> Option<usize> {
+        match (self.d_ctrl & d_ctrl_bits::MFD_MASK) >> 2 {
+            2 => Some(dmac_ch::VIF1),
+            3 => Some(dmac_ch::GIF),
+            _ => None,
+        }
+    }
+
+    /// Return `true` when MFIFO ring buffering is enabled (`D_CTRL.MFD` is `VIF1` or `GIF`).
+    #[inline(always)]
+    pub const fn is_mfifo_active(&self) -> bool {
+        self.mfifo_drain_channel().is_some()
+    }
+
+    /// Return `true` when `ch_idx` is currently draining the MFIFO ring buffer (configured in
+    /// `D_CTRL.MFD` and operating in Source Chain mode `MOD == 1`, `ps2tek` `#dmacmfifo` L1779).
+    #[inline(always)]
+    pub const fn is_mfifo_drain(&self, ch_idx: usize) -> bool {
+        match self.mfifo_drain_channel() {
+            Some(drain) => drain == ch_idx && self.channels[ch_idx].mode() == 1,
+            None => false,
+        }
+    }
+
+    /// Wrap an EE RDRAM address into the MFIFO ring buffer: `D_RBOR | (addr & D_RBSR)`
+    /// (`ps2tek` `#dmacmfifo` L1777–1784 & `Play!` `Dmac_Channel.cpp` L182–183, L552–554, `FETCHED`).
+    #[inline(always)]
+    pub const fn wrap_mfifo(&self, addr: u32) -> u32 {
+        let rbor = self.d_rbor & 0x7FFF_FFF0;
+        let rbsr = self.d_rbsr & 0x7FFF_FFF0;
+        rbor | (addr & rbsr)
+    }
+
+    /// Wake any FIFO channels paused on MFIFO-empty (`MEIS`) or `REFS` (`SIS`) stalls.
+    #[inline]
+    fn clear_channel_stalls(&mut self) {
+        for state in &mut self.fifo_dma {
+            state.stalled = false;
         }
     }
 
@@ -536,6 +590,7 @@ impl EeDmac {
             0x1000_E000 => {
                 let was_enabled = self.dma_enabled();
                 self.d_ctrl = val;
+                self.clear_channel_stalls();
                 if !was_enabled && self.dma_enabled() {
                     self.resume_suspended_channels(ram, scratchpad, scheduler);
                 }
@@ -557,12 +612,15 @@ impl EeDmac {
             }
             0x1000_E040 => {
                 self.d_rbsr = val & !0xF;
+                self.clear_channel_stalls();
             }
             0x1000_E050 => {
                 self.d_rbor = val & !0xF;
+                self.clear_channel_stalls();
             }
             0x1000_E060 => {
                 self.d_stadr = val & !0xF;
+                self.clear_channel_stalls();
             }
             0x1000_F500 => {
                 self.d_f500 = val;
@@ -632,12 +690,16 @@ impl EeDmac {
                     !0xF
                 };
                 self.channels[ch_idx].madr = val & mask;
+                if ch_idx == dmac_ch::FROM_SPR {
+                    self.clear_channel_stalls();
+                }
             }
             0x20 => {
                 self.channels[ch_idx].qwc = val & 0xFFFF;
             }
             0x30 => {
                 self.channels[ch_idx].tadr = val & !0xF;
+                self.fifo_dma[ch_idx].stalled = false;
             }
             0x40 => {
                 self.channels[ch_idx].asr0 = val & !0xF;
@@ -683,8 +745,12 @@ impl EeDmac {
 
     #[inline]
     fn fifo_channel_can_step_inner<S: DmaFifoSink>(&self, ch_idx: usize, sink: &S) -> bool {
+        let state = &self.fifo_dma[ch_idx];
+        if state.stalled {
+            return false;
+        }
         let ch = &self.channels[ch_idx];
-        match self.fifo_dma[ch_idx].phase {
+        match state.phase {
             FifoDmaPhase::Idle => false,
             FifoDmaPhase::ReadTag => true,
             FifoDmaPhase::SendTte { .. } => sink.supports_tte() && sink.can_accept_tte(),
@@ -804,6 +870,7 @@ impl EeDmac {
         };
         if update_stadr_sts {
             self.d_stadr = new_madr;
+            self.clear_channel_stalls();
         }
         if done_qwc {
             self.complete_channel(ch_idx);
@@ -898,6 +965,8 @@ impl EeDmac {
                     FifoDmaPhase::TransferData
                 },
                 chain_end: !is_chain,
+                madr_in_mfifo: false,
+                stalled: false,
             };
         }
 
@@ -929,6 +998,7 @@ impl EeDmac {
                 };
                 if qwc == 0 && tag_id == 0 && update_stadr_sts {
                     self.d_stadr = self.channels[ch_idx].madr & 0x7FFF_FFF0;
+                    self.clear_channel_stalls();
                 }
                 self.fifo_dma[ch_idx].chain_end = end_chain;
                 self.finish_or_advance_after_tag(ch_idx, qwc, end_chain);
@@ -970,6 +1040,7 @@ impl EeDmac {
                 };
                 if update_stadr_sts && is_cnts_or_normal {
                     self.d_stadr = new_madr;
+                    self.clear_channel_stalls();
                 }
                 if done_qwc {
                     if self.fifo_dma[ch_idx].chain_end {
@@ -1107,6 +1178,8 @@ impl EeDmac {
                     FifoDmaPhase::TransferData
                 },
                 chain_end: !is_chain,
+                madr_in_mfifo: false,
+                stalled: false,
             };
         }
 
@@ -1114,14 +1187,20 @@ impl EeDmac {
             FifoDmaPhase::Idle => false,
             FifoDmaPhase::ReadTag => {
                 match self.step_source_chain_tag(ch_idx, true, ram, scratchpad) {
-                    SourceChainTagStep::Stalled => false,
+                    SourceChainTagStep::Stalled => {
+                        self.fifo_dma[ch_idx].stalled = true;
+                        false
+                    }
                     SourceChainTagStep::Advanced {
                         tte_lo,
                         tte_hi,
                         qwc,
                         end_chain,
+                        madr_in_mfifo,
                     } => {
+                        self.fifo_dma[ch_idx].stalled = false;
                         self.fifo_dma[ch_idx].chain_end = end_chain;
+                        self.fifo_dma[ch_idx].madr_in_mfifo = madr_in_mfifo;
                         if sink.supports_tte() && self.channels[ch_idx].tte() {
                             if sink.can_accept_tte() {
                                 sink.push_dma_tte(tte_lo, tte_hi);
@@ -1163,15 +1242,33 @@ impl EeDmac {
                 if !sink.can_accept_qwc() {
                     return false;
                 }
-                let src_addr = self.channels[ch_idx].madr;
-                let qwc_bytes = read_source_qwc(ram, scratchpad, src_addr, true);
+                let wrap_data = self.is_mfifo_drain(ch_idx) && self.fifo_dma[ch_idx].madr_in_mfifo;
+                let src_addr = if wrap_data {
+                    let wrapped = self.wrap_mfifo(self.channels[ch_idx].madr);
+                    let d8_madr = self.wrap_mfifo(self.channels[dmac_ch::FROM_SPR].madr);
+                    if wrapped == d8_madr {
+                        self.d_stat |= d_stat_bits::MEIS;
+                        self.fifo_dma[ch_idx].stalled = true;
+                        return false;
+                    }
+                    wrapped
+                } else {
+                    self.channels[ch_idx].madr
+                };
+                self.fifo_dma[ch_idx].stalled = false;
+                let qwc_bytes = read_source_qwc(ram, scratchpad, src_addr, !wrap_data);
                 let qwc = ps2_common::Reg128::from_u128(u128::from_le_bytes(qwc_bytes));
                 sink.push_dma_qwc(qwc);
 
+                let next_madr = if wrap_data {
+                    self.wrap_mfifo(src_addr.wrapping_add(16))
+                } else {
+                    // Preserve bit 31 Scratchpad selector across sequential QWC increments.
+                    let spr_bit = src_addr & 0x8000_0000;
+                    spr_bit | (src_addr.wrapping_add(16) & 0x7FFF_FFF0)
+                };
                 let ch = &mut self.channels[ch_idx];
-                // Preserve bit 31 Scratchpad selector across sequential QWC increments.
-                let spr_bit = src_addr & 0x8000_0000;
-                ch.madr = spr_bit | (src_addr.wrapping_add(16) & 0x7FFF_FFF0);
+                ch.madr = next_madr;
                 ch.qwc = qwc_left - 1;
                 if ch.qwc == 0 {
                     if self.fifo_dma[ch_idx].chain_end {
@@ -1214,6 +1311,8 @@ impl EeDmac {
                     FifoDmaPhase::TransferData
                 },
                 chain_end: !is_chain,
+                madr_in_mfifo: false,
+                stalled: false,
             };
         }
 
@@ -1469,7 +1568,10 @@ impl EeDmac {
         }
     }
 
-    /// Shared Source Chain tag walker used by `toSPR` (`D9`), `VIF0` (`D0`), and `VIF1` (`D1`).
+    /// Shared Source Chain tag walker used by `toSPR` (`D9`), `VIF0` (`D0`), `VIF1` (`D1`),
+    /// `GIF` (`D2`), `toIPU` (`D4`), and `SIF1` (`D6`), including MFIFO ring-buffer drain
+    /// (`D_CTRL.MFD`, `D_RBSR`, `D_RBOR`, `D_STAT.MEIS`) and `REFS` stall control (`D_CTRL.STD`,
+    /// `D_STADR`, `D_STAT.SIS`).
     fn step_source_chain_tag(
         &mut self,
         ch_idx: usize,
@@ -1477,15 +1579,37 @@ impl EeDmac {
         ram: &[u8],
         scratchpad: &[u8],
     ) -> SourceChainTagStep {
-        let addr_mask = if allow_spr_src {
+        let is_mfifo = self.is_mfifo_drain(ch_idx);
+        let d8_madr = if is_mfifo {
+            self.wrap_mfifo(self.channels[dmac_ch::FROM_SPR].madr)
+        } else {
+            0
+        };
+        let addr_mask = if allow_spr_src && !is_mfifo {
             0xFFFF_FFF0
         } else {
             0x7FFF_FFF0
         };
-        let tadr = self.channels[ch_idx].tadr & addr_mask;
-        let tag_bytes = read_source_qwc(ram, scratchpad, tadr, allow_spr_src);
+        let tadr = if is_mfifo {
+            let wrapped = self.wrap_mfifo(self.channels[ch_idx].tadr);
+            self.channels[ch_idx].tadr = wrapped;
+            if wrapped == d8_madr {
+                self.d_stat |= d_stat_bits::MEIS;
+                return SourceChainTagStep::Stalled;
+            }
+            wrapped
+        } else {
+            self.channels[ch_idx].tadr & addr_mask
+        };
+        let tag_bytes = read_source_qwc(ram, scratchpad, tadr, allow_spr_src && !is_mfifo);
         let tag_lo = read_le_u32(&tag_bytes, 0);
-        let tag_addr = read_le_u32(&tag_bytes, 4) & addr_mask;
+        let tag_addr_raw = read_le_u32(&tag_bytes, 4);
+        let tag_addr = tag_addr_raw
+            & if allow_spr_src {
+                0xFFFF_FFF0
+            } else {
+                0x7FFF_FFF0
+            };
         let tte_lo = read_le_u32(&tag_bytes, 8);
         let tte_hi = read_le_u32(&tag_bytes, 12);
 
@@ -1493,11 +1617,11 @@ impl EeDmac {
         let tag_id = (tag_lo >> 28) & 0x7;
         let tag_irq = (tag_lo & (1 << 31)) != 0;
 
-        // Stall check on `REFS` (`tag_id == 4`) when stall control drain is active (`ps2tek` `#dmactags`):
-        // if the transfer region exceeds `D_STADR`, set `D_STAT.SIS` and pause before consuming the tag.
+        // Stall check on `REFS` (`tag_id == 4`) when stall control drain is active (`ps2tek` `#dmacio`
+        // L1617–1621 & `Play!` `Dmac_Channel.cpp` L263–277: `STD` applies strictly to `1 = VIF1`,
+        // `2 = GIF`, `3 = SIF1`): if the transfer region exceeds `D_STADR`, set `D_STAT.SIS` and pause.
         let std_val = (self.d_ctrl & d_ctrl_bits::STD_MASK) >> 6;
-        let stall_drain_enabled = (ch_idx == dmac_ch::TO_SPR && std_val != 0)
-            || (ch_idx == dmac_ch::VIF1 && std_val == 1)
+        let stall_drain_enabled = (ch_idx == dmac_ch::VIF1 && std_val == 1)
             || (ch_idx == dmac_ch::GIF && std_val == 2)
             || (ch_idx == dmac_ch::SIF1 && std_val == 3);
         if tag_id == 4 && stall_drain_enabled && (tag_addr & 0x8000_0000) == 0 {
@@ -1515,9 +1639,14 @@ impl EeDmac {
             ch.qwc = qwc;
         }
 
-        let spr_bit = tadr & 0x8000_0000;
-        let next_seq = spr_bit | (tadr.wrapping_add(16) & 0x7FFF_FFF0);
+        let spr_bit = if is_mfifo { 0 } else { tadr & 0x8000_0000 };
+        let next_seq = if is_mfifo {
+            self.wrap_mfifo(tadr.wrapping_add(16))
+        } else {
+            spr_bit | (tadr.wrapping_add(16) & 0x7FFF_FFF0)
+        };
         let mut end_chain = false;
+        let madr_in_mfifo = is_mfifo && !matches!(tag_id, 0 | 3 | 4);
         match tag_id {
             // 0: REFE — transfer `QWC` qwords from `ADDR`, `TADR += 16`, then end chain.
             0 => {
@@ -1528,17 +1657,25 @@ impl EeDmac {
             }
             // 1: CNT — transfer `QWC` qwords following the tag (`TADR + 16`), `TADR = MADR + QWC * 16`.
             1 => {
-                let next_tadr =
-                    spr_bit | (next_seq.wrapping_add(qwc.wrapping_mul(16)) & 0x7FFF_FFF0);
+                let next_tadr = if is_mfifo {
+                    self.wrap_mfifo(next_seq.wrapping_add(qwc.wrapping_mul(16)))
+                } else {
+                    spr_bit | (next_seq.wrapping_add(qwc.wrapping_mul(16)) & 0x7FFF_FFF0)
+                };
                 let ch = &mut self.channels[ch_idx];
                 ch.madr = next_seq;
                 ch.tadr = next_tadr;
             }
             // 2: NEXT — transfer `QWC` qwords following the tag (`TADR + 16`), `TADR = ADDR`.
             2 => {
+                let next_tadr = if is_mfifo {
+                    self.wrap_mfifo(tag_addr)
+                } else {
+                    tag_addr
+                };
                 let ch = &mut self.channels[ch_idx];
                 ch.madr = next_seq;
-                ch.tadr = tag_addr;
+                ch.tadr = next_tadr;
             }
             // 3: REF / 4: REFS — transfer `QWC` qwords from `ADDR`, `TADR += 16`.
             3 | 4 => {
@@ -1549,20 +1686,28 @@ impl EeDmac {
             // 5: CALL — transfer `QWC` qwords following the tag (`TADR + 16`), push `MADR + QWC * 16`
             //    onto `ASR0`/`ASR1` (up to depth 2), and set `TADR = ADDR` (`ps2tek` `#dmactags`).
             5 => {
-                let ret_addr =
-                    spr_bit | (next_seq.wrapping_add(qwc.wrapping_mul(16)) & 0x7FFF_FFF0);
+                let ret_addr = if is_mfifo {
+                    self.wrap_mfifo(next_seq.wrapping_add(qwc.wrapping_mul(16)))
+                } else {
+                    spr_bit | (next_seq.wrapping_add(qwc.wrapping_mul(16)) & 0x7FFF_FFF0)
+                };
+                let target = if is_mfifo {
+                    self.wrap_mfifo(tag_addr)
+                } else {
+                    tag_addr
+                };
                 let ch = &mut self.channels[ch_idx];
                 ch.madr = next_seq;
                 match ch.asp() {
                     0 => {
                         ch.asr0 = ret_addr;
                         ch.set_asp(1);
-                        ch.tadr = tag_addr;
+                        ch.tadr = target;
                     }
                     1 => {
                         ch.asr1 = ret_addr;
                         ch.set_asp(2);
-                        ch.tadr = tag_addr;
+                        ch.tadr = target;
                     }
                     _ => {
                         // Stack overflow (`ASP == 2`): terminate chain after transferring `QWC`.
@@ -1573,16 +1718,28 @@ impl EeDmac {
             // 6: RET — transfer `QWC` qwords following the tag (`TADR + 16`), pop `TADR` from `ASR1`/`ASR0`
             //    or end chain if `ASP == 0` (`ps2tek` `#dmactags`).
             6 => {
+                let d_rbor = self.d_rbor;
+                let d_rbsr = self.d_rbsr;
                 let ch = &mut self.channels[ch_idx];
                 ch.madr = next_seq;
                 match ch.asp() {
                     2 => {
-                        ch.tadr = ch.asr1;
+                        let popped = ch.asr1;
                         ch.set_asp(1);
+                        ch.tadr = if is_mfifo {
+                            d_rbor | (popped & d_rbsr)
+                        } else {
+                            popped
+                        };
                     }
                     1 => {
-                        ch.tadr = ch.asr0;
+                        let popped = ch.asr0;
                         ch.set_asp(0);
+                        ch.tadr = if is_mfifo {
+                            d_rbor | (popped & d_rbsr)
+                        } else {
+                            popped
+                        };
                     }
                     _ => {
                         end_chain = true;
@@ -1599,12 +1756,21 @@ impl EeDmac {
             _ => unreachable!(),
         }
 
+        // `ps2tek` `#dmacmfifo` L1783–1784 & `Play!` `Dmac_Channel.cpp` L556–560:
+        // On indirect tags (`REFE`/`REF`/`REFS`), advancing `TADR += 16` into `D8_MADR` still
+        // asserts `D_STAT.MEIS` while allowing the external payload (`madr_in_mfifo == false`)
+        // to complete without stalling.
+        if is_mfifo && matches!(tag_id, 0 | 3 | 4) && self.channels[ch_idx].tadr == d8_madr {
+            self.d_stat |= d_stat_bits::MEIS;
+        }
+
         let stop_on_irq = self.channels[ch_idx].tie() && tag_irq;
         SourceChainTagStep::Advanced {
             tte_lo,
             tte_hi,
             qwc,
             end_chain: end_chain || stop_on_irq,
+            madr_in_mfifo,
         }
     }
 
@@ -1630,7 +1796,8 @@ impl EeDmac {
     }
 
     /// Copy `count` 128-bit quadwords from `Scratchpad[SADR]` to `RDRAM[MADR]`, wrapping `SADR`
-    /// modulo 16 KB (`& 0x3FF0`) after each quadword (`dma/spr/normal.expected` lines 30..35).
+    /// modulo 16 KB (`& 0x3FF0`) after each quadword (`dma/spr/normal.expected` lines 30..35), and
+    /// wrapping `MADR` through `D_RBOR | (MADR & D_RBSR)` when MFIFO is active (`D_CTRL.MFD >= 2`).
     fn transfer_slice_from_spr(
         &mut self,
         count: u32,
@@ -1638,17 +1805,35 @@ impl EeDmac {
         scratchpad: &[u8],
         update_stadr: bool,
     ) {
-        let ch = &mut self.channels[dmac_ch::FROM_SPR];
-        for _ in 0..count {
-            let spr_off = (ch.sadr as usize) & (SCRATCHPAD_SIZE - 16);
-            let ram_off = (ch.madr as usize) & (EE_RAM_SIZE - 16);
-            ram[ram_off..ram_off + 16].copy_from_slice(&scratchpad[spr_off..spr_off + 16]);
-            ch.sadr = ch.sadr.wrapping_add(16) & 0x3FF0;
-            ch.madr = ch.madr.wrapping_add(16) & 0x7FFF_FFF0;
-            ch.qwc = ch.qwc.wrapping_sub(1) & 0xFFFF;
-        }
+        let wrap_mfifo = self.is_mfifo_active();
+        let rbor = self.d_rbor & 0x7FFF_FFF0;
+        let rbsr = self.d_rbsr & 0x7FFF_FFF0;
+        let final_madr = {
+            let ch = &mut self.channels[dmac_ch::FROM_SPR];
+            for _ in 0..count {
+                let spr_off = (ch.sadr as usize) & (SCRATCHPAD_SIZE - 16);
+                let dst_madr = if wrap_mfifo {
+                    rbor | (ch.madr & rbsr)
+                } else {
+                    ch.madr & 0x7FFF_FFF0
+                };
+                let ram_off = (dst_madr as usize) & (EE_RAM_SIZE - 16);
+                ram[ram_off..ram_off + 16].copy_from_slice(&scratchpad[spr_off..spr_off + 16]);
+                ch.sadr = ch.sadr.wrapping_add(16) & 0x3FF0;
+                ch.madr = if wrap_mfifo {
+                    rbor | (dst_madr.wrapping_add(16) & rbsr)
+                } else {
+                    dst_madr.wrapping_add(16) & 0x7FFF_FFF0
+                };
+                ch.qwc = ch.qwc.wrapping_sub(1) & 0xFFFF;
+            }
+            ch.madr
+        };
         if update_stadr {
-            self.d_stadr = ch.madr;
+            self.d_stadr = final_madr;
+        }
+        if wrap_mfifo || update_stadr {
+            self.clear_channel_stalls();
         }
     }
 
@@ -1765,10 +1950,14 @@ mod tests {
 
     #[test]
     fn dmac_stall_control_refs_and_dst_cnts() {
+        use crate::vif::{VifKind, VifUnit};
+
         let mut dmac = EeDmac::new();
         let mut ram = vec![0u8; EE_RAM_SIZE];
         let mut spr = vec![0u8; SCRATCHPAD_SIZE];
         let mut sched = Scheduler::new();
+        let mut vif1 = VifUnit::new(VifKind::Vif1);
+        let mut gs = GsPrivilegedStub::new();
 
         // Enable STS = fromSPR (2 << 4) and STD = VIF1 (1 << 6) in D_CTRL, with D_STADR = 0x4000.
         dmac.write32(
@@ -1780,21 +1969,23 @@ mod tests {
         );
         dmac.write32(0x1000_E060, 0x4000, &mut ram, &mut spr, &mut sched);
 
-        // Place a REFS tag (id=4, qwc=2, addr=0x4000) at TADR=0x1000: end_addr = 0x4020 > D_STADR (0x4000) -> stalls!
+        // Place a REFS tag (id=4, qwc=2, addr=0x4000) at TADR=0x1000 for VIF1 (`STD = 1`):
+        // end_addr = 0x4020 > D_STADR (0x4000) -> stalls on D_STADR!
         write_dmatag(&mut ram, 0x1000, 2, 4, false, 0x4000);
-        dmac.write32(0x1000_D430, 0x1000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_9030, 0x1000, &mut ram, &mut spr, &mut sched);
         dmac.write32(
-            0x1000_D400,
-            (1 << 2) | chcr_bits::STR,
+            0x1000_9000,
+            chcr_bits::DIR | (1 << 2) | chcr_bits::STR,
             &mut ram,
             &mut spr,
             &mut sched,
         );
+        assert!(!dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr));
 
-        // Verify D_STAT.SIS (bit 13) is set and channel 9 remains busy (STR == 1) without transferring.
+        // Verify D_STAT.SIS (bit 13) is set and VIF1 remains busy (STR == 1) without transferring.
         assert_ne!(dmac.d_stat & d_stat_bits::SIS, 0);
-        assert_ne!(dmac.channels[dmac_ch::TO_SPR].chcr & chcr_bits::STR, 0);
-        assert_eq!(dmac.channels[dmac_ch::TO_SPR].sadr, 0);
+        assert_ne!(dmac.channels[dmac_ch::VIF1].chcr & chcr_bits::STR, 0);
+        assert_eq!(dmac.channels[dmac_ch::VIF1].qwc, 0);
 
         // Now run a fromSPR Destination Chain with DST_CNTS (id=0, qwc=2, addr=0x4000) to advance D_STADR to 0x4020.
         write_dmatag(&mut spr, 0x0100, 2, 0, false, 0x4000);
@@ -1808,6 +1999,10 @@ mod tests {
             &mut sched,
         );
         assert_eq!(dmac.d_stadr, 0x4020);
+
+        // With D_STADR advanced to 0x4020, VIF1 REFS now unblocks and reads the tag cleanly.
+        assert!(dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr));
+        assert_eq!(dmac.channels[dmac_ch::VIF1].qwc, 2);
     }
 
     #[test]
@@ -2140,5 +2335,174 @@ mod tests {
             &spr[0x0200..0x0210],
             &[0x33, 0x22, 0x11, 0x66, 0x55, 0x44, 0x99, 0x88, 0x77, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn dmac_mfifo_ring_wrap_empty_stall_meis_and_indirect_ref() {
+        use crate::bus::intc::EeIntc;
+        use crate::gif::GifUnit;
+
+        let mut dmac = EeDmac::new();
+        let mut ram = vec![0u8; EE_RAM_SIZE];
+        let mut spr = vec![0u8; SCRATCHPAD_SIZE];
+        let mut sched = Scheduler::new();
+        let mut gif = GifUnit::new();
+        let mut gs = GsPrivilegedStub::new();
+        let mut intc = EeIntc::new();
+
+        // Configure 64-byte (`4` QWC) MFIFO ring at `D_RBOR = 0x4000`, `D_RBSR = 0x30` (size - 16),
+        // `D_CTRL.MFD = 3` (`GIF` drain) + `DMAE = 1`.
+        dmac.write32(0x1000_E040, 0x0030, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_E050, 0x4000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(
+            0x1000_E000,
+            d_ctrl_bits::DMAE | (3 << 2),
+            &mut ram,
+            &mut spr,
+            &mut sched,
+        );
+
+        // Start GIF (`D2`) at `TADR = 0x4030` while `D8_MADR = 0x4030` (empty MFIFO!).
+        dmac.write32(0x1000_D010, 0x4030, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_A030, 0x4030, &mut ram, &mut spr, &mut sched);
+        dmac.write32(
+            0x1000_A000,
+            chcr_bits::DIR | (1 << 2) | chcr_bits::STR,
+            &mut ram,
+            &mut spr,
+            &mut sched,
+        );
+
+        // First step detects `TADR == D8_MADR`, asserts `D_STAT.MEIS`, keeps `STR = 1`, and stalls.
+        assert!(!dmac.step_gif_channel(&mut gif, &ram, &spr));
+        assert_ne!(dmac.d_stat & d_stat_bits::MEIS, 0);
+        assert!(dmac.is_channel_active(dmac_ch::GIF));
+        assert!(!dmac.gif_channel_can_step(&gif)); // No busy-spin while stalled!
+
+        // Clear MEIS. Stage a 3-QWC packet in Scratchpad that wraps across `0x4030 -> 0x4000 -> 0x4010`:
+        //   QWC 0 (`0x4030`): CNT tag (`id = 1`, `qwc = 2`)
+        //   QWC 1 (`0x4000`): GIFtag (NLOOP=1, EOP=1, FLG=0 PACKED, NREG=1, REGS=0xE A+D)
+        //   QWC 2 (`0x4010`): A+D payload (addr=0x4E DTHE, data=1)
+        dmac.write32(
+            0x1000_E010,
+            d_stat_bits::MEIS,
+            &mut ram,
+            &mut spr,
+            &mut sched,
+        );
+        spr[0x00..0x04].copy_from_slice(&((1u32 << 28) | 2u32).to_le_bytes());
+        spr[0x10..0x18].copy_from_slice(&(1u64 | (1u64 << 15) | (1u64 << 60)).to_le_bytes());
+        spr[0x18..0x20].copy_from_slice(&0xEu64.to_le_bytes());
+        spr[0x20..0x28].copy_from_slice(&1u64.to_le_bytes());
+        spr[0x28..0x30].copy_from_slice(&0x4Eu64.to_le_bytes());
+
+        // Transfer 3 QWCs via `D8` (`fromSPR`) into MFIFO: `D8_MADR` wraps `0x4030 -> 0x4020`.
+        dmac.write32(0x1000_D080, 0x0000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D020, 3, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D000, chcr_bits::STR, &mut ram, &mut spr, &mut sched);
+        assert_eq!(dmac.channels[dmac_ch::FROM_SPR].madr, 0x4020);
+        assert!(dmac.gif_channel_can_step(&gif)); // Woken by D8!
+
+        // Drain the wrapped `CNT` tag + 2 inline QWCs (`0x4000` and `0x4010`) into GIF!
+        assert!(dmac.step_gif_channel(&mut gif, &ram, &spr)); // ReadTag at 0x4030 -> MADR=0x4000, TADR=0x4020
+        assert_eq!(dmac.channels[dmac_ch::GIF].madr, 0x4000);
+        assert_eq!(dmac.channels[dmac_ch::GIF].tadr, 0x4020);
+        assert!(dmac.step_gif_channel(&mut gif, &ram, &spr)); // QWC 1 at 0x4000 -> MADR=0x4010
+        assert!(dmac.step_gif_channel(&mut gif, &ram, &spr)); // QWC 2 at 0x4010 -> MADR=0x4020
+                                                              // Next ReadTag at `TADR = 0x4020 == D8_MADR` stalls again with `MEIS`.
+        assert!(!dmac.step_gif_channel(&mut gif, &ram, &spr));
+        assert_ne!(dmac.d_stat & d_stat_bits::MEIS, 0);
+
+        // Now push a 1-QWC `REFE` tag at `0x4020` pointing to EXTERNAL RAM `0x8000` (outside MFIFO!)
+        // with `QWC = 2`. `D8_MADR` becomes `0x4030`; `REFE` advances `TADR` to `0x4030 == D8_MADR`,
+        // raising `MEIS` while STILL transferring both external QWCs from `0x8000..0x8020` cleanly!
+        dmac.write32(
+            0x1000_E010,
+            d_stat_bits::MEIS,
+            &mut ram,
+            &mut spr,
+            &mut sched,
+        );
+        ram[0x8000..0x8008].copy_from_slice(&(1u64 | (1u64 << 15) | (1u64 << 60)).to_le_bytes());
+        ram[0x8008..0x8010].copy_from_slice(&0xEu64.to_le_bytes());
+        ram[0x8010..0x8018].copy_from_slice(&0x1234u64.to_le_bytes());
+        ram[0x8018..0x8020].copy_from_slice(&0x46u64.to_le_bytes()); // TEST_1
+
+        spr[0x30..0x34].copy_from_slice(&2u32.to_le_bytes()); // REFE (id = 0), qwc = 2
+        spr[0x34..0x38].copy_from_slice(&0x8000u32.to_le_bytes());
+        dmac.write32(0x1000_D080, 0x0030, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D020, 1, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D000, chcr_bits::STR, &mut ram, &mut spr, &mut sched);
+        assert_eq!(dmac.channels[dmac_ch::FROM_SPR].madr, 0x4030);
+
+        assert!(dmac.step_gif_channel(&mut gif, &ram, &spr)); // REFE read at 0x4020 -> TADR=0x4030 (MEIS!), MADR=0x8000
+        assert_ne!(dmac.d_stat & d_stat_bits::MEIS, 0);
+        assert_eq!(dmac.channels[dmac_ch::GIF].madr, 0x8000);
+        assert!(dmac.step_gif_channel(&mut gif, &ram, &spr)); // External QWC 0 from 0x8000 (NOT wrapped!)
+        assert_eq!(dmac.channels[dmac_ch::GIF].madr, 0x8010);
+        assert!(dmac.step_gif_channel(&mut gif, &ram, &spr)); // External QWC 1 from 0x8010 -> completes!
+        assert!(!dmac.is_channel_active(dmac_ch::GIF));
+        assert_ne!(dmac.d_stat & (1 << dmac_ch::GIF), 0);
+
+        // Drain GIF FIFO into GS and confirm both packets executed cleanly.
+        for _ in 0..8 {
+            let _ = gif.step(&mut gs, &mut intc);
+        }
+        assert_eq!(gs.internal_write_count, 2);
+    }
+
+    #[test]
+    fn dmac_std_refs_stall_and_wakeup_on_d_stadr_update() {
+        use crate::vif::{VifKind, VifUnit};
+
+        let mut dmac = EeDmac::new();
+        let mut ram = vec![0u8; EE_RAM_SIZE];
+        let mut spr = vec![0u8; SCRATCHPAD_SIZE];
+        let mut sched = Scheduler::new();
+        let mut vif1 = VifUnit::new(VifKind::Vif1);
+        let mut gs = GsPrivilegedStub::new();
+
+        // Enable `STD = 1` (`VIF1` stall drain) + `STS = 2` (`fromSPR` stall source).
+        dmac.write32(
+            0x1000_E000,
+            d_ctrl_bits::DMAE | (2 << 4) | (1 << 6),
+            &mut ram,
+            &mut spr,
+            &mut sched,
+        );
+        dmac.write32(0x1000_E060, 0x3000, &mut ram, &mut spr, &mut sched); // D_STADR = 0x3000
+
+        // Chain at `0x2000`: REFS (`id = 4`, `qwc = 1`, `addr = 0x3000` -> end `0x3010 > 0x3000`!) followed by END (`0x2010`, `qwc = 0`).
+        ram[0x2000..0x2004].copy_from_slice(&((4u32 << 28) | 1u32).to_le_bytes());
+        ram[0x2004..0x2008].copy_from_slice(&0x3000u32.to_le_bytes());
+        ram[0x2010..0x2014].copy_from_slice(&(7u32 << 28).to_le_bytes());
+
+        // Start VIF1 Source Chain at `TADR = 0x2000`.
+        dmac.write32(0x1000_9030, 0x2000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(
+            0x1000_9000,
+            chcr_bits::DIR | (1 << 2) | chcr_bits::STR,
+            &mut ram,
+            &mut spr,
+            &mut sched,
+        );
+
+        // Must stall with `D_STAT.SIS` set and `vif_channel_can_step == false`.
+        assert!(!dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr));
+        assert_ne!(dmac.d_stat & d_stat_bits::SIS, 0);
+        assert!(!dmac.vif_channel_can_step(dmac_ch::VIF1, &vif1, &gs));
+
+        // Run `D8` (`fromSPR`) writing 1 QWC at `0x3000` -> updates `D_STADR = 0x3010` and wakes `VIF1`!
+        dmac.write32(0x1000_D010, 0x3000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D020, 1, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D000, chcr_bits::STR, &mut ram, &mut spr, &mut sched);
+        assert_eq!(dmac.d_stadr, 0x3010);
+        assert!(dmac.vif_channel_can_step(dmac_ch::VIF1, &vif1, &gs));
+
+        // VIF1 resumes and completes REFS + END cleanly.
+        assert!(dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr)); // ReadTag REFS
+        assert!(dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr)); // TransferData 1 QWC
+        assert!(dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr)); // ReadTag END (qwc=0) -> complete
+        assert!(!dmac.is_channel_active(dmac_ch::VIF1));
     }
 }

@@ -106,6 +106,10 @@ pub struct TranslatedAddr {
 /// 1,048,576-entry software page table covering the 4 GB EE virtual address space in 4 KB pages.
 pub struct Vtlb {
     entries: Box<[VtlbEntry]>,
+    /// Set if any dynamic TLB write (`map_tlb_entry` / `unmap_tlb_entry`) remaps or unmaps a page
+    /// in the default-RAM fast-path segments (`(vaddr & 0x5E00_0000) == 0`, i.e., `0x0000_0000`,
+    /// `0x2000_0000`, `0x8000_0000`, `0xA000_0000`) to a non-[`VtlbTarget::Ram`] target.
+    has_low_non_ram_mapping: bool,
 }
 
 impl Default for Vtlb {
@@ -119,14 +123,23 @@ impl Vtlb {
     pub fn new() -> Self {
         let mut vtlb = Self {
             entries: vec![VtlbEntry::UNMAPPED; VTLB_PAGE_COUNT].into_boxed_slice(),
+            has_low_non_ram_mapping: false,
         };
         vtlb.reset_default_mappings();
         vtlb
     }
 
+    /// Returns `true` if any page matching `(vaddr & 0x5E00_0000) == 0` has been remapped away
+    /// from [`VtlbTarget::Ram`] via a dynamic TLB update.
+    #[inline(always)]
+    pub const fn has_low_non_ram_mapping(&self) -> bool {
+        self.has_low_non_ram_mapping
+    }
+
     /// Populate hardware `KSEG0`/`KSEG1` mappings and default `KUSEG` mirrors (`ps2tek`).
     pub fn reset_default_mappings(&mut self) {
         self.entries.fill(VtlbEntry::UNMAPPED);
+        self.has_low_non_ram_mapping = false;
 
         // 1. Architecturally unmapped KSEG0 (0x8000_0000..=0x9FFF_FFFF) and KSEG1 (0xA000_0000..=0xBFFF_FFFF).
         let kseg_pages = 0x2000_0000usize >> GUEST_PAGE_SHIFT; // 131,072 pages per 512 MB segment
@@ -193,6 +206,9 @@ impl Vtlb {
                 }
                 if let Some(slot) = self.entries.get_mut(page_idx) {
                     *slot = VtlbEntry::new(VtlbTarget::Scratchpad, (i << GUEST_PAGE_SHIFT) as u32);
+                    if (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0 {
+                        self.has_low_non_ram_mapping = true;
+                    }
                 }
             }
             return;
@@ -211,12 +227,18 @@ impl Vtlb {
                 continue;
             }
             if let Some(slot) = self.entries.get_mut(page_idx) {
-                *slot = if entry.even_valid() {
+                let mapped = if entry.even_valid() {
                     let paddr = even_pbase.wrapping_add((i << GUEST_PAGE_SHIFT) as u32);
                     VtlbEntry::from_physical_page(paddr)
                 } else {
                     VtlbEntry::UNMAPPED
                 };
+                *slot = mapped;
+                if mapped.target() != VtlbTarget::Ram
+                    && (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0
+                {
+                    self.has_low_non_ram_mapping = true;
+                }
             }
         }
 
@@ -230,12 +252,18 @@ impl Vtlb {
                 continue;
             }
             if let Some(slot) = self.entries.get_mut(page_idx) {
-                *slot = if entry.odd_valid() {
+                let mapped = if entry.odd_valid() {
                     let paddr = odd_pbase.wrapping_add((i << GUEST_PAGE_SHIFT) as u32);
                     VtlbEntry::from_physical_page(paddr)
                 } else {
                     VtlbEntry::UNMAPPED
                 };
+                *slot = mapped;
+                if mapped.target() != VtlbTarget::Ram
+                    && (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0
+                {
+                    self.has_low_non_ram_mapping = true;
+                }
             }
         }
     }
@@ -257,6 +285,9 @@ impl Vtlb {
                 }
                 if let Some(slot) = self.entries.get_mut(page_idx) {
                     *slot = VtlbEntry::UNMAPPED;
+                    if (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0 {
+                        self.has_low_non_ram_mapping = true;
+                    }
                 }
             }
             return;
@@ -272,6 +303,9 @@ impl Vtlb {
                 }
                 if let Some(slot) = self.entries.get_mut(page_idx) {
                     *slot = VtlbEntry::UNMAPPED;
+                    if (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0 {
+                        self.has_low_non_ram_mapping = true;
+                    }
                 }
             }
         }
@@ -284,6 +318,9 @@ impl Vtlb {
                 }
                 if let Some(slot) = self.entries.get_mut(page_idx) {
                     *slot = VtlbEntry::UNMAPPED;
+                    if (((page_idx as u32) << GUEST_PAGE_SHIFT) & 0x5E00_0000) == 0 {
+                        self.has_low_non_ram_mapping = true;
+                    }
                 }
             }
         }

@@ -278,4 +278,140 @@ mod tests {
         assert_eq!(vu.read_vi(3), 0x0077);
         assert_eq!(vu.tpc, 7);
     }
+
+    #[test]
+    fn vu_pipeline_mac_and_status_4_cycle_delay_unmasked_clear_and_fsset() {
+        let mut vu = VuState::new();
+        let mut code_mem = vec![0u8; 0x1000];
+        let mut data_mem = vec![0u8; 0x1000];
+
+        // VF01 = (+0.0, -2.0, 1e-30, 1e35), VF02 = (+0.0, -1.0, 1e-30, 1e35)
+        // MUL.xyzw VF00, VF01, VF02 (fd == 0 must STILL update MAC/Status!):
+        //  X: +0.0 * +0.0 = +0.0 -> Zx (bit 3)
+        //  Y: -2.0 * -1.0 = +2.0 -> no flags; let's use +2.0 * -1.0 = -2.0 -> Sy (bit 6)
+        //  Z: 1e-30 * 1e-30 -> underflow +0.0 -> Uz (bit 9) | Zz (bit 1)
+        //  W: 1e35 * 1e35 -> overflow +MAX -> Ow (bit 12)
+        // Expected MAC = 0x124A (Ow=0x1000 | Uz=0x0200 | Sy=0x0040 | Zx=0x0008 | Zz=0x0002).
+        // Expected Status = non-sticky (Z|S|U|O = 0x000F) | sticky (ZS|SS|US|OS = 0x03C0) = 0x03CF.
+        vu.write_vf(
+            1,
+            Reg128::from_u32x4(
+                0x0000_0000,
+                2.0f32.to_bits(),
+                1e-30f32.to_bits(),
+                1e35f32.to_bits(),
+            ),
+        );
+        vu.write_vf(
+            2,
+            Reg128::from_u32x4(
+                0x0000_0000,
+                (-1.0f32).to_bits(),
+                1e-30f32.to_bits(),
+                1e35f32.to_bits(),
+            ),
+        );
+
+        let nop_upper: u32 = 0x0000_02FF;
+        let nop_lower: u32 = 0x8000_033C;
+        // MUL.xyzw vf00, vf01, vf02 (funct6 = 0x2A, dest = 0xF, fd = 0, fs = 1, ft = 2)
+        let mul_vf00: u32 = (0b1111 << 21) | (2 << 16) | (1 << 11) | 0x2A;
+        // ADD.x vf03, vf00, vf00 (dest = X only -> clears Y/Z/W MAC bits, sets Zx = 0x0008 only)
+        let add_x_only: u32 = (0b1000 << 21) | (3 << 6) | 0x28;
+        let fmor = |it: u32, is: u32| -> u32 { (0x1B << 25) | (it << 16) | (is << 11) };
+        let fsor = |it: u32, imm12: u32| -> u32 {
+            (0x17 << 25) | (((imm12 >> 11) & 1) << 21) | (it << 16) | (imm12 & 0x7FF)
+        };
+        let fsset =
+            |imm12: u32| -> u32 { (0x15 << 25) | (((imm12 >> 11) & 1) << 21) | (imm12 & 0x7FF) };
+
+        let liws = [
+            (mul_vf00, fmor(1, 0)),                // LIW 0: MAC not visible yet (0)
+            (nop_upper, fmor(2, 0)),               // LIW 1: delay 1 -> 0
+            (nop_upper, fmor(3, 0)),               // LIW 2: delay 2 -> 0
+            (nop_upper, fmor(4, 0)),               // LIW 3: delay 3 -> 0
+            (add_x_only, fmor(5, 0)),              // LIW 4: delay 4 -> 0x124A!
+            (nop_upper, fsor(6, 0)),               // LIW 5: Status = 0x03CF
+            (nop_upper, fsset(0x0000)),            // LIW 6: clear sticky bits immediately
+            (nop_upper, fsor(7, 0)), // LIW 7: non-sticky 0x000F preserved, sticky cleared!
+            (nop_upper, fmor(8, 0)), // LIW 8: 4 cycles after add_x_only -> Zx only (0x0008)
+            (UPPER_BIT_E | nop_upper, fsor(9, 0)), // LIW 9: Status = Z|ZS = 0x0041
+            (nop_upper, nop_lower),
+        ];
+        for (i, &(u, l)) in liws.iter().enumerate() {
+            code_mem[i * 8..i * 8 + 4].copy_from_slice(&l.to_le_bytes());
+            code_mem[i * 8 + 4..i * 8 + 8].copy_from_slice(&u.to_le_bytes());
+        }
+
+        vu.start_micro(0, VU0_TPC_MASK);
+        while vu.running {
+            step_micro_liw(&mut vu, &code_mem, &mut data_mem, VU0_TPC_MASK);
+        }
+        assert_eq!(vu.read_vi(1), 0x0000);
+        assert_eq!(vu.read_vi(2), 0x0000);
+        assert_eq!(vu.read_vi(3), 0x0000);
+        assert_eq!(vu.read_vi(4), 0x0000);
+        assert_eq!(vu.read_vi(5), 0x124A);
+        assert_eq!(vu.read_vi(6), 0x03CF);
+        assert_eq!(vu.read_vi(7), 0x000F);
+        assert_eq!(vu.read_vi(8), 0x0008);
+        assert_eq!(vu.read_vi(9), 0x0041);
+    }
+
+    #[test]
+    fn vu_fdiv_flags_and_per_cycle_stall_consumption() {
+        let mut vu = VuState::new();
+        let mut code_mem = vec![0u8; 0x1000];
+        let mut data_mem = vec![0u8; 0x1000];
+
+        // VF01 = (0.0, 1.0, -4.0, 0.0)
+        vu.write_vf(
+            1,
+            Reg128::from_u32x4(0x0000_0000, 1.0f32.to_bits(), (-4.0f32).to_bits(), 0),
+        );
+        let nop_upper: u32 = 0x0000_02FF;
+        let nop_lower: u32 = 0x8000_033C;
+        // DIV Q, vf01.y, vf01.x (1.0 / 0.0 -> D=1, DS=1; ft_field=x=0, fs_field=y=1)
+        let div_by_zero: u32 = 0x8000_0000 | (1 << 21) | (1 << 16) | (1 << 11) | 0x3BC;
+        let waitq: u32 = 0x8000_03BF;
+        // SQRT Q, vf01.z (sqrt(-4.0) -> I=1, IS=1, D=0, DS preserved=1)
+        let sqrt_neg: u32 = 0x8000_0000 | (2 << 23) | (1 << 16) | 0x3BD;
+        let fsor = |it: u32, imm12: u32| -> u32 {
+            (0x17 << 25) | (((imm12 >> 11) & 1) << 21) | (it << 16) | (imm12 & 0x7FF)
+        };
+
+        let liws = [
+            (nop_upper, div_by_zero), // 1 cycle (+ 6 WAITQ stall cycles next)
+            (nop_upper, waitq),       // 6 stall cycles + 1 issue cycle
+            (nop_upper, fsor(1, 0)),  // reads D|DS = 0x0820
+            (nop_upper, sqrt_neg),    // 1 cycle (+ 6 WAITQ stall cycles next)
+            (nop_upper, waitq),       // 6 stall cycles + 1 issue cycle
+            (UPPER_BIT_E | nop_upper, fsor(2, 0)), // reads I|IS|DS = 0x0C10
+            (nop_upper, nop_lower),
+        ];
+        for (i, &(u, l)) in liws.iter().enumerate() {
+            code_mem[i * 8..i * 8 + 4].copy_from_slice(&l.to_le_bytes());
+            code_mem[i * 8 + 4..i * 8 + 8].copy_from_slice(&u.to_le_bytes());
+        }
+
+        vu.start_micro(0, VU0_TPC_MASK);
+        let mut cycles = 0u32;
+        while vu.running {
+            step_micro_liw(&mut vu, &code_mem, &mut data_mem, VU0_TPC_MASK);
+            cycles += 1;
+        }
+        // 7 LIWs + 6 (first WAITQ) + 6 (second WAITQ) = 19 real VU cycles!
+        assert_eq!(cycles, 19);
+        assert_eq!(vu.read_vi(1), 0x0820);
+        assert_eq!(vu.read_vi(2), 0x0C10);
+
+        // Verify COP2 macro ops also update MAC/Status immediately.
+        vu.reset_unit();
+        vu.write_vf(1, Reg128::from_u32x4((-3.0f32).to_bits(), 0, 0, 0));
+        // VADD.x vf02, vf01, vf00 -> -3.0 + 0.0 = -3.0 (Sx = 0x0080, Status = S|SS = 0x0082)
+        let vadd_x = (0b1000 << 21) | (1 << 11) | (2 << 6) | 0x28;
+        exec_macro_op(&mut vu, &mut data_mem, vadd_x);
+        assert_eq!(vu.mac_flag, 0x0080);
+        assert_eq!(vu.status_flag, 0x0082);
+    }
 }

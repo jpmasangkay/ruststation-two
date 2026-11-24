@@ -19,9 +19,9 @@
 
 use crate::bus::{Bus, UnimplementedDmaTransfer};
 
-use super::cop0::{cause_bits, cop0_reg, Level1ExceptionCode};
+use super::cop0::{cause_bits, cop0_reg, status_bits, Level1ExceptionCode};
 use super::state::EeCpuState;
-use super::syscall::{EeHleState, SyscallError};
+use super::syscall::{EeHleState, SyscallError, EE_HLE_IRQ_RETURN_RA, EE_HLE_THREAD_EXIT_RA};
 
 /// Writable bit mask for `COP0.Perf.PCCR` (`0x800F_FBFE`: bits `0`, `10`, and `20..=30` are hardwired `0`).
 ///
@@ -78,36 +78,15 @@ pub(super) enum StepOutcome {
 }
 
 impl EeCpuState {
-    /// Execute a single R5900 instruction at `self.pc`, advancing `COP0.Count` and EE hardware
-    /// timers by 1 EE cycle.
-    pub fn step(&mut self, bus: &mut Bus) {
-        // 1. Check for pending, deliverable hardware interrupts (`INT0`, `INT1`, `INT5`).
-        if self.check_and_service_interrupts(bus) {
-            self.advance_cop0_count(1);
-            bus.step_timers(1);
-            self.cycle_countdown -= 1;
-            return;
-        }
-
-        // 2. Instruction fetch alignment check (`PC` must be 4-byte aligned, `ps2tek` `#eecop0`).
-        let instr_pc = self.pc;
-        if (instr_pc & 3) != 0 {
-            self.raise_address_error(instr_pc, false);
-            self.advance_cop0_count(1);
-            bus.step_timers(1);
-            self.cycle_countdown -= 1;
-            return;
-        }
-
-        let default_after = self.next_pc;
-        let was_in_delay_slot = self.in_delay_slot;
-        let instr = bus.read32(instr_pc);
-
-        // 3. Decode and execute instruction while `self.pc == instr_pc` and `self.in_delay_slot == was_in_delay_slot`
-        //    so any synchronous exception records the exact faulting `EPC` and `Cause.BD`.
-        let outcome = self.execute_instruction(instr, instr_pc, was_in_delay_slot, bus);
-
-        // 4. Commit control-flow state transition.
+    /// Commit the control-flow transition produced by `execute_instruction`.
+    #[inline(always)]
+    fn commit_outcome(
+        &mut self,
+        outcome: StepOutcome,
+        instr_pc: u32,
+        default_after: u32,
+        was_in_delay_slot: bool,
+    ) {
         match outcome {
             StepOutcome::Normal => {
                 self.pc = default_after;
@@ -149,11 +128,351 @@ impl EeCpuState {
                 // `self.pc`, `self.next_pc`, and `self.in_delay_slot` were set by `raise_level1_exception` or `execute_eret`.
             }
         }
+    }
+
+    /// Flush any accumulated cycles in the active [`Self::run_batch`] / [`Self::run_batch_hle`]
+    /// into `COP0.Count` and [`Bus::step_timers`] and request a batch break after this instruction.
+    #[inline(always)]
+    pub(super) fn flush_batch_before_io(&mut self, bus: &mut Bus) {
+        if self.batch_start_countdown > 0 {
+            let elapsed = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
+            if elapsed > 0 {
+                self.advance_cop0_count(elapsed);
+                bus.step_timers(elapsed);
+                self.batch_start_countdown = self.cycle_countdown;
+            }
+            self.batch_break = true;
+        }
+    }
+
+    /// Fast-path flush helper for EE loads and stores: skips flush on ordinary RAM/Scratchpad
+    /// addresses and flushes before any MMIO, VU memory, IOP RAM, or unmapped access.
+    #[inline(always)]
+    pub(super) fn flush_batch_if_io(&mut self, vaddr: u32, bus: &mut Bus) {
+        if self.batch_start_countdown > 0 && bus.is_ee_io_vaddr(vaddr) {
+            self.flush_batch_before_io(bus);
+        }
+    }
+
+    /// Compute the maximum cycle budget for a single event-driven EE downcounting batch.
+    #[inline]
+    fn compute_batch_budget(&self, bus: &Bus, max_cycles: u32) -> u32 {
+        if max_cycles <= 1 || bus.vu0.running || bus.vu1.running {
+            return max_cycles.min(1);
+        }
+        let sched_delta = bus
+            .scheduler
+            .next_event_cycle
+            .saturating_sub(bus.scheduler.current_ee_cycle);
+        let mut budget = if sched_delta == 0 {
+            1
+        } else {
+            sched_delta.min(u64::from(max_cycles)) as u32
+        };
+
+        // Clamp to `COP0.Compare - COP0.Count` when `INT5` is deliverable so timer interrupts
+        // fire on the exact EE cycle (`ps2tek` `#eecop0`).
+        let status = self.cop0_regs[cop0_reg::STATUS];
+        let timer_deliverable = (status
+            & (status_bits::IE | status_bits::EIE | status_bits::IM_TIMER))
+            == (status_bits::IE | status_bits::EIE | status_bits::IM_TIMER)
+            && (status & (status_bits::EXL | status_bits::ERL)) == 0;
+        if timer_deliverable {
+            let diff =
+                self.cop0_regs[cop0_reg::COMPARE].wrapping_sub(self.cop0_regs[cop0_reg::COUNT]);
+            if diff > 0 && diff < budget {
+                budget = diff;
+            }
+        }
+        budget.max(1)
+    }
+
+    /// Execute a single R5900 instruction at `self.pc`, advancing `COP0.Count` and EE hardware
+    /// timers by 1 EE cycle.
+    pub fn step(&mut self, bus: &mut Bus) {
+        // 1. Check for pending, deliverable hardware interrupts (`INT0`, `INT1`, `INT5`).
+        if self.check_and_service_interrupts(bus) {
+            self.advance_cop0_count(1);
+            bus.step_timers(1);
+            self.cycle_countdown -= 1;
+            return;
+        }
+
+        // 2. Instruction fetch alignment check (`PC` must be 4-byte aligned, `ps2tek` `#eecop0`).
+        let instr_pc = self.pc;
+        if (instr_pc & 3) != 0 {
+            self.raise_address_error(instr_pc, false);
+            self.advance_cop0_count(1);
+            bus.step_timers(1);
+            self.cycle_countdown -= 1;
+            return;
+        }
+
+        let default_after = self.next_pc;
+        let was_in_delay_slot = self.in_delay_slot;
+        let instr = bus.read32(instr_pc);
+
+        // 3. Decode and execute instruction while `self.pc == instr_pc` and `self.in_delay_slot == was_in_delay_slot`
+        //    so any synchronous exception records the exact faulting `EPC` and `Cause.BD`.
+        let outcome = self.execute_instruction(instr, instr_pc, was_in_delay_slot, bus);
+
+        // 4. Commit control-flow state transition.
+        self.commit_outcome(outcome, instr_pc, default_after, was_in_delay_slot);
 
         // 5. Advance COP0 `Count` and EE hardware timers by 1 EE cycle.
         self.advance_cop0_count(1);
         bus.step_timers(1);
         self.cycle_countdown -= 1;
+    }
+
+    /// Execute up to `max_cycles` EE cycles using event-driven `cycle_countdown` batching,
+    /// flushing into `COP0.Count` and [`Bus::step_timers`] at scheduler boundaries and on any
+    /// MMIO, COP0, COP2, or exception event, and immediately re-checking pending interrupts.
+    ///
+    /// Stops early on coupled-BIOS boundary signals (`iop_timeslice_due`, `sif_wakeup_iop`,
+    /// `vblank_count` change, or bus diagnostic errors). Returns the exact number of EE cycles
+    /// advanced.
+    pub fn run_batch(&mut self, bus: &mut Bus, max_cycles: u32) -> u32 {
+        if max_cycles == 0 {
+            return 0;
+        }
+        let start_vblank_count = bus.gs.vblank_count;
+        let mut total_ran = 0u32;
+
+        while total_ran < max_cycles {
+            // Re-check pending interrupts immediately on entry and after every batch flush.
+            if self.check_and_service_interrupts(bus) {
+                self.advance_cop0_count(1);
+                bus.step_timers(1);
+                self.cycle_countdown = self.cycle_countdown.saturating_sub(1);
+                total_ran = total_ran.saturating_add(1);
+                if bus.iop_timeslice_due
+                    || bus.sif_wakeup_iop
+                    || bus.pending_ee_mmio_error.is_some()
+                    || bus.dmac.unimplemented_transfer.is_some()
+                    || bus.gs.vblank_count != start_vblank_count
+                {
+                    break;
+                }
+                continue;
+            }
+
+            let remaining = max_cycles - total_ran;
+            let budget = self.compute_batch_budget(bus, remaining);
+            self.cycle_countdown = budget as i32;
+            self.batch_start_countdown = self.cycle_countdown;
+            self.batch_extra_cycles = 0;
+            self.batch_break = false;
+
+            while self.cycle_countdown > 0 && !self.batch_break {
+                let instr_pc = self.pc;
+                if (instr_pc & 3) != 0 {
+                    self.flush_batch_before_io(bus);
+                    self.raise_address_error(instr_pc, false);
+                    self.cycle_countdown -= 1;
+                    break;
+                }
+
+                let default_after = self.next_pc;
+                let was_in_delay_slot = self.in_delay_slot;
+                let instr = bus.read32(instr_pc);
+                let outcome = self.execute_instruction(instr, instr_pc, was_in_delay_slot, bus);
+                if bus.pending_ee_mmio_error.is_some() || bus.dmac.unimplemented_transfer.is_some()
+                {
+                    self.last_error_pc = instr_pc;
+                    self.batch_break = true;
+                }
+                if matches!(outcome, StepOutcome::ExceptionOrEret) {
+                    self.batch_break = true;
+                }
+                self.commit_outcome(outcome, instr_pc, default_after, was_in_delay_slot);
+                self.cycle_countdown -= 1;
+            }
+
+            let rem = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
+            self.batch_start_countdown = 0;
+            if rem > 0 {
+                self.advance_cop0_count(rem);
+                bus.step_timers(rem);
+            }
+
+            let executed_in_sub = (budget as i32 - self.cycle_countdown).max(0) as u32;
+            total_ran = total_ran
+                .saturating_add(executed_in_sub)
+                .saturating_add(self.batch_extra_cycles);
+            self.batch_extra_cycles = 0;
+
+            if bus.iop_timeslice_due
+                || bus.sif_wakeup_iop
+                || bus.pending_ee_mmio_error.is_some()
+                || bus.dmac.unimplemented_transfer.is_some()
+                || bus.gs.vblank_count != start_vblank_count
+            {
+                break;
+            }
+        }
+
+        total_ran
+    }
+
+    /// Execute up to `max_cycles` EE cycles in HLE kernel mode using event-driven `cycle_countdown`
+    /// batching, preserving exact sentinel return, HLE INTC/DMAC IRQ dispatch, `SYSCALL`
+    /// interception, and idle-thread fast-forward semantics.
+    pub fn run_batch_hle(
+        &mut self,
+        bus: &mut Bus,
+        hle: &mut EeHleState,
+        max_cycles: u32,
+    ) -> (u32, HleStepResult) {
+        let mut total_ran = 0u32;
+
+        while total_ran < max_cycles {
+            if hle.exited {
+                return (total_ran, HleStepResult::Exited(hle.exit_code));
+            }
+
+            if hle.check_sentinel_return(self) {
+                total_ran = total_ran.saturating_add(1);
+                if hle.exited {
+                    return (total_ran, HleStepResult::Exited(hle.exit_code));
+                }
+                continue;
+            }
+
+            if hle.try_dispatch_hle_irq(self, bus) {
+                total_ran = total_ran.saturating_add(1);
+                continue;
+            }
+
+            if hle.is_idle() {
+                let delta = bus
+                    .scheduler
+                    .next_event_cycle
+                    .saturating_sub(bus.scheduler.current_ee_cycle)
+                    .clamp(1, 10_000_000);
+                self.advance_cop0_count(delta as u32);
+                bus.step_timers(delta as u32);
+                let _ = hle.try_dispatch_hle_irq(self, bus);
+                total_ran = total_ran.saturating_add(1);
+                continue;
+            }
+
+            if self.check_and_service_interrupts(bus) {
+                self.advance_cop0_count(1);
+                bus.step_timers(1);
+                self.cycle_countdown = self.cycle_countdown.saturating_sub(1);
+                total_ran = total_ran.saturating_add(1);
+                continue;
+            }
+
+            let first_pc = self.pc;
+            if (first_pc & 3) != 0 {
+                self.raise_address_error(first_pc, false);
+                self.advance_cop0_count(1);
+                bus.step_timers(1);
+                self.cycle_countdown = self.cycle_countdown.saturating_sub(1);
+                total_ran = total_ran.saturating_add(1);
+                continue;
+            }
+
+            let first_instr = bus.read32(first_pc);
+            if (first_instr >> 26) == 0 && (first_instr & 0x3F) == 0x0C {
+                let default_after = self.next_pc;
+                match hle.handle_syscall(self, bus, default_after) {
+                    Ok(Some(redirect_pc)) => {
+                        self.pc = redirect_pc;
+                        self.next_pc = redirect_pc.wrapping_add(4);
+                        self.in_delay_slot = false;
+                    }
+                    Ok(None) => {
+                        self.pc = default_after;
+                        self.next_pc = default_after.wrapping_add(4);
+                        self.in_delay_slot = false;
+                    }
+                    Err(SyscallError::Unimplemented(syscall)) => {
+                        return (
+                            total_ran.saturating_add(1),
+                            HleStepResult::UnimplementedSyscall {
+                                pc: first_pc,
+                                syscall,
+                            },
+                        );
+                    }
+                }
+                self.advance_cop0_count(1);
+                bus.step_timers(1);
+                self.cycle_countdown = self.cycle_countdown.saturating_sub(1);
+                total_ran = total_ran.saturating_add(1);
+                if hle.exited {
+                    return (total_ran, HleStepResult::Exited(hle.exit_code));
+                }
+                continue;
+            }
+
+            let remaining = max_cycles - total_ran;
+            let budget = if self.in_delay_slot {
+                // Clamp to 1 when entering inside a delay slot so any pending HLE IRQ is checked
+                // immediately after the delay-slot instruction completes.
+                1
+            } else {
+                self.compute_batch_budget(bus, remaining)
+            };
+            self.cycle_countdown = budget as i32;
+            self.batch_start_countdown = self.cycle_countdown;
+            self.batch_extra_cycles = 0;
+            self.batch_break = false;
+
+            while self.cycle_countdown > 0 && !self.batch_break {
+                let instr_pc = self.pc;
+                if instr_pc == EE_HLE_THREAD_EXIT_RA
+                    || (instr_pc == EE_HLE_IRQ_RETURN_RA && hle.in_irq())
+                {
+                    break;
+                }
+                if (instr_pc & 3) != 0 {
+                    self.flush_batch_before_io(bus);
+                    self.raise_address_error(instr_pc, false);
+                    self.cycle_countdown -= 1;
+                    break;
+                }
+
+                let instr = bus.read32(instr_pc);
+                if (instr >> 26) == 0 && (instr & 0x3F) == 0x0C {
+                    // Break before `SYSCALL` so prior cycles flush and IRQs are checked first.
+                    break;
+                }
+
+                let default_after = self.next_pc;
+                let was_in_delay_slot = self.in_delay_slot;
+                let outcome = self.execute_instruction(instr, instr_pc, was_in_delay_slot, bus);
+                if bus.dmac.unimplemented_transfer.is_some()
+                    || matches!(outcome, StepOutcome::ExceptionOrEret)
+                {
+                    self.batch_break = true;
+                }
+                self.commit_outcome(outcome, instr_pc, default_after, was_in_delay_slot);
+                self.cycle_countdown -= 1;
+            }
+
+            let rem = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
+            self.batch_start_countdown = 0;
+            if rem > 0 {
+                self.advance_cop0_count(rem);
+                bus.step_timers(rem);
+            }
+
+            let executed_in_sub = (budget as i32 - self.cycle_countdown).max(0) as u32;
+            total_ran = total_ran
+                .saturating_add(executed_in_sub)
+                .saturating_add(self.batch_extra_cycles);
+            self.batch_extra_cycles = 0;
+
+            if let Some(info) = bus.dmac.unimplemented_transfer.take() {
+                return (total_ran, HleStepResult::UnimplementedDmaTransfer(info));
+            }
+        }
+
+        (total_ran, HleStepResult::Continue)
     }
 
     /// Execute a single R5900 instruction at `self.pc` with HLE kernel syscall interception,
@@ -454,6 +773,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 29..42).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !7;
+                self.flush_batch_if_io(aligned, bus);
                 let mem_d = bus.read64(aligned);
                 let shift = (7 - (vaddr & 7)) * 8;
                 let mask = if shift == 0 { 0 } else { (1u64 << shift) - 1 };
@@ -467,6 +787,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 29..42).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !7;
+                self.flush_batch_if_io(aligned, bus);
                 let mem_d = bus.read64(aligned);
                 let shift = (vaddr & 7) * 8;
                 let mask = if shift == 0 {
@@ -488,6 +809,7 @@ impl EeCpuState {
                 // & `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 93..102):
                 // `LQ` masks the lowest 4 bits of the effective address (`vaddr & !0xF`).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
+                self.flush_batch_if_io(vaddr, bus);
                 let qword = bus.read128(vaddr);
                 self.set_gpr_128(rt, qword);
                 StepOutcome::Normal
@@ -499,6 +821,7 @@ impl EeCpuState {
                 // & `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 160..169):
                 // `SQ` masks the lowest 4 bits of the effective address (`vaddr & !0xF`).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
+                self.flush_batch_if_io(vaddr, bus);
                 let qword = self.gpr_128(rt);
                 bus.write128(vaddr, qword);
                 StepOutcome::Normal
@@ -507,6 +830,7 @@ impl EeCpuState {
             // LB (0x20)
             0x20 => {
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
+                self.flush_batch_if_io(vaddr, bus);
                 let val = (bus.read8(vaddr) as i8) as i32;
                 self.set_gpr_sext32(rt, val);
                 StepOutcome::Normal
@@ -519,6 +843,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, false);
                     return StepOutcome::ExceptionOrEret;
                 }
+                self.flush_batch_if_io(vaddr, bus);
                 let val = (bus.read16(vaddr) as i16) as i32;
                 self.set_gpr_sext32(rt, val);
                 StepOutcome::Normal
@@ -530,6 +855,7 @@ impl EeCpuState {
                 // `LWL` merges into the upper bytes of the low 32-bit word and always sign-extends
                 // bit 31 into bits 32..=63.
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
+                self.flush_batch_if_io(vaddr & !3, bus);
                 let mem_w = bus.read32(vaddr & !3);
                 let shift = (3 - (vaddr & 3)) * 8;
                 let mask = if shift == 0 { 0 } else { (1u32 << shift) - 1 };
@@ -545,6 +871,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, false);
                     return StepOutcome::ExceptionOrEret;
                 }
+                self.flush_batch_if_io(vaddr, bus);
                 let val = bus.read32(vaddr) as i32;
                 self.set_gpr_sext32(rt, val);
                 StepOutcome::Normal
@@ -553,6 +880,7 @@ impl EeCpuState {
             // LBU (0x24)
             0x24 => {
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
+                self.flush_batch_if_io(vaddr, bus);
                 let val = u64::from(bus.read8(vaddr));
                 self.set_gpr_u64(rt, val);
                 StepOutcome::Normal
@@ -565,6 +893,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, false);
                     return StepOutcome::ExceptionOrEret;
                 }
+                self.flush_batch_if_io(vaddr, bus);
                 let val = u64::from(bus.read16(vaddr));
                 self.set_gpr_u64(rt, val);
                 StepOutcome::Normal
@@ -578,6 +907,7 @@ impl EeCpuState {
                 // `(4 - (vaddr & 3))` bytes, preserving bits 24..=63 of `GPR[rt]`.
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let byte_off = vaddr & 3;
+                self.flush_batch_if_io(vaddr & !3, bus);
                 let mem_w = bus.read32(vaddr & !3);
                 if byte_off == 0 {
                     self.set_gpr_sext32(rt, mem_w as i32);
@@ -598,6 +928,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, false);
                     return StepOutcome::ExceptionOrEret;
                 }
+                self.flush_batch_if_io(vaddr, bus);
                 let val = u64::from(bus.read32(vaddr));
                 self.set_gpr_u64(rt, val);
                 StepOutcome::Normal
@@ -606,6 +937,7 @@ impl EeCpuState {
             // SB (0x28)
             0x28 => {
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
+                self.flush_batch_if_io(vaddr, bus);
                 bus.write8(vaddr, (self.gpr_u32(rt) & 0xFF) as u8);
                 StepOutcome::Normal
             }
@@ -617,6 +949,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, true);
                     return StepOutcome::ExceptionOrEret;
                 }
+                self.flush_batch_if_io(vaddr, bus);
                 bus.write16(vaddr, (self.gpr_u32(rt) & 0xFFFF) as u16);
                 StepOutcome::Normal
             }
@@ -626,6 +959,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 148..159).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !3;
+                self.flush_batch_if_io(aligned, bus);
                 let old_mem = bus.read32(aligned);
                 let shift = (3 - (vaddr & 3)) * 8;
                 let mask = if shift == 0 {
@@ -645,6 +979,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, true);
                     return StepOutcome::ExceptionOrEret;
                 }
+                self.flush_batch_if_io(vaddr, bus);
                 bus.write32(vaddr, self.gpr_u32(rt));
                 StepOutcome::Normal
             }
@@ -654,6 +989,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 120..131).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !7;
+                self.flush_batch_if_io(aligned, bus);
                 let old_mem = bus.read64(aligned);
                 let shift = (7 - (vaddr & 7)) * 8;
                 let mask = if shift == 0 {
@@ -671,6 +1007,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 120..131).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !7;
+                self.flush_batch_if_io(aligned, bus);
                 let old_mem = bus.read64(aligned);
                 let shift = (vaddr & 7) * 8;
                 let mask = if shift == 0 { 0 } else { (1u64 << shift) - 1 };
@@ -684,6 +1021,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 148..159).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !3;
+                self.flush_batch_if_io(aligned, bus);
                 let old_mem = bus.read32(aligned);
                 let shift = (vaddr & 3) * 8;
                 let mask = if shift == 0 { 0 } else { (1u32 << shift) - 1 };
@@ -692,11 +1030,15 @@ impl EeCpuState {
                 StepOutcome::Normal
             }
 
-            // CACHE (0x2F) & PREF (0x33)
-            0x2F | 0x33 => {
-                // Architecturally no-op in Phase 1 software vtlb (`ps2autotests` `lsu.expected` line 170).
+            // CACHE (0x2F): notify bus/JIT I-cache invalidation hook (`IXIN`/`IHIN`/`BFH`).
+            0x2F => {
+                let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
+                bus.notify_ee_icache_invalidate(vaddr, rt as u8);
                 StepOutcome::Normal
             }
+
+            // PREF (0x33)
+            0x33 => StepOutcome::Normal,
 
             // LWC1 (0x31)
             0x31 => self.execute_lwc1(rs, rt, simm16, bus),
@@ -711,6 +1053,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, false);
                     return StepOutcome::ExceptionOrEret;
                 }
+                self.flush_batch_if_io(vaddr, bus);
                 let val = bus.read64(vaddr);
                 self.set_gpr_u64(rt, val);
                 StepOutcome::Normal
@@ -729,6 +1072,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, true);
                     return StepOutcome::ExceptionOrEret;
                 }
+                self.flush_batch_if_io(vaddr, bus);
                 bus.write64(vaddr, self.gpr_u64(rt));
                 StepOutcome::Normal
             }
@@ -1395,6 +1739,7 @@ impl EeCpuState {
         simm16: i32,
         bus: &mut Bus,
     ) -> StepOutcome {
+        self.flush_batch_before_io(bus);
         // Check COP0 usability (`Status.CU0` bit 28 or Kernel Mode, `ps2tek` `#eecop0`).
         let status = self.cop0_regs[cop0_reg::STATUS];
         if !self.in_kernel_mode() && (status & super::cop0::status_bits::CU0) == 0 {
@@ -2012,5 +2357,88 @@ mod tests {
         cpu.step(&mut bus);
         assert_eq!(cpu.cop0_pcr[0], 6);
         assert_eq!(cpu.cop0_pcr[1], 5);
+    }
+
+    #[test]
+    fn ee_cache_op_tracks_icache_invalidation_only() {
+        let mut cpu = EeCpuState::new();
+        let mut bus = Bus::new();
+        cpu.set_gpr_sext32(4, 0x0010_0000);
+
+        load_program(
+            &mut cpu,
+            &mut bus,
+            0x0010_0000,
+            &[
+                // cache 0x14 (DXWBIN), 0($a0) -> D-cache only, must NOT bump I-cache epoch
+                asm_itype(0x2F, 4, 0x14, 0),
+                // cache 0x18 (DHWBIN), 0x40($a0) -> D-cache only
+                asm_itype(0x2F, 4, 0x18, 0x40),
+                // cache 0x07 (IXIN), 0x80($a0) -> I-cache index invalidate
+                asm_itype(0x2F, 4, 0x07, 0x80),
+                // cache 0x0B (IHIN), 0xC0($a0) -> I-cache hit invalidate
+                asm_itype(0x2F, 4, 0x0B, 0xC0),
+                // cache 0x0C (BFH), 0($a0) -> BTAC flush
+                asm_itype(0x2F, 4, 0x0C, 0),
+            ],
+        );
+
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_eq!(bus.icache_invalidate_epoch, 0);
+
+        cpu.step(&mut bus);
+        assert_eq!(bus.icache_invalidate_epoch, 1);
+        assert_eq!(bus.last_icache_invalidate, (0x0010_0080, 0x07));
+
+        cpu.step(&mut bus);
+        assert_eq!(bus.icache_invalidate_epoch, 2);
+        assert_eq!(bus.last_icache_invalidate, (0x0010_00C0, 0x0B));
+
+        cpu.step(&mut bus);
+        assert_eq!(bus.icache_invalidate_epoch, 3);
+        assert_eq!(bus.last_icache_invalidate, (0x0010_0000, 0x0C));
+    }
+
+    #[test]
+    fn ee_run_batch_delivers_timer_and_ei_interrupts_on_exact_cycle() {
+        let mut cpu = EeCpuState::new();
+        let mut bus = Bus::new();
+
+        // Enable IE + EIE + IM_INT0 (BEV=0, EXL=0, ERL=0) so IRQ vectors to 0x8000_0200.
+        cpu.cop0_regs[cop0_reg::STATUS] =
+            status_bits::CU0 | status_bits::IE | status_bits::EIE | status_bits::IM_INT0;
+
+        // Place 20 NOPs at 0x0010_0000 and an ERET at 0x8000_0200.
+        let nops = [0u32; 20];
+        load_program(&mut cpu, &mut bus, 0x0010_0000, &nops);
+        bus.write32(0x8000_0200, 0x0000_0000);
+
+        // Configure Timer 0 for COMP=5 (10 EE cycles on BUSCLK) + INTC_MASK.TIM0.
+        bus.write32(0x1000_F010, IntcFlags::TIM0.bits());
+        bus.write32(0x1000_0020, 5);
+        bus.write32(0x1000_0010, mode_bits::CUE | mode_bits::CMPE);
+
+        // A single `run_batch(..., 11)` must run 10 NOPs (reaching cycle 10 where Timer 0 fires)
+        // and immediately service the interrupt on cycle 11 -> PC = 0x8000_0200, EPC = 0x0010_0028!
+        let ran = cpu.run_batch(&mut bus, 11);
+        assert_eq!(ran, 11);
+        assert_eq!(bus.scheduler.current_ee_cycle, 11);
+        assert_eq!(cpu.pc, 0x8000_0200);
+        assert_eq!(cpu.cop0_regs[cop0_reg::EPC], 0x0010_0028);
+
+        // Also test immediate IRQ re-check right after `EI` inside a single `run_batch` call:
+        cpu.cop0_regs[cop0_reg::STATUS] = status_bits::CU0 | status_bits::IE | status_bits::IM_INT0;
+        // TIM0 is still pending in INTC_STAT; place `EI; NOP; NOP` at 0x0010_0100.
+        load_program(
+            &mut cpu,
+            &mut bus,
+            0x0010_0100,
+            &[0x4200_0038, 0x0000_0000, 0x0000_0000],
+        );
+        let ran2 = cpu.run_batch(&mut bus, 2);
+        assert_eq!(ran2, 2);
+        assert_eq!(cpu.pc, 0x8000_0200);
+        assert_eq!(cpu.cop0_regs[cop0_reg::EPC], 0x0010_0104);
     }
 }

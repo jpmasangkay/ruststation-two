@@ -33,45 +33,64 @@ pub const EE_COP1_FCR31_DEFAULT: u32 = 0x0100_0001;
 
 /// Cache-line-aligned (`64`-byte) Emotion Engine CPU state (`docs/PS2_BLUEPRINT.md` §3 & §12).
 ///
-/// Kept `#[repr(C, align(64))]` so the Phase 3 Cranelift JIT can index hot registers directly
-/// by fixed struct offset (`AGENTS.md`).
+/// Kept `#[repr(C, align(64))]` with Cache Line 0 (`0x00..0x40`) holding the hottest scalar JIT
+/// fields (`pc`, `next_pc`, `cycle_countdown`, `sa`, flags, `fcr31`, `facc`, `fcr0`, `hi`, `lo`)
+/// within compact x86-64 `disp8` (`< 128`) displacements, followed by 64-byte-aligned `gpr`
+/// (`0x40`), `fpr` (`0x240`), and `cop0_regs` (`0x2C0`) — all within ARM64 `imm12` (`< 4096`).
 #[repr(C, align(64))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EeCpuState {
-    /// 32 x 128-bit General Purpose Registers (`$zero` at index 0 is hardwired to `0`).
-    pub gpr: [Reg128; 32],
-    /// 128-bit `HI` register (`bits 0..63` = `HI0`, `bits 64..127` = `HI1`).
-    pub hi: Reg128,
-    /// 128-bit `LO` register (`bits 0..63` = `LO0`, `bits 64..127` = `LO1`).
-    pub lo: Reg128,
-    /// Shift Amount (`SA`) register: stores byte/bit shift count (`0..=127`, `MTSAB`/`MTSAH`/`MTSA`).
-    pub sa: u32,
-    /// Current instruction virtual address (`PC`).
+    // --- Cache Line 0 (`0x00..0x40`, all offsets `< 128` bytes) ---
+    /// Current instruction virtual address (`PC`, offset `0x00`).
     pub pc: u32,
-    /// Next instruction virtual address (`NPC`, defaults to `pc + 4` unless a branch/jump is pending).
+    /// Next instruction virtual address (`NPC`, defaults to `pc + 4` unless a branch/jump is pending, offset `0x04`).
     pub next_pc: u32,
-    /// `true` when the instruction at `self.pc` is executing in a branch/jump delay slot (`Cause.BD`).
-    pub in_delay_slot: bool,
-    /// Downcounting EE cycle budget for the current timeslice (`docs/PS2_BLUEPRINT.md` §3).
+    /// Downcounting EE cycle budget for the current timeslice (`docs/PS2_BLUEPRINT.md` §3, offset `0x08`).
     pub cycle_countdown: i32,
-    /// 32 x 32-bit COP0 system control registers (`Index`, `Status`, `Cause`, `EPC`, `ErrorEPC`, etc.).
-    pub cop0_regs: [u32; 32],
-    /// COP0 Performance Counter Control Register (`PCCR`, `MFPS`/`MTPS`).
-    pub cop0_pccr: u32,
-    /// COP0 Performance Counter Registers 0 and 1 (`PCR0`/`PCR1`, `MFPC`/`MTPC`).
-    pub cop0_pcr: [u32; 2],
-    /// External `INT1` (DMAC) interrupt line state (`Cause` bit 11).
+    /// Shift Amount (`SA`) register: stores byte shift count (`0..=15`, `MTSAB`/`MTSAH`/`MTSA`, offset `0x0C`).
+    pub sa: u32,
+    /// `true` when the instruction at `self.pc` is executing in a branch/jump delay slot (`Cause.BD`, offset `0x10`).
+    pub in_delay_slot: bool,
+    /// External `INT1` (DMAC) interrupt line state (`Cause` bit 11, offset `0x11`).
     pub int1_line: bool,
-    /// External CPCOND0 condition line connected to `BC0F`/`BC0T` (`true` = DMAC stall/condition met).
+    /// External CPCOND0 condition line connected to `BC0F`/`BC0T` (`true` = DMAC stall/condition met, offset `0x12`).
     pub cpcond0: bool,
-    /// 32 x 32-bit COP1 Floating-Point Registers (`FPR[0..32]`, populated in Task 4).
-    pub fpr: [u32; 32],
-    /// COP1 Implementation and Revision Register (`FCR0`).
-    pub fcr0: u32,
-    /// COP1 Control/Status Register (`FCR31`).
+    /// Explicit alignment pad byte before 4-byte `fcr31` (offset `0x13`).
+    _pad0: u8,
+    /// COP1 Control/Status Register (`FCR31`, offset `0x14`).
     pub fcr31: u32,
-    /// COP1 Floating-Point Accumulator (`ACC`).
+    /// COP1 Floating-Point Accumulator (`ACC`, offset `0x18`).
     pub facc: u32,
+    /// COP1 Implementation and Revision Register (`FCR0`, offset `0x1C`).
+    pub fcr0: u32,
+    /// 128-bit `HI` register (`bits 0..63` = `HI0`, `bits 64..127` = `HI1`, offset `0x20`).
+    pub hi: Reg128,
+    /// 128-bit `LO` register (`bits 0..63` = `LO0`, `bits 64..127` = `LO1`, offset `0x30`).
+    pub lo: Reg128,
+
+    // --- Cache Lines 1..8 (`0x40..0x240`, 64-byte aligned) ---
+    /// 32 x 128-bit General Purpose Registers (`$zero` at index 0 is hardwired to `0`, offset `0x40`).
+    pub gpr: [Reg128; 32],
+
+    // --- COP1 & COP0 register banks (`< 4096` bytes for ARM64 `imm12`) ---
+    /// 32 x 32-bit COP1 Floating-Point Registers (`FPR[0..32]`, offset `0x240`).
+    pub fpr: [u32; 32],
+    /// 32 x 32-bit COP0 system control registers (`Index`, `Status`, `Cause`, `EPC`, `ErrorEPC`, etc., offset `0x2C0`).
+    pub cop0_regs: [u32; 32],
+    /// COP0 Performance Counter Control Register (`PCCR`, `MFPS`/`MTPS`, offset `0x340`).
+    pub cop0_pccr: u32,
+    /// COP0 Performance Counter Registers 0 and 1 (`PCR0`/`PCR1`, `MFPC`/`MTPC`, offset `0x344`).
+    pub cop0_pcr: [u32; 2],
+
+    // --- Cold interpreter batch-accounting bookkeeping (outside JIT hot region) ---
+    /// Initial `cycle_countdown` snapshot at start of (or last flush within) an active `run_batch`.
+    pub(super) batch_start_countdown: i32,
+    /// Extra EE cycles consumed mid-batch by proportional interlocks (`wait_vu0_interlock`).
+    pub(super) batch_extra_cycles: u32,
+    /// Last executed instruction PC recorded when a batch exits on a bus diagnostic error.
+    pub last_error_pc: u32,
+    /// Set during an active batch whenever an I/O, COP0, COP2, or exception requires an immediate flush/re-check.
+    pub(super) batch_break: bool,
 }
 
 impl Default for EeCpuState {
@@ -96,23 +115,28 @@ impl EeCpuState {
         cop0_regs[cop0_reg::PRID] = EE_COP0_PRID_DEFAULT;
 
         Self {
-            gpr: [Reg128::ZERO; 32],
-            hi: Reg128::ZERO,
-            lo: Reg128::ZERO,
-            sa: 0,
             pc: EE_RESET_PC,
             next_pc: EE_RESET_PC.wrapping_add(4),
-            in_delay_slot: false,
             cycle_countdown: 0,
+            sa: 0,
+            in_delay_slot: false,
+            int1_line: false,
+            cpcond0: true,
+            _pad0: 0,
+            fcr31: EE_COP1_FCR31_DEFAULT,
+            facc: 0,
+            fcr0: EE_COP1_FCR0_DEFAULT,
+            hi: Reg128::ZERO,
+            lo: Reg128::ZERO,
+            gpr: [Reg128::ZERO; 32],
+            fpr: [0; 32],
             cop0_regs,
             cop0_pccr: 0,
             cop0_pcr: [0; 2],
-            int1_line: false,
-            cpcond0: true,
-            fpr: [0; 32],
-            fcr0: EE_COP1_FCR0_DEFAULT,
-            fcr31: EE_COP1_FCR31_DEFAULT,
-            facc: 0,
+            batch_start_countdown: 0,
+            batch_extra_cycles: 0,
+            last_error_pc: EE_RESET_PC,
+            batch_break: false,
         }
     }
 
@@ -185,5 +209,38 @@ impl EeCpuState {
         if idx != 0 {
             self.gpr[idx] = val;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{align_of, offset_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn ee_cpu_state_hot_jit_layout_and_alignment() {
+        assert_eq!(align_of::<EeCpuState>(), 64);
+        assert_eq!(offset_of!(EeCpuState, pc), 0x00);
+        assert_eq!(offset_of!(EeCpuState, next_pc), 0x04);
+        assert_eq!(offset_of!(EeCpuState, cycle_countdown), 0x08);
+        assert_eq!(offset_of!(EeCpuState, sa), 0x0C);
+        assert_eq!(offset_of!(EeCpuState, in_delay_slot), 0x10);
+        assert_eq!(offset_of!(EeCpuState, int1_line), 0x11);
+        assert_eq!(offset_of!(EeCpuState, cpcond0), 0x12);
+        assert_eq!(offset_of!(EeCpuState, fcr31), 0x14);
+        assert_eq!(offset_of!(EeCpuState, facc), 0x18);
+        assert_eq!(offset_of!(EeCpuState, fcr0), 0x1C);
+        assert_eq!(offset_of!(EeCpuState, hi), 0x20);
+        assert_eq!(offset_of!(EeCpuState, lo), 0x30);
+        assert_eq!(offset_of!(EeCpuState, gpr), 0x40);
+        assert_eq!(offset_of!(EeCpuState, fpr), 0x240);
+        assert_eq!(offset_of!(EeCpuState, cop0_regs), 0x2C0);
+
+        // Hot scalar fields fit inside Cache Line 0 (`< 64`) and x86-64 `disp8` (`< 128`).
+        assert!(offset_of!(EeCpuState, lo) + size_of::<Reg128>() <= 64);
+        assert!(offset_of!(EeCpuState, gpr) < 128);
+        // All architectural register banks fit well inside ARM64 `imm12` (`< 4096`).
+        assert!(offset_of!(EeCpuState, cop0_pcr) + size_of::<[u32; 2]>() < 4096);
     }
 }

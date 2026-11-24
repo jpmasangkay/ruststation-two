@@ -1,6 +1,6 @@
 # Performance Targets & Reference Devices (`docs/PERFORMANCE_TARGETS.md`)
 
-> **Current Phase Scope (Phase 3a Step 4):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC`/`VIF`/`GIF`, `ps2-cdvd`, `ps2-spu2`, `SIO2` (`PAD`/`MemCard`), and the reference single-threaded CPU software GS (`ps2-gs`) are implemented and boot all 4 BIOS families to `OSDSYS`. Dynamic recompilers (`ps2-jit`, Phase 3b with runtime `SSE4.1 -> AVX2+FMA / NEON` SIMD dispatch and no `AVX-512` requirement), multi-threaded `MTVU`/`MTGS` + **Vulkan 1.1 (`ash`) primary HW GS + SW GS fallback** behind a static backend enum (Phase 4; raw Metal / D3D11.1 / D3D12 left as optional future phases), and `ARM64` JITs (Phase 6) are not yet built. Cross-machine measurements today cover **headless interpreter throughput (`ps2-autotest --bench`) only**.
+> **Current Phase Scope (Phase 3a Step 5c — Phase 3a Complete):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC` (incl. `MFIFO` & `IPU` Ch 3/4), `VIF`, `GIF`, `IPU` (full MPEG-1/2 decoder), lazy event-driven `EeTimers`, `ps2-cdvd` (`.iso`/`.bin+.cue`/`.cso`/`.zso`/`.chd`), `ps2-spu2`, `SIO2` (`PAD`/8 MiB `.ps2` `MemCard`), event-driven `cycle_countdown` batching, and the reference single-threaded CPU software GS (`ps2-gs`) are complete and boot all 4 BIOS families to `OSDSYS`. Dynamic recompilers (`ps2-jit`, Phase 3b with runtime `SSE4.1 -> AVX2+FMA / NEON` SIMD dispatch and no `AVX-512` requirement), multi-threaded `MTVU`/`MTGS` + **Vulkan 1.1 (`ash`) primary HW GS + SW GS fallback** behind a static backend enum (Phase 4; raw Metal / D3D11.1 / D3D12 left as optional future phases), and `ARM64` JITs (Phase 6) are not yet built. Cross-machine measurements today cover **headless interpreter throughput (`ps2-autotest --bench`) only**.
 
 ---
 
@@ -37,25 +37,26 @@
 
 ## Measured Baseline — Developer Machine (Current Headless Interpreter)
 
-Measured at **Phase 3a Step 4 (post-audit cleanup)** using the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`) with separated `EE` vs `IOP` throughput reporting:
+Measured at **Phase 3a Step 5c (event-driven `cycle_countdown` batching + lazy `EeTimers` + `EeCpuState` Cache Line 0 layout)** using the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`) with separated `EE` vs `IOP` throughput reporting:
 
 - **Command:** `cargo run --release -p ps2-autotest -- --bench --tests-dir local/ps2autotests`
 - **Suites executed:** `52` (`45` EE + `7` IOP; `35` Phase 1 + `17` Phase 2a; `51/52 PASSED`, `1 DEFERRED` [`vu/lower/efu.elf`], `0 FAILED`)
-- **Cycles per run:** `114,417,068` EE (`45` suites) | `30,724` IOP (`7` suites)
-  - Phase 1: `81,117,799` EE (`28` suites) | `30,724` IOP (`7` suites)
-  - Phase 2a: `33,299,269` EE (`17` suites)
+- **Cycles per run:** `114,784,912` EE (`45` suites) | `30,724` IOP (`7` suites)
+  - Phase 1: `81,455,052` EE (`28` suites) | `30,724` IOP (`7` suites)
+  - Phase 2a: `33,329,860` EE (`17` suites)
 - **Measured runs (3 passes):**
-  - `Run 1`: Wall `2.427 s` | EE `2.419 s` (`47.29 EE Mcycles/s`) | IOP `7.538 ms` (`4.08 IOP Mcycles/s`) — Phase 1: `1.729 s`, Phase 2a: `0.698 s`
-  - `Run 2`: Wall `2.260 s` | EE `2.253 s` (`50.79 EE Mcycles/s`) | IOP `7.638 ms` (`4.02 IOP Mcycles/s`) — Phase 1: `1.596 s`, Phase 2a: `0.664 s`
-  - `Run 3`: Wall `2.231 s` | EE `2.223 s` (`51.46 EE Mcycles/s`) | IOP `7.831 ms` (`3.92 IOP Mcycles/s`) — Phase 1: `1.563 s`, Phase 2a: `0.668 s`
+  - `Run 1`: Wall `1.159 s` | EE `1.151 s` (`99.69 EE Mcycles/s`) | IOP `7.776 ms` (`3.95 IOP Mcycles/s`) — Phase 1: `0.789 s`, Phase 2a: `0.370 s`
+  - `Run 2`: Wall `1.136 s` | EE `1.128 s` (`101.74 EE Mcycles/s`) | IOP `7.573 ms` (`4.06 IOP Mcycles/s`) — Phase 1: `0.800 s`, Phase 2a: `0.336 s`
+  - `Run 3`: Wall `1.124 s` | EE `1.116 s` (`102.84 EE Mcycles/s`) | IOP `7.499 ms` (`4.10 IOP Mcycles/s`) — Phase 1: `0.782 s`, Phase 2a: `0.341 s`
 - **Separated Summary:**
-  - **EE Summary:** **Median `2.253 s` (`50.79 EE Mcycles/s`, `0.17x` of `294.912 MHz`)** | Best `2.223 s` (`51.46 EE Mcycles/s`) | Worst `2.419 s` (`47.29 EE Mcycles/s`)
-  - **IOP Summary:** **Median `7.638 ms` (`4.02 IOP Mcycles/s`, `0.11x` of `36.864 MHz`)** | Best `7.538 ms` (`4.08 IOP Mcycles/s`) | Worst `7.831 ms` (`3.92 IOP Mcycles/s`) — _note: the `7` tiny `.irx` suites total only `30,724` IOP cycles, so per-suite `Bus::new()` setup dominates the `~7.6 ms` wall time rather than steady-state R3000A execution._
-  - **Wall Total:** Median `2.260 s` | Best `2.231 s` | Worst `2.427 s`
-  - **Breakdown:** Phase 1 EE median `1.589 s` (`51.06 EE Mcycles/s`, best `52.15`) | Phase 1 IOP median `7.638 ms` (`4.02 IOP Mcycles/s`, best `4.08`) | Phase 2a EE median `0.668 s` (`49.87 EE Mcycles/s`, best `50.14`)
-- **Historical baselines (prior blended-cycle `--bench` format):**
-  - Phase 2b closure (immediately after release build): Median `2.528 s` (`45.26 Mcycles/s`), Best `2.382 s` (`48.04 Mcycles/s`), Worst `2.574 s` (`44.46 Mcycles/s`).
-  - Phase 2a cool-machine baseline (Plugged in AC, Windows `Balanced`): Median `2.148 s` (`53.28 Mcycles/s`), Best `2.097 s` (`54.59 Mcycles/s`), Worst `2.181 s` (`52.48 Mcycles/s`).
+  - **EE Summary:** **Median `1.128 s` (`101.74 EE Mcycles/s`, `0.34x` of `294.912 MHz`)** | Best `1.116 s` (`102.84 EE Mcycles/s`) | Worst `1.151 s` (`99.69 EE Mcycles/s`) — **`2.00x` speedup over pre-batching `50.79 EE Mcycles/s`!**
+  - **IOP Summary:** **Median `7.573 ms` (`4.06 IOP Mcycles/s`, `0.11x` of `36.864 MHz`)** | Best `7.499 ms` (`4.10 IOP Mcycles/s`) | Worst `7.776 ms` (`3.95 IOP Mcycles/s`) — _note: the `7` tiny `.irx` suites total only `30,724` IOP cycles, so per-suite `Bus::new()` setup dominates the `~7.6 ms` wall time rather than steady-state R3000A execution._
+  - **Wall Total:** Median `1.136 s` | Best `1.124 s` | Worst `1.159 s`
+  - **Breakdown:** Phase 1 EE median `0.781 s` (`104.31 EE Mcycles/s`, best `105.14`) | Phase 1 IOP median `7.573 ms` (`4.06 IOP Mcycles/s`, best `4.10`) | Phase 2a EE median `0.341 s` (`97.61 EE Mcycles/s`, best `99.24`)
+- **Historical baselines:**
+  - Phase 3a Step 4 (pre-batching separated `--bench`): Median Wall `2.260 s` | EE `2.253 s` (`50.79 EE Mcycles/s`, best `51.46`) | IOP `7.638 ms` (`4.02 IOP Mcycles/s`).
+  - Phase 2b closure (blended-cycle format): Median `2.528 s` (`45.26 Mcycles/s`), Best `2.382 s` (`48.04 Mcycles/s`), Worst `2.574 s` (`44.46 Mcycles/s`).
+  - Phase 2a cool-machine baseline (Plugged in AC, Windows `Balanced`, blended-cycle format): Median `2.148 s` (`53.28 Mcycles/s`), Best `2.097 s` (`54.59 Mcycles/s`), Worst `2.181 s` (`52.48 Mcycles/s`).
 
 ---
 
