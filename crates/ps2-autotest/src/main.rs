@@ -23,37 +23,66 @@ use ps2_core::iop::{
     UnimplementedIopImport,
 };
 use ps2_core::{load_elf32, ElfError, LoadedElf};
-use ps2_jit::{EeJit, HostCpuFeatures, JitConfig, JitStats};
+use ps2_jit::{EeJit, HostCpuFeatures, JitConfig, JitFpuMode, JitStats};
 use similar::TextDiff;
 
-/// Emotion Engine execution backend selected via `--jit`, `--diff-jit`, and `--no-fastmem`.
+/// Emotion Engine execution backend selected via `--jit`, `--diff-jit`, `--no-fastmem`, and `--jit-fast-fpu`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EeExecMode {
     /// Reference Step 5c EE interpreter.
     Interpreter,
-    /// `ps2-jit` x86-64 basic-block dynamic recompiler.
-    Jit { fastmem: bool },
-    /// Differential oracle: run both Step 5c interpreter and `ps2-jit` and verify exact parity.
+    /// `ps2-jit` x86-64 dynamic recompiler.
+    Jit { fastmem: bool, fpu_mode: JitFpuMode },
+    /// Differential oracle: run both Step 5c interpreter and `ps2-jit` (`Exact` FPU) and verify exact parity.
     DiffJit { fastmem: bool },
 }
 
 impl EeExecMode {
-    const fn from_flags(jit: bool, diff_jit: bool, no_fastmem: bool) -> Self {
+    fn from_flags(
+        jit: bool,
+        diff_jit: bool,
+        no_fastmem: bool,
+        jit_fast_fpu: bool,
+    ) -> Result<Self, &'static str> {
+        if diff_jit && jit_fast_fpu {
+            return Err(
+                "--jit-fast-fpu cannot be combined with --diff-jit (--diff-jit requires exact ps2float parity)",
+            );
+        }
         let fastmem = !no_fastmem;
-        if diff_jit {
-            Self::DiffJit { fastmem }
-        } else if jit {
-            Self::Jit { fastmem }
+        let fpu_mode = if jit_fast_fpu {
+            JitFpuMode::FastHostClamp
         } else {
-            Self::Interpreter
+            JitFpuMode::Exact
+        };
+        if diff_jit {
+            Ok(Self::DiffJit { fastmem })
+        } else if jit {
+            Ok(Self::Jit { fastmem, fpu_mode })
+        } else {
+            Ok(Self::Interpreter)
         }
     }
 
     const fn label(self) -> &'static str {
         match self {
             Self::Interpreter => "interpreter",
-            Self::Jit { fastmem: true } => "JIT (fastmem=on)",
-            Self::Jit { fastmem: false } => "JIT (fastmem=off)",
+            Self::Jit {
+                fastmem: true,
+                fpu_mode: JitFpuMode::Exact,
+            } => "JIT (fastmem=on, fpu=exact)",
+            Self::Jit {
+                fastmem: false,
+                fpu_mode: JitFpuMode::Exact,
+            } => "JIT (fastmem=off, fpu=exact)",
+            Self::Jit {
+                fastmem: true,
+                fpu_mode: JitFpuMode::FastHostClamp,
+            } => "JIT (fastmem=on, fpu=fast-clamp)",
+            Self::Jit {
+                fastmem: false,
+                fpu_mode: JitFpuMode::FastHostClamp,
+            } => "JIT (fastmem=off, fpu=fast-clamp)",
             Self::DiffJit { fastmem: true } => "DIFF-JIT (fastmem=on)",
             Self::DiffJit { fastmem: false } => "DIFF-JIT (fastmem=off)",
         }
@@ -90,6 +119,10 @@ struct Args {
     /// Disable the 4 GiB OS virtual-memory fastmem arena (forces `ps2-jit` through software `vtlb` slow paths).
     #[arg(long)]
     no_fastmem: bool,
+
+    /// Opt-in compile-time COP1 fast host SSE clamping mode (`JitFpuMode::FastHostClamp`; cannot be combined with `--diff-jit`).
+    #[arg(long)]
+    jit_fast_fpu: bool,
 
     /// Number of timed iterations for `--bench` (minimum 1).
     #[arg(long, default_value_t = 3)]
@@ -295,6 +328,7 @@ fn run_elf_bytes_detailed(
     max_cycles: u64,
     use_jit: bool,
     fastmem: bool,
+    fpu_mode: JitFpuMode,
 ) -> Result<DetailedElfRun, ElfError> {
     let mut cpu = EeCpuState::new();
     let mut bus = if use_jit && fastmem {
@@ -308,6 +342,8 @@ fn run_elf_bytes_detailed(
     let mut jit = if use_jit {
         Some(EeJit::new(JitConfig {
             enable_fastmem: fastmem,
+            fpu_mode,
+            feature_clamp: None,
         }))
     } else {
         None
@@ -507,6 +543,8 @@ fn diagnose_first_jit_divergence(elf_bytes: &[u8], max_cycles: u64, fastmem: boo
     let mut hle_j = EeHleState::new();
     let mut jit = EeJit::new(JitConfig {
         enable_fastmem: fastmem,
+        fpu_mode: JitFpuMode::Exact,
+        feature_clamp: None,
     });
 
     if load_elf32(elf_bytes, &mut cpu_i, &mut bus_i).is_err()
@@ -553,7 +591,7 @@ fn diagnose_first_jit_divergence(elf_bytes: &[u8], max_cycles: u64, fastmem: boo
 /// Load and execute an ELF32 binary image headlessly for up to `max_cycles` EE cycles using the
 /// reference Step 5c interpreter.
 pub fn run_elf_bytes(elf_bytes: &[u8], max_cycles: u64) -> Result<ElfRunReport, ElfError> {
-    run_elf_bytes_detailed(elf_bytes, max_cycles, false, false).map(|d| d.report)
+    run_elf_bytes_detailed(elf_bytes, max_cycles, false, false, JitFpuMode::Exact).map(|d| d.report)
 }
 
 /// Normalize CRLF (`\r\n`) to LF (`\n`) for cross-platform `.expected` comparison.
@@ -599,7 +637,13 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
     } else {
         match mode {
             EeExecMode::Interpreter => {
-                let detailed = match run_elf_bytes_detailed(&elf_bytes, max_cycles, false, false) {
+                let detailed = match run_elf_bytes_detailed(
+                    &elf_bytes,
+                    max_cycles,
+                    false,
+                    false,
+                    JitFpuMode::Exact,
+                ) {
                     Ok(rep) => rep,
                     Err(err) => {
                         eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
@@ -614,20 +658,23 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     "EE",
                 )
             }
-            EeExecMode::Jit { fastmem } => {
-                let detailed = match run_elf_bytes_detailed(&elf_bytes, max_cycles, true, fastmem) {
-                    Ok(rep) => rep,
-                    Err(err) => {
-                        eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
-                        return ExitCode::FAILURE;
-                    }
-                };
+            EeExecMode::Jit { fastmem, fpu_mode } => {
+                let detailed =
+                    match run_elf_bytes_detailed(&elf_bytes, max_cycles, true, fastmem, fpu_mode) {
+                        Ok(rep) => rep,
+                        Err(err) => {
+                            eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    };
                 if let Some(st) = detailed.jit_stats {
                     jit_stats_line = Some(format!(
-                        "=== JIT ({}): compiled={}, executed={}, smc_inv={}, icache_inv={}, tlb_inv={}, bytes={} ===",
+                        "=== JIT ({}): compiled={}, executed={}, links={}/{}, smc_inv={}, icache_inv={}, tlb_inv={}, bytes={} ===",
                         mode.label(),
                         st.blocks_compiled,
                         st.blocks_executed,
+                        st.links_patched,
+                        st.links_unlinked,
                         st.smc_invalidations,
                         st.icache_invalidations,
                         st.tlb_invalidations,
@@ -643,14 +690,26 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                 )
             }
             EeExecMode::DiffJit { fastmem } => {
-                let interp = match run_elf_bytes_detailed(&elf_bytes, max_cycles, false, false) {
+                let interp = match run_elf_bytes_detailed(
+                    &elf_bytes,
+                    max_cycles,
+                    false,
+                    false,
+                    JitFpuMode::Exact,
+                ) {
                     Ok(rep) => rep,
                     Err(err) => {
                         eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
                         return ExitCode::FAILURE;
                     }
                 };
-                let jit = match run_elf_bytes_detailed(&elf_bytes, max_cycles, true, fastmem) {
+                let jit = match run_elf_bytes_detailed(
+                    &elf_bytes,
+                    max_cycles,
+                    true,
+                    fastmem,
+                    JitFpuMode::Exact,
+                ) {
                     Ok(rep) => rep,
                     Err(err) => {
                         eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
@@ -659,10 +718,12 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                 };
                 if let Some(st) = jit.jit_stats {
                     jit_stats_line = Some(format!(
-                        "=== JIT ({}): compiled={}, executed={}, smc_inv={}, icache_inv={}, tlb_inv={}, bytes={} ===",
+                        "=== JIT ({}): compiled={}, executed={}, links={}/{}, smc_inv={}, icache_inv={}, tlb_inv={}, bytes={} ===",
                         mode.label(),
                         st.blocks_compiled,
                         st.blocks_executed,
+                        st.links_patched,
+                        st.links_unlinked,
                         st.smc_invalidations,
                         st.icache_invalidations,
                         st.tlb_invalidations,
@@ -911,7 +972,13 @@ fn execute_suite_bytes(
         } else {
             match mode {
                 EeExecMode::Interpreter => {
-                    match run_elf_bytes_detailed(bin_bytes, max_cycles, false, false) {
+                    match run_elf_bytes_detailed(
+                        bin_bytes,
+                        max_cycles,
+                        false,
+                        false,
+                        JitFpuMode::Exact,
+                    ) {
                         Ok(d) => (
                             d.report.stdout,
                             d.report.stop_reason,
@@ -933,8 +1000,8 @@ fn execute_suite_bytes(
                         }
                     }
                 }
-                EeExecMode::Jit { fastmem } => {
-                    match run_elf_bytes_detailed(bin_bytes, max_cycles, true, fastmem) {
+                EeExecMode::Jit { fastmem, fpu_mode } => {
+                    match run_elf_bytes_detailed(bin_bytes, max_cycles, true, fastmem, fpu_mode) {
                         Ok(d) => (
                             d.report.stdout,
                             d.report.stop_reason,
@@ -957,7 +1024,13 @@ fn execute_suite_bytes(
                     }
                 }
                 EeExecMode::DiffJit { fastmem } => {
-                    let interp = match run_elf_bytes_detailed(bin_bytes, max_cycles, false, false) {
+                    let interp = match run_elf_bytes_detailed(
+                        bin_bytes,
+                        max_cycles,
+                        false,
+                        false,
+                        JitFpuMode::Exact,
+                    ) {
                         Ok(d) => d,
                         Err(err) => {
                             return SuiteExecSummary {
@@ -971,7 +1044,13 @@ fn execute_suite_bytes(
                             };
                         }
                     };
-                    let jit = match run_elf_bytes_detailed(bin_bytes, max_cycles, true, fastmem) {
+                    let jit = match run_elf_bytes_detailed(
+                        bin_bytes,
+                        max_cycles,
+                        true,
+                        fastmem,
+                        JitFpuMode::Exact,
+                    ) {
                         Ok(d) => d,
                         Err(err) => {
                             return SuiteExecSummary {
@@ -1377,14 +1456,37 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize, mode: EeExecM
             failed_count = p1_tot.failures.len() + p2_tot.failures.len();
         }
 
-        if !p1_tot.failures.is_empty() || !p2_tot.failures.is_empty() {
-            for (suite, diff) in p1_tot.failures.iter().chain(p2_tot.failures.iter()) {
+        let is_fast_fpu = matches!(
+            mode,
+            EeExecMode::Jit {
+                fpu_mode: JitFpuMode::FastHostClamp,
+                ..
+            }
+        );
+        let mut hard_failures: Vec<(&str, &str)> = Vec::new();
+        let mut fast_fpu_approx_diffs: Vec<&str> = Vec::new();
+        for (suite, diff) in p1_tot.failures.iter().chain(p2_tot.failures.iter()) {
+            if is_fast_fpu && suite.starts_with("cpu/ee_fpu/") {
+                fast_fpu_approx_diffs.push(suite.as_str());
+            } else {
+                hard_failures.push((suite.as_str(), diff.as_str()));
+            }
+        }
+        if !hard_failures.is_empty() {
+            for (suite, diff) in hard_failures {
                 eprintln!(
                     "\n--- BENCH FAILURE ({suite}, run {}) ---\n{diff}",
                     run_idx + 1
                 );
             }
             return ExitCode::FAILURE;
+        }
+        if run_idx == 0 && !fast_fpu_approx_diffs.is_empty() {
+            println!(
+                "Fast-FPU    : {} FPU quirk suite(s) differ under opt-in FastHostClamp (expected; use Exact for bit-exact ps2float): {}",
+                fast_fpu_approx_diffs.len(),
+                fast_fpu_approx_diffs.join(", ")
+            );
         }
 
         ee_times.push(run_ee_secs);
@@ -1767,9 +1869,10 @@ fn run_bios_boot_with_options(
 ) -> Result<BiosBootReport, &'static str> {
     let mut ee = EeCpuState::new();
     let mut iop = IopCpuState::new();
-    let (use_jit, fastmem) = match mode {
-        EeExecMode::Interpreter => (false, false),
-        EeExecMode::Jit { fastmem } | EeExecMode::DiffJit { fastmem } => (true, fastmem),
+    let (use_jit, fastmem, fpu_mode) = match mode {
+        EeExecMode::Interpreter => (false, false, JitFpuMode::Exact),
+        EeExecMode::Jit { fastmem, fpu_mode } => (true, fastmem, fpu_mode),
+        EeExecMode::DiffJit { fastmem } => (true, fastmem, JitFpuMode::Exact),
     };
     let mut bus = if use_jit && fastmem {
         Bus::new_with_vmem(VmemConfig {
@@ -1781,6 +1884,8 @@ fn run_bios_boot_with_options(
     let mut jit = if use_jit {
         Some(EeJit::new(JitConfig {
             enable_fastmem: fastmem,
+            fpu_mode,
+            feature_clamp: None,
         }))
     } else {
         None
@@ -2072,10 +2177,12 @@ fn run_bios_boot(
     );
     if let Some(st) = report.jit_stats {
         println!(
-            "JIT: mode={} | compiled={} | executed={} | smc_inv={} | icache_inv={} | tlb_inv={} | fastmem_active={} | divergent_tlb_pages={}",
+            "JIT: mode={} | compiled={} | dispatches={} | links={}/{} | smc_inv={} | icache_inv={} | tlb_inv={} | fastmem_active={} | divergent_tlb_pages={}",
             mode.label(),
             st.blocks_compiled,
             st.blocks_executed,
+            st.links_patched,
+            st.links_unlinked,
             st.smc_invalidations,
             st.icache_invalidations,
             st.tlb_invalidations,
@@ -2176,7 +2283,14 @@ fn main() -> ExitCode {
         .init();
 
     let args = Args::parse();
-    let mode = EeExecMode::from_flags(args.jit, args.diff_jit, args.no_fastmem);
+    let mode =
+        match EeExecMode::from_flags(args.jit, args.diff_jit, args.no_fastmem, args.jit_fast_fpu) {
+            Ok(m) => m,
+            Err(msg) => {
+                eprintln!("ERROR: {msg}");
+                return ExitCode::FAILURE;
+            }
+        };
     if let Some(ref boot_arg) = args.boot_bios {
         let target_bios = boot_arg.as_deref().unwrap_or(args.bios.as_path());
         return run_bios_boot(
@@ -2562,8 +2676,16 @@ mod tests {
         assert!(flag_bios.jit);
         assert!(flag_bios.no_fastmem);
         assert_eq!(
-            EeExecMode::from_flags(flag_bios.jit, flag_bios.diff_jit, flag_bios.no_fastmem),
-            EeExecMode::Jit { fastmem: false }
+            EeExecMode::from_flags(
+                flag_bios.jit,
+                flag_bios.diff_jit,
+                flag_bios.no_fastmem,
+                flag_bios.jit_fast_fpu
+            ),
+            Ok(EeExecMode::Jit {
+                fastmem: false,
+                fpu_mode: JitFpuMode::Exact
+            })
         );
 
         let diff_parsed = Args::try_parse_from(["ps2-autotest", "--gate", "--diff-jit"])
@@ -2573,10 +2695,28 @@ mod tests {
             EeExecMode::from_flags(
                 diff_parsed.jit,
                 diff_parsed.diff_jit,
-                diff_parsed.no_fastmem
+                diff_parsed.no_fastmem,
+                diff_parsed.jit_fast_fpu
             ),
-            EeExecMode::DiffJit { fastmem: true }
+            Ok(EeExecMode::DiffJit { fastmem: true })
         );
+
+        // Decision #2: --jit-fast-fpu is opt-in for --jit and rejected when paired with --diff-jit.
+        let fast_fpu = Args::try_parse_from(["ps2-autotest", "--bench", "--jit", "--jit-fast-fpu"])
+            .expect("--bench --jit --jit-fast-fpu should parse");
+        assert_eq!(
+            EeExecMode::from_flags(
+                fast_fpu.jit,
+                fast_fpu.diff_jit,
+                fast_fpu.no_fastmem,
+                fast_fpu.jit_fast_fpu
+            ),
+            Ok(EeExecMode::Jit {
+                fastmem: true,
+                fpu_mode: JitFpuMode::FastHostClamp
+            })
+        );
+        assert!(EeExecMode::from_flags(false, true, false, true).is_err());
     }
 
     #[test]
@@ -2597,10 +2737,12 @@ mod tests {
             0x0000_000C, // syscall
         ];
         let elf = build_synthetic_mips_elf(0x0010_0000, &code, &[]);
-        let interp = run_elf_bytes_detailed(&elf, 1_000, false, false).expect("interp run");
-        let jit_fast = run_elf_bytes_detailed(&elf, 1_000, true, true).expect("jit fastmem run");
-        let jit_nofast =
-            run_elf_bytes_detailed(&elf, 1_000, true, false).expect("jit no-fastmem run");
+        let interp = run_elf_bytes_detailed(&elf, 1_000, false, false, JitFpuMode::Exact)
+            .expect("interp run");
+        let jit_fast = run_elf_bytes_detailed(&elf, 1_000, true, true, JitFpuMode::Exact)
+            .expect("jit fastmem run");
+        let jit_nofast = run_elf_bytes_detailed(&elf, 1_000, true, false, JitFpuMode::Exact)
+            .expect("jit no-fastmem run");
 
         assert_eq!(jit_fast.report.stdout, "JIT\n");
         assert_eq!(compare_ee_run_parity(&interp, &jit_fast), None);

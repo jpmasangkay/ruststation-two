@@ -7,39 +7,63 @@
 //! - `r14`: `*const u64` (`code_page_bitmap: [u64; 128]`, 1 KiB fixed heap address)
 //! - `r15`: branch/jump post-delay-slot target PC (`r15d`) during fused delay-slot execution
 //! - `rbx`: callee-saved guest effective `vaddr` (`ebx`) across fastmem store slow paths
-//! - `rax, rcx, rdx, rdi, rsi, r8, r9, r10, r11, xmm0`: volatile scratch registers
-//!   (the shared trampoline saves `rdi`/`rsi` on Windows x64 as well as all standard callee-saved GPRs).
-//! - Stack alignment: `rsp % 16 == 8` inside block bodies (`call block_entry` from trampoline).
-//!   Every `extern "C"` helper call uses `emit_call_c4`, reserving 40 bytes on Win64 (`32B` shadow
-//!   + `8B` alignment) or 8 bytes on SysV so `rsp % 16 == 0` at every `call` site.
+//! - `rsi, rdi, r8, r9, r10, r11`: 6-slot basic-block 64-bit GPR register allocation pool
+//!   (saved/restored on Windows by `JitTrampoline`; flushed/invalidated before `extern "C"` calls)
+//! - `rax, rcx, rdx`: instruction-local scalar scratch registers
+//! - `xmm0..xmm5`: volatile 128-bit SIMD scratch registers (never touches Win64 callee-saved `xmm6..xmm15`)
+//! - Stack alignment: `rsp % 16 == 8` inside block bodies (`call checked_entry` from `JitTrampoline`,
+//!   preserved across all direct-link `jmp rel32` and inline `JR`/`JALR` tail-jumps):
+//!   - `[rsp + 8]`  = `l1_table: *const L1BlockEntry`
+//!   - `[rsp + 24]` = `saved_host_mxcsr: u32`
+//!   - `[rsp + 28]` = `guest_mxcsr: u32` (`0xFFC0`)
 
 use std::mem::offset_of;
 
 use dynasmrt::x64::X64Relocation;
 use dynasmrt::{dynasm, DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler};
-use ps2_core::ee::EeCpuState;
+use ps2_common::ps2float::Fcr31Flags;
+use ps2_core::ee::{cop0_reg, EeCpuState};
 use rustc_hash::FxHashSet;
 
-use crate::cache::RelativeFaultSite;
-use crate::decoder::{BlockTail, DecodedBlock, DecodedInsn, InsnClass};
+use crate::cache::{RelativeFaultSite, RelativeLinkSite, L1_CACHE_MASK, NOP5};
+use crate::cpu_features::HostCpuFeatures;
+use crate::decoder::{analyze_block, BlockTail, DecodedBlock, DecodedInsn, InsnClass};
 use crate::helpers::{
     jit_div_signed, jit_div_unsigned, jit_exec_fallback, jit_raise_overflow, jit_slow_read,
     jit_slow_write, jit_smc_hit, SlowReadKind, SlowWriteKind, SLOW_WRITE_CONTINUE_CHECK_SMC,
     SLOW_WRITE_EXIT_BLOCK,
 };
+use crate::JitFpuMode;
 
-const OFF_PC: i32 = offset_of!(EeCpuState, pc) as i32;
-const OFF_NEXT_PC: i32 = offset_of!(EeCpuState, next_pc) as i32;
-const OFF_CYCLE_COUNTDOWN: i32 = offset_of!(EeCpuState, cycle_countdown) as i32;
-const OFF_SA: i32 = offset_of!(EeCpuState, sa) as i32;
-const OFF_IN_DELAY_SLOT: i32 = offset_of!(EeCpuState, in_delay_slot) as i32;
-const OFF_HI_LO64: i32 = offset_of!(EeCpuState, hi) as i32;
-const OFF_LO_LO64: i32 = offset_of!(EeCpuState, lo) as i32;
-const OFF_GPR: i32 = offset_of!(EeCpuState, gpr) as i32;
+use super::regalloc::{GprRegAlloc, RegAllocSnapshot};
+
+pub(super) const OFF_PC: i32 = offset_of!(EeCpuState, pc) as i32;
+pub(super) const OFF_NEXT_PC: i32 = offset_of!(EeCpuState, next_pc) as i32;
+pub(super) const OFF_CYCLE_COUNTDOWN: i32 = offset_of!(EeCpuState, cycle_countdown) as i32;
+pub(super) const OFF_SA: i32 = offset_of!(EeCpuState, sa) as i32;
+pub(super) const OFF_IN_DELAY_SLOT: i32 = offset_of!(EeCpuState, in_delay_slot) as i32;
+pub(super) const OFF_FCR31: i32 = offset_of!(EeCpuState, fcr31) as i32;
+pub(super) const OFF_FACC: i32 = offset_of!(EeCpuState, facc) as i32;
+pub(super) const OFF_FCR0: i32 = offset_of!(EeCpuState, fcr0) as i32;
+pub(super) const OFF_HI_LO64: i32 = offset_of!(EeCpuState, hi) as i32;
+pub(super) const OFF_HI_HI64: i32 = OFF_HI_LO64 + 8;
+pub(super) const OFF_LO_LO64: i32 = offset_of!(EeCpuState, lo) as i32;
+pub(super) const OFF_LO_HI64: i32 = OFF_LO_LO64 + 8;
+pub(super) const OFF_GPR: i32 = offset_of!(EeCpuState, gpr) as i32;
+pub(super) const OFF_FPR: i32 = offset_of!(EeCpuState, fpr) as i32;
+pub(super) const OFF_COP0_STATUS: i32 =
+    offset_of!(EeCpuState, cop0_regs) as i32 + (cop0_reg::STATUS as i32) * 4;
+
+const FCR31_COND_BIT: i32 = Fcr31Flags::C.bits() as i32;
 
 #[inline(always)]
-const fn gpr_off(reg: usize) -> i32 {
+pub(super) const fn gpr_off(reg: usize) -> i32 {
     OFF_GPR + ((reg & 31) as i32) * 16
+}
+
+#[inline(always)]
+pub(super) const fn fpr_off(reg: usize) -> i32 {
+    OFF_FPR + ((reg & 31) as i32) * 4
 }
 
 #[inline(always)]
@@ -49,14 +73,16 @@ const fn branch_target(instr_pc: u32, simm16: i32) -> u32 {
         .wrapping_add((simm16 as u32).wrapping_shl(2))
 }
 
-/// Assembled position-independent x86-64 bytes and relative fastmem fault sites for one block.
+/// Assembled position-independent x86-64 bytes, fastmem fault sites, and patchable direct-link
+/// exit sites for one compiled EE basic block.
 pub struct EmittedBlock {
     pub code: Vec<u8>,
     pub fault_sites: Vec<RelativeFaultSite>,
+    pub link_sites: Vec<RelativeLinkSite>,
 }
 
 /// Deferred cold stub emitted at the tail of a compiled block (keeps hot path compact and branch-predicted).
-enum ColdStub {
+pub(super) enum ColdStub {
     SlowRead {
         label: DynamicLabel,
         done_label: DynamicLabel,
@@ -66,6 +92,8 @@ enum ColdStub {
         instr_pc: u32,
         insns_before: u16,
         was_in_delay_slot: bool,
+        pre_dirty: RegAllocSnapshot,
+        post_live: RegAllocSnapshot,
     },
     SlowWrite {
         label: DynamicLabel,
@@ -77,46 +105,92 @@ enum ColdStub {
         instr_pc: u32,
         insns_before: u16,
         was_in_delay_slot: bool,
+        pre_dirty: RegAllocSnapshot,
+        pre_live: RegAllocSnapshot,
     },
     SmcHit {
         label: DynamicLabel,
         instr_pc: u32,
         insns_completed: u16,
         was_in_delay_slot: bool,
+        dirty_regs: RegAllocSnapshot,
     },
     Overflow {
         label: DynamicLabel,
         instr_pc: u32,
         insns_before: u16,
         was_in_delay_slot: bool,
+        dirty_regs: RegAllocSnapshot,
+    },
+    Cu1Unusable {
+        label: DynamicLabel,
+        insn: DecodedInsn,
+        insns_before: u16,
+        was_in_delay_slot: bool,
+        dirty_regs: RegAllocSnapshot,
     },
 }
 
-struct BlockEmitter<'a> {
-    ops: VecAssembler<X64Relocation>,
-    exit_committed_label: DynamicLabel,
-    cold_stubs: Vec<ColdStub>,
+pub(super) struct BlockEmitter<'a> {
+    pub(super) ops: VecAssembler<X64Relocation>,
+    pub(super) exit_committed_label: DynamicLabel,
+    budget_bailout_label: DynamicLabel,
+    entry_pc: u32,
+    pub(super) cold_stubs: Vec<ColdStub>,
+    link_sites: Vec<RelativeLinkSite>,
     known_slow_pcs: &'a FxHashSet<u32>,
-    unaccounted_insns: u16,
+    pub(super) features: HostCpuFeatures,
+    pub(super) fpu_mode: JitFpuMode,
+    pub(super) regalloc: GprRegAlloc,
+    pub(super) cu1_checked_in_block: bool,
+    pub(super) unaccounted_insns: u16,
 }
 
 impl<'a> BlockEmitter<'a> {
-    fn new(known_slow_pcs: &'a FxHashSet<u32>) -> Self {
+    fn new(
+        block: &DecodedBlock,
+        known_slow_pcs: &'a FxHashSet<u32>,
+        features: HostCpuFeatures,
+        fpu_mode: JitFpuMode,
+    ) -> Self {
+        let analysis = analyze_block(block);
+        let regalloc = GprRegAlloc::from_analysis(&analysis);
         let mut ops = VecAssembler::<X64Relocation>::new(0);
         let exit_committed_label = ops.new_dynamic_label();
+        let budget_bailout_label = ops.new_dynamic_label();
+
+        // `checked_entry` (offset 0): verifies `cycle_countdown >= block.max_insns` before
+        // executing any body instruction so direct-linked blocks and inline `JR` tail-jumps never
+        // overshoot scheduled hardware events or `COP0.Compare`.
+        let max_insns = i32::from(block.max_insns);
+        dynasm!(ops
+            ; .arch x64
+            ; cmp DWORD [rbp + OFF_CYCLE_COUNTDOWN], max_insns
+            ; jl =>budget_bailout_label
+        );
+
         Self {
             ops,
             exit_committed_label,
-            cold_stubs: Vec::new(),
+            budget_bailout_label,
+            entry_pc: block.entry_pc,
+            cold_stubs: Vec::with_capacity(8),
+            link_sites: Vec::with_capacity(2),
             known_slow_pcs,
+            features,
+            fpu_mode,
+            regalloc,
+            cu1_checked_in_block: false,
             unaccounted_insns: 0,
         }
     }
 
     #[inline]
-    fn load_gpr64_rax(&mut self, reg: usize) {
+    pub(super) fn load_gpr64_rax(&mut self, reg: usize) {
         if reg == 0 {
             dynasm!(self.ops ; .arch x64 ; xor eax, eax);
+        } else if let Some(h) = self.regalloc.ensure_read(&mut self.ops, reg) {
+            dynasm!(self.ops ; .arch x64 ; mov rax, Rq(h));
         } else {
             let off = gpr_off(reg);
             dynasm!(self.ops ; .arch x64 ; mov rax, QWORD [rbp + off]);
@@ -124,9 +198,11 @@ impl<'a> BlockEmitter<'a> {
     }
 
     #[inline]
-    fn load_gpr64_rcx(&mut self, reg: usize) {
+    pub(super) fn load_gpr64_rcx(&mut self, reg: usize) {
         if reg == 0 {
             dynasm!(self.ops ; .arch x64 ; xor ecx, ecx);
+        } else if let Some(h) = self.regalloc.ensure_read(&mut self.ops, reg) {
+            dynasm!(self.ops ; .arch x64 ; mov rcx, Rq(h));
         } else {
             let off = gpr_off(reg);
             dynasm!(self.ops ; .arch x64 ; mov rcx, QWORD [rbp + off]);
@@ -134,9 +210,23 @@ impl<'a> BlockEmitter<'a> {
     }
 
     #[inline]
-    fn load_gpr32_eax(&mut self, reg: usize) {
+    pub(super) fn load_gpr64_rdx(&mut self, reg: usize) {
+        if reg == 0 {
+            dynasm!(self.ops ; .arch x64 ; xor edx, edx);
+        } else if let Some(h) = self.regalloc.ensure_read(&mut self.ops, reg) {
+            dynasm!(self.ops ; .arch x64 ; mov rdx, Rq(h));
+        } else {
+            let off = gpr_off(reg);
+            dynasm!(self.ops ; .arch x64 ; mov rdx, QWORD [rbp + off]);
+        }
+    }
+
+    #[inline]
+    pub(super) fn load_gpr32_eax(&mut self, reg: usize) {
         if reg == 0 {
             dynasm!(self.ops ; .arch x64 ; xor eax, eax);
+        } else if let Some(h) = self.regalloc.ensure_read(&mut self.ops, reg) {
+            dynasm!(self.ops ; .arch x64 ; mov eax, Rd(h));
         } else {
             let off = gpr_off(reg);
             dynasm!(self.ops ; .arch x64 ; mov eax, DWORD [rbp + off]);
@@ -144,9 +234,11 @@ impl<'a> BlockEmitter<'a> {
     }
 
     #[inline]
-    fn load_gpr32_ecx(&mut self, reg: usize) {
+    pub(super) fn load_gpr32_ecx(&mut self, reg: usize) {
         if reg == 0 {
             dynasm!(self.ops ; .arch x64 ; xor ecx, ecx);
+        } else if let Some(h) = self.regalloc.ensure_read(&mut self.ops, reg) {
+            dynasm!(self.ops ; .arch x64 ; mov ecx, Rd(h));
         } else {
             let off = gpr_off(reg);
             dynasm!(self.ops ; .arch x64 ; mov ecx, DWORD [rbp + off]);
@@ -154,26 +246,26 @@ impl<'a> BlockEmitter<'a> {
     }
 
     #[inline]
-    fn load_gpr32_ebx(&mut self, reg: usize) {
+    pub(super) fn store_gpr64_from_rax(&mut self, reg: usize) {
         if reg == 0 {
-            dynasm!(self.ops ; .arch x64 ; xor ebx, ebx);
-        } else {
-            let off = gpr_off(reg);
-            dynasm!(self.ops ; .arch x64 ; mov ebx, DWORD [rbp + off]);
+            return;
         }
-    }
-
-    #[inline]
-    fn store_gpr64_from_rax(&mut self, reg: usize) {
-        if reg != 0 {
+        if let Some(h) = self.regalloc.prepare_write(reg) {
+            dynasm!(self.ops ; .arch x64 ; mov Rq(h), rax);
+        } else {
             let off = gpr_off(reg);
             dynasm!(self.ops ; .arch x64 ; mov QWORD [rbp + off], rax);
         }
     }
 
     #[inline]
-    fn store_gpr_sext32_from_eax(&mut self, reg: usize) {
-        if reg != 0 {
+    pub(super) fn store_gpr_sext32_from_eax(&mut self, reg: usize) {
+        if reg == 0 {
+            return;
+        }
+        if let Some(h) = self.regalloc.prepare_write(reg) {
+            dynasm!(self.ops ; .arch x64 ; movsxd Rq(h), eax);
+        } else {
             let off = gpr_off(reg);
             dynasm!(self.ops
                 ; .arch x64
@@ -183,20 +275,70 @@ impl<'a> BlockEmitter<'a> {
         }
     }
 
+    #[inline]
+    pub(super) fn prepare_vec128_read(&mut self, reg: usize) {
+        self.regalloc.flush_gpr(&mut self.ops, reg);
+    }
+
+    #[inline]
+    pub(super) fn finish_vec128_write(&mut self, reg: usize) {
+        self.regalloc.invalidate_gpr(reg);
+    }
+
+    #[inline]
+    pub(super) fn flush_and_invalidate_all_gprs(&mut self) {
+        self.regalloc.flush_and_invalidate_all(&mut self.ops);
+    }
+
+    /// Call an `extern "C"` function at `fn_addr` with caller-prepared ABI argument registers,
+    /// maintaining 16-byte stack alignment and temporarily restoring host `MXCSR` when in
+    /// [`JitFpuMode::FastHostClamp`] so RTZ/FTZ/DAZ never leaks into Rust code.
+    pub(super) fn emit_call_c_raw(&mut self, fn_addr: usize) {
+        let restore_mxcsr = matches!(self.fpu_mode, JitFpuMode::FastHostClamp);
+        #[cfg(windows)]
+        {
+            dynasm!(self.ops
+                ; .arch x64
+                ; mov rax, QWORD fn_addr as i64
+                ; sub rsp, 40
+            );
+            if restore_mxcsr {
+                dynasm!(self.ops ; .arch x64 ; ldmxcsr DWORD [rsp + 64]);
+            }
+            dynasm!(self.ops ; .arch x64 ; call rax);
+            if restore_mxcsr {
+                dynasm!(self.ops ; .arch x64 ; ldmxcsr DWORD [rsp + 68]);
+            }
+            dynasm!(self.ops ; .arch x64 ; add rsp, 40);
+        }
+        #[cfg(not(windows))]
+        {
+            dynasm!(self.ops
+                ; .arch x64
+                ; mov rax, QWORD fn_addr as i64
+                ; sub rsp, 8
+            );
+            if restore_mxcsr {
+                dynasm!(self.ops ; .arch x64 ; ldmxcsr DWORD [rsp + 32]);
+            }
+            dynasm!(self.ops ; .arch x64 ; call rax);
+            if restore_mxcsr {
+                dynasm!(self.ops ; .arch x64 ; ldmxcsr DWORD [rsp + 36]);
+            }
+            dynasm!(self.ops ; .arch x64 ; add rsp, 8);
+        }
+    }
+
     /// Invoke an `extern "C"` helper taking `(rbp, r12, r8, r9)` (4 args) where the caller has
     /// already placed `arg2` in `r8` and `arg3` in `r9`. Clobbers volatile registers; return value
     /// lands in `rax`.
-    fn emit_call_c4(&mut self, fn_addr: usize) {
+    pub(super) fn emit_call_c4(&mut self, fn_addr: usize) {
         #[cfg(windows)]
         dynasm!(self.ops
             ; .arch x64
             ; mov rcx, rbp
             ; mov rdx, r12
             // r8 and r9 already hold arg2 and arg3 on Win64!
-            ; mov rax, QWORD fn_addr as i64
-            ; sub rsp, 40
-            ; call rax
-            ; add rsp, 40
         );
         #[cfg(not(windows))]
         dynasm!(self.ops
@@ -205,41 +347,12 @@ impl<'a> BlockEmitter<'a> {
             ; mov rsi, r12
             ; mov rdx, r8
             ; mov rcx, r9
-            ; mov rax, QWORD fn_addr as i64
-            ; sub rsp, 8
-            ; call rax
-            ; add rsp, 8
         );
+        self.emit_call_c_raw(fn_addr);
     }
 
-    /// Invoke an `extern "C"` helper taking `(rbp, r8d, r9d)` (3 args: `cpu`, `n`, `d`).
-    fn emit_call_c3_u32(&mut self, fn_addr: usize) {
-        #[cfg(windows)]
-        dynasm!(self.ops
-            ; .arch x64
-            ; mov rcx, rbp
-            ; mov edx, r8d
-            ; mov r8d, r9d
-            ; mov rax, QWORD fn_addr as i64
-            ; sub rsp, 40
-            ; call rax
-            ; add rsp, 40
-        );
-        #[cfg(not(windows))]
-        dynasm!(self.ops
-            ; .arch x64
-            ; mov rdi, rbp
-            ; mov esi, r8d
-            ; mov edx, r9d
-            ; mov rax, QWORD fn_addr as i64
-            ; sub rsp, 8
-            ; call rax
-            ; add rsp, 8
-        );
-    }
-
-    /// Emit `pc_and_after` into `r8` (or `r9`) where `default_after` is `instr_pc + 4` normally or
-    /// `r15d` when executing inside a fused delay slot.
+    /// Emit `pc_and_after` into `r9` where `default_after` is `instr_pc + 4` normally or `r15d`
+    /// when executing inside a fused delay slot.
     fn load_pc_and_after_r9(&mut self, instr_pc: u32, was_in_delay_slot: bool) {
         if was_in_delay_slot {
             dynasm!(self.ops
@@ -258,9 +371,16 @@ impl<'a> BlockEmitter<'a> {
         }
     }
 
-    /// Emit a fallback call to [`jit_exec_fallback`]. Always resets `self.unaccounted_insns = 0`
-    /// because the helper deducts `insns_before + 1` itself.
-    fn emit_fallback(&mut self, insn: DecodedInsn, was_in_delay_slot: bool, force_exit: bool) {
+    /// Emit a fallback call to [`jit_exec_fallback`]. Flushes and invalidates all allocated GPRs
+    /// first and always resets `self.unaccounted_insns = 0` because the helper deducts
+    /// `insns_before + 1` itself.
+    pub(super) fn emit_fallback(
+        &mut self,
+        insn: DecodedInsn,
+        was_in_delay_slot: bool,
+        force_exit: bool,
+    ) {
+        self.flush_and_invalidate_all_gprs();
         let insns_before = self.unaccounted_insns;
         let instr_and_meta = u64::from(insn.raw)
             | (u64::from(insns_before) << 32)
@@ -298,7 +418,61 @@ impl<'a> BlockEmitter<'a> {
         }
     }
 
-    fn emit_fastmem_load(
+    /// Emit a patchable 5-byte `NOP5` direct-link exit slot immediately preceding its unlinked
+    /// lazy-link epilogue (`OFF_PC = target_pc`, `r15d = self.entry_pc`, `eax = 2`, `ret`).
+    ///
+    /// Expects all dirty allocated GPRs to already be flushed and `cycle_countdown` already updated.
+    fn emit_direct_link_exit(&mut self, target_pc: u32) {
+        let patch_offset = self.ops.offset().0;
+        let next_pc = target_pc.wrapping_add(4);
+        let src_pc = self.entry_pc;
+        dynasm!(self.ops
+            ; .arch x64
+            ; .bytes NOP5
+            ; mov DWORD [rbp + OFF_PC], target_pc as i32
+            ; mov DWORD [rbp + OFF_NEXT_PC], next_pc as i32
+            ; mov BYTE [rbp + OFF_IN_DELAY_SLOT], 0
+            ; mov r15d, src_pc as i32
+            ; mov eax, 2
+            ; ret
+        );
+        self.link_sites.push(RelativeLinkSite {
+            patch_offset,
+            target_pc,
+        });
+    }
+
+    /// Emit inline L1 table tail-jump dispatch for `JR`/`JALR` (target PC in `r15d`).
+    ///
+    /// Guardrail #2: rejects any unaligned `r15d` (`test r15b, 3`) and compares the full 32-bit
+    /// `r15d` against the L1 tag (where empty slots hold `0xFFFF_FFFF`) so unaligned `AdEL` targets
+    /// and HLE sentinels always miss cleanly while keeping stack alignment identical across `jmp`.
+    fn emit_indirect_l1_exit(&mut self) {
+        let miss = self.ops.new_dynamic_label();
+        let l1_mask = L1_CACHE_MASK as i32;
+        dynasm!(self.ops
+            ; .arch x64
+            ; test r15b, 3
+            ; jnz =>miss
+            ; mov ecx, r15d
+            ; shr ecx, 2
+            ; and ecx, l1_mask
+            ; shl ecx, 4
+            ; mov rdx, QWORD [rsp + 8]
+            ; cmp DWORD [rdx + rcx], r15d
+            ; jne =>miss
+            ; jmp QWORD [rdx + rcx + 8]
+            ; =>miss
+            ; mov DWORD [rbp + OFF_PC], r15d
+            ; lea eax, [r15 + 4]
+            ; mov DWORD [rbp + OFF_NEXT_PC], eax
+            ; mov BYTE [rbp + OFF_IN_DELAY_SLOT], 0
+            ; xor eax, eax
+            ; ret
+        );
+    }
+
+    pub(super) fn emit_fastmem_load(
         &mut self,
         insn: DecodedInsn,
         rs: usize,
@@ -311,25 +485,46 @@ impl<'a> BlockEmitter<'a> {
         let done_label = self.ops.new_dynamic_label();
 
         // Effective 32-bit virtual address zero-extended into `rcx`.
-        self.load_gpr32_ecx(rs);
-        if simm16 != 0 {
-            dynasm!(self.ops ; .arch x64 ; add ecx, simm16);
+        if rs != 0 {
+            if let Some(hs) = self.regalloc.ensure_read(&mut self.ops, rs) {
+                if simm16 != 0 {
+                    dynasm!(self.ops ; .arch x64 ; lea ecx, [Rq(hs) + simm16]);
+                } else {
+                    dynasm!(self.ops ; .arch x64 ; mov ecx, Rd(hs));
+                }
+            } else {
+                let off = gpr_off(rs);
+                dynasm!(self.ops ; .arch x64 ; mov ecx, DWORD [rbp + off]);
+                if simm16 != 0 {
+                    dynasm!(self.ops ; .arch x64 ; add ecx, simm16);
+                }
+            }
+        } else {
+            dynasm!(self.ops ; .arch x64 ; mov ecx, simm16);
         }
+
+        // Snapshot dirty registers BEFORE `rt` is updated so cold stubs flush exact pre-load state.
+        let pre_dirty = self.regalloc.snapshot_dirty();
 
         let fault_offset = if self.known_slow_pcs.contains(&insn.pc) {
             if matches!(kind, SlowReadKind::Lq) {
                 dynasm!(self.ops ; .arch x64 ; and ecx, -16);
             }
-            dynasm!(self.ops
-                ; .arch x64
-                ; jmp =>slow_label
-                ; =>done_label
-            );
+            dynasm!(self.ops ; .arch x64 ; jmp =>slow_label);
+            // Advance regalloc state to match what `=>done_label` expects after `post_live` reload.
+            match kind {
+                SlowReadKind::Lq => self.finish_vec128_write(rt),
+                SlowReadKind::Fpr => {}
+                _ => {
+                    let _ = self.regalloc.prepare_write(rt);
+                }
+            }
+            dynasm!(self.ops ; .arch x64 ; =>done_label);
             None
         } else {
             let align_mask: i8 = match kind {
                 SlowReadKind::Lh | SlowReadKind::Lhu => 1,
-                SlowReadKind::Lw | SlowReadKind::Lwu => 3,
+                SlowReadKind::Lw | SlowReadKind::Lwu | SlowReadKind::Fpr => 3,
                 SlowReadKind::Ld => 7,
                 SlowReadKind::Lb | SlowReadKind::Lbu | SlowReadKind::Lq => 0,
             };
@@ -349,29 +544,86 @@ impl<'a> BlockEmitter<'a> {
                 ; jz =>slow_label
             );
 
-            let fault_offset = self.ops.offset().0;
-            match kind {
-                SlowReadKind::Lb => dynasm!(self.ops ; .arch x64 ; movsx rax, BYTE [r13 + rcx]),
-                SlowReadKind::Lbu => dynasm!(self.ops ; .arch x64 ; movzx eax, BYTE [r13 + rcx]),
-                SlowReadKind::Lh => dynasm!(self.ops ; .arch x64 ; movsx rax, WORD [r13 + rcx]),
-                SlowReadKind::Lhu => dynasm!(self.ops ; .arch x64 ; movzx eax, WORD [r13 + rcx]),
-                SlowReadKind::Lw => dynasm!(self.ops ; .arch x64 ; movsxd rax, DWORD [r13 + rcx]),
-                SlowReadKind::Lwu => dynasm!(self.ops ; .arch x64 ; mov eax, DWORD [r13 + rcx]),
-                SlowReadKind::Ld => dynasm!(self.ops ; .arch x64 ; mov rax, QWORD [r13 + rcx]),
-                SlowReadKind::Lq => dynasm!(self.ops ; .arch x64 ; movdqu xmm0, [r13 + rcx]),
-            }
+            let direct_ht = if matches!(kind, SlowReadKind::Lq | SlowReadKind::Fpr) || rt == 0 {
+                None
+            } else {
+                self.regalloc.assigned_host(rt)
+            };
 
-            if rt != 0 {
-                let off = gpr_off(rt);
-                if matches!(kind, SlowReadKind::Lq) {
-                    dynasm!(self.ops ; .arch x64 ; movdqu [rbp + off], xmm0);
-                } else {
-                    dynasm!(self.ops ; .arch x64 ; mov QWORD [rbp + off], rax);
+            let fault_offset = self.ops.offset().0;
+            if let Some(ht) = direct_ht {
+                match kind {
+                    SlowReadKind::Lb => {
+                        dynasm!(self.ops ; .arch x64 ; movsx Rq(ht), BYTE [r13 + rcx])
+                    }
+                    SlowReadKind::Lbu => {
+                        dynasm!(self.ops ; .arch x64 ; movzx Rd(ht), BYTE [r13 + rcx])
+                    }
+                    SlowReadKind::Lh => {
+                        dynasm!(self.ops ; .arch x64 ; movsx Rq(ht), WORD [r13 + rcx])
+                    }
+                    SlowReadKind::Lhu => {
+                        dynasm!(self.ops ; .arch x64 ; movzx Rd(ht), WORD [r13 + rcx])
+                    }
+                    SlowReadKind::Lw => {
+                        dynasm!(self.ops ; .arch x64 ; movsxd Rq(ht), DWORD [r13 + rcx])
+                    }
+                    SlowReadKind::Lwu => {
+                        dynasm!(self.ops ; .arch x64 ; mov Rd(ht), DWORD [r13 + rcx])
+                    }
+                    SlowReadKind::Ld => {
+                        dynasm!(self.ops ; .arch x64 ; mov Rq(ht), QWORD [r13 + rcx])
+                    }
+                    SlowReadKind::Lq | SlowReadKind::Fpr => unreachable!(),
+                }
+                let _ = self.regalloc.prepare_write(rt);
+            } else {
+                match kind {
+                    SlowReadKind::Lb => dynasm!(self.ops ; .arch x64 ; movsx rax, BYTE [r13 + rcx]),
+                    SlowReadKind::Lbu => {
+                        dynasm!(self.ops ; .arch x64 ; movzx eax, BYTE [r13 + rcx])
+                    }
+                    SlowReadKind::Lh => dynasm!(self.ops ; .arch x64 ; movsx rax, WORD [r13 + rcx]),
+                    SlowReadKind::Lhu => {
+                        dynasm!(self.ops ; .arch x64 ; movzx eax, WORD [r13 + rcx])
+                    }
+                    SlowReadKind::Lw => {
+                        dynasm!(self.ops ; .arch x64 ; movsxd rax, DWORD [r13 + rcx])
+                    }
+                    SlowReadKind::Lwu | SlowReadKind::Fpr => {
+                        dynasm!(self.ops ; .arch x64 ; mov eax, DWORD [r13 + rcx])
+                    }
+                    SlowReadKind::Ld => dynasm!(self.ops ; .arch x64 ; mov rax, QWORD [r13 + rcx]),
+                    SlowReadKind::Lq => dynasm!(self.ops ; .arch x64 ; movdqu xmm0, [r13 + rcx]),
+                }
+
+                match kind {
+                    SlowReadKind::Fpr => {
+                        let off = fpr_off(rt);
+                        dynasm!(self.ops ; .arch x64 ; mov DWORD [rbp + off], eax);
+                    }
+                    SlowReadKind::Lq => {
+                        if rt != 0 {
+                            let off = gpr_off(rt);
+                            dynasm!(self.ops ; .arch x64 ; movdqu [rbp + off], xmm0);
+                            self.finish_vec128_write(rt);
+                        }
+                    }
+                    _ => {
+                        if rt != 0 {
+                            let off = gpr_off(rt);
+                            dynasm!(self.ops ; .arch x64 ; mov QWORD [rbp + off], rax);
+                        }
+                    }
                 }
             }
             dynasm!(self.ops ; .arch x64 ; =>done_label);
             Some(fault_offset)
         };
+
+        // Guardrail #1: `post_live` includes `rt` if allocated as a scalar GPR so a non-exiting
+        // slow load reloads the newly written `[rbp + gpr_off(rt)]` directly into `rt`'s host reg.
+        let post_live = self.regalloc.snapshot_live();
 
         self.cold_stubs.push(ColdStub::SlowRead {
             label: slow_label,
@@ -382,11 +634,13 @@ impl<'a> BlockEmitter<'a> {
             instr_pc: insn.pc,
             insns_before: self.unaccounted_insns,
             was_in_delay_slot,
+            pre_dirty,
+            post_live,
         });
         self.unaccounted_insns += 1;
     }
 
-    fn emit_fastmem_store(
+    pub(super) fn emit_fastmem_store(
         &mut self,
         insn: DecodedInsn,
         rs: usize,
@@ -400,11 +654,31 @@ impl<'a> BlockEmitter<'a> {
         let smc_hit_label = self.ops.new_dynamic_label();
         let done_label = self.ops.new_dynamic_label();
 
-        // Effective 32-bit virtual address zero-extended into callee-saved `rbx` (`ebx`).
-        self.load_gpr32_ebx(rs);
-        if simm16 != 0 {
-            dynasm!(self.ops ; .arch x64 ; add ebx, simm16);
+        // For 128-bit `SQ`, flush `rt` first so `[rbp + gpr_off(rt)]` holds coherent 128-bit data.
+        if matches!(kind, SlowWriteKind::Sq) {
+            self.prepare_vec128_read(rt);
         }
+
+        // Effective 32-bit virtual address zero-extended into callee-saved `rbx` (`ebx`).
+        if rs != 0 {
+            if let Some(hs) = self.regalloc.ensure_read(&mut self.ops, rs) {
+                if simm16 != 0 {
+                    dynasm!(self.ops ; .arch x64 ; lea ebx, [Rq(hs) + simm16]);
+                } else {
+                    dynasm!(self.ops ; .arch x64 ; mov ebx, Rd(hs));
+                }
+            } else {
+                let off = gpr_off(rs);
+                dynasm!(self.ops ; .arch x64 ; mov ebx, DWORD [rbp + off]);
+                if simm16 != 0 {
+                    dynasm!(self.ops ; .arch x64 ; add ebx, simm16);
+                }
+            }
+        } else {
+            dynasm!(self.ops ; .arch x64 ; mov ebx, simm16);
+        }
+
+        let pre_dirty = self.regalloc.snapshot_dirty();
 
         let fault_offset = if self.known_slow_pcs.contains(&insn.pc) {
             if matches!(kind, SlowWriteKind::Sq) {
@@ -415,7 +689,7 @@ impl<'a> BlockEmitter<'a> {
         } else {
             let align_mask: i8 = match kind {
                 SlowWriteKind::Sh => 1,
-                SlowWriteKind::Sw => 3,
+                SlowWriteKind::Sw | SlowWriteKind::Fpr => 3,
                 SlowWriteKind::Sd => 7,
                 SlowWriteKind::Sb | SlowWriteKind::Sq => 0,
             };
@@ -435,39 +709,69 @@ impl<'a> BlockEmitter<'a> {
                 ; jz =>slow_label
             );
 
-            // Preload store payload BEFORE the faulting fastmem store instruction.
-            match kind {
-                SlowWriteKind::Sb | SlowWriteKind::Sh | SlowWriteKind::Sw => {
-                    self.load_gpr32_eax(rt)
+            // Fast direct store from allocated host GPR for `Sw`/`Sd` (zero `eax`/`rax` bounce).
+            let direct_ht = if matches!(kind, SlowWriteKind::Sw | SlowWriteKind::Sd) && rt != 0 {
+                self.regalloc.ensure_read(&mut self.ops, rt)
+            } else {
+                None
+            };
+
+            if let Some(ht) = direct_ht {
+                let fault_offset = self.ops.offset().0;
+                match kind {
+                    SlowWriteKind::Sw => {
+                        dynasm!(self.ops ; .arch x64 ; mov DWORD [r13 + rbx], Rd(ht))
+                    }
+                    SlowWriteKind::Sd => {
+                        dynasm!(self.ops ; .arch x64 ; mov QWORD [r13 + rbx], Rq(ht))
+                    }
+                    _ => unreachable!(),
                 }
-                SlowWriteKind::Sd => self.load_gpr64_rax(rt),
-                SlowWriteKind::Sq => {
-                    if rt == 0 {
-                        dynasm!(self.ops ; .arch x64 ; pxor xmm0, xmm0);
-                    } else {
-                        let off = gpr_off(rt);
-                        dynasm!(self.ops ; .arch x64 ; movdqu xmm0, [rbp + off]);
+                Some(fault_offset)
+            } else {
+                // Preload store payload BEFORE the faulting fastmem store instruction.
+                // Note: `load_gpr*{rt}` may lazily mark an allocated `rt` as `loaded` in `regalloc`;
+                // capturing `post_live` AFTER this branch ensures `SlowWrite` reloads `rt` too before
+                // rejoining `=>smc_check_label` / `=>done_label`.
+                match kind {
+                    SlowWriteKind::Sb | SlowWriteKind::Sh | SlowWriteKind::Sw => {
+                        self.load_gpr32_eax(rt)
+                    }
+                    SlowWriteKind::Sd => self.load_gpr64_rax(rt),
+                    SlowWriteKind::Fpr => {
+                        let off = fpr_off(rt);
+                        dynasm!(self.ops ; .arch x64 ; mov eax, DWORD [rbp + off]);
+                    }
+                    SlowWriteKind::Sq => {
+                        if rt == 0 {
+                            dynasm!(self.ops ; .arch x64 ; pxor xmm0, xmm0);
+                        } else {
+                            let off = gpr_off(rt);
+                            dynasm!(self.ops ; .arch x64 ; movdqu xmm0, [rbp + off]);
+                        }
                     }
                 }
-            }
 
-            // Guardrail #1: Execute the fastmem store FIRST so MMIO/BIOS-ROM/unmapped writes trap to
-            // VEH before touching `code_page_bitmap`.
-            let fault_offset = self.ops.offset().0;
-            match kind {
-                SlowWriteKind::Sb => dynasm!(self.ops ; .arch x64 ; mov BYTE [r13 + rbx], al),
-                SlowWriteKind::Sh => dynasm!(self.ops ; .arch x64 ; mov WORD [r13 + rbx], ax),
-                SlowWriteKind::Sw => dynasm!(self.ops ; .arch x64 ; mov DWORD [r13 + rbx], eax),
-                SlowWriteKind::Sd => dynasm!(self.ops ; .arch x64 ; mov QWORD [r13 + rbx], rax),
-                SlowWriteKind::Sq => dynasm!(self.ops ; .arch x64 ; movdqu [r13 + rbx], xmm0),
+                // Execute fastmem store FIRST so MMIO/BIOS-ROM/unmapped writes trap before SMC bitmap.
+                let fault_offset = self.ops.offset().0;
+                match kind {
+                    SlowWriteKind::Sb => dynasm!(self.ops ; .arch x64 ; mov BYTE [r13 + rbx], al),
+                    SlowWriteKind::Sh => dynasm!(self.ops ; .arch x64 ; mov WORD [r13 + rbx], ax),
+                    SlowWriteKind::Sw | SlowWriteKind::Fpr => {
+                        dynasm!(self.ops ; .arch x64 ; mov DWORD [r13 + rbx], eax)
+                    }
+                    SlowWriteKind::Sd => dynasm!(self.ops ; .arch x64 ; mov QWORD [r13 + rbx], rax),
+                    SlowWriteKind::Sq => dynasm!(self.ops ; .arch x64 ; movdqu [r13 + rbx], xmm0),
+                }
+                Some(fault_offset)
             }
-            Some(fault_offset)
         };
 
-        // Guardrail #1 inline 4 KB `code_page_bitmap` check:
-        // - Bit 30 (`0x4000_0000`) is 1 ONLY for Scratchpad (`0x7000_0000..=0x7000_3FFF`) and 0 for
-        //   all 5 RDRAM aliases (`0x00..`, `0x20..`, `0x30..`, `0x80..`, `0xA0..`).
-        // - `(ebx & 0x01FF_FFFF) >> 12` is strictly bounded in `0..8192` (`128 x 64` bits).
+        // Snapshot all `loaded` GPRs AFTER `load_gpr*{rt}` so `SlowWrite` restores exact fast-path
+        // regalloc live state (including `rt` if its first use in this block was the fast store).
+        let post_live = self.regalloc.snapshot_live();
+
+        // Inline 256-byte `code_page_bitmap` check (skips Scratchpad via bit 30, indexes `[u64; 2048]`).
         dynasm!(self.ops
             ; .arch x64
             ; =>smc_check_label
@@ -475,7 +779,7 @@ impl<'a> BlockEmitter<'a> {
             ; jnz =>done_label
             ; mov eax, ebx
             ; and eax, 0x01FF_FFFF
-            ; shr eax, 12
+            ; shr eax, 8
             ; bt QWORD [r14], rax
             ; jc =>smc_hit_label
             ; =>done_label
@@ -492,19 +796,21 @@ impl<'a> BlockEmitter<'a> {
             instr_pc: insn.pc,
             insns_before,
             was_in_delay_slot,
+            pre_dirty,
+            pre_live: post_live,
         });
         self.cold_stubs.push(ColdStub::SmcHit {
             label: smc_hit_label,
             instr_pc: insn.pc,
             insns_completed: insns_before + 1,
             was_in_delay_slot,
+            dirty_regs: pre_dirty,
         });
         self.unaccounted_insns += 1;
     }
 
     fn emit_linear_insn(&mut self, insn: DecodedInsn, was_in_delay_slot: bool) {
         if insn.raw == 0 {
-            // Architectural `NOP` (`sll $zero, $zero, 0`).
             self.unaccounted_insns += 1;
             return;
         }
@@ -527,90 +833,50 @@ impl<'a> BlockEmitter<'a> {
         match opcode {
             // SPECIAL (0x00)
             0x00 => match funct {
-                // SLL
-                0x00 => {
+                // SLL / SRL / SRA
+                0x00 | 0x02 | 0x03 => {
                     if rd != 0 {
                         self.load_gpr32_eax(rt);
                         if shamt != 0 {
-                            dynasm!(self.ops ; .arch x64 ; shl eax, shamt);
+                            match funct {
+                                0x00 => dynasm!(self.ops ; .arch x64 ; shl eax, shamt),
+                                0x02 => dynasm!(self.ops ; .arch x64 ; shr eax, shamt),
+                                0x03 => dynasm!(self.ops ; .arch x64 ; sar eax, shamt),
+                                _ => unreachable!(),
+                            }
                         }
                         self.store_gpr_sext32_from_eax(rd);
                     }
                     self.unaccounted_insns += 1;
                 }
-                // SRL
-                0x02 => {
+                // SLLV / SRLV / SRAV
+                0x04 | 0x06 | 0x07 => {
                     if rd != 0 {
                         self.load_gpr32_eax(rt);
-                        if shamt != 0 {
-                            dynasm!(self.ops ; .arch x64 ; shr eax, shamt);
+                        self.load_gpr32_ecx(rs);
+                        match funct {
+                            0x04 => dynasm!(self.ops ; .arch x64 ; shl eax, cl),
+                            0x06 => dynasm!(self.ops ; .arch x64 ; shr eax, cl),
+                            0x07 => dynasm!(self.ops ; .arch x64 ; sar eax, cl),
+                            _ => unreachable!(),
                         }
                         self.store_gpr_sext32_from_eax(rd);
                     }
                     self.unaccounted_insns += 1;
                 }
-                // SRA
-                0x03 => {
+                // MOVZ / MOVN (branchless `cmov` — 100% regalloc-safe!)
+                0x0A | 0x0B => {
                     if rd != 0 {
-                        self.load_gpr32_eax(rt);
-                        if shamt != 0 {
-                            dynasm!(self.ops ; .arch x64 ; sar eax, shamt);
+                        self.load_gpr64_rax(rd);
+                        self.load_gpr64_rcx(rs);
+                        self.load_gpr64_rdx(rt);
+                        dynasm!(self.ops ; .arch x64 ; test rdx, rdx);
+                        if funct == 0x0A {
+                            dynasm!(self.ops ; .arch x64 ; cmovz rax, rcx);
+                        } else {
+                            dynasm!(self.ops ; .arch x64 ; cmovnz rax, rcx);
                         }
-                        self.store_gpr_sext32_from_eax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // SLLV
-                0x04 => {
-                    if rd != 0 {
-                        self.load_gpr32_eax(rt);
-                        self.load_gpr32_ecx(rs);
-                        dynasm!(self.ops ; .arch x64 ; shl eax, cl);
-                        self.store_gpr_sext32_from_eax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // SRLV
-                0x06 => {
-                    if rd != 0 {
-                        self.load_gpr32_eax(rt);
-                        self.load_gpr32_ecx(rs);
-                        dynasm!(self.ops ; .arch x64 ; shr eax, cl);
-                        self.store_gpr_sext32_from_eax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // SRAV
-                0x07 => {
-                    if rd != 0 {
-                        self.load_gpr32_eax(rt);
-                        self.load_gpr32_ecx(rs);
-                        dynasm!(self.ops ; .arch x64 ; sar eax, cl);
-                        self.store_gpr_sext32_from_eax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // MOVZ
-                0x0A => {
-                    if rd != 0 {
-                        let skip = self.ops.new_dynamic_label();
-                        self.load_gpr64_rcx(rt);
-                        dynasm!(self.ops ; .arch x64 ; test rcx, rcx ; jnz =>skip);
-                        self.load_gpr64_rax(rs);
                         self.store_gpr64_from_rax(rd);
-                        dynasm!(self.ops ; .arch x64 ; =>skip);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // MOVN
-                0x0B => {
-                    if rd != 0 {
-                        let skip = self.ops.new_dynamic_label();
-                        self.load_gpr64_rcx(rt);
-                        dynasm!(self.ops ; .arch x64 ; test rcx, rcx ; jz =>skip);
-                        self.load_gpr64_rax(rs);
-                        self.store_gpr64_from_rax(rd);
-                        dynasm!(self.ops ; .arch x64 ; =>skip);
                     }
                     self.unaccounted_insns += 1;
                 }
@@ -618,88 +884,52 @@ impl<'a> BlockEmitter<'a> {
                 0x0F => {
                     self.unaccounted_insns += 1;
                 }
-                // MFHI
-                0x10 => {
+                // MFHI / MFLO
+                0x10 | 0x12 => {
                     if rd != 0 {
-                        dynasm!(self.ops ; .arch x64 ; mov rax, QWORD [rbp + OFF_HI_LO64]);
+                        let off = if funct == 0x10 {
+                            OFF_HI_LO64
+                        } else {
+                            OFF_LO_LO64
+                        };
+                        dynasm!(self.ops ; .arch x64 ; mov rax, QWORD [rbp + off]);
                         self.store_gpr64_from_rax(rd);
                     }
                     self.unaccounted_insns += 1;
                 }
-                // MTHI
-                0x11 => {
+                // MTHI / MTLO
+                0x11 | 0x13 => {
+                    let off = if funct == 0x11 {
+                        OFF_HI_LO64
+                    } else {
+                        OFF_LO_LO64
+                    };
                     self.load_gpr64_rax(rs);
-                    dynasm!(self.ops ; .arch x64 ; mov QWORD [rbp + OFF_HI_LO64], rax);
+                    dynasm!(self.ops ; .arch x64 ; mov QWORD [rbp + off], rax);
                     self.unaccounted_insns += 1;
                 }
-                // MFLO
-                0x12 => {
-                    if rd != 0 {
-                        dynasm!(self.ops ; .arch x64 ; mov rax, QWORD [rbp + OFF_LO_LO64]);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // MTLO
-                0x13 => {
-                    self.load_gpr64_rax(rs);
-                    dynasm!(self.ops ; .arch x64 ; mov QWORD [rbp + OFF_LO_LO64], rax);
-                    self.unaccounted_insns += 1;
-                }
-                // DSLLV
-                0x14 => {
+                // DSLLV / DSRLV / DSRAV
+                0x14 | 0x16 | 0x17 => {
                     if rd != 0 {
                         self.load_gpr64_rax(rt);
                         self.load_gpr32_ecx(rs);
-                        dynasm!(self.ops ; .arch x64 ; shl rax, cl);
+                        match funct {
+                            0x14 => dynasm!(self.ops ; .arch x64 ; shl rax, cl),
+                            0x16 => dynasm!(self.ops ; .arch x64 ; shr rax, cl),
+                            0x17 => dynasm!(self.ops ; .arch x64 ; sar rax, cl),
+                            _ => unreachable!(),
+                        }
                         self.store_gpr64_from_rax(rd);
                     }
                     self.unaccounted_insns += 1;
                 }
-                // DSRLV
-                0x16 => {
-                    if rd != 0 {
-                        self.load_gpr64_rax(rt);
-                        self.load_gpr32_ecx(rs);
-                        dynasm!(self.ops ; .arch x64 ; shr rax, cl);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // DSRAV
-                0x17 => {
-                    if rd != 0 {
-                        self.load_gpr64_rax(rt);
-                        self.load_gpr32_ecx(rs);
-                        dynasm!(self.ops ; .arch x64 ; sar rax, cl);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // MULT rd, rs, rt (3-operand R5900 signed multiply)
-                0x18 => {
+                // MULT / MULTU
+                0x18 | 0x19 => {
                     self.load_gpr32_eax(rs);
                     self.load_gpr32_ecx(rt);
-                    dynasm!(self.ops
-                        ; .arch x64
-                        ; movsxd rax, eax
-                        ; movsxd rcx, ecx
-                        ; imul rax, rcx
-                        ; movsxd rdx, eax
-                        ; mov QWORD [rbp + OFF_LO_LO64], rdx
-                        ; sar rax, 32
-                        ; mov QWORD [rbp + OFF_HI_LO64], rax
-                    );
-                    if rd != 0 {
-                        let off = gpr_off(rd);
-                        dynasm!(self.ops ; .arch x64 ; mov QWORD [rbp + off], rdx);
+                    if funct == 0x18 {
+                        dynasm!(self.ops ; .arch x64 ; movsxd rax, eax ; movsxd rcx, ecx);
                     }
-                    self.unaccounted_insns += 1;
-                }
-                // MULTU rd, rs, rt (3-operand R5900 unsigned multiply)
-                0x19 => {
-                    self.load_gpr32_eax(rs);
-                    self.load_gpr32_ecx(rt);
                     dynasm!(self.ops
                         ; .arch x64
                         ; imul rax, rcx
@@ -707,115 +937,85 @@ impl<'a> BlockEmitter<'a> {
                         ; mov QWORD [rbp + OFF_LO_LO64], rdx
                         ; sar rax, 32
                         ; mov QWORD [rbp + OFF_HI_LO64], rax
+                        ; mov rax, rdx
                     );
-                    if rd != 0 {
-                        let off = gpr_off(rd);
-                        dynasm!(self.ops ; .arch x64 ; mov QWORD [rbp + off], rdx);
-                    }
+                    self.store_gpr64_from_rax(rd);
                     self.unaccounted_insns += 1;
                 }
-                // DIV rs, rt
-                0x1A => {
+                // DIV / DIVU
+                0x1A | 0x1B => {
+                    let helper = if funct == 0x1A {
+                        jit_div_signed as *const () as usize
+                    } else {
+                        jit_div_unsigned as *const () as usize
+                    };
                     self.load_gpr32_eax(rs);
                     self.load_gpr32_ecx(rt);
-                    dynasm!(self.ops ; .arch x64 ; mov r8d, eax ; mov r9d, ecx);
-                    self.emit_call_c3_u32(jit_div_signed as *const () as usize);
+                    self.flush_and_invalidate_all_gprs();
+                    #[cfg(windows)]
+                    dynasm!(self.ops
+                        ; .arch x64
+                        ; mov r8d, ecx
+                        ; mov edx, eax
+                        ; mov rcx, rbp
+                    );
+                    #[cfg(not(windows))]
+                    dynasm!(self.ops
+                        ; .arch x64
+                        ; mov edx, ecx
+                        ; mov esi, eax
+                        ; mov rdi, rbp
+                    );
+                    self.emit_call_c_raw(helper);
                     self.unaccounted_insns += 1;
                 }
-                // DIVU rs, rt
-                0x1B => {
-                    self.load_gpr32_eax(rs);
-                    self.load_gpr32_ecx(rt);
-                    dynasm!(self.ops ; .arch x64 ; mov r8d, eax ; mov r9d, ecx);
-                    self.emit_call_c3_u32(jit_div_unsigned as *const () as usize);
-                    self.unaccounted_insns += 1;
-                }
-                // ADD (traps on 32-bit signed overflow even if rd == 0)
-                0x20 => {
+                // ADD / SUB (32-bit signed overflow trapping)
+                0x20 | 0x22 => {
                     let ov_label = self.ops.new_dynamic_label();
                     self.load_gpr32_eax(rs);
                     self.load_gpr32_ecx(rt);
-                    dynasm!(self.ops ; .arch x64 ; add eax, ecx ; jo =>ov_label);
+                    let dirty_regs = self.regalloc.snapshot_dirty();
+                    if funct == 0x20 {
+                        dynasm!(self.ops ; .arch x64 ; add eax, ecx ; jo =>ov_label);
+                    } else {
+                        dynasm!(self.ops ; .arch x64 ; sub eax, ecx ; jo =>ov_label);
+                    }
                     self.store_gpr_sext32_from_eax(rd);
                     self.cold_stubs.push(ColdStub::Overflow {
                         label: ov_label,
                         instr_pc: insn.pc,
                         insns_before: self.unaccounted_insns,
                         was_in_delay_slot,
+                        dirty_regs,
                     });
                     self.unaccounted_insns += 1;
                 }
-                // ADDU
-                0x21 => {
+                // ADDU / SUBU
+                0x21 | 0x23 => {
                     if rd != 0 {
                         self.load_gpr32_eax(rs);
                         self.load_gpr32_ecx(rt);
-                        dynasm!(self.ops ; .arch x64 ; add eax, ecx);
+                        if funct == 0x21 {
+                            dynasm!(self.ops ; .arch x64 ; add eax, ecx);
+                        } else {
+                            dynasm!(self.ops ; .arch x64 ; sub eax, ecx);
+                        }
                         self.store_gpr_sext32_from_eax(rd);
                     }
                     self.unaccounted_insns += 1;
                 }
-                // SUB (traps on 32-bit signed overflow even if rd == 0)
-                0x22 => {
-                    let ov_label = self.ops.new_dynamic_label();
-                    self.load_gpr32_eax(rs);
-                    self.load_gpr32_ecx(rt);
-                    dynasm!(self.ops ; .arch x64 ; sub eax, ecx ; jo =>ov_label);
-                    self.store_gpr_sext32_from_eax(rd);
-                    self.cold_stubs.push(ColdStub::Overflow {
-                        label: ov_label,
-                        instr_pc: insn.pc,
-                        insns_before: self.unaccounted_insns,
-                        was_in_delay_slot,
-                    });
-                    self.unaccounted_insns += 1;
-                }
-                // SUBU
-                0x23 => {
-                    if rd != 0 {
-                        self.load_gpr32_eax(rs);
-                        self.load_gpr32_ecx(rt);
-                        dynasm!(self.ops ; .arch x64 ; sub eax, ecx);
-                        self.store_gpr_sext32_from_eax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // AND
-                0x24 => {
+                // AND / OR / XOR / NOR
+                0x24..=0x27 => {
                     if rd != 0 {
                         self.load_gpr64_rax(rs);
                         self.load_gpr64_rcx(rt);
-                        dynasm!(self.ops ; .arch x64 ; and rax, rcx);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // OR
-                0x25 => {
-                    if rd != 0 {
-                        self.load_gpr64_rax(rs);
-                        self.load_gpr64_rcx(rt);
-                        dynasm!(self.ops ; .arch x64 ; or rax, rcx);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // XOR
-                0x26 => {
-                    if rd != 0 {
-                        self.load_gpr64_rax(rs);
-                        self.load_gpr64_rcx(rt);
-                        dynasm!(self.ops ; .arch x64 ; xor rax, rcx);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // NOR
-                0x27 => {
-                    if rd != 0 {
-                        self.load_gpr64_rax(rs);
-                        self.load_gpr64_rcx(rt);
-                        dynasm!(self.ops ; .arch x64 ; or rax, rcx ; not rax);
+                        match funct {
+                            0x24 => dynasm!(self.ops ; .arch x64 ; and rax, rcx),
+                            0x25 => dynasm!(self.ops ; .arch x64 ; or rax, rcx),
+                            0x26 => dynasm!(self.ops ; .arch x64 ; xor rax, rcx),
+                            0x27 => dynasm!(self.ops ; .arch x64 ; or rax, rcx ; not rax),
+                            _ => unreachable!(),
+                        }
                         self.store_gpr64_from_rax(rd);
                     }
                     self.unaccounted_insns += 1;
@@ -842,150 +1042,73 @@ impl<'a> BlockEmitter<'a> {
                     );
                     self.unaccounted_insns += 1;
                 }
-                // SLT
-                0x2A => {
+                // SLT / SLTU
+                0x2A | 0x2B => {
                     if rd != 0 {
                         self.load_gpr64_rax(rs);
                         self.load_gpr64_rcx(rt);
-                        dynasm!(self.ops
-                            ; .arch x64
-                            ; cmp rax, rcx
-                            ; setl al
-                            ; movzx eax, al
-                        );
+                        dynasm!(self.ops ; .arch x64 ; cmp rax, rcx);
+                        if funct == 0x2A {
+                            dynasm!(self.ops ; .arch x64 ; setl al ; movzx eax, al);
+                        } else {
+                            dynasm!(self.ops ; .arch x64 ; setb al ; movzx eax, al);
+                        }
                         self.store_gpr64_from_rax(rd);
                     }
                     self.unaccounted_insns += 1;
                 }
-                // SLTU
-                0x2B => {
-                    if rd != 0 {
-                        self.load_gpr64_rax(rs);
-                        self.load_gpr64_rcx(rt);
-                        dynasm!(self.ops
-                            ; .arch x64
-                            ; cmp rax, rcx
-                            ; setb al
-                            ; movzx eax, al
-                        );
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // DADD (traps on 64-bit signed overflow even if rd == 0)
-                0x2C => {
+                // DADD / DSUB (64-bit signed overflow trapping)
+                0x2C | 0x2E => {
                     let ov_label = self.ops.new_dynamic_label();
                     self.load_gpr64_rax(rs);
                     self.load_gpr64_rcx(rt);
-                    dynasm!(self.ops ; .arch x64 ; add rax, rcx ; jo =>ov_label);
+                    let dirty_regs = self.regalloc.snapshot_dirty();
+                    if funct == 0x2C {
+                        dynasm!(self.ops ; .arch x64 ; add rax, rcx ; jo =>ov_label);
+                    } else {
+                        dynasm!(self.ops ; .arch x64 ; sub rax, rcx ; jo =>ov_label);
+                    }
                     self.store_gpr64_from_rax(rd);
                     self.cold_stubs.push(ColdStub::Overflow {
                         label: ov_label,
                         instr_pc: insn.pc,
                         insns_before: self.unaccounted_insns,
                         was_in_delay_slot,
+                        dirty_regs,
                     });
                     self.unaccounted_insns += 1;
                 }
-                // DADDU
-                0x2D => {
+                // DADDU / DSUBU
+                0x2D | 0x2F => {
                     if rd != 0 {
                         self.load_gpr64_rax(rs);
                         self.load_gpr64_rcx(rt);
-                        dynasm!(self.ops ; .arch x64 ; add rax, rcx);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // DSUB (traps on 64-bit signed overflow even if rd == 0)
-                0x2E => {
-                    let ov_label = self.ops.new_dynamic_label();
-                    self.load_gpr64_rax(rs);
-                    self.load_gpr64_rcx(rt);
-                    dynasm!(self.ops ; .arch x64 ; sub rax, rcx ; jo =>ov_label);
-                    self.store_gpr64_from_rax(rd);
-                    self.cold_stubs.push(ColdStub::Overflow {
-                        label: ov_label,
-                        instr_pc: insn.pc,
-                        insns_before: self.unaccounted_insns,
-                        was_in_delay_slot,
-                    });
-                    self.unaccounted_insns += 1;
-                }
-                // DSUBU
-                0x2F => {
-                    if rd != 0 {
-                        self.load_gpr64_rax(rs);
-                        self.load_gpr64_rcx(rt);
-                        dynasm!(self.ops ; .arch x64 ; sub rax, rcx);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // DSLL
-                0x38 => {
-                    if rd != 0 {
-                        self.load_gpr64_rax(rt);
-                        if shamt != 0 {
-                            dynasm!(self.ops ; .arch x64 ; shl rax, shamt);
+                        if funct == 0x2D {
+                            dynasm!(self.ops ; .arch x64 ; add rax, rcx);
+                        } else {
+                            dynasm!(self.ops ; .arch x64 ; sub rax, rcx);
                         }
                         self.store_gpr64_from_rax(rd);
                     }
                     self.unaccounted_insns += 1;
                 }
-                // DSRL
-                0x3A => {
+                // DSLL / DSRL / DSRA / DSLL32 / DSRL32 / DSRA32
+                0x38 | 0x3A | 0x3B | 0x3C | 0x3E | 0x3F => {
                     if rd != 0 {
+                        let s = if funct >= 0x3C { shamt + 32 } else { shamt };
                         self.load_gpr64_rax(rt);
-                        if shamt != 0 {
-                            dynasm!(self.ops ; .arch x64 ; shr rax, shamt);
+                        if s != 0 {
+                            match funct {
+                                0x38 | 0x3C => dynasm!(self.ops ; .arch x64 ; shl rax, s),
+                                0x3A | 0x3E => dynasm!(self.ops ; .arch x64 ; shr rax, s),
+                                0x3B | 0x3F => dynasm!(self.ops ; .arch x64 ; sar rax, s),
+                                _ => unreachable!(),
+                            }
                         }
                         self.store_gpr64_from_rax(rd);
                     }
                     self.unaccounted_insns += 1;
                 }
-                // DSRA
-                0x3B => {
-                    if rd != 0 {
-                        self.load_gpr64_rax(rt);
-                        if shamt != 0 {
-                            dynasm!(self.ops ; .arch x64 ; sar rax, shamt);
-                        }
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // DSLL32
-                0x3C => {
-                    if rd != 0 {
-                        let s = shamt + 32;
-                        self.load_gpr64_rax(rt);
-                        dynasm!(self.ops ; .arch x64 ; shl rax, s);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // DSRL32
-                0x3E => {
-                    if rd != 0 {
-                        let s = shamt + 32;
-                        self.load_gpr64_rax(rt);
-                        dynasm!(self.ops ; .arch x64 ; shr rax, s);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // DSRA32
-                0x3F => {
-                    if rd != 0 {
-                        let s = shamt + 32;
-                        self.load_gpr64_rax(rt);
-                        dynasm!(self.ops ; .arch x64 ; sar rax, s);
-                        self.store_gpr64_from_rax(rd);
-                    }
-                    self.unaccounted_insns += 1;
-                }
-                // Reserved SPECIAL funct -> fallback raises RI
                 _ => self.emit_fallback(insn, was_in_delay_slot, false),
             },
 
@@ -1015,10 +1138,11 @@ impl<'a> BlockEmitter<'a> {
                 _ => self.emit_fallback(insn, was_in_delay_slot, false),
             },
 
-            // ADDI (traps on 32-bit signed overflow even if rt == 0)
+            // ADDI
             0x08 => {
                 let ov_label = self.ops.new_dynamic_label();
                 self.load_gpr32_eax(rs);
+                let dirty_regs = self.regalloc.snapshot_dirty();
                 dynasm!(self.ops ; .arch x64 ; add eax, simm16 ; jo =>ov_label);
                 self.store_gpr_sext32_from_eax(rt);
                 self.cold_stubs.push(ColdStub::Overflow {
@@ -1026,12 +1150,29 @@ impl<'a> BlockEmitter<'a> {
                     instr_pc: insn.pc,
                     insns_before: self.unaccounted_insns,
                     was_in_delay_slot,
+                    dirty_regs,
                 });
                 self.unaccounted_insns += 1;
             }
-            // ADDIU
+            // ADDIU (in-place register fast path when `rs == rt` and allocated!)
             0x09 => {
                 if rt != 0 {
+                    if rs == rt {
+                        if let Some(h) = self.regalloc.ensure_read(&mut self.ops, rs) {
+                            let _ = self.regalloc.prepare_write(rt);
+                            if simm16 != 0 {
+                                dynasm!(self.ops
+                                    ; .arch x64
+                                    ; add Rd(h), simm16
+                                    ; movsxd Rq(h), Rd(h)
+                                );
+                            } else {
+                                dynasm!(self.ops ; .arch x64 ; movsxd Rq(h), Rd(h));
+                            }
+                            self.unaccounted_insns += 1;
+                            return;
+                        }
+                    }
                     self.load_gpr32_eax(rs);
                     if simm16 != 0 {
                         dynasm!(self.ops ; .arch x64 ; add eax, simm16);
@@ -1040,63 +1181,30 @@ impl<'a> BlockEmitter<'a> {
                 }
                 self.unaccounted_insns += 1;
             }
-            // SLTI
-            0x0A => {
+            // SLTI / SLTIU
+            0x0A | 0x0B => {
                 if rt != 0 {
                     self.load_gpr64_rax(rs);
-                    dynasm!(self.ops
-                        ; .arch x64
-                        ; cmp rax, simm16
-                        ; setl al
-                        ; movzx eax, al
-                    );
-                    self.store_gpr64_from_rax(rt);
-                }
-                self.unaccounted_insns += 1;
-            }
-            // SLTIU
-            0x0B => {
-                if rt != 0 {
-                    self.load_gpr64_rax(rs);
-                    dynasm!(self.ops
-                        ; .arch x64
-                        ; cmp rax, simm16
-                        ; setb al
-                        ; movzx eax, al
-                    );
-                    self.store_gpr64_from_rax(rt);
-                }
-                self.unaccounted_insns += 1;
-            }
-            // ANDI
-            0x0C => {
-                if rt != 0 {
-                    let zimm = i32::from(imm16);
-                    self.load_gpr64_rax(rs);
-                    dynasm!(self.ops ; .arch x64 ; and rax, zimm);
-                    self.store_gpr64_from_rax(rt);
-                }
-                self.unaccounted_insns += 1;
-            }
-            // ORI
-            0x0D => {
-                if rt != 0 {
-                    let zimm = i32::from(imm16);
-                    self.load_gpr64_rax(rs);
-                    if zimm != 0 {
-                        dynasm!(self.ops ; .arch x64 ; or rax, zimm);
+                    dynasm!(self.ops ; .arch x64 ; cmp rax, simm16);
+                    if opcode == 0x0A {
+                        dynasm!(self.ops ; .arch x64 ; setl al ; movzx eax, al);
+                    } else {
+                        dynasm!(self.ops ; .arch x64 ; setb al ; movzx eax, al);
                     }
                     self.store_gpr64_from_rax(rt);
                 }
                 self.unaccounted_insns += 1;
             }
-            // XORI
-            0x0E => {
+            // ANDI / ORI / XORI
+            0x0C..=0x0E => {
                 if rt != 0 {
                     let zimm = i32::from(imm16);
                     self.load_gpr64_rax(rs);
-                    if zimm != 0 {
-                        dynasm!(self.ops ; .arch x64 ; xor rax, zimm);
+                    match opcode {
+                        0x0C => dynasm!(self.ops ; .arch x64 ; and rax, zimm),
+                        0x0D if zimm != 0 => dynasm!(self.ops ; .arch x64 ; or rax, zimm),
+                        0x0E if zimm != 0 => dynasm!(self.ops ; .arch x64 ; xor rax, zimm),
+                        _ => {}
                     }
                     self.store_gpr64_from_rax(rt);
                 }
@@ -1111,10 +1219,13 @@ impl<'a> BlockEmitter<'a> {
                 }
                 self.unaccounted_insns += 1;
             }
-            // DADDI (traps on 64-bit signed overflow even if rt == 0)
+            // COP1 linear (0x11)
+            0x11 => self.emit_cop1(insn, was_in_delay_slot),
+            // DADDI
             0x18 => {
                 let ov_label = self.ops.new_dynamic_label();
                 self.load_gpr64_rax(rs);
+                let dirty_regs = self.regalloc.snapshot_dirty();
                 dynasm!(self.ops ; .arch x64 ; add rax, simm16 ; jo =>ov_label);
                 self.store_gpr64_from_rax(rt);
                 self.cold_stubs.push(ColdStub::Overflow {
@@ -1122,6 +1233,7 @@ impl<'a> BlockEmitter<'a> {
                     instr_pc: insn.pc,
                     insns_before: self.unaccounted_insns,
                     was_in_delay_slot,
+                    dirty_regs,
                 });
                 self.unaccounted_insns += 1;
             }
@@ -1136,6 +1248,9 @@ impl<'a> BlockEmitter<'a> {
                 }
                 self.unaccounted_insns += 1;
             }
+            // MMI (0x1C)
+            0x1C => self.emit_mmi(insn, was_in_delay_slot),
+
             // Fastmem aligned loads
             0x1E => {
                 self.emit_fastmem_load(insn, rs, rt, simm16, SlowReadKind::Lq, was_in_delay_slot)
@@ -1158,6 +1273,7 @@ impl<'a> BlockEmitter<'a> {
             0x27 => {
                 self.emit_fastmem_load(insn, rs, rt, simm16, SlowReadKind::Lwu, was_in_delay_slot)
             }
+            0x31 => self.emit_lwc1(insn, rs, rt, simm16, was_in_delay_slot),
             0x37 => {
                 self.emit_fastmem_load(insn, rs, rt, simm16, SlowReadKind::Ld, was_in_delay_slot)
             }
@@ -1175,6 +1291,7 @@ impl<'a> BlockEmitter<'a> {
             0x2B => {
                 self.emit_fastmem_store(insn, rs, rt, simm16, SlowWriteKind::Sw, was_in_delay_slot)
             }
+            0x39 => self.emit_swc1(insn, rs, rt, simm16, was_in_delay_slot),
             0x3F => {
                 self.emit_fastmem_store(insn, rs, rt, simm16, SlowWriteKind::Sd, was_in_delay_slot)
             }
@@ -1184,7 +1301,7 @@ impl<'a> BlockEmitter<'a> {
                 self.unaccounted_insns += 1;
             }
 
-            // MMI (0x1C), COP1 linear (0x11), unaligned loads/stores (LDL/LDR/LWL/LWR/SWL/SDL/SDR/SWR), LWC1/SWC1
+            // Unaligned loads/stores (LDL/LDR/LWL/LWR/SWL/SDL/SDR/SWR) & rare fallbacks
             _ => self.emit_fallback(insn, was_in_delay_slot, false),
         }
     }
@@ -1207,23 +1324,27 @@ impl<'a> BlockEmitter<'a> {
         let b_target = branch_target(branch.pc, simm16);
         let j_target = (branch.pc.wrapping_add(4) & 0xF000_0000) | ((raw & 0x03FF_FFFF) << 2);
 
+        enum ExitKind {
+            Indirect,
+            StaticSingle(u32),
+            StaticCond { taken: u32, fallthrough: u32 },
+        }
+
         let mut nullified_label: Option<DynamicLabel> = None;
+        let exit_kind: ExitKind;
 
         if !is_likely {
             match opcode {
                 // SPECIAL JR / JALR
                 0x00 => {
                     // Read `rs` into `r15d` BEFORE writing `rd` (handles `jalr $t0, $t0`).
-                    if rs == 0 {
-                        dynasm!(self.ops ; .arch x64 ; xor r15d, r15d);
-                    } else {
-                        let off = gpr_off(rs);
-                        dynasm!(self.ops ; .arch x64 ; mov r15d, DWORD [rbp + off]);
-                    }
+                    self.load_gpr32_eax(rs);
+                    dynasm!(self.ops ; .arch x64 ; mov r15d, eax);
                     if funct == 0x09 && rd != 0 {
                         dynasm!(self.ops ; .arch x64 ; mov eax, fallthrough_pc as i32);
                         self.store_gpr_sext32_from_eax(rd);
                     }
+                    exit_kind = ExitKind::Indirect;
                 }
                 // J / JAL
                 0x02 | 0x03 => {
@@ -1232,6 +1353,7 @@ impl<'a> BlockEmitter<'a> {
                         dynasm!(self.ops ; .arch x64 ; mov eax, fallthrough_pc as i32);
                         self.store_gpr_sext32_from_eax(31);
                     }
+                    exit_kind = ExitKind::StaticSingle(j_target);
                 }
                 // BEQ / BNE
                 0x04 | 0x05 => {
@@ -1248,6 +1370,14 @@ impl<'a> BlockEmitter<'a> {
                     } else {
                         dynasm!(self.ops ; .arch x64 ; cmovne r15d, edx);
                     }
+                    exit_kind = if b_target == fallthrough_pc {
+                        ExitKind::StaticSingle(b_target)
+                    } else {
+                        ExitKind::StaticCond {
+                            taken: b_target,
+                            fallthrough: fallthrough_pc,
+                        }
+                    };
                 }
                 // BLEZ / BGTZ
                 0x06 | 0x07 => {
@@ -1263,6 +1393,14 @@ impl<'a> BlockEmitter<'a> {
                     } else {
                         dynasm!(self.ops ; .arch x64 ; cmovg r15d, edx);
                     }
+                    exit_kind = if b_target == fallthrough_pc {
+                        ExitKind::StaticSingle(b_target)
+                    } else {
+                        ExitKind::StaticCond {
+                            taken: b_target,
+                            fallthrough: fallthrough_pc,
+                        }
+                    };
                 }
                 // REGIMM: BLTZ (0x00), BGEZ (0x01), BLTZAL (0x10), BGEZAL (0x11)
                 0x01 => {
@@ -1275,20 +1413,51 @@ impl<'a> BlockEmitter<'a> {
                         ; test rax, rax
                     );
                     if (rt & 1) == 0 {
-                        // BLTZ / BLTZAL (i64 < 0 -> SF == 1)
                         dynasm!(self.ops ; .arch x64 ; cmovs r15d, edx);
                     } else {
-                        // BGEZ / BGEZAL (i64 >= 0 -> SF == 0)
                         dynasm!(self.ops ; .arch x64 ; cmovns r15d, edx);
                     }
                     if rt >= 0x10 {
                         dynasm!(self.ops ; .arch x64 ; mov eax, fallthrough_pc as i32);
                         self.store_gpr_sext32_from_eax(31);
                     }
+                    exit_kind = if b_target == fallthrough_pc {
+                        ExitKind::StaticSingle(b_target)
+                    } else {
+                        ExitKind::StaticCond {
+                            taken: b_target,
+                            fallthrough: fallthrough_pc,
+                        }
+                    };
+                }
+                // COP1 BC1F (rt=0) / BC1T (rt=1)
+                0x11 => {
+                    self.ensure_cu1_usable(branch, false);
+                    dynasm!(self.ops
+                        ; .arch x64
+                        ; mov r15d, fallthrough_pc as i32
+                        ; mov edx, b_target as i32
+                        ; test DWORD [rbp + OFF_FCR31], FCR31_COND_BIT
+                    );
+                    if rt == 0 {
+                        dynasm!(self.ops ; .arch x64 ; cmovz r15d, edx);
+                    } else {
+                        dynasm!(self.ops ; .arch x64 ; cmovnz r15d, edx);
+                    }
+                    exit_kind = if b_target == fallthrough_pc {
+                        ExitKind::StaticSingle(b_target)
+                    } else {
+                        ExitKind::StaticCond {
+                            taken: b_target,
+                            fallthrough: fallthrough_pc,
+                        }
+                    };
                 }
                 _ => unreachable!("non-branch opcode in emit_branch_with_delay_slot"),
             }
         } else {
+            // Branch Likely: evaluate condition and flush dirty allocated GPRs BEFORE jumping to
+            // `=>nl` so both taken and nullified paths share clean, identical memory state!
             let nl = self.ops.new_dynamic_label();
             nullified_label = Some(nl);
             match opcode {
@@ -1296,6 +1465,7 @@ impl<'a> BlockEmitter<'a> {
                 0x14 | 0x15 => {
                     self.load_gpr64_rax(rs);
                     self.load_gpr64_rcx(rt);
+                    self.regalloc.flush_all_dirty(&mut self.ops);
                     dynasm!(self.ops ; .arch x64 ; cmp rax, rcx);
                     if opcode == 0x14 {
                         dynasm!(self.ops ; .arch x64 ; jne =>nl);
@@ -1306,6 +1476,7 @@ impl<'a> BlockEmitter<'a> {
                 // BLEZL / BGTZL
                 0x16 | 0x17 => {
                     self.load_gpr64_rax(rs);
+                    self.regalloc.flush_all_dirty(&mut self.ops);
                     dynasm!(self.ops ; .arch x64 ; cmp rax, 0);
                     if opcode == 0x16 {
                         dynasm!(self.ops ; .arch x64 ; jg =>nl);
@@ -1315,27 +1486,38 @@ impl<'a> BlockEmitter<'a> {
                 }
                 // REGIMM: BLTZL (0x02), BGEZL (0x03), BLTZALL (0x12), BGEZALL (0x13)
                 0x01 => {
-                    // Read `rs` BEFORE unconditionally writing `$ra` for `*ALL` (`interpreter.rs` L1686-1705).
-                    self.load_gpr64_rax(rs);
+                    // Read `rs` BEFORE unconditionally writing `$ra` for `*ALL`.
+                    self.load_gpr64_rcx(rs);
                     if rt >= 0x10 {
-                        let off_ra = gpr_off(31);
-                        dynasm!(self.ops
-                            ; .arch x64
-                            ; mov edx, fallthrough_pc as i32
-                            ; movsxd rdx, edx
-                            ; mov QWORD [rbp + off_ra], rdx
-                        );
+                        dynasm!(self.ops ; .arch x64 ; mov eax, fallthrough_pc as i32);
+                        self.store_gpr_sext32_from_eax(31);
                     }
-                    dynasm!(self.ops ; .arch x64 ; test rax, rax);
+                    self.regalloc.flush_all_dirty(&mut self.ops);
+                    dynasm!(self.ops ; .arch x64 ; test rcx, rcx);
                     if (rt & 1) == 0 {
                         dynasm!(self.ops ; .arch x64 ; jns =>nl);
                     } else {
                         dynasm!(self.ops ; .arch x64 ; js =>nl);
                     }
                 }
+                // COP1 BC1FL (rt=2) / BC1TL (rt=3)
+                0x11 => {
+                    self.ensure_cu1_usable(branch, false);
+                    self.regalloc.flush_all_dirty(&mut self.ops);
+                    dynasm!(self.ops
+                        ; .arch x64
+                        ; test DWORD [rbp + OFF_FCR31], FCR31_COND_BIT
+                    );
+                    if rt == 2 {
+                        dynasm!(self.ops ; .arch x64 ; jnz =>nl);
+                    } else {
+                        dynasm!(self.ops ; .arch x64 ; jz =>nl);
+                    }
+                }
                 _ => unreachable!("non-likely opcode in emit_branch_with_delay_slot"),
             }
             dynasm!(self.ops ; .arch x64 ; mov r15d, b_target as i32);
+            exit_kind = ExitKind::StaticSingle(b_target);
         }
 
         // Branch instruction itself accounts for 1 EE cycle.
@@ -1345,47 +1527,61 @@ impl<'a> BlockEmitter<'a> {
         // Emit delay slot on the taken / non-nullified path (`was_in_delay_slot = true`, `default_after = r15d`).
         self.emit_linear_insn(delay_slot, true);
 
-        // Normal post-delay-slot epilogue: `pc = r15d`, `next_pc = r15d + 4`, `in_delay_slot = false`.
+        // Flush any dirty GPRs modified in the body or delay slot before exiting/chaining.
+        self.regalloc.flush_all_dirty(&mut self.ops);
+
         let rem_taken = i32::from(self.unaccounted_insns);
-        dynasm!(self.ops
-            ; .arch x64
-            ; mov DWORD [rbp + OFF_PC], r15d
-            ; lea eax, [r15 + 4]
-            ; mov DWORD [rbp + OFF_NEXT_PC], eax
-            ; mov BYTE [rbp + OFF_IN_DELAY_SLOT], 0
-        );
         if rem_taken > 0 {
             dynasm!(self.ops ; .arch x64 ; sub DWORD [rbp + OFF_CYCLE_COUNTDOWN], rem_taken);
         }
-        dynasm!(self.ops ; .arch x64 ; xor eax, eax ; ret);
 
-        // Nullified Branch Likely epilogue: skip delay slot (do NOT count delay slot cycle!).
+        match exit_kind {
+            ExitKind::Indirect => self.emit_indirect_l1_exit(),
+            ExitKind::StaticSingle(target_pc) => self.emit_direct_link_exit(target_pc),
+            ExitKind::StaticCond { taken, fallthrough } => {
+                let fall_label = self.ops.new_dynamic_label();
+                dynasm!(self.ops
+                    ; .arch x64
+                    ; cmp r15d, taken as i32
+                    ; jne =>fall_label
+                );
+                self.emit_direct_link_exit(taken);
+                dynasm!(self.ops ; .arch x64 ; =>fall_label);
+                self.emit_direct_link_exit(fallthrough);
+            }
+        }
+
+        // Nullified Branch Likely epilogue (dirty GPRs were already flushed before jumping to `nl`):
+        // skip delay slot without charging its cycle, then direct-link to `fallthrough_pc`.
         if let Some(nl) = nullified_label {
-            let next_after_skip = fallthrough_pc.wrapping_add(4);
             let rem_nullified = i32::from(unaccounted_through_branch);
-            dynasm!(self.ops
-                ; .arch x64
-                ; =>nl
-                ; mov DWORD [rbp + OFF_PC], fallthrough_pc as i32
-                ; mov DWORD [rbp + OFF_NEXT_PC], next_after_skip as i32
-                ; mov BYTE [rbp + OFF_IN_DELAY_SLOT], 0
-            );
+            dynasm!(self.ops ; .arch x64 ; =>nl);
             if rem_nullified > 0 {
                 dynasm!(self.ops
                     ; .arch x64
                     ; sub DWORD [rbp + OFF_CYCLE_COUNTDOWN], rem_nullified
                 );
             }
-            dynasm!(self.ops ; .arch x64 ; xor eax, eax ; ret);
+            self.emit_direct_link_exit(fallthrough_pc);
         }
     }
 
     fn emit_cold_stubs_and_finalize(mut self) -> Result<EmittedBlock, dynasmrt::DynasmError> {
         let mut fault_sites = Vec::new();
         let stubs = std::mem::take(&mut self.cold_stubs);
+        let entry_pc = self.entry_pc;
+        let entry_next = entry_pc.wrapping_add(4);
 
+        // Budget bailout stub (`checked_entry` when `cycle_countdown < block.max_insns`):
+        // commits `OFF_PC` and returns `eax = 1` so `JitTrampoline` returns straight to Rust.
         dynasm!(self.ops
             ; .arch x64
+            ; =>self.budget_bailout_label
+            ; mov DWORD [rbp + OFF_PC], entry_pc as i32
+            ; mov DWORD [rbp + OFF_NEXT_PC], entry_next as i32
+            ; mov BYTE [rbp + OFF_IN_DELAY_SLOT], 0
+            ; mov eax, 1
+            ; ret
             ; =>self.exit_committed_label
             ; mov eax, 1
             ; ret
@@ -1402,6 +1598,8 @@ impl<'a> BlockEmitter<'a> {
                     instr_pc,
                     insns_before,
                     was_in_delay_slot,
+                    pre_dirty,
+                    post_live,
                 } => {
                     let resume_offset = self.ops.offset().0;
                     if let Some(fault_offset) = fault_offset {
@@ -1415,9 +1613,11 @@ impl<'a> BlockEmitter<'a> {
                         | (u64::from(kind as u8) << 40)
                         | (u64::from(was_in_delay_slot) << 47)
                         | (u64::from(insns_before) << 48);
+                    dynasm!(self.ops ; .arch x64 ; =>label);
+                    // Flush all pre-load dirty allocated GPRs before touching `r8`/`r9` or calling Rust.
+                    pre_dirty.emit_flush(&mut self.ops);
                     dynasm!(self.ops
                         ; .arch x64
-                        ; =>label
                         // `ecx` holds the 32-bit zero-extended guest `vaddr`.
                         ; mov r8d, ecx
                         ; mov rax, QWORD meta_hi as i64
@@ -1429,8 +1629,10 @@ impl<'a> BlockEmitter<'a> {
                         ; .arch x64
                         ; test eax, eax
                         ; jnz =>self.exit_committed_label
-                        ; jmp =>done_label
                     );
+                    // Non-exiting slow read: reload all post-load live GPRs (including newly loaded `rt`!).
+                    post_live.emit_reload(&mut self.ops);
+                    dynasm!(self.ops ; .arch x64 ; jmp =>done_label);
                 }
                 ColdStub::SlowWrite {
                     label,
@@ -1442,6 +1644,8 @@ impl<'a> BlockEmitter<'a> {
                     instr_pc,
                     insns_before,
                     was_in_delay_slot,
+                    pre_dirty,
+                    pre_live,
                 } => {
                     let resume_offset = self.ops.offset().0;
                     if let Some(fault_offset) = fault_offset {
@@ -1455,9 +1659,12 @@ impl<'a> BlockEmitter<'a> {
                         | (u64::from(kind as u8) << 40)
                         | (u64::from(was_in_delay_slot) << 47)
                         | (u64::from(insns_before) << 48);
+                    dynasm!(self.ops ; .arch x64 ; =>label);
+                    // Flush all pre-store dirty allocated GPRs so `jit_slow_write` reads exact `rt`
+                    // and any early exit leaves all prior dirty registers committed in memory.
+                    pre_dirty.emit_flush(&mut self.ops);
                     dynasm!(self.ops
                         ; .arch x64
-                        ; =>label
                         // `ebx` holds the 32-bit zero-extended guest `vaddr` (callee-saved).
                         ; mov r8d, ebx
                         ; mov rax, QWORD meta_hi as i64
@@ -1469,6 +1676,10 @@ impl<'a> BlockEmitter<'a> {
                         ; .arch x64
                         ; cmp eax, SLOW_WRITE_EXIT_BLOCK as i32
                         ; je =>self.exit_committed_label
+                    );
+                    pre_live.emit_reload(&mut self.ops);
+                    dynasm!(self.ops
+                        ; .arch x64
                         ; cmp eax, SLOW_WRITE_CONTINUE_CHECK_SMC as i32
                         ; je =>smc_check_label
                         ; jmp =>done_label
@@ -1479,12 +1690,17 @@ impl<'a> BlockEmitter<'a> {
                     instr_pc,
                     insns_completed,
                     was_in_delay_slot,
+                    dirty_regs,
                 } => {
                     let insns_hi = u64::from(insns_completed) << 32;
+                    dynasm!(self.ops ; .arch x64 ; =>label);
+                    // `eax` holds physical 256-byte RDRAM granule index (`0..131_072`); flush
+                    // dirty regs first (uses only `rbp` + `ALLOC_HOST_GPRS`, preserves `eax`/`r15d`).
+                    dirty_regs.emit_flush(&mut self.ops);
                     dynasm!(self.ops
                         ; .arch x64
-                        ; =>label
-                        // `eax` holds physical 4 KB RDRAM page index (`0..8192`).
+                        // Preserve `granule_idx` in callee-saved `ebx` across `jit_smc_hit`.
+                        ; mov ebx, eax
                         ; mov r8d, eax
                         ; mov rdx, QWORD insns_hi as i64
                         ; or r8, rdx
@@ -1496,20 +1712,27 @@ impl<'a> BlockEmitter<'a> {
                         dynasm!(self.ops ; .arch x64 ; mov r9d, next_pc as i32);
                     }
                     self.emit_call_c4(jit_smc_hit as *const () as usize);
-                    dynasm!(self.ops ; .arch x64 ; jmp =>self.exit_committed_label);
+                    dynasm!(self.ops
+                        ; .arch x64
+                        ; mov r15d, ebx
+                        ; mov eax, 3
+                        ; ret
+                    );
                 }
                 ColdStub::Overflow {
                     label,
                     instr_pc,
                     insns_before,
                     was_in_delay_slot,
+                    dirty_regs,
                 } => {
                     let pc_and_meta = u64::from(instr_pc)
                         | (u64::from(insns_before) << 32)
                         | (u64::from(was_in_delay_slot) << 48);
+                    dynasm!(self.ops ; .arch x64 ; =>label);
+                    dirty_regs.emit_flush(&mut self.ops);
                     dynasm!(self.ops
                         ; .arch x64
-                        ; =>label
                         ; mov r8, QWORD pc_and_meta as i64
                     );
                     if was_in_delay_slot {
@@ -1521,21 +1744,61 @@ impl<'a> BlockEmitter<'a> {
                     self.emit_call_c4(jit_raise_overflow as *const () as usize);
                     dynasm!(self.ops ; .arch x64 ; jmp =>self.exit_committed_label);
                 }
+                ColdStub::Cu1Unusable {
+                    label,
+                    insn,
+                    insns_before,
+                    was_in_delay_slot,
+                    dirty_regs,
+                } => {
+                    let instr_and_meta = u64::from(insn.raw)
+                        | (u64::from(insns_before) << 32)
+                        | (u64::from(was_in_delay_slot) << 48);
+                    dynasm!(self.ops ; .arch x64 ; =>label);
+                    dirty_regs.emit_flush(&mut self.ops);
+                    if was_in_delay_slot {
+                        dynasm!(self.ops
+                            ; .arch x64
+                            ; mov r8d, r15d
+                            ; shl r8, 32
+                            ; mov eax, insn.pc as i32
+                            ; or r8, rax
+                            ; mov r9, QWORD instr_and_meta as i64
+                        );
+                    } else {
+                        let pc_and_after =
+                            u64::from(insn.pc) | (u64::from(insn.pc.wrapping_add(4)) << 32);
+                        dynasm!(self.ops
+                            ; .arch x64
+                            ; mov r8, QWORD pc_and_after as i64
+                            ; mov r9, QWORD instr_and_meta as i64
+                        );
+                    }
+                    self.emit_call_c4(jit_exec_fallback as *const () as usize);
+                    dynasm!(self.ops ; .arch x64 ; jmp =>self.exit_committed_label);
+                }
             }
         }
 
         self.ops.commit()?;
         let code = self.ops.finalize()?;
-        Ok(EmittedBlock { code, fault_sites })
+        Ok(EmittedBlock {
+            code,
+            fault_sites,
+            link_sites: self.link_sites,
+        })
     }
 }
 
-/// Compile a decoded R5900 basic block into position-independent x86-64 machine code.
+/// Compile a decoded R5900 basic block into position-independent x86-64 machine code specialized
+/// for `(features, fpu_mode)`.
 pub fn emit_block(
     block: &DecodedBlock,
     known_slow_pcs: &FxHashSet<u32>,
+    features: HostCpuFeatures,
+    fpu_mode: JitFpuMode,
 ) -> Result<EmittedBlock, dynasmrt::DynasmError> {
-    let mut emitter = BlockEmitter::new(known_slow_pcs);
+    let mut emitter = BlockEmitter::new(block, known_slow_pcs, features, fpu_mode);
 
     for &insn in &block.body {
         emitter.emit_linear_insn(insn, false);
@@ -1543,27 +1806,20 @@ pub fn emit_block(
 
     match block.tail {
         BlockTail::Linear { next_pc } => {
-            // Only emit fallthrough epilogue if the last body instruction didn't force-exit.
             let ended_with_force_exit = block
                 .body
                 .last()
                 .is_some_and(|i| !matches!(i.class, InsnClass::Linear));
             if !ended_with_force_exit {
-                let next_next = next_pc.wrapping_add(4);
+                emitter.regalloc.flush_all_dirty(&mut emitter.ops);
                 let rem = i32::from(emitter.unaccounted_insns);
-                dynasm!(emitter.ops
-                    ; .arch x64
-                    ; mov DWORD [rbp + OFF_PC], next_pc as i32
-                    ; mov DWORD [rbp + OFF_NEXT_PC], next_next as i32
-                    ; mov BYTE [rbp + OFF_IN_DELAY_SLOT], 0
-                );
                 if rem > 0 {
                     dynasm!(emitter.ops
                         ; .arch x64
                         ; sub DWORD [rbp + OFF_CYCLE_COUNTDOWN], rem
                     );
                 }
-                dynasm!(emitter.ops ; .arch x64 ; xor eax, eax ; ret);
+                emitter.emit_direct_link_exit(next_pc);
             }
         }
         BlockTail::BranchWithDelaySlot {

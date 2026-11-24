@@ -439,6 +439,22 @@ impl UnixDualMappedSlab {
     }
 
     #[inline(always)]
+    pub(crate) fn patch_at(&mut self, offset: usize, bytes: &[u8]) {
+        self.write_at(offset, bytes);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[inline(always)]
+    pub(crate) fn patch_at_deferred(&mut self, offset: usize, bytes: &[u8]) {
+        self.write_at(offset, bytes);
+    }
+
+    #[inline(always)]
+    pub(crate) fn flush_icache_if_dirty(&mut self) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[inline(always)]
     pub(crate) const fn len(&self) -> usize {
         self.len
     }

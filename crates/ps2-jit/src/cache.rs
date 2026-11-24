@@ -25,16 +25,24 @@ use ps2_common::{DualMappedSlab, FastmemFaultSite};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-/// Size of each W^X executable code slab (`2 MiB`).
-pub const SLAB_SIZE_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum number of concurrent code slabs (`16 x 2 MiB = 32 MiB` cap).
-pub const MAX_SLABS: usize = 16;
-/// Number of 64-bit words in the 4 KB RDRAM code-page bitmap (`128 * 64 = 8,192` pages = 32 MiB).
-pub const CODE_PAGE_BITMAP_WORDS: usize = 128;
-/// Direct-mapped L1 hot block cache entry count (must be a power of 2; `4096 * 16 = 64 KiB`).
-pub const L1_CACHE_ENTRIES: usize = 4096;
+/// Size of each W^X executable code slab (`4 MiB`).
+pub const SLAB_SIZE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of concurrent code slabs (`8 x 4 MiB = 32 MiB` cap).
+pub const MAX_SLABS: usize = 8;
+/// Log2 byte size of each RDRAM SMC tracking granule (`2^8 = 256` bytes; 16x finer than 4 KB
+/// pages to eliminate `.text`/`.data` false sharing with identical 1-instruction `shr` + `bt`).
+pub const CODE_GRANULE_SHIFT: u32 = 8;
+/// Number of 64-bit words in the 256-byte RDRAM code-granule bitmap
+/// (`2,048 * 64 = 131,072` granules = 32 MiB RDRAM; `16 KiB` fits in L1d).
+pub const CODE_PAGE_BITMAP_WORDS: usize = 2048;
+/// Direct-mapped L1 hot block cache entry count (must be a power of 2; `8192 * 16 = 128 KiB`).
+pub const L1_CACHE_ENTRIES: usize = 8192;
 /// Index mask for `(entry_pc >> 2) & L1_CACHE_MASK`.
 pub const L1_CACHE_MASK: usize = L1_CACHE_ENTRIES - 1;
+/// Canonical 5-byte x86-64 NOP used for unlinked direct-link exit slots.
+pub const NOP5: [u8; 5] = [0x0F, 0x1F, 0x44, 0x00, 0x00];
+/// x86-64 `jmp rel32` opcode byte used when patching direct-link exit slots.
+const JMP_REL32_OPCODE: u8 = 0xE9;
 
 /// Direct-mapped L1 block table entry read directly by the x86-64 in-trampoline dispatcher.
 #[repr(C)]
@@ -78,6 +86,31 @@ pub struct RelativeFaultSite {
     pub instr_pc: u32,
 }
 
+/// Relative `(patch_offset, target_pc)` entry for a 5-byte direct-link exit slot inside a block.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RelativeLinkSite {
+    /// Byte offset of the 5-byte `NOP5` / `jmp rel32` slot from block start.
+    pub patch_offset: usize,
+    /// Guest virtual PC of the static target block.
+    pub target_pc: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct LinkSite {
+    slab_idx: u8,
+    patch_offset: u32,
+    patch_rx: usize,
+    target_pc: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct IncomingLink {
+    source_pc: u32,
+    slab_idx: u8,
+    patch_offset: u32,
+    patch_rx: usize,
+}
+
 /// Runtime telemetry counters for [`CodeCache`] and `EeJit`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct JitStats {
@@ -88,6 +121,8 @@ pub struct JitStats {
     pub tlb_invalidations: u64,
     pub cache_resets: u64,
     pub bytes_emitted: u64,
+    pub links_patched: u64,
+    pub links_unlinked: u64,
 }
 
 /// Metadata for a single compiled EE basic block stored inside [`CodeCache`].
@@ -99,8 +134,8 @@ pub struct CompiledBlock {
     pub entry_ptr: *const u8,
     /// Maximum EE instructions executed by this block (used to prevent `cycle_countdown` overrun).
     pub max_insns: u16,
-    /// Physical 4 KB RDRAM page index (`0..8192`) if this block was compiled from RDRAM.
-    pub ram_phys_page: Option<u32>,
+    /// Physical byte address in Main RDRAM (`0..32 MiB`) if this block was compiled from RDRAM.
+    pub ram_phys_addr: Option<u32>,
     /// Guest 4 KB virtual page (`entry_pc >> 12`).
     pub virt_page: u32,
 }
@@ -146,9 +181,8 @@ impl CodeSlab {
         self.aligned_cursor().saturating_add(len) <= SLAB_SIZE_BYTES
     }
 
-    /// Copy `code` into this slab at the next 16-byte boundary and return the stable host `R-X`
-    /// entry pointer.
-    fn append(&mut self, code: &[u8]) -> io::Result<*const u8> {
+    /// Copy `code` into this slab at the next 16-byte boundary and return `(start_offset, rx_ptr)`.
+    fn append(&mut self, code: &[u8]) -> io::Result<(usize, *const u8)> {
         let start = self.aligned_cursor();
         let end = start + code.len();
         debug_assert!(end <= SLAB_SIZE_BYTES);
@@ -158,7 +192,7 @@ impl CodeSlab {
                 dual.write_at(start, code);
                 let entry_ptr = dual.rx_base().wrapping_add(start);
                 self.cursor = end;
-                Ok(entry_ptr)
+                Ok((start, entry_ptr))
             }
             SlabBacking::FlipWx(slot) => {
                 let exec = slot
@@ -186,27 +220,70 @@ impl CodeSlab {
                 let entry_ptr = exec.as_ptr().wrapping_add(start);
                 *slot = Some(exec);
                 self.cursor = end;
-                Ok(entry_ptr)
+                Ok((start, entry_ptr))
             }
+        }
+    }
+
+    #[inline]
+    const fn is_dual_mapped(&self) -> bool {
+        matches!(self.backing, SlabBacking::DualMapped(_))
+    }
+
+    /// Write a 5-byte direct link into a freshly appended block BEFORE it has ever been executed
+    /// (zero `FlushInstructionCache` syscall required for newly written slab bytes).
+    #[inline]
+    fn write_link_fresh(&mut self, offset: usize, bytes: &[u8]) -> bool {
+        match &mut self.backing {
+            SlabBacking::DualMapped(dual) => {
+                dual.write_at(offset, bytes);
+                true
+            }
+            SlabBacking::FlipWx(_) => false,
+        }
+    }
+
+    /// Patch 5-byte direct-link bytes in an already-executable block through the permanent `RW-`
+    /// alias (`DualMapped` only), deferring `FlushInstructionCache` until
+    /// [`CodeCache::flush_dirty_icache`] runs before native JIT re-entry.
+    #[inline]
+    fn patch_at(&mut self, offset: usize, bytes: &[u8]) -> bool {
+        match &mut self.backing {
+            SlabBacking::DualMapped(dual) => {
+                dual.patch_at_deferred(offset, bytes);
+                true
+            }
+            SlabBacking::FlipWx(_) => false,
+        }
+    }
+
+    #[inline]
+    fn flush_icache_if_dirty(&mut self) {
+        if let SlabBacking::DualMapped(dual) = &mut self.backing {
+            dual.flush_icache_if_dirty();
         }
     }
 }
 
 /// W^X executable code cache managing compiled EE basic blocks, L1 fast dispatch table, 4 KB SMC
-/// page tracking, and sorted fastmem VEH/`sigaction` fault-site tables.
+/// page tracking, bidirectional direct-link patching/unlinking, and sorted fastmem fault tables.
 pub struct CodeCache {
     slabs: Vec<CodeSlab>,
     blocks: FxHashMap<u32, CompiledBlock>,
-    /// Direct-mapped 4,096-entry L1 table indexed by `(entry_pc >> 2) & 0xFFF`.
+    /// Direct-mapped 8,192-entry L1 table indexed by `(entry_pc >> 2) & 0x1FFF`.
     l1_table: Box<[L1BlockEntry; L1_CACHE_ENTRIES]>,
-    /// Physical 4 KB RDRAM page (`0..8192`) -> all active compiled block `entry_pc`s on that page.
-    ram_page_blocks: FxHashMap<u32, SmallVec<[u32; 8]>>,
-    /// Fixed-address 1 KiB bitmap of physical 4 KB RDRAM pages that currently hold compiled code.
+    /// Physical 256-byte RDRAM granule (`0..131_072`) -> active compiled block `entry_pc`s.
+    ram_granule_blocks: FxHashMap<u32, SmallVec<[u32; 8]>>,
+    /// Fixed-address 16 KiB bitmap of physical 256-byte RDRAM granules holding compiled code.
     code_page_bitmap: Box<[u64; CODE_PAGE_BITMAP_WORDS]>,
     /// Strictly ascending `FastmemFaultSite` table across all live slabs.
     fault_sites: Vec<FastmemFaultSite>,
     /// Cold lookup mapping `fault_rip -> (block_entry_pc, instr_pc)` for W^X hot-MMIO promotion.
     fault_site_origins: FxHashMap<usize, (u32, u32)>,
+    /// Live outgoing static direct-link exit sites keyed by `source_entry_pc`.
+    outgoing_links: FxHashMap<u32, SmallVec<[LinkSite; 2]>>,
+    /// Currently patched incoming links keyed by `target_pc` (for O(deg) unlinking on SMC/invalidation).
+    incoming_links: FxHashMap<u32, SmallVec<[IncomingLink; 4]>>,
     /// Compilation and invalidation telemetry.
     pub stats: JitStats,
 }
@@ -225,10 +302,12 @@ impl CodeCache {
             slabs: Vec::with_capacity(MAX_SLABS),
             blocks: FxHashMap::default(),
             l1_table: Box::new([L1BlockEntry::EMPTY; L1_CACHE_ENTRIES]),
-            ram_page_blocks: FxHashMap::default(),
+            ram_granule_blocks: FxHashMap::default(),
             code_page_bitmap: Box::new([0u64; CODE_PAGE_BITMAP_WORDS]),
             fault_sites: Vec::new(),
             fault_site_origins: FxHashMap::default(),
+            outgoing_links: FxHashMap::default(),
+            incoming_links: FxHashMap::default(),
             stats: JitStats::default(),
         }
     }
@@ -269,16 +348,114 @@ impl CodeCache {
         Some(block)
     }
 
+    /// Patch a 5-byte `jmp rel32` from `link` to `target_rx` if both are within signed 32-bit
+    /// relative range and backed by a `DualMappedSlab`. Must be called only outside JIT execution.
+    fn try_patch_link(
+        slabs: &mut [CodeSlab],
+        link: IncomingLink,
+        target_rx: usize,
+        fresh_unexecuted: bool,
+    ) -> bool {
+        let Some(slab) = slabs.get_mut(link.slab_idx as usize) else {
+            return false;
+        };
+        let delta = (target_rx as isize).wrapping_sub((link.patch_rx + 5) as isize);
+        let Ok(rel32) = i32::try_from(delta) else {
+            return false;
+        };
+        let disp = rel32.to_le_bytes();
+        let bytes = [JMP_REL32_OPCODE, disp[0], disp[1], disp[2], disp[3]];
+        if fresh_unexecuted {
+            slab.write_link_fresh(link.patch_offset as usize, &bytes)
+        } else {
+            slab.patch_at(link.patch_offset as usize, &bytes)
+        }
+    }
+
+    #[inline]
+    fn is_live_link_site(&self, link: IncomingLink) -> bool {
+        self.outgoing_links
+            .get(&link.source_pc)
+            .is_some_and(|sites| sites.iter().any(|s| s.patch_rx == link.patch_rx))
+    }
+
+    /// Flush instruction caches for any slab patched since the last native JIT entry.
+    #[inline]
+    pub fn flush_dirty_icache(&mut self) {
+        for slab in &mut self.slabs {
+            slab.flush_icache_if_dirty();
+        }
+    }
+
+    /// Lazily patch any live unlinked exit in `source_pc` targeting an already-compiled `target_pc`.
+    ///
+    /// Called only when `source_pc` executes an unlinked `NOP5` exit a second time (after `target_pc`
+    /// is already compiled), keeping execute-once cold blocks at zero patch / I-cache flush cost.
+    pub fn try_link_existing(&mut self, source_pc: u32, target_pc: u32) -> bool {
+        let Some(&target_block) = self.blocks.get(&target_pc) else {
+            return false;
+        };
+        let target_rx = target_block.entry_ptr as usize;
+        let Some(sites) = self.outgoing_links.get(&source_pc) else {
+            return false;
+        };
+        let mut to_patch = SmallVec::<[IncomingLink; 2]>::new();
+        for site in sites {
+            if site.target_pc == target_pc {
+                to_patch.push(IncomingLink {
+                    source_pc,
+                    slab_idx: site.slab_idx,
+                    patch_offset: site.patch_offset,
+                    patch_rx: site.patch_rx,
+                });
+            }
+        }
+        let mut linked = false;
+        for inc in to_patch {
+            let entry = self.incoming_links.entry(target_pc).or_default();
+            if entry
+                .iter()
+                .any(|existing| existing.patch_rx == inc.patch_rx)
+            {
+                continue;
+            }
+            if Self::try_patch_link(&mut self.slabs, inc, target_rx, false) {
+                entry.push(inc);
+                self.stats.links_patched += 1;
+                linked = true;
+            }
+        }
+        linked
+    }
+
+    /// Unlink all currently patched callers jumping into `target_pc` back to `NOP5` (they will
+    /// automatically re-link lazily on their next hot visit to the recompiled target).
+    fn unlink_incoming_to(&mut self, target_pc: u32) {
+        if let Some(callers) = self.incoming_links.remove(&target_pc) {
+            for inc in callers {
+                if self.is_live_link_site(inc) {
+                    if let Some(slab) = self.slabs.get_mut(inc.slab_idx as usize) {
+                        if slab.patch_at(inc.patch_offset as usize, &NOP5) {
+                            self.stats.links_unlinked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Commit newly assembled position-independent machine code into the W^X slab pool, register
-    /// its fastmem fault sites, and index it in `blocks`, `l1_table`, and `code_page_bitmap`.
+    /// its fastmem fault sites and direct-link slots, and patch ready bidirectional direct links.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_block(
         &mut self,
         entry_pc: u32,
         virt_page: u32,
-        ram_phys_page: Option<u32>,
+        ram_phys_addr: Option<u32>,
         max_insns: u16,
         code: &[u8],
         rel_faults: &[RelativeFaultSite],
+        rel_links: &[RelativeLinkSite],
     ) -> io::Result<CompiledBlock> {
         debug_assert!(!code.is_empty());
         debug_assert!(code.len() <= SLAB_SIZE_BYTES);
@@ -300,23 +477,26 @@ impl CodeCache {
             self.slabs.push(CodeSlab::try_new()?);
         }
 
+        let slab_idx = self.slabs.len() - 1;
         let slab = self
             .slabs
             .last_mut()
             .ok_or_else(|| io::Error::other("missing active CodeSlab"))?;
-        let entry_ptr = slab.append(code)?;
+        let is_dual = slab.is_dual_mapped();
+        let (block_start_offset, entry_ptr) = slab.append(code)?;
         let entry_addr = entry_ptr as usize;
 
         if !rel_faults.is_empty() {
-            let mut need_sort = false;
+            let old_len = self.fault_sites.len();
+            let first_rip = entry_addr.wrapping_add(rel_faults[0].fault_offset);
+            let append_in_order = self
+                .fault_sites
+                .last()
+                .is_none_or(|last| first_rip > last.fault_rip);
+            self.fault_sites.reserve(rel_faults.len());
             for site in rel_faults {
                 let fault_rip = entry_addr.wrapping_add(site.fault_offset);
                 let resume_rip = entry_addr.wrapping_add(site.resume_offset);
-                if let Some(last) = self.fault_sites.last() {
-                    if fault_rip <= last.fault_rip {
-                        need_sort = true;
-                    }
-                }
                 self.fault_sites.push(FastmemFaultSite {
                     fault_rip,
                     resume_rip,
@@ -324,8 +504,12 @@ impl CodeCache {
                 self.fault_site_origins
                     .insert(fault_rip, (entry_pc, site.instr_pc));
             }
-            if need_sort {
-                self.fault_sites.sort_unstable_by_key(|s| s.fault_rip);
+            if !append_in_order {
+                // New slab mapped below an earlier slab: sites within this block are already
+                // strictly ascending and disjoint from prior slabs, so one `partition_point` +
+                // `rotate_right` restores sorted order in O(N) memcpy instead of O(N log N) sort.
+                let pos = self.fault_sites[..old_len].partition_point(|s| s.fault_rip < first_rip);
+                self.fault_sites[pos..].rotate_right(rel_faults.len());
             }
             debug_assert!(
                 self.fault_sites
@@ -335,11 +519,17 @@ impl CodeCache {
             );
         }
 
+        // If replacing an existing block at `entry_pc`, unlink callers pointing to the old address.
+        if self.blocks.contains_key(&entry_pc) {
+            self.outgoing_links.remove(&entry_pc);
+            self.unlink_incoming_to(entry_pc);
+        }
+
         let block = CompiledBlock {
             entry_pc,
             entry_ptr,
             max_insns,
-            ram_phys_page,
+            ram_phys_addr,
             virt_page,
         };
         self.blocks.insert(entry_pc, block);
@@ -350,14 +540,59 @@ impl CodeCache {
             entry_ptr,
         };
 
-        if let Some(page) = ram_phys_page {
-            debug_assert!((page as usize) < CODE_PAGE_BITMAP_WORDS * 64);
-            let entry = self.ram_page_blocks.entry(page).or_default();
-            if !entry.contains(&entry_pc) {
-                entry.push(entry_pc);
+        if let Some(paddr) = ram_phys_addr {
+            let byte_len = u32::from(max_insns.max(1)).saturating_mul(4);
+            let g_start = paddr >> CODE_GRANULE_SHIFT;
+            let g_end = paddr.saturating_add(byte_len - 1) >> CODE_GRANULE_SHIFT;
+            for granule in g_start..=g_end {
+                let g = granule as usize;
+                debug_assert!(g < CODE_PAGE_BITMAP_WORDS * 64);
+                let entry = self.ram_granule_blocks.entry(granule).or_default();
+                if !entry.contains(&entry_pc) {
+                    entry.push(entry_pc);
+                }
+                self.code_page_bitmap[g >> 6] |= 1u64 << (g & 63);
             }
-            let p = page as usize;
-            self.code_page_bitmap[p >> 6] |= 1u64 << (p & 63);
+        }
+
+        // Register outgoing static direct-link sites and immediately link any ALREADY-COMPILED
+        // targets (self-loops, loop back-edges, shared helpers) directly into this brand-new
+        // unexecuted block (zero `FlushInstructionCache` syscall!). Uncompiled forward edges stay
+        // `NOP5` until lazily patched on their 2nd visit via `try_link_existing`.
+        if is_dual && !rel_links.is_empty() {
+            let mut outgoing = SmallVec::<[LinkSite; 2]>::with_capacity(rel_links.len());
+            for rel in rel_links {
+                let patch_offset = block_start_offset + rel.patch_offset;
+                let patch_rx = entry_addr.wrapping_add(rel.patch_offset);
+                let site = LinkSite {
+                    slab_idx: slab_idx as u8,
+                    patch_offset: patch_offset as u32,
+                    patch_rx,
+                    target_pc: rel.target_pc,
+                };
+                if let Some(&target_block) = self.blocks.get(&site.target_pc) {
+                    let inc = IncomingLink {
+                        source_pc: entry_pc,
+                        slab_idx: site.slab_idx,
+                        patch_offset: site.patch_offset,
+                        patch_rx: site.patch_rx,
+                    };
+                    if Self::try_patch_link(
+                        &mut self.slabs,
+                        inc,
+                        target_block.entry_ptr as usize,
+                        true,
+                    ) {
+                        self.incoming_links
+                            .entry(site.target_pc)
+                            .or_default()
+                            .push(inc);
+                        self.stats.links_patched += 1;
+                    }
+                }
+                outgoing.push(site);
+            }
+            self.outgoing_links.insert(entry_pc, outgoing);
         }
 
         self.stats.blocks_compiled += 1;
@@ -365,26 +600,46 @@ impl CodeCache {
         Ok(block)
     }
 
-    /// Invalidate all compiled blocks residing on physical 4 KB RDRAM page `page_idx` (`0..8192`).
-    pub fn invalidate_ram_page(&mut self, page_idx: u32) {
-        let p = page_idx as usize;
-        if p >= CODE_PAGE_BITMAP_WORDS * 64 {
-            return;
+    /// Invalidate all compiled blocks overlapping physical 256-byte RDRAM granule `granule_idx`
+    /// (`0..131_072`), unlinking every live direct link pointing into those blocks.
+    pub fn invalidate_ram_granule(&mut self, granule_idx: u32) -> bool {
+        let g = granule_idx as usize;
+        if g >= CODE_PAGE_BITMAP_WORDS * 64 {
+            return false;
         }
-        let mask = 1u64 << (p & 63);
-        if (self.code_page_bitmap[p >> 6] & mask) == 0 {
-            return;
+        let mask = 1u64 << (g & 63);
+        if (self.code_page_bitmap[g >> 6] & mask) == 0 {
+            return false;
         }
-        self.code_page_bitmap[p >> 6] &= !mask;
-        if let Some(pcs) = self.ram_page_blocks.remove(&page_idx) {
-            for pc in pcs {
+        self.code_page_bitmap[g >> 6] &= !mask;
+        if let Some(pcs) = self.ram_granule_blocks.remove(&granule_idx) {
+            // Phase 1: remove all blocks on this granule from live maps first so cross-block links
+            // within the same dead granule are not treated as live callers.
+            for &pc in &pcs {
                 self.blocks.remove(&pc);
+                self.outgoing_links.remove(&pc);
                 let slot = &mut self.l1_table[Self::l1_index(pc)];
                 if slot.entry_pc == pc {
                     *slot = L1BlockEntry::EMPTY;
                 }
             }
+            // Phase 2: unlink every surviving caller elsewhere that jumped into `pcs`.
+            for &pc in &pcs {
+                self.unlink_incoming_to(pc);
+            }
             self.stats.smc_invalidations += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Invalidate all compiled blocks residing on physical 4 KB RDRAM page `page_idx` (`0..8192`),
+    /// used when DMAC or non-JIT `Bus` writes dirty a 4 KB RAM page.
+    pub fn invalidate_ram_page(&mut self, page_idx: u32) {
+        let base_granule = page_idx << (12 - CODE_GRANULE_SHIFT);
+        let sub_count = 1u32 << (12 - CODE_GRANULE_SHIFT);
+        for sub in 0..sub_count {
+            let _ = self.invalidate_ram_granule(base_granule | sub);
         }
     }
 
@@ -395,23 +650,28 @@ impl CodeCache {
     }
 
     /// Invalidate a single compiled block so it will be recompiled on next entry (strictly W^X
-    /// promotion of hot MMIO/VU-memory instructions off the OS VEH trap path without RWX patching).
+    /// promotion of hot MMIO/VU-memory instructions off the OS VEH trap path without RWX patching),
+    /// unlinking any live direct callers pointing into it.
     pub fn invalidate_block(&mut self, entry_pc: u32) {
         self.blocks.remove(&entry_pc);
+        self.outgoing_links.remove(&entry_pc);
         let slot = &mut self.l1_table[Self::l1_index(entry_pc)];
         if slot.entry_pc == entry_pc {
             *slot = L1BlockEntry::EMPTY;
         }
+        self.unlink_incoming_to(entry_pc);
     }
 
-    /// Drop every compiled block, clear L1 table, SMC bitmap, and fault table, and release slabs.
+    /// Drop every compiled block, clear L1 table, SMC bitmap, link tables, and fault table, and release slabs.
     pub fn invalidate_all(&mut self) {
         self.blocks.clear();
         self.l1_table.fill(L1BlockEntry::EMPTY);
-        self.ram_page_blocks.clear();
+        self.ram_granule_blocks.clear();
         self.code_page_bitmap.fill(0);
         self.fault_sites.clear();
         self.fault_site_origins.clear();
+        self.outgoing_links.clear();
+        self.incoming_links.clear();
         self.slabs.clear();
     }
 }

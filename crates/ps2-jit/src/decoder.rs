@@ -65,9 +65,9 @@ pub struct DecodedBlock {
     pub entry_pc: u32,
     /// 4 KB guest virtual page index (`entry_pc >> 12`).
     pub virt_page: u32,
-    /// Backing physical 4 KB RDRAM page index (`0..8192`) if code resides in Main RDRAM, else `None`
-    /// (e.g., BIOS ROM or Scratchpad).
-    pub ram_phys_page: Option<u32>,
+    /// Backing physical byte address in Main RDRAM (`0..32 MiB`) if code resides in Main RDRAM,
+    /// else `None` (e.g., BIOS ROM or Scratchpad).
+    pub ram_phys_addr: Option<u32>,
     /// Linear body instructions executed strictly before [`Self::tail`].
     pub body: Vec<DecodedInsn>,
     /// Block terminator (linear fallthrough or fused branch + delay slot).
@@ -97,7 +97,7 @@ pub fn peek_executable_word(bus: &Bus, vaddr: u32) -> Option<(u32, Option<u32>)>
                 bus.ram[idx + 2],
                 bus.ram[idx + 3],
             ]);
-            Some((word, Some((idx >> GUEST_PAGE_SHIFT) as u32)))
+            Some((word, Some(idx as u32)))
         }
         VtlbTarget::Bios => {
             let idx = off & (BIOS_SIZE - 4);
@@ -162,7 +162,11 @@ pub const fn classify_instr(instr: u32) -> InsnClass {
         // COP1 (FPU)
         0x11 => {
             if rs == 0x08 {
-                InsnClass::FallbackBranch // BC1*
+                match rt {
+                    0x00 | 0x01 => InsnClass::NativeBranch,       // BC1F, BC1T
+                    0x02 | 0x03 => InsnClass::NativeBranchLikely, // BC1FL, BC1TL
+                    _ => InsnClass::Terminator,                   // Reserved BC1 sub-op -> RI
+                }
             } else {
                 InsnClass::Linear
             }
@@ -205,7 +209,7 @@ pub fn decode_block(bus: &Bus, entry_pc: u32, hle_mode: bool) -> Option<DecodedB
     }
 
     let entry_page = entry_pc >> GUEST_PAGE_SHIFT;
-    let (_, ram_phys_page) = peek_executable_word(bus, entry_pc)?;
+    let (_, ram_phys_addr) = peek_executable_word(bus, entry_pc)?;
     let mut body = Vec::with_capacity(16);
     let mut cur_pc = entry_pc;
 
@@ -266,7 +270,7 @@ pub fn decode_block(bus: &Bus, entry_pc: u32, hle_mode: bool) -> Option<DecodedB
                             return Some(DecodedBlock {
                                 entry_pc,
                                 virt_page: entry_page,
-                                ram_phys_page,
+                                ram_phys_addr,
                                 body,
                                 tail: BlockTail::BranchWithDelaySlot {
                                     branch: decoded,
@@ -301,9 +305,171 @@ pub fn decode_block(bus: &Bus, entry_pc: u32, hle_mode: bool) -> Option<DecodedB
     Some(DecodedBlock {
         entry_pc,
         virt_page: entry_page,
-        ram_phys_page,
+        ram_phys_addr,
         body,
         tail: BlockTail::Linear { next_pc: cur_pc },
         max_insns,
     })
+}
+
+/// Lightweight single-pass basic-block analysis for GPR register allocation and COP1 guard emission.
+#[derive(Clone, Debug, Default)]
+pub struct BlockAnalysis {
+    /// Approximate scalar 32/64-bit use count per EE GPR (`0..32`; `$zero` stays `0`).
+    pub scalar_uses: [u16; 32],
+    /// Bitmask of EE GPRs read or written as 128-bit vectors (`LQ`/`SQ`/128-bit MMI).
+    pub vec128_mask: u32,
+    /// `true` if any instruction in the block (body, branch, or fused delay slot) touches `COP1`.
+    pub has_cop1: bool,
+}
+
+impl BlockAnalysis {
+    #[inline]
+    fn note_scalar(&mut self, reg: usize, weight: u16) {
+        if reg != 0 && reg < 32 {
+            self.scalar_uses[reg] = self.scalar_uses[reg].saturating_add(weight);
+        }
+    }
+
+    #[inline]
+    fn note_vec128(&mut self, reg: usize) {
+        if reg != 0 && reg < 32 {
+            self.vec128_mask |= 1u32 << reg;
+        }
+    }
+
+    fn scan_insn(&mut self, raw: u32) {
+        if raw == 0 {
+            return;
+        }
+        let opcode = raw >> 26;
+        let rs = ((raw >> 21) & 0x1F) as usize;
+        let rt = ((raw >> 16) & 0x1F) as usize;
+        let rd = ((raw >> 11) & 0x1F) as usize;
+        let funct = raw & 0x3F;
+
+        match opcode {
+            0x00 => match funct {
+                0x00 | 0x02 | 0x03 | 0x38 | 0x3A | 0x3B | 0x3C | 0x3E | 0x3F => {
+                    self.note_scalar(rt, 1);
+                    self.note_scalar(rd, 1);
+                }
+                0x08 | 0x09 => {
+                    self.note_scalar(rs, 1);
+                    if funct == 0x09 {
+                        self.note_scalar(rd, 1);
+                    }
+                }
+                0x10 | 0x12 | 0x28 => self.note_scalar(rd, 1),
+                0x11 | 0x13 | 0x29 => self.note_scalar(rs, 1),
+                0x18..=0x1B => {
+                    self.note_scalar(rs, 1);
+                    self.note_scalar(rt, 1);
+                    if funct == 0x18 || funct == 0x19 {
+                        self.note_scalar(rd, 1);
+                    }
+                }
+                0x04
+                | 0x06
+                | 0x07
+                | 0x0A
+                | 0x0B
+                | 0x14
+                | 0x16
+                | 0x17
+                | 0x20..=0x27
+                | 0x2A..=0x2F => {
+                    self.note_scalar(rs, 1);
+                    self.note_scalar(rt, 1);
+                    self.note_scalar(rd, 1);
+                }
+                _ => {}
+            },
+            0x01 => {
+                self.note_scalar(rs, 1);
+                if matches!(rt, 0x10..=0x13) {
+                    self.note_scalar(31, 1);
+                }
+            }
+            0x03 => self.note_scalar(31, 1),
+            0x04 | 0x05 | 0x14 | 0x15 => {
+                self.note_scalar(rs, 1);
+                self.note_scalar(rt, 1);
+            }
+            0x06 | 0x07 | 0x16 | 0x17 => self.note_scalar(rs, 1),
+            0x08..=0x0E | 0x18 | 0x19 => {
+                self.note_scalar(rs, 1);
+                self.note_scalar(rt, 1);
+            }
+            0x0F => self.note_scalar(rt, 1),
+            0x11 => {
+                self.has_cop1 = true;
+                if matches!(rs, 0x00 | 0x02 | 0x04 | 0x06) {
+                    self.note_scalar(rt, 1);
+                }
+            }
+            0x1C => match funct {
+                0x00 | 0x01 | 0x18 | 0x19 | 0x20 | 0x21 => {
+                    self.note_scalar(rs, 1);
+                    self.note_scalar(rt, 1);
+                    self.note_scalar(rd, 1);
+                }
+                0x04 => {
+                    self.note_scalar(rs, 1);
+                    self.note_scalar(rd, 1);
+                }
+                0x10 | 0x12 => self.note_scalar(rd, 1),
+                0x11 | 0x13 => self.note_scalar(rs, 1),
+                0x1A | 0x1B => {
+                    self.note_scalar(rs, 1);
+                    self.note_scalar(rt, 1);
+                }
+                0x30 => self.note_vec128(rd),
+                0x31 => self.note_vec128(rs),
+                0x34 | 0x36 | 0x37 | 0x3C | 0x3E | 0x3F => {
+                    self.note_vec128(rt);
+                    self.note_vec128(rd);
+                }
+                0x08 | 0x09 | 0x28 | 0x29 => {
+                    self.note_vec128(rs);
+                    self.note_vec128(rt);
+                    self.note_vec128(rd);
+                }
+                _ => {}
+            },
+            // LQ / SQ: base `rs` is scalar address, `rt` is 128-bit payload.
+            0x1E | 0x1F => {
+                self.note_scalar(rs, 2);
+                self.note_vec128(rt);
+            }
+            // Scalar loads & stores (weight base pointer slightly higher).
+            0x20..=0x2B | 0x2C | 0x2D | 0x37 | 0x3F => {
+                self.note_scalar(rs, 2);
+                self.note_scalar(rt, 1);
+            }
+            // LWC1 / SWC1
+            0x31 | 0x39 => {
+                self.has_cop1 = true;
+                self.note_scalar(rs, 2);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Analyze a [`DecodedBlock`] in a single linear pass ($O(N)$, $N \le 64$).
+#[must_use]
+pub fn analyze_block(block: &DecodedBlock) -> BlockAnalysis {
+    let mut analysis = BlockAnalysis::default();
+    for insn in &block.body {
+        analysis.scan_insn(insn.raw);
+    }
+    if let BlockTail::BranchWithDelaySlot {
+        branch, delay_slot, ..
+    } = block.tail
+    {
+        analysis.scan_insn(branch.raw);
+        analysis.scan_insn(delay_slot.raw);
+    }
+    analysis
 }

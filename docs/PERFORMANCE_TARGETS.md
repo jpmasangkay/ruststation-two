@@ -1,6 +1,6 @@
 # Performance Targets & Reference Devices (`docs/PERFORMANCE_TARGETS.md`)
 
-> **Current Phase Scope (Phase 3b Step 1 — 4 GiB Fastmem + x86-64 EE Basic-Block JIT):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC` (incl. `MFIFO` & `IPU` Ch 3/4), `VIF`, `GIF`, `IPU` (full MPEG-1/2 decoder), lazy event-driven `EeTimers`, `ps2-cdvd` (`.iso`/`.bin+.cue`/`.cso`/`.zso`/`.chd`), `ps2-spu2`, `SIO2` (`PAD`/8 MiB `.ps2` `MemCard`), event-driven `cycle_countdown` batching, reference single-threaded CPU software GS (`ps2-gs`), and **Phase 3b Step 1 (`ps2-common` 4 GiB OS Fastmem + `ps2-jit` x86-64 EE Basic-Block JIT with strict W^X dual-mapped slabs and L1 in-trampoline dispatch)** are complete and boot all 4 BIOS families to `OSDSYS` with bit-exact parity (`fastmem_active=true`, `divergent_tlb_pages=0`). Phase 3b Step 2 (EE register allocation, direct block linking, native COP1/MMI `SSE4.1`/`AVX2+FMA` lowering, `VU0`/`VU1`/`IOP` JITs), Phase 4 (`MTVU`/`MTGS` + Vulkan 1.1 `ash` HW GS), and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench` (interpreter & EE JIT)**.
+> **Current Phase Scope (Phase 3b Step 2 — Optimized x86-64 EE JIT):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC` (incl. `MFIFO` & `IPU` Ch 3/4), `VIF`, `GIF`, `IPU` (full MPEG-1/2 decoder), lazy event-driven `EeTimers`, `ps2-cdvd` (`.iso`/`.bin+.cue`/`.cso`/`.zso`/`.chd`), `ps2-spu2`, `SIO2` (`PAD`/8 MiB `.ps2` `MemCard`), event-driven `cycle_countdown` batching, reference single-threaded CPU software GS (`ps2-gs`), and **Phase 3b Steps 1–2 (`ps2-common` 4 GiB OS Fastmem + `ps2-jit` x86-64 EE JIT with strict W^X dual-mapped slabs, direct block linking, inline `JR`/`JALR` L1 tail-jump dispatch, 256-byte SMC granularity, 6-slot basic-block GPR regalloc, runtime `SSE2`/`SSE4.1`/`AVX2` MMI SIMD lowering, and native COP1 `Exact`/`FastHostClamp`)** are complete and boot all 4 BIOS families to `OSDSYS` with bit-exact parity (`fastmem_active=true`, `divergent_tlb_pages=0`). Phase 3b Step 3 (`IOP`/`VU0`/`VU1` JITs + lock-free SPSC `MTVU`), Phase 4 (`MTGS` + Vulkan 1.1 `ash` HW GS), and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench` (interpreter & EE JIT)**.
 
 ---
 
@@ -32,6 +32,29 @@
 - **GPU API support to verify (do not assume):**
   - When Phase 4 (**Vulkan 1.1 (`ash`) primary HW GS + SW GS fallback** behind a static backend enum; raw Metal / D3D11.1 / D3D12 left as optional future phases) is built, **verify actual Vulkan 1.1 device/driver feature support** on the target Windows GTX 1050 Ti driver (`4 GB` VRAM) rather than assuming feature availability — specifically `dualSrcBlend`, runtime-probed interlock/barrier extensions (`VK_EXT_fragment_shader_interlock`, never assuming ROV/interlock speed on Pascal/Tier A) for recursive blending/`DATE`/`FBMASK`/`COLCLIP`, and VRAM footprint inside `4 GB`.
 - **Memory headroom (`8 GB` DDR4):** Track host memory consumption across fastmem backing, texture cache staging, shader pipelines, and Windows OS overhead.
+
+---
+
+## Measured Milestone M3 — Developer Machine (Phase 3b Step 2 Optimized x86-64 EE JIT)
+
+Measured at **Phase 3b Step 2** (`ps2-jit` x86-64 EE JIT with direct block linking + reverse-edge unlinking, inline `JR`/`JALR` 8,192-entry L1 tail-jump dispatch, 256-byte SMC bitmap, 6-slot basic-block GPR regalloc, runtime `SSE2`/`SSE4.1`/`AVX2` MMI SIMD lowering, and native COP1 `Exact` / opt-in `FastHostClamp`) with the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`):
+
+- **Command (`Exact` default, Fastmem ON):** `cargo run --release -p ps2-autotest -- --bench --jit --tests-dir local/ps2autotests`
+  - **Host SIMD detected:** `AVX2+FMA`
+  - **Measured runs (3 passes):**
+    - `Run 1`: Wall `0.340 s` | EE `0.332 s` (`345.33 EE Mcycles/s`) | IOP `7.169 ms` (`4.29 IOP Mcycles/s`) [Phase 1: `0.232 s`, Phase 2a: `0.108 s`]
+    - `Run 2`: Wall `0.324 s` | EE `0.317 s` (`362.06 EE Mcycles/s`) | IOP `7.116 ms` (`4.32 IOP Mcycles/s`) [Phase 1: `0.215 s`, Phase 2a: `0.109 s`]
+    - `Run 3`: Wall `0.330 s` | EE `0.322 s` (`356.17 EE Mcycles/s`) | IOP `7.283 ms` (`4.22 IOP Mcycles/s`) [Phase 1: `0.217 s`, Phase 2a: `0.113 s`]
+  - **EE Summary (`Exact`, `fastmem=on`):** **Median `0.322 s` (`356.17 EE Mcycles/s`, `1.21x` of `294.912 MHz`)** | Best `0.317 s` (`362.06 EE Mcycles/s`) | Worst `0.332 s` (`345.33 EE Mcycles/s`) — **`3.50x` speedup over Step 5c interpreter (`101.74 EE Mcycles/s`)**, **`7.01x` over Step 4 (`50.79 EE Mcycles/s`)**, and **`+6.9%` overall / `+8.3%` Phase 1 / `+8.6%` Phase 2a** over Step 1 (`333.30 EE Mcycles/s`) even with 45× cold `Bus::new_with_vmem` + cold block compilation inside the timed window.
+  - **Breakdown (`Exact`, `fastmem=on`):** Phase 1 EE median **`0.209 s` (`388.94 EE Mcycles/s`, `1.32x` real-time, best `391.71`)** | Phase 2a EE median **`0.109 s` (`305.55 EE Mcycles/s`, `1.04x` real-time, best `308.81`)** | Phase 1 IOP median `7.169 ms` (`4.29 IOP Mcycles/s`).
+  - **Correctness:** `51/52 PASSED`, `1 DEFERRED` (`vu/lower/efu.elf`), `0 FAILED` (`77/78` exact lockstep parity under `--gate --diff-jit` in `1.489 s`; `--gate --jit` in `0.388 s`).
+- **Command (`FastHostClamp` opt-in, Fastmem ON):** `cargo run --release -p ps2-autotest -- --bench --jit --jit-fast-fpu --tests-dir local/ps2autotests`
+  - **EE Summary (`FastHostClamp`, `fastmem=on`):** **Median `0.338 s` (`342.20 EE Mcycles/s`, `1.16x` of `294.912 MHz`)** | Best `0.332 s` (`348.08 EE Mcycles/s`) | Worst `0.338 s` (`342.00 EE Mcycles/s`) across `115,685,869` EE cycles (`+900,957` extra cycles in `printf("%f")` formatting 42-char clamped floats instead of `+NaN` on the 4 strict `ps2float` FPU quirk suites `cpu/ee_fpu/{arithmetic,fcr,muldiv,sqrt}.elf`; `0` failures on all 48 other suites).
+- **Command (`Exact`, Fastmem OFF — software `vtlb` slow-path comparison):** `cargo run --release -p ps2-autotest -- --bench --jit --no-fastmem --tests-dir local/ps2autotests`
+  - **EE Summary (`fastmem=off`):** **Median `0.551 s` (`208.49 EE Mcycles/s`, `0.71x` of `294.912 MHz`)** | Best `0.542 s` (`211.83 EE Mcycles/s`) | Worst `0.552 s` (`207.97 EE Mcycles/s`)
+  - **Breakdown (`fastmem=off`):** Phase 1 EE median `0.378 s` (`215.34 EE Mcycles/s`) | Phase 2a EE median `0.172 s` (`193.45 EE Mcycles/s`)
+  - **Measured 4 GiB Fastmem Gain:** **`+70.8%` overall** (`356.17` vs `208.49 EE Mcycles/s`), **`+80.6%`** on Phase 1 EE, and **`+57.9%`** on Phase 2a EE.
+- **Retail 4-BIOS `OSDSYS` Wall-Time Improvement (`30` PCRTC VBlanks, EE JIT + IOP/VU1/GS still interpreted):** `scph10000.bin` `7.012 -> 6.647 s` (`-5.2%`), `SCPH-39001` `8.422 -> 7.556 s` (`-10.3%`), `SCPH-70004` PAL `8.546 -> 7.724 s` (`-9.6%`), `SCPH-70012` `7.443 -> 6.987 s` (`-6.1%`), with `8x–9x` fewer SMC invalidations (`~7,500–8,000 -> ~800–930`) and 100% identical cycle/pixel/GS-write parity.
 
 ---
 

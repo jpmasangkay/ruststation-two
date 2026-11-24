@@ -40,18 +40,36 @@ const MAX_VEH_TRACKED_PCS: usize = 16384;
 #[cfg(target_arch = "x86_64")]
 const VEH_PROMOTE_THRESHOLD: u8 = 2;
 
+/// Compile-time COP1 floating-point lowering specialization mode (zero hot-loop runtime branches).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum JitFpuMode {
+    /// Bit-exact `ps2float` compliance (default for `--gate`, `--diff-jit`, and `--boot-bios`).
+    #[default]
+    Exact,
+    /// Opt-in host SSE2 scalar float lowering under `MXCSR = 0xFFC0` (`RTZ | FTZ | DAZ`) with
+    /// branchless `±0x7F7F_FFFF` clamping (`--jit-fast-fpu`).
+    FastHostClamp,
+}
+
 /// Configuration flags for [`EeJit`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct JitConfig {
     /// Whether to use the 4 GiB fastmem arena when present on [`Bus`]. Set to `false` (`--no-fastmem`)
     /// to force all JIT memory ops through the software `vtlb` slow path.
     pub enable_fastmem: bool,
+    /// Compile-time COP1 lowering mode (`Exact` by default).
+    pub fpu_mode: JitFpuMode,
+    /// Optional host SIMD feature clamp (used by tests to verify `SSE2` vs `SSE4.1` vs `AVX2`
+    /// parity safely on the same machine; `None` uses runtime-detected CPU features).
+    pub feature_clamp: Option<HostCpuFeatures>,
 }
 
 impl Default for JitConfig {
     fn default() -> Self {
         Self {
             enable_fastmem: true,
+            fpu_mode: JitFpuMode::Exact,
+            feature_clamp: None,
         }
     }
 }
@@ -86,7 +104,11 @@ impl EeJit {
     /// or if W^X executable mapping is disallowed by the OS).
     #[must_use]
     pub fn new(config: JitConfig) -> Self {
-        let features = HostCpuFeatures::detect();
+        let detected = HostCpuFeatures::detect();
+        let features = match config.feature_clamp {
+            Some(cap) => detected.clamp_to(cap),
+            None => detected,
+        };
         #[cfg(target_arch = "x86_64")]
         let trampoline = match x64::JitTrampoline::try_new() {
             Ok(t) => Some(t),
@@ -98,6 +120,7 @@ impl EeJit {
         tracing::debug!(
             simd_tier = features.tier_label(),
             fastmem = config.enable_fastmem,
+            fpu_mode = ?config.fpu_mode,
             "Initialized ps2-jit"
         );
         Self {
@@ -205,7 +228,12 @@ impl EeJit {
     #[cfg(target_arch = "x86_64")]
     fn compile_block(&mut self, bus: &Bus, pc: u32, hle_mode: bool) -> Option<CompiledBlock> {
         let decoded = decoder::decode_block(bus, pc, hle_mode)?;
-        let emitted = match x64::emit::emit_block(&decoded, &self.known_slow_pcs) {
+        let emitted = match x64::emit::emit_block(
+            &decoded,
+            &self.known_slow_pcs,
+            self.features,
+            self.config.fpu_mode,
+        ) {
             Ok(e) => e,
             Err(err) => {
                 tracing::warn!(pc = format_args!("0x{pc:08X}"), %err, "ps2-jit emit failed");
@@ -215,10 +243,11 @@ impl EeJit {
         match self.cache.insert_block(
             decoded.entry_pc,
             decoded.virt_page,
-            decoded.ram_phys_page,
+            decoded.ram_phys_addr,
             decoded.max_insns,
             &emitted.code,
             &emitted.fault_sites,
+            &emitted.link_sites,
         ) {
             Ok(block) => Some(block),
             Err(err) => {
@@ -307,6 +336,9 @@ impl EeJit {
                 continue;
             }
 
+            // Flush any deferred Windows I-cache patches once before entering native JIT execution.
+            self.cache.flush_dirty_icache();
+
             let Some(ref trampoline) = self.trampoline else {
                 break;
             };
@@ -317,7 +349,7 @@ impl EeJit {
             };
             let bitmap_ptr = self.cache.code_page_bitmap_ptr();
             let l1_ptr = self.cache.l1_table_ptr();
-            let executed_here = {
+            let dispatch_ret = {
                 let _guard = if !fastmem_base.is_null() {
                     Some(
                         self.fault_slot
@@ -327,13 +359,30 @@ impl EeJit {
                     None
                 };
 
-                // SAFETY: Every non-empty `L1BlockEntry` points into a live W^X slab owned by
-                // `self.cache`; `cpu` and `bus` are exclusively borrowed; `_guard` keeps the
-                // sorted fault table registered for the entire hot dispatch loop.
-                unsafe { trampoline.run_l1_loop(cpu, bus, fastmem_base, bitmap_ptr, l1_ptr) }
+                // SAFETY: Every non-empty `L1BlockEntry` and patched direct link points into a
+                // live W^X slab owned by `self.cache`; `cpu` and `bus` are exclusively borrowed;
+                // `_guard` keeps the sorted fault table registered for the entire hot dispatch loop.
+                unsafe {
+                    trampoline.run_l1_loop(
+                        cpu,
+                        bus,
+                        fastmem_base,
+                        bitmap_ptr,
+                        l1_ptr,
+                        self.config.fpu_mode,
+                    )
+                }
             };
 
+            let executed_here = dispatch_ret & 0x3FFF_FFFF;
             self.cache.stats.blocks_executed += executed_here;
+            if (dispatch_ret & 0x8000_0000) != 0 {
+                let src_pc = (dispatch_ret >> 32) as u32;
+                let _ = self.cache.try_link_existing(src_pc, cpu.pc);
+            } else if (dispatch_ret & 0x4000_0000) != 0 {
+                let granule_idx = (dispatch_ret >> 32) as u32;
+                let _ = self.cache.invalidate_ram_granule(granule_idx);
+            }
 
             let fault_rip = self.fault_slot.take_last_fault_rip();
             if fault_rip != 0 {
@@ -551,8 +600,31 @@ mod tests {
         (rs << 21) | (rt << 16) | (rd << 11) | (shamt << 6) | funct
     }
 
+    const fn asm_rtype(rs: u32, rt: u32, rd: u32, shamt: u32, funct: u32) -> u32 {
+        asm_special(rs, rt, rd, shamt, funct)
+    }
+
     const fn asm_itype(opcode: u32, rs: u32, rt: u32, imm16: u16) -> u32 {
         (opcode << 26) | (rs << 21) | (rt << 16) | (imm16 as u32)
+    }
+
+    const fn asm_jtype(opcode: u32, target_pc: u32) -> u32 {
+        (opcode << 26) | ((target_pc >> 2) & 0x03FF_FFFF)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn read_host_mxcsr() -> u32 {
+        let mut mxcsr: u32 = 0;
+        // SAFETY: `stmxcsr` stores the current thread's 32-bit SSE control/status register into
+        // our aligned local `u32` stack variable without modifying flags or other memory.
+        unsafe {
+            std::arch::asm!(
+                "stmxcsr [{}]",
+                in(reg) &mut mxcsr,
+                options(nostack, preserves_flags),
+            );
+        }
+        mxcsr
     }
 
     fn load_program(cpu: &mut EeCpuState, bus: &mut Bus, base_vaddr: u32, code: &[u32]) {
@@ -918,5 +990,385 @@ mod tests {
             Some(VEH_PROMOTE_THRESHOLD),
             "promoted MMIO PC must stop incurring VEH faults after threshold"
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_direct_link_and_smc_unlink_safety() {
+        // Page A (0x0010_0000): calls Page B (0x0010_1000) in a loop, then patches Page B via SMC
+        // and calls Page B again. Must unlink A->B cleanly on SMC so the patched instruction runs.
+        let page_a = [
+            asm_itype(0x09, 0, 8, 2), // 0x00: addiu $t0, $zero, 2
+            // loop @ 0x0010_0004:
+            asm_jtype(0x03, 0x0010_1000), // 0x04: jal 0x0010_1000 (direct link A -> B)
+            0x0000_0000,                  // 0x08: nop
+            asm_itype(0x09, 8, 8, -1i16 as u16), // 0x0C: addiu $t0, $t0, -1
+            asm_itype(0x05, 8, 0, -4i16 as u16), // 0x10: bne $t0, $zero, 0x04 (self-link loop!)
+            0x0000_0000,                  // 0x14: nop
+            // Overwrite 0x0010_1000 (`addiu $v0, $v0, 1` -> `addiu $v0, $v0, 10`)
+            asm_itype(0x0F, 0, 9, 0x0010),  // 0x18: lui $t1, 0x0010
+            asm_itype(0x0F, 0, 10, 0x2442), // 0x1C: lui $t2, 0x2442
+            asm_itype(0x0D, 10, 10, 10),    // 0x20: ori $t2, $t2, 10 (`addiu $v0, $v0, 10`)
+            asm_itype(0x2B, 9, 10, 0x1000), // 0x24: sw $t2, 0x1000($t1) -> SMC on Page B!
+            asm_jtype(0x03, 0x0010_1000),   // 0x28: jal 0x0010_1000 (must execute patched B!)
+            0x0000_0000,                    // 0x2C: nop
+            0x0000_0000,                    // 0x30: nop
+        ];
+        let page_b = [
+            asm_itype(0x09, 2, 2, 1),     // 0x00: addiu $v0, $v0, 1
+            asm_rtype(31, 0, 0, 0, 0x08), // 0x04: jr $ra
+            0x0000_0000,                  // 0x08: nop
+        ];
+
+        let mut cpu_i = EeCpuState::new();
+        let mut bus_i = Bus::new();
+        load_program(&mut cpu_i, &mut bus_i, 0x0010_0000, &page_a);
+        for (i, &w) in page_b.iter().enumerate() {
+            bus_i.write32(0x0010_1000 + (i as u32) * 4, w);
+        }
+
+        let mut cpu_j = EeCpuState::new();
+        let mut bus_j = Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        });
+        load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &page_a);
+        for (i, &w) in page_b.iter().enumerate() {
+            bus_j.write32(0x0010_1000 + (i as u32) * 4, w);
+        }
+        let mut jit = EeJit::new(JitConfig::default());
+
+        // Total cycles: 1 + 2*(2 + 3 + 3) + 6 + 3 + 1 = 27 -> run exact 32 cycles
+        let cycles = 32;
+        let ran_i = cpu_i.run_batch(&mut bus_i, cycles);
+        let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, cycles);
+        assert_eq!(ran_j, ran_i);
+        assert_cpu_parity(&cpu_i, &cpu_j);
+        assert_eq!(cpu_j.gpr_u32(2), 12);
+        assert!(jit.stats().links_patched >= 2);
+        assert!(jit.stats().links_unlinked >= 1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_jr_jalr_inline_l1_dispatch_and_miss() {
+        // Exercises repeated `JAL` + `JR $ra` inline L1 hits plus unaligned `JR 0xFFFF_FFFF` (`AdEL`)
+        // to verify Guardrail #2 (full 32-bit alignment + tag check prevents matching EMPTY slot).
+        let code = [
+            asm_itype(0x09, 0, 8, 5),            // 0x00: addiu $t0, $zero, 5
+            asm_jtype(0x03, 0x0010_0040),        // 0x04: jal func
+            0x0000_0000,                         // 0x08: nop
+            asm_itype(0x09, 8, 8, -1i16 as u16), // 0x0C: addiu $t0, $t0, -1
+            asm_itype(0x05, 8, 0, -4i16 as u16), // 0x10: bne $t0, $zero, 0x04
+            0x0000_0000,                         // 0x14: nop
+            // Now test `jr $t1` with `$t1 = 0xFFFF_FFFF` (must miss L1 and raise AdEL on next fetch!)
+            asm_itype(0x09, 0, 9, -1i16 as u16), // 0x18: addiu $t1, $zero, -1 (`0xFFFF_FFFF`)
+            asm_rtype(9, 0, 0, 0, 0x08),         // 0x1C: jr $t1
+            0x0000_0000,                         // 0x20: nop
+        ];
+        let func = [
+            asm_itype(0x09, 2, 2, 7),     // 0x40: addiu $v0, $v0, 7
+            asm_rtype(31, 0, 0, 0, 0x08), // 0x44: jr $ra
+            0x0000_0000,                  // 0x48: nop
+        ];
+
+        let mut cpu_i = EeCpuState::new();
+        let mut bus_i = Bus::new();
+        load_program(&mut cpu_i, &mut bus_i, 0x0010_0000, &code);
+        for (i, &w) in func.iter().enumerate() {
+            bus_i.write32(0x0010_0040 + (i as u32) * 4, w);
+        }
+
+        let mut cpu_j = EeCpuState::new();
+        let mut bus_j = Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        });
+        load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
+        for (i, &w) in func.iter().enumerate() {
+            bus_j.write32(0x0010_0040 + (i as u32) * 4, w);
+        }
+        let mut jit = EeJit::new(JitConfig::default());
+
+        let cycles = 1 + 5 * 8 + 4;
+        let ran_i = cpu_i.run_batch(&mut bus_i, cycles);
+        let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, cycles);
+        assert_eq!(ran_j, ran_i);
+        assert_cpu_parity(&cpu_i, &cpu_j);
+        assert_eq!(cpu_j.gpr_u32(2), 35);
+        assert_eq!(
+            cpu_j.cop0_regs[ps2_core::ee::cop0_reg::BAD_VADDR],
+            0xFFFF_FFFF
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_gpr_regalloc_mixed_scalar_lq_sq_and_veh_cold_flush() {
+        // Exercises:
+        // 1. Hot scalar regalloc ($t0, $t1, $t2) preserving upper 64 bits `GPR[64..127]`.
+        // 2. Mixed scalar + `SQ` (must flush dirty low64 before 128-bit store) + `LQ` (must invalidate scalar reg).
+        // 3. Non-exiting `--no-fastmem` slow load targeting an allocated GPR `rt` (Guardrail #1),
+        //    plus first-use `SW` of an allocated GPR `$s0` (`$16`) followed by scalar read of `$s0`.
+        // 4. Live VEH MMIO trap flushing prior dirty allocated scalar GPRs before early exit!
+        let code = [
+            asm_itype(0x0F, 0, 8, 0x0010), // lui $t0, 0x0010 (RAM scratch @ 0x0010_4000)
+            asm_itype(0x0D, 8, 8, 0x4000), // ori $t0, $t0, 0x4000
+            asm_itype(0x2B, 8, 16, 0x0030), // sw $s0, 0x30($t0) (FIRST use of allocated $s0!)
+            asm_itype(0x09, 16, 16, 7),    // addiu $s0, $s0, 7 (must see real $s0 after SlowWrite!)
+            asm_itype(0x09, 16, 16, 2), // addiu $s0, $s0, 2 (ensures $s0 has >= 3 uses -> allocated)
+            asm_itype(0x09, 9, 9, 10),  // addiu $t1, $t1, 10 (dirty scalar write; keeps upper 64!)
+            asm_itype(0x09, 9, 9, 5),   // addiu $t1, $t1, 5
+            asm_itype(0x1F, 8, 9, 0x0000), // sq $t1, 0($t0) (must include dirty $t1 low64 + original hi64!)
+            asm_itype(0x2B, 8, 9, 0x0020), // sw $t1, 0x20($t0)
+            asm_itype(0x23, 8, 9, 0x0020), // lw $t1, 0x20($t0) (targets allocated $t1!)
+            asm_itype(0x09, 9, 9, 3),      // addiu $t1, $t1, 3 (must use newly loaded value!)
+            asm_itype(0x1E, 8, 10, 0x0000), // lq $t2, 0($t0)
+            asm_itype(0x09, 10, 10, 1), // addiu $t2, $t2, 1 (reads low64 after LQ, preserves hi64!)
+            // Now dirty $t1 again right before a live VEH MMIO read of T0_COUNT!
+            asm_itype(0x09, 9, 9, 100),      // addiu $t1, $t1, 100
+            asm_itype(0x0F, 0, 11, 0x1000),  // lui $t3, 0x1000
+            asm_itype(0x23, 11, 12, 0x0000), // lw $t4, 0($t3) -> MMIO T0_COUNT trap!
+        ];
+
+        for enable_fastmem in [true, false] {
+            let mut cpu_i = EeCpuState::new();
+            let mut bus_i = Bus::new();
+            bus_i.write32(0x1000_0010, 0x0080);
+            cpu_i.set_gpr_128(
+                9,
+                ps2_common::Reg128::from_u64_pair(2, 0xCAFE_BABE_DEAD_BEEF),
+            );
+            cpu_i.set_gpr_u64(16, 0x0012_3400);
+            load_program(&mut cpu_i, &mut bus_i, 0x0010_0000, &code);
+
+            let mut cpu_j = EeCpuState::new();
+            let mut bus_j = Bus::new_with_vmem(VmemConfig {
+                enable_os_fastmem: enable_fastmem,
+            });
+            bus_j.write32(0x1000_0010, 0x0080);
+            cpu_j.set_gpr_128(
+                9,
+                ps2_common::Reg128::from_u64_pair(2, 0xCAFE_BABE_DEAD_BEEF),
+            );
+            cpu_j.set_gpr_u64(16, 0x0012_3400);
+            load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
+            let mut jit = EeJit::new(JitConfig {
+                enable_fastmem,
+                ..JitConfig::default()
+            });
+
+            let ran_i = cpu_i.run_batch(&mut bus_i, code.len() as u32);
+            let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, code.len() as u32);
+            assert_eq!(ran_j, ran_i);
+            assert_cpu_parity(&cpu_i, &cpu_j);
+            assert_eq!(cpu_j.gpr_128(9).hi_u64(), 0xCAFE_BABE_DEAD_BEEF);
+            assert_eq!(cpu_j.gpr_128(10).hi_u64(), 0xCAFE_BABE_DEAD_BEEF);
+            assert_eq!(cpu_j.gpr_u32(9), 120);
+            assert_eq!(cpu_j.gpr_u32(10), 18);
+            assert_eq!(cpu_j.gpr_u32(16), 0x0012_3409);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_mmi_parity_across_sse2_sse41_avx2_tiers() {
+        const fn mmi(rs: u32, rt: u32, rd: u32, shamt: u32, funct: u32) -> u32 {
+            (0x1C << 26) | (rs << 21) | (rt << 16) | (rd << 11) | (shamt << 6) | funct
+        }
+        let code = [
+            // Saturating arithmetic, MIN/MAX, PABSW/PABSH (`MIN` saturation), PPAC*, PEXT5/PPAC5
+            mmi(1, 2, 3, 0x10, 0x08),   // PADDSW $3, $1, $2
+            mmi(1, 2, 4, 0x11, 0x08),   // PSUBSW $4, $1, $2
+            mmi(1, 2, 5, 0x03, 0x08),   // PMAXW  $5, $1, $2
+            mmi(1, 2, 6, 0x03, 0x28),   // PMINW  $6, $1, $2
+            mmi(0, 1, 7, 0x01, 0x28),   // PABSW  $7, $1 (includes i32::MIN!)
+            mmi(0, 1, 8, 0x05, 0x28),   // PABSH  $8, $1 (includes i16::MIN!)
+            mmi(1, 2, 9, 0x10, 0x28),   // PADDUW $9, $1, $2
+            mmi(1, 2, 10, 0x11, 0x28),  // PSUBUW $10, $1, $2
+            mmi(1, 2, 11, 0x17, 0x08),  // PPACH  $11, $1, $2
+            mmi(1, 2, 12, 0x1B, 0x08),  // PPACB  $12, $1, $2
+            mmi(0, 1, 13, 0x1E, 0x08),  // PEXT5  $13, $1
+            mmi(0, 13, 14, 0x1F, 0x08), // PPAC5 $14, $13
+            // Variable word shifts (Guardrail #3: 2-lane 32->64 sign extension!)
+            mmi(2, 1, 15, 0x02, 0x09), // PSLLVW $15, $1, $2
+            mmi(2, 1, 16, 0x03, 0x09), // PSRLVW $16, $1, $2
+            mmi(2, 1, 17, 0x03, 0x29), // PSRAVW $17, $1, $2
+            // Funnel shift QFSRV with non-zero SA
+            (0x01 << 26) | (0x18 << 16) | 7, // MTSAB $zero, 7
+            mmi(1, 2, 18, 0x1B, 0x28),       // QFSRV $18, $1, $2
+            // Parallel halfword multiply/add/sub + PMFHL
+            mmi(1, 2, 19, 0x1C, 0x09), // PMULTH $19, $1, $2
+            mmi(1, 2, 20, 0x10, 0x09), // PMADDH $20, $1, $2
+            mmi(1, 2, 21, 0x15, 0x09), // PHMSBH $21, $1, $2
+            mmi(0, 0, 22, 0x01, 0x30), // PMFHL.UW $22
+            mmi(0, 0, 23, 0x02, 0x30), // PMFHL.SLW $23
+            mmi(0, 0, 24, 0x04, 0x30), // PMFHL.SH $24
+            // PLZCW edge cases: 0, -1, i32::MAX (0x7FFF_FFFF -> 0), i32::MIN (0x8000_0000 -> 0)
+            mmi(0, 0, 25, 0x00, 0x04), // PLZCW $25, $0 (both words 0 -> 0x1F_0000_001F)
+            mmi(1, 0, 26, 0x00, 0x04), // PLZCW $26, $1
+            mmi(28, 0, 27, 0x00, 0x04), // PLZCW $27, $28 (0x8000_0000 | 0x7FFF_FFFF -> 0 | 0)
+        ];
+
+        let tiers = [
+            Some(HostCpuFeatures::SSE2_ONLY),
+            Some(HostCpuFeatures::SSE41_ONLY),
+            None, // Native host (AVX2+FMA on modern x86-64)
+        ];
+
+        for tier in tiers {
+            let mut cpu_i = EeCpuState::new();
+            let mut bus_i = Bus::new();
+            cpu_i.set_gpr_128(
+                1,
+                ps2_common::Reg128::from_u32x4(0x8000_0000, 0x7FFF_8000, 0xFFFF_FFF0, 0x1234_5678),
+            );
+            cpu_i.set_gpr_128(
+                2,
+                ps2_common::Reg128::from_u32x4(0x0000_0001, 0x7FFF_FFFF, 0x0000_0003, 0x8000_0001),
+            );
+            cpu_i.set_gpr_u64(28, 0x8000_0000_7FFF_FFFF);
+            load_program(&mut cpu_i, &mut bus_i, 0x0010_0000, &code);
+
+            let mut cpu_j = cpu_i.clone();
+            let mut bus_j = Bus::new_with_vmem(VmemConfig {
+                enable_os_fastmem: true,
+            });
+            load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
+            let mut jit = EeJit::new(JitConfig {
+                enable_fastmem: true,
+                fpu_mode: JitFpuMode::Exact,
+                feature_clamp: tier,
+            });
+
+            let ran_i = cpu_i.run_batch(&mut bus_i, code.len() as u32);
+            let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, code.len() as u32);
+            assert_eq!(ran_j, ran_i);
+            assert_cpu_parity(&cpu_i, &cpu_j);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_cop1_exact_and_fast_host_clamp_mxcsr_restore() {
+        const fn cop1_s(ft: u32, fs: u32, fd: u32, funct: u32) -> u32 {
+            (0x11 << 26) | (0x10 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | funct
+        }
+        let code = [
+            // LWC1 / SWC1 fastmem + MAX.S/MIN.S (+0.0 vs -0.0, exp 0xFF) + CVT.W.S (+0xFF, -2^31)
+            // + CVT.S.W + C.LT.S + BC1T fused branch + ADD.S/MUL.S/MADD.S
+            asm_itype(0x0F, 0, 8, 0x0010), // lui $t0, 0x0010
+            asm_itype(0x31, 8, 1, 0x4000), // lwc1 $f1, 0x4000($t0) (+0.0)
+            asm_itype(0x31, 8, 2, 0x4004), // lwc1 $f2, 0x4004($t0) (-0.0)
+            asm_itype(0x31, 8, 3, 0x4008), // lwc1 $f3, 0x4008($t0) (+exp 0xFF = 0x7F80_0000)
+            asm_itype(0x31, 8, 4, 0x400C), // lwc1 $f4, 0x400C($t0) (-2^31 = 0xCF00_0000)
+            cop1_s(2, 1, 5, 0x28),         // max.s $f5, $f1, $f2 (+0.0 > -0.0 => +0.0)
+            cop1_s(2, 1, 6, 0x29),         // min.s $f6, $f1, $f2 (-0.0)
+            cop1_s(0, 3, 7, 0x24),         // cvt.w.s $f7, $f3 (+exp 0xFF -> i32::MAX 0x7FFF_FFFF!)
+            cop1_s(0, 4, 8, 0x24),         // cvt.w.s $f8, $f4 (-2^31 -> i32::MIN 0x8000_0000!)
+            (0x11 << 26) | (0x14 << 21) | (7 << 11) | (9 << 6) | 0x20, // cvt.s.w $f9, $f7
+            cop1_s(3, 4, 0, 0x34),         // c.lt.s $f4, $f3 (-2^31 < +exp 0xFF => C=1)
+            (0x11 << 26) | (0x08 << 21) | (0x01 << 16) | 2, // bc1t +2 (skip next after delay)
+            asm_itype(0x09, 0, 10, 42),    // delay slot: addiu $t2, $zero, 42
+            asm_itype(0x09, 0, 11, 99),    // skipped
+            // Target: ADD.S, MULA.S, MADD.S, SWC1
+            cop1_s(9, 4, 10, 0x00),         // add.s $f10, $f4, $f9
+            cop1_s(9, 10, 0, 0x1A),         // mula.s $f10, $f9
+            cop1_s(9, 10, 11, 0x1C),        // madd.s $f11, $f10, $f9
+            asm_itype(0x39, 8, 11, 0x4010), // swc1 $f11, 0x4010($t0)
+        ];
+
+        // 1. Exact mode: 100% bit-exact parity vs interpreter (incl. FCR31 flags & exp 0xFF)
+        let mut cpu_i = EeCpuState::new();
+        let mut bus_i = Bus::new();
+        bus_i.write32(0x0010_4000, 0x0000_0000);
+        bus_i.write32(0x0010_4004, 0x8000_0000);
+        bus_i.write32(0x0010_4008, 0x7F80_0000);
+        bus_i.write32(0x0010_400C, 0xCF00_0000);
+        load_program(&mut cpu_i, &mut bus_i, 0x0010_0000, &code);
+
+        let mut cpu_j = EeCpuState::new();
+        let mut bus_j = Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        });
+        bus_j.write32(0x0010_4000, 0x0000_0000);
+        bus_j.write32(0x0010_4004, 0x8000_0000);
+        bus_j.write32(0x0010_4008, 0x7F80_0000);
+        bus_j.write32(0x0010_400C, 0xCF00_0000);
+        load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
+        let mut jit_exact = EeJit::new(JitConfig::default());
+
+        let ran_i = cpu_i.run_batch(&mut bus_i, 17);
+        let ran_j = jit_exact.run_batch(&mut cpu_j, &mut bus_j, 17);
+        assert_eq!(ran_j, ran_i);
+        assert_cpu_parity(&cpu_i, &cpu_j);
+        assert_eq!(cpu_j.fpr[5], 0x0000_0000);
+        assert_eq!(cpu_j.fpr[6], 0x8000_0000);
+        assert_eq!(cpu_j.fpr[7], 0x7FFF_FFFF);
+        assert_eq!(cpu_j.fpr[8], 0x8000_0000);
+        assert_eq!(cpu_j.gpr_u32(10), 42);
+        assert_eq!(cpu_j.gpr_u32(11), 0);
+
+        // 2. FastHostClamp mode: must clamp `NaN`/`Inf` inputs & restore host MXCSR bit-identically!
+        let mxcsr_before = read_host_mxcsr();
+        let mut cpu_fast = EeCpuState::new();
+        let mut bus_fast = Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        });
+        bus_fast.write32(0x0010_4000, 0x0000_0000);
+        bus_fast.write32(0x0010_4004, 0x8000_0000);
+        bus_fast.write32(0x0010_4008, 0x7F80_0000);
+        bus_fast.write32(0x0010_400C, 0xCF00_0000);
+        load_program(&mut cpu_fast, &mut bus_fast, 0x0010_0000, &code);
+        let mut jit_fast = EeJit::new(JitConfig {
+            enable_fastmem: true,
+            fpu_mode: JitFpuMode::FastHostClamp,
+            feature_clamp: None,
+        });
+        let ran_fast = jit_fast.run_batch(&mut cpu_fast, &mut bus_fast, 17);
+        let mxcsr_after = read_host_mxcsr();
+        assert_eq!(ran_fast, ran_i);
+        assert_eq!(
+            mxcsr_after, mxcsr_before,
+            "FastHostClamp must restore host MXCSR bit-identically on trampoline exit"
+        );
+        assert_eq!(cpu_fast.fpr[7], 0x7FFF_FFFF);
+        assert_eq!(cpu_fast.fpr[8], 0x8000_0000);
+        // Verify FastHostClamp actually clamps `exp=0xFF` (`0x7FFF_FFFF` / `0xFFFF_FFFF`) to `±0x7F7F_FFFF`:
+        let clamp_code = [
+            cop1_s(2, 1, 3, 0x00), // ADD.S $f3, $f1(+NaN), $f2(+0.0) -> +0x7F7F_FFFF
+            cop1_s(2, 4, 5, 0x00), // ADD.S $f5, $f4(-NaN), $f2(+0.0) -> -0xFF7F_FFFF
+        ];
+        cpu_fast.fpr[1] = 0x7FFF_FFFF;
+        cpu_fast.fpr[2] = 0x0000_0000;
+        cpu_fast.fpr[4] = 0xFFFF_FFFF;
+        load_program(&mut cpu_fast, &mut bus_fast, 0x0010_2000, &clamp_code);
+        jit_fast.run_batch(&mut cpu_fast, &mut bus_fast, 64);
+        assert_eq!(cpu_fast.fpr[3], 0x7F7F_FFFF);
+        assert_eq!(cpu_fast.fpr[5], 0xFF7F_FFFF);
+
+        // 3. CU1 == 0 usability trap check (`CoprocessorUnusable`, Cause.CE = 1)
+        let mut cpu_cu_i = EeCpuState::new();
+        cpu_cu_i.cop0_regs[ps2_core::ee::cop0_reg::STATUS] &= !(1 << 29);
+        let mut bus_cu_i = Bus::new();
+        load_program(
+            &mut cpu_cu_i,
+            &mut bus_cu_i,
+            0x0010_0000,
+            &[cop1_s(0, 1, 2, 0x06)],
+        );
+
+        let mut cpu_cu_j = cpu_cu_i.clone();
+        let mut bus_cu_j = Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        });
+        load_program(
+            &mut cpu_cu_j,
+            &mut bus_cu_j,
+            0x0010_0000,
+            &[cop1_s(0, 1, 2, 0x06)],
+        );
+        let mut jit_cu = EeJit::new(JitConfig::default());
+        cpu_cu_i.run_batch(&mut bus_cu_i, 1);
+        jit_cu.run_batch(&mut cpu_cu_j, &mut bus_cu_j, 1);
+        assert_cpu_parity(&cpu_cu_i, &cpu_cu_j);
     }
 }

@@ -598,6 +598,45 @@ impl DualMappedSlab {
         }
     }
 
+    /// Patch existing machine code in-place through the permanent `RW-` alias and ensure
+    /// instruction-cache coherence on the `R-X` view (`FlushInstructionCache` on Windows).
+    ///
+    /// Callers must invoke this strictly outside native JIT execution (single-threaded EE loop).
+    #[inline(always)]
+    pub fn patch_at(&mut self, offset: usize, bytes: &[u8]) {
+        #[cfg(any(windows, unix))]
+        {
+            self.inner.patch_at(offset, bytes);
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (offset, bytes);
+        }
+    }
+
+    /// Patch existing machine code through the permanent `RW-` alias and record its dirty span for
+    /// a coalesced [`Self::flush_icache_if_dirty`] call prior to entering native JIT execution.
+    #[inline(always)]
+    pub fn patch_at_deferred(&mut self, offset: usize, bytes: &[u8]) {
+        #[cfg(any(windows, unix))]
+        {
+            self.inner.patch_at_deferred(offset, bytes);
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (offset, bytes);
+        }
+    }
+
+    /// Flush the instruction cache once across any range dirtied by [`Self::patch_at_deferred`].
+    #[inline(always)]
+    pub fn flush_icache_if_dirty(&mut self) {
+        #[cfg(any(windows, unix))]
+        {
+            self.inner.flush_icache_if_dirty();
+        }
+    }
+
     /// Total capacity in bytes of this dual-mapped slab.
     #[inline(always)]
     pub const fn len(&self) -> usize {

@@ -10,8 +10,8 @@ use std::ptr::{null, null_mut, NonNull};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-    EXCEPTION_POINTERS,
+    AddVectoredExceptionHandler, FlushInstructionCache, EXCEPTION_CONTINUE_EXECUTION,
+    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
@@ -573,6 +573,8 @@ pub(crate) struct WindowsDualMappedSlab {
     rx_ptr: NonNull<u8>,
     rw_ptr: NonNull<u8>,
     len: usize,
+    dirty_icache_min: usize,
+    dirty_icache_max: usize,
 }
 
 impl WindowsDualMappedSlab {
@@ -631,6 +633,8 @@ impl WindowsDualMappedSlab {
             rx_ptr,
             rw_ptr,
             len: size,
+            dirty_icache_min: usize::MAX,
+            dirty_icache_max: 0,
         })
     }
 
@@ -650,6 +654,52 @@ impl WindowsDualMappedSlab {
                 self.rw_ptr.as_ptr().add(offset),
                 bytes.len(),
             );
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn patch_at(&mut self, offset: usize, bytes: &[u8]) {
+        self.write_at(offset, bytes);
+        // SAFETY: `self.rx_ptr.add(offset)` covers `bytes.len()` valid executable bytes inside
+        // the current process (`(-1isize) as HANDLE` is the Win32 `GetCurrentProcess()` pseudo-handle).
+        unsafe {
+            let _ = FlushInstructionCache(
+                (-1isize) as HANDLE,
+                self.rx_ptr.as_ptr().add(offset) as *const c_void,
+                bytes.len(),
+            );
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn patch_at_deferred(&mut self, offset: usize, bytes: &[u8]) {
+        self.write_at(offset, bytes);
+        if !bytes.is_empty() {
+            let end = offset.saturating_add(bytes.len());
+            if offset < self.dirty_icache_min {
+                self.dirty_icache_min = offset;
+            }
+            if end > self.dirty_icache_max {
+                self.dirty_icache_max = end;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn flush_icache_if_dirty(&mut self) {
+        if self.dirty_icache_min < self.dirty_icache_max {
+            let start = self.dirty_icache_min;
+            let len = self.dirty_icache_max - start;
+            self.dirty_icache_min = usize::MAX;
+            self.dirty_icache_max = 0;
+            // SAFETY: `[start, start + len)` is strictly within `self.len` of `self.rx_ptr`.
+            unsafe {
+                let _ = FlushInstructionCache(
+                    (-1isize) as HANDLE,
+                    self.rx_ptr.as_ptr().add(start) as *const c_void,
+                    len,
+                );
+            }
         }
     }
 

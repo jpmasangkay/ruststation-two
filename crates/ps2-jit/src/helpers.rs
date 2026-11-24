@@ -4,11 +4,12 @@
 //! and System V AMD64 (`rdi, rsi, rdx, rcx`) pass all arguments strictly in registers without
 //! stack spills.
 
+use ps2_common::ps2float;
 use ps2_core::bus::Bus;
 use ps2_core::ee::{EeCpuState, Level1ExceptionCode};
 use ps2_core::mmu::VtlbTarget;
 
-/// Encoded load kind passed in `vaddr_and_meta` bits `40..43` to [`jit_slow_read`].
+/// Encoded load kind passed in `vaddr_and_meta` bits `40..44` to [`jit_slow_read`].
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SlowReadKind {
@@ -20,9 +21,11 @@ pub enum SlowReadKind {
     Lwu = 5,
     Ld = 6,
     Lq = 7,
+    /// COP1 `LWC1` aligned 32-bit load into `cpu.fpr[ft]`.
+    Fpr = 8,
 }
 
-/// Encoded store kind passed in `vaddr_and_meta` bits `40..43` to [`jit_slow_write`].
+/// Encoded store kind passed in `vaddr_and_meta` bits `40..44` to [`jit_slow_write`].
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SlowWriteKind {
@@ -31,6 +34,8 @@ pub enum SlowWriteKind {
     Sw = 2,
     Sd = 3,
     Sq = 4,
+    /// COP1 `SWC1` aligned 32-bit store from `cpu.fpr[ft]`.
+    Fpr = 5,
 }
 
 /// Return code from [`jit_slow_write`] to the calling cold stub.
@@ -108,18 +113,18 @@ pub unsafe extern "C" fn jit_slow_read(
 
     let vaddr = vaddr_and_meta as u32;
     let rt = ((vaddr_and_meta >> 32) & 0x1F) as usize;
-    let kind = ((vaddr_and_meta >> 40) & 0x7) as u8;
+    let kind = ((vaddr_and_meta >> 40) & 0xF) as u8;
     let was_in_delay_slot = ((vaddr_and_meta >> 47) & 1) != 0;
     let insns_before = ((vaddr_and_meta >> 48) & 0xFFFF) as u16;
     let instr_pc = pc_and_after as u32;
     let default_after = (pc_and_after >> 32) as u32;
 
-    // Alignment check matching `EeCpuState::execute_instruction` (`AdEL` on misaligned LH/LHU/LW/LWU/LD).
+    // Alignment check matching `EeCpuState::execute_instruction` (`AdEL` on misaligned LH/LHU/LW/LWU/LD/LWC1).
     let align_mask: u32 = match kind {
-        2 | 3 => 1, // LH, LHU
-        4 | 5 => 3, // LW, LWU
-        6 => 7,     // LD
-        _ => 0,     // LB, LBU, LQ (LQ masks low 4 bits)
+        2 | 3 => 1,     // LH, LHU
+        4 | 5 | 8 => 3, // LW, LWU, LWC1
+        6 => 7,         // LD
+        _ => 0,         // LB, LBU, LQ (LQ masks low 4 bits)
     };
     if (vaddr & align_mask) != 0 {
         cpu.cycle_countdown -= i32::from(insns_before);
@@ -171,6 +176,9 @@ pub unsafe extern "C" fn jit_slow_read(
             let qword = bus.read128(vaddr);
             cpu.set_gpr_128(rt, qword);
         }
+        8 => {
+            cpu.fpr[rt & 31] = bus.read32(vaddr);
+        }
         _ => {}
     }
 
@@ -218,17 +226,17 @@ pub unsafe extern "C" fn jit_slow_write(
 
     let vaddr = vaddr_and_meta as u32;
     let rt = ((vaddr_and_meta >> 32) & 0x1F) as usize;
-    let kind = ((vaddr_and_meta >> 40) & 0x7) as u8;
+    let kind = ((vaddr_and_meta >> 40) & 0xF) as u8;
     let was_in_delay_slot = ((vaddr_and_meta >> 47) & 1) != 0;
     let insns_before = ((vaddr_and_meta >> 48) & 0xFFFF) as u16;
     let instr_pc = pc_and_after as u32;
     let default_after = (pc_and_after >> 32) as u32;
 
     let align_mask: u32 = match kind {
-        1 => 1, // SH
-        2 => 3, // SW
-        3 => 7, // SD
-        _ => 0, // SB, SQ (SQ masks low 4 bits)
+        1 => 1,     // SH
+        2 | 5 => 3, // SW, SWC1
+        3 => 7,     // SD
+        _ => 0,     // SB, SQ (SQ masks low 4 bits)
     };
     if (vaddr & align_mask) != 0 {
         cpu.cycle_countdown -= i32::from(insns_before);
@@ -256,6 +264,7 @@ pub unsafe extern "C" fn jit_slow_write(
         2 => bus.write32(vaddr, cpu.gpr_u32(rt)),
         3 => bus.write64(vaddr, cpu.gpr_u64(rt)),
         4 => bus.write128(vaddr, cpu.gpr_128(rt)),
+        5 => bus.write32(vaddr, cpu.fpr[rt & 31]),
         _ => {}
     }
 
@@ -282,34 +291,30 @@ pub unsafe extern "C" fn jit_slow_write(
     }
 }
 
-/// Cold handler invoked when an inline JIT store hits a set bit in the 4 KB `code_page_bitmap`.
+/// Cold handler invoked when an inline JIT store hits a set bit in the 256-byte `code_page_bitmap`.
 ///
-/// Marks the modified physical 4 KB RDRAM page dirty on `bus`, commits `cpu.pc` / `cpu.next_pc`
-/// and `cycle_countdown`, and returns so the block exits immediately and the outer loop
-/// invalidates the stale page before executing the next instruction.
+/// Commits `cpu.pc` / `cpu.next_pc` and `cycle_countdown` so the block exits immediately with the
+/// hit 256-byte granule index (`eax = 3`) and the outer loop invalidates ONLY that 256-byte
+/// granule (eliminating 4 KB `.text`/`.data` false sharing).
 ///
 /// Argument packing:
-/// - `page_and_insns`: `(ram_page_idx as u64) | ((insns_completed as u64) << 32)`
+/// - `granule_and_insns`: `(granule_idx as u64) | ((insns_completed as u64) << 32)`
 /// - `default_after`: post-store guest PC (`instr_pc + 4` or branch target in delay slot)
 ///
 /// # Safety
 /// `cpu` and `bus` must be valid, uniquely borrowed pointers for the duration of the call.
 pub unsafe extern "C" fn jit_smc_hit(
     cpu: *mut EeCpuState,
-    bus: *mut Bus,
-    page_and_insns: u64,
+    _bus: *mut Bus,
+    granule_and_insns: u64,
     default_after: u64,
 ) {
-    // SAFETY: Caller holds exclusive `&mut EeCpuState` and `&mut Bus`.
+    // SAFETY: Caller holds exclusive `&mut EeCpuState`.
     let cpu = unsafe { &mut *cpu };
-    // SAFETY: Same exclusive ownership guarantee for `Bus`.
-    let bus = unsafe { &mut *bus };
 
-    let page_idx = page_and_insns as u32;
-    let insns_completed = (page_and_insns >> 32) as u16;
+    let insns_completed = (granule_and_insns >> 32) as u16;
     let next_pc = default_after as u32;
 
-    bus.mark_ram_smc_dirty(page_idx << 12);
     cpu.cycle_countdown -= i32::from(insns_completed);
     cpu.pc = next_pc;
     cpu.next_pc = next_pc.wrapping_add(4);
@@ -380,4 +385,83 @@ pub unsafe extern "C" fn jit_div_unsigned(cpu: *mut EeCpuState, n: u32, d: u32) 
         cpu.hi.set_sext32(n as i32);
         cpu.lo.set_sext32(-1);
     }
+}
+
+/// R5900 MMI pipeline-1 signed 32-bit `DIV1` helper (writes `HI1`/`LO1` upper 64-bit halves).
+///
+/// # Safety
+/// `cpu` must be a valid, uniquely borrowed pointer for the duration of the call.
+pub unsafe extern "C" fn jit_div1_signed(cpu: *mut EeCpuState, n: i32, d: i32) {
+    // SAFETY: Caller holds exclusive `&mut EeCpuState`.
+    let cpu = unsafe { &mut *cpu };
+    let (q, r) = if d == 0 {
+        (if n < 0 { 1 } else { -1 }, n)
+    } else if n == i32::MIN && d == -1 {
+        (i32::MIN, 0)
+    } else {
+        (n / d, n % d)
+    };
+    cpu.lo.set_hi_u64(i64::from(q) as u64);
+    cpu.hi.set_hi_u64(i64::from(r) as u64);
+}
+
+/// R5900 MMI pipeline-1 unsigned 32-bit `DIVU1` helper (writes `HI1`/`LO1` upper 64-bit halves).
+///
+/// # Safety
+/// `cpu` must be a valid, uniquely borrowed pointer for the duration of the call.
+pub unsafe extern "C" fn jit_div1_unsigned(cpu: *mut EeCpuState, n: u32, d: u32) {
+    // SAFETY: Caller holds exclusive `&mut EeCpuState`.
+    let cpu = unsafe { &mut *cpu };
+    let (q, r) = if let Some(q) = n.checked_div(d) {
+        (q as i32, (n % d) as i32)
+    } else {
+        (-1, n as i32)
+    };
+    cpu.lo.set_hi_u64(i64::from(q) as u64);
+    cpu.hi.set_hi_u64(i64::from(r) as u64);
+}
+
+#[inline(always)]
+const fn pack_fpu_result(res: ps2float::Ps2FloatResult) -> u64 {
+    (res.bits as u64) | ((res.flags.bits() as u64) << 32)
+}
+
+/// Pure leaf exact `ps2float::add` helper returning `(bits as u64) | ((flags as u64) << 32)`.
+pub extern "C" fn jit_fpu_add(a: u32, b: u32) -> u64 {
+    pack_fpu_result(ps2float::add(a, b))
+}
+
+/// Pure leaf exact `ps2float::sub` helper returning `(bits as u64) | ((flags as u64) << 32)`.
+pub extern "C" fn jit_fpu_sub(a: u32, b: u32) -> u64 {
+    pack_fpu_result(ps2float::sub(a, b))
+}
+
+/// Pure leaf exact `ps2float::mul` helper returning `(bits as u64) | ((flags as u64) << 32)`.
+pub extern "C" fn jit_fpu_mul(a: u32, b: u32) -> u64 {
+    pack_fpu_result(ps2float::mul(a, b))
+}
+
+/// Pure leaf exact `ps2float::div` helper returning `(bits as u64) | ((flags as u64) << 32)`.
+pub extern "C" fn jit_fpu_div(a: u32, b: u32) -> u64 {
+    pack_fpu_result(ps2float::div(a, b))
+}
+
+/// Pure leaf exact `ps2float::sqrt` helper returning `(bits as u64) | ((flags as u64) << 32)`.
+pub extern "C" fn jit_fpu_sqrt(t: u32) -> u64 {
+    pack_fpu_result(ps2float::sqrt(t))
+}
+
+/// Pure leaf exact `ps2float::rsqrt` helper returning `(bits as u64) | ((flags as u64) << 32)`.
+pub extern "C" fn jit_fpu_rsqrt(s: u32, t: u32) -> u64 {
+    pack_fpu_result(ps2float::rsqrt(s, t))
+}
+
+/// Pure leaf exact `ps2float::madd` helper returning `(bits as u64) | ((flags as u64) << 32)`.
+pub extern "C" fn jit_fpu_madd(acc: u32, s: u32, t: u32) -> u64 {
+    pack_fpu_result(ps2float::madd(acc, s, t))
+}
+
+/// Pure leaf exact `ps2float::msub` helper returning `(bits as u64) | ((flags as u64) << 32)`.
+pub extern "C" fn jit_fpu_msub(acc: u32, s: u32, t: u32) -> u64 {
+    pack_fpu_result(ps2float::msub(acc, s, t))
 }
