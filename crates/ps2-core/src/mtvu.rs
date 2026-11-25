@@ -1,0 +1,2111 @@
+//! Multi-Threaded Vector Unit 1 (`MTVU`, Thread 2) asynchronous worker and lock-free SPSC queues.
+//!
+//! Zero `unsafe`, zero mutexes inside the frame loop, and zero per-packet heap allocations:
+//! - Thread 1 (`EE`, `DMAC`, `GIF`, `GS`, `IOP`, `Scheduler`) pushes `VIF1` DMA/FIFO/register
+//!   writes, EE `0x1100_8000..=0x1100_FFFF` writes, and `CTC2 $31`/`$28` kicks into `MtvuCmdRing`.
+//! - Thread 2 owns a private `VifUnit` (`VIF1`), `VuState` (`VU1`), `16 KiB` VU1 Micro Memory,
+//!   `16 KiB` VU1 Data Memory, and a statically monomorphized [`VuMicroRunner`] (`VuJit` in JIT
+//!   mode or `VuInterpreterRunner` in tests).
+//! - Thread 2 emits causally ordered `PATH1` (snapshotted `XGKICK`), `PATH2` (`DIRECT`/`DIRECTHL`),
+//!   and `MSKPATH3` events into `MtvuGifRing`. Thread 1 drains `MtvuGifRing` into `GifUnit` using a
+//!   packet-boundary barrier so interleaved `PATH1`/`PATH2`/`MSKPATH3` bursts never reorder.
+//! - Hard synchronization (`sync_mtvu`) moves a single pre-allocated recycled `Box<MtvuSnapshot>`
+//!   across `MtvuCmdRing` -> `MtvuAckRing` (compile-time exclusive ownership, zero mutexes, zero
+//!   allocations per sync) while continuously draining `MtvuGifRing` (breaking circular wait).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use ps2_common::{
+    spsc_channel_with_wakes, CachePadded, PushError, Reg128, SpscConsumer, SpscProducer,
+    ThreadWakeSignal,
+};
+use ps2_gs::{GifDataFormat, GifTag};
+
+use crate::bus::dmac::DmaFifoSink;
+use crate::gif::{GifUnit, MAX_PATH1_QWC_PER_KICK, VU1_DATA_MEM_SIZE, VU1_DATA_QWC_MASK};
+use crate::vif::{VifGifSink, VifUnit};
+use crate::vu::{VuMicroIo, VuMicroRunner, VuRunnerTelemetry, VuState, VuUnit, VU1_TPC_MASK};
+
+/// Power-of-two capacity of `Thread 1 -> Thread 2` command ring (`65,536` slots).
+pub const MTVU_CMD_RING_CAP: usize = 65_536;
+/// Power-of-two capacity of `Thread 2 -> Thread 1` GIF event ring (`65,536` slots).
+pub const MTVU_GIF_RING_CAP: usize = 65_536;
+/// Power-of-two capacity of `Thread 2 -> Thread 1` sync-ack ring (`4` slots).
+const MTVU_ACK_RING_CAP: usize = 4;
+
+/// Maximum words buffered in Thread 2's pre-allocated staging queue when `VIF1` is stalled in
+/// `VIS`/`VSS`/`VFS`/`VGW` (prevents `MtvuCmdRing` deadlock on stalled >20-QWC `D1` transfers).
+const MAX_STAGED_WORDS: usize = 131_072;
+/// TigerStyle single-kick cycle cap on Thread 2 (prevents infinite VU1 microprogram hangs).
+pub const MAX_MTVU_CYCLES_PER_KICK: u32 = 1_000_000;
+/// Chunk size per `VuMicroRunner::run_vu_cycles` invocation on Thread 2.
+const MTVU_VU1_CHUNK_CYCLES: u32 = 4096;
+/// Number of spin iterations before Thread 2 parks via Dekker-safe [`ThreadWakeSignal`].
+const WORKER_SPIN_ITERS: u32 = 256;
+/// Bounded step iterations per command in Thread 2's `step_vif1_and_vu1`.
+const MAX_VIF_VU_STEP_ITERS: usize = 4096;
+
+/// Bit flags published by Thread 1 describing `GifUnit` state visible to Thread 2's `VifGifSink`.
+pub(crate) const GIF_FLAG_PAUSED: u8 = 1 << 0;
+pub(crate) const GIF_FLAG_PATH3_BUSY: u8 = 1 << 1;
+pub(crate) const GIF_FLAG_PATH3_IMAGE: u8 = 1 << 2;
+pub(crate) const GIF_FLAG_IMT: u8 = 1 << 3;
+
+/// Reason why Thread 1 requested a hard [`MtvuHandle`] synchronization (`SyncStats` telemetry).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MtvuSyncReason {
+    Vu1MemRead,
+    Vif1RegRead,
+    Cfc2VpuStat,
+    D1Readback,
+    GifPath3OrReg,
+    GsPrivileged,
+    Vif1Control,
+    VBlank,
+    Explicit,
+}
+
+/// Cumulative runtime telemetry for `MTVU` execution and Thread 1 <-> Thread 2 sync stalls.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MtvuStats {
+    pub cmds_pushed: u64,
+    pub xgkicks_sent: u64,
+    pub path1_qwc_sent: u64,
+    pub path2_packets_sent: u64,
+    pub sync_total: u64,
+    pub sync_vu1_mem_read: u64,
+    pub sync_vif1_reg_read: u64,
+    pub sync_cfc2_vpu_stat: u64,
+    pub sync_d1_readback: u64,
+    pub sync_gif_path3_or_reg: u64,
+    pub sync_gs_privileged: u64,
+    pub sync_vif1_ctrl: u64,
+    pub sync_vblank: u64,
+    pub sync_explicit: u64,
+    pub sync_wait_ns: u64,
+    pub vu1_cycles_run: u64,
+    pub vu1_kick_cap_hits: u64,
+    pub vu1_telemetry: VuRunnerTelemetry,
+}
+
+/// Initial state copied from Thread 1's `Bus` when spawning an [`MtvuHandle`].
+#[derive(Clone, Debug)]
+pub struct MtvuInitState {
+    pub vif1: VifUnit,
+    pub vu1: VuState,
+    pub vu1_code_mem: Box<[u8; VU1_DATA_MEM_SIZE]>,
+    pub vu1_data_mem: Box<[u8; VU1_DATA_MEM_SIZE]>,
+    pub vu1_code_epoch: u64,
+}
+
+/// Full architectural snapshot returned from Thread 2 to Thread 1 on [`MtvuCmd::Sync`].
+#[derive(Clone, Debug)]
+pub struct MtvuSnapshot {
+    pub vif1: VifUnit,
+    pub vu1: VuState,
+    pub vu1_code_mem: [u8; VU1_DATA_MEM_SIZE],
+    pub vu1_data_mem: [u8; VU1_DATA_MEM_SIZE],
+    pub vu1_code_epoch: u64,
+    pub xgkicks_sent: u64,
+    pub path1_qwc_sent: u64,
+    pub path2_packets_sent: u64,
+    pub vu1_cycles_run: u64,
+    pub vu1_kick_cap_hits: u64,
+    pub vu1_telemetry: VuRunnerTelemetry,
+}
+
+impl MtvuSnapshot {
+    fn new_zeroed() -> Box<Self> {
+        Box::new(Self {
+            vif1: VifUnit::new(crate::vif::VifKind::Vif1),
+            vu1: VuState::new(),
+            vu1_code_mem: [0u8; VU1_DATA_MEM_SIZE],
+            vu1_data_mem: [0u8; VU1_DATA_MEM_SIZE],
+            vu1_code_epoch: 0,
+            xgkicks_sent: 0,
+            path1_qwc_sent: 0,
+            path2_packets_sent: 0,
+            vu1_cycles_run: 0,
+            vu1_kick_cap_hits: 0,
+            vu1_telemetry: VuRunnerTelemetry::default(),
+        })
+    }
+}
+
+/// Commands pushed lock-free from Thread 1 (`EE`/`DMAC`) to Thread 2 (`MTVU`).
+pub enum MtvuCmd {
+    PushVif1Qwc {
+        qwc: Reg128,
+        work_seq: u64,
+    },
+    PushVif1Tte {
+        lo: u32,
+        hi: u32,
+        work_seq: u64,
+    },
+    PushVif1Word {
+        word: u32,
+        work_seq: u64,
+    },
+    WriteVif1Reg {
+        paddr: u32,
+        val: u32,
+        work_seq: u64,
+    },
+    /// Async EE write to `VU1` Micro (`offset < 0x4000`) or Data (`offset >= 0x4000`) memory.
+    WriteVu1Mem {
+        offset: u16,
+        len: u8,
+        data: Reg128,
+        work_seq: u64,
+    },
+    StartVu1Cmsar1 {
+        tpc: u16,
+        work_seq: u64,
+    },
+    Vu1Fbrst {
+        val: u16,
+        work_seq: u64,
+    },
+    /// Hard sync barrier carrying the pre-allocated recycled snapshot buffer (zero allocations).
+    Sync {
+        seq: u64,
+        buf: Box<MtvuSnapshot>,
+    },
+    Shutdown,
+}
+
+/// Causally ordered GIF events emitted lock-free from Thread 2 (`MTVU`) to Thread 1 (`GifUnit`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MtvuGifEvent {
+    Path1Start,
+    Path1Qwc(Reg128),
+    Path1End { aborted: bool },
+    Path2Begin { declared_qwc: u32, is_hl: bool },
+    Path2Qwc(Reg128),
+    Path2End,
+    SetMskPath3(bool),
+}
+
+struct MtvuShared {
+    wake_worker: Arc<ThreadWakeSignal>,
+    wake_main: Arc<ThreadWakeSignal>,
+    completed_work_seq: CachePadded<AtomicU64>,
+    vif1_irq_pending: CachePadded<AtomicBool>,
+    gif_thread1_flags: CachePadded<AtomicU8>,
+    worker_alive: CachePadded<AtomicBool>,
+}
+
+/// Drop guard ensuring `worker_alive = false` and Thread 1 is unparked even if Thread 2 panics.
+struct WorkerAliveGuard {
+    shared: Arc<MtvuShared>,
+}
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        self.shared.worker_alive.store(false, Ordering::Release);
+        self.shared.wake_main.wake_unconditional();
+    }
+}
+
+/// Thread-2 [`VifGifSink`] implementation emitting `DIRECT`/`DIRECTHL` (`PATH2`) and `MSKPATH3`
+/// events into `MtvuGifRing` in exact causal order with `PATH1` (`XGKICK`).
+struct MtvuGifSink<'a> {
+    gif_tx: &'a mut SpscProducer<MtvuGifEvent>,
+    shared: &'a MtvuShared,
+    path2_packets_sent: &'a mut u64,
+    disconnected: bool,
+}
+
+impl<'a> MtvuGifSink<'a> {
+    #[inline]
+    fn push_event_blocking(&mut self, ev: MtvuGifEvent) {
+        if self.disconnected {
+            return;
+        }
+        let mut pending = ev;
+        let mut spins = 0u32;
+        loop {
+            match self.gif_tx.try_push(pending) {
+                Ok(was_empty) => {
+                    if was_empty {
+                        self.shared.wake_main.wake_if_parked();
+                    }
+                    return;
+                }
+                Err(PushError::Full(item)) => {
+                    pending = item;
+                    self.shared.wake_main.wake_if_parked();
+                    if spins < WORKER_SPIN_ITERS {
+                        spins += 1;
+                        core::hint::spin_loop();
+                    } else {
+                        self.shared.wake_worker.park_if_still_idle(|| {
+                            !self.gif_tx.is_disconnected() && self.gif_tx.free_slots() == 0
+                        });
+                        spins = 0;
+                    }
+                }
+                Err(PushError::Disconnected(_)) => {
+                    self.disconnected = true;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl VifGifSink for MtvuGifSink<'_> {
+    #[inline]
+    fn set_mskpath3(&mut self, masked: bool) {
+        self.push_event_blocking(MtvuGifEvent::SetMskPath3(masked));
+        self.shared.wake_main.wake_if_parked();
+    }
+
+    #[inline]
+    fn is_path1_or_path2_busy(&self) -> bool {
+        // Prior `PATH1` (`XGKICK`) and `PATH2` (`DIRECT`) are already serialized in `MtvuGifRing`
+        // in strict causal order; Thread 1's packet-boundary barrier guarantees completion before
+        // subsequent packets run.
+        false
+    }
+
+    #[inline]
+    fn is_any_path_busy(&self) -> bool {
+        let flags = self.shared.gif_thread1_flags.load(Ordering::Acquire);
+        (flags & (GIF_FLAG_PAUSED | GIF_FLAG_PATH3_BUSY)) != 0
+    }
+
+    #[inline]
+    fn is_paused(&self) -> bool {
+        (self.shared.gif_thread1_flags.load(Ordering::Acquire) & GIF_FLAG_PAUSED) != 0
+    }
+
+    #[inline]
+    fn can_accept_vif1_direct(&self, is_hl: bool) -> bool {
+        let flags = self.shared.gif_thread1_flags.load(Ordering::Acquire);
+        if (flags & (GIF_FLAG_PAUSED | GIF_FLAG_PATH3_IMAGE)) != 0 {
+            return false;
+        }
+        if !is_hl && (flags & GIF_FLAG_PATH3_BUSY) != 0 && (flags & GIF_FLAG_IMT) == 0 {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn begin_vif1_direct(&mut self, declared_qwc: u32, is_hl: bool) {
+        *self.path2_packets_sent = self.path2_packets_sent.saturating_add(1);
+        self.push_event_blocking(MtvuGifEvent::Path2Begin {
+            declared_qwc,
+            is_hl,
+        });
+    }
+
+    #[inline]
+    fn push_vif1_direct_qwc(&mut self, qwc: Reg128) {
+        self.push_event_blocking(MtvuGifEvent::Path2Qwc(qwc));
+    }
+
+    #[inline]
+    fn finish_vif1_direct(&mut self) {
+        self.push_event_blocking(MtvuGifEvent::Path2End);
+        self.shared.wake_main.wake_if_parked();
+    }
+}
+
+/// Incremental Thread-2 `PATH1` (`XGKICK`) reader matching PS2 hardware BUSCLK (`1` QWC / `2` VU1
+/// cycles) concurrency so `VU1` microprograms that kick an `EOP == 0` setup GIFtag while writing
+/// subsequent chained GIFtags/vertices (such as retail `OSDSYS`) see the exact hardware data.
+#[derive(Copy, Clone, Debug, Default)]
+struct MtvuPath1Reader {
+    active_addr: Option<u16>,
+    queued_addr: Option<u16>,
+    tag_loaded: bool,
+    tag_eop: bool,
+    remaining_payload_qwc: u32,
+    qwc_count: u32,
+    cycle_accum: u32,
+}
+
+impl MtvuPath1Reader {
+    #[inline(always)]
+    const fn is_active(&self) -> bool {
+        self.active_addr.is_some()
+    }
+
+    #[inline(always)]
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Thread-2 private execution state owned exclusively by the `MTVU` worker thread.
+struct MtvuWorkerState {
+    vif1: VifUnit,
+    vu1: VuState,
+    vu1_code_mem: Box<[u8; VU1_DATA_MEM_SIZE]>,
+    vu1_data_mem: Box<[u8; VU1_DATA_MEM_SIZE]>,
+    vu1_code_epoch: u64,
+    staged_words: VecDeque<u32>,
+    path1: MtvuPath1Reader,
+    processed_work_seq: u64,
+    xgkicks_sent: u64,
+    path1_qwc_sent: u64,
+    path2_packets_sent: u64,
+    vu1_cycles_run: u64,
+    vu1_kick_cap_hits: u64,
+    disconnected: bool,
+}
+
+impl MtvuWorkerState {
+    fn from_init(init: MtvuInitState) -> Self {
+        Self {
+            vif1: init.vif1,
+            vu1: init.vu1,
+            vu1_code_mem: init.vu1_code_mem,
+            vu1_data_mem: init.vu1_data_mem,
+            vu1_code_epoch: init.vu1_code_epoch,
+            staged_words: VecDeque::with_capacity(4096),
+            path1: MtvuPath1Reader::default(),
+            processed_work_seq: 0,
+            xgkicks_sent: 0,
+            path1_qwc_sent: 0,
+            path2_packets_sent: 0,
+            vu1_cycles_run: 0,
+            vu1_kick_cap_hits: 0,
+            disconnected: false,
+        }
+    }
+
+    #[inline]
+    fn push_word_or_stage(&mut self, word: u32) {
+        if self.staged_words.is_empty() && self.vif1.push_cpu_fifo_word(word) {
+            return;
+        }
+        if self.staged_words.len() < MAX_STAGED_WORDS {
+            self.staged_words.push_back(word);
+        } else {
+            tracing::warn!(
+                max_words = MAX_STAGED_WORDS,
+                "MTVU VIF1 staging overflow while stalled; dropping word"
+            );
+        }
+    }
+
+    #[inline]
+    fn drain_staged_into_vif1(&mut self) -> bool {
+        let mut moved = false;
+        while let Some(&word) = self.staged_words.front() {
+            if self.vif1.push_cpu_fifo_word(word) {
+                let _ = self.staged_words.pop_front();
+                moved = true;
+            } else {
+                break;
+            }
+        }
+        moved
+    }
+
+    #[inline]
+    fn read_vu1_data_qwc_raw(vu1_data_mem: &[u8; VU1_DATA_MEM_SIZE], qwc_addr: u16) -> Reg128 {
+        let off = usize::from(qwc_addr & VU1_DATA_QWC_MASK) * 16;
+        let d = &vu1_data_mem[off..off + 16];
+        let lo = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+        let hi = u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
+        Reg128::from_u64_pair(lo, hi)
+    }
+
+    /// Initiate or queue a `VU1 XGKICK` `PATH1` transfer on Thread 2, matching hardware
+    /// second-`XGKICK` stall semantics (`ps2tek` `#vupipelining`).
+    fn kick_path1(
+        &mut self,
+        start_qwc: u16,
+        gif_tx: &mut SpscProducer<MtvuGifEvent>,
+        shared: &MtvuShared,
+    ) {
+        let addr = start_qwc & VU1_DATA_QWC_MASK;
+        self.xgkicks_sent = self.xgkicks_sent.saturating_add(1);
+        if self.path1.active_addr.is_none() {
+            self.path1.active_addr = Some(addr);
+            self.path1.tag_loaded = false;
+            self.path1.tag_eop = false;
+            self.path1.remaining_payload_qwc = 0;
+            self.path1.qwc_count = 0;
+            self.path1.cycle_accum = 0;
+            let mut sink = MtvuGifSink {
+                gif_tx,
+                shared,
+                path2_packets_sent: &mut self.path2_packets_sent,
+                disconnected: self.disconnected,
+            };
+            sink.push_event_blocking(MtvuGifEvent::Path1Start);
+            self.disconnected = sink.disconnected;
+        } else {
+            self.path1.queued_addr = Some(addr);
+            if self.vu1.running {
+                self.vu1.xgkick_stall = true;
+            }
+        }
+    }
+
+    /// Advance the active `PATH1` `XGKICK` reader by 1 QWC, pushing `MtvuGifEvent::Path1Qwc` (and
+    /// `Path1End` on `EOP == 1` or `MAX_PATH1_QWC_PER_KICK` truncation) into `MtvuGifRing`.
+    ///
+    /// When `stop_on_zero_tag` is `true` and the reader is at a tag boundary whose QWC is all-zero
+    /// (`NLOOP == 0, EOP == 0`), yields (`returns false`) so following `VIF1`/`VU1` writes can
+    /// populate the continuation GIFtag before consuming it.
+    fn step_path1_one_qwc(
+        &mut self,
+        stop_on_zero_tag: bool,
+        gif_tx: &mut SpscProducer<MtvuGifEvent>,
+        shared: &MtvuShared,
+    ) -> bool {
+        let Some(addr) = self.path1.active_addr else {
+            return false;
+        };
+        if self.disconnected {
+            return false;
+        }
+        let qwc = Self::read_vu1_data_qwc_raw(&self.vu1_data_mem, addr);
+        if !self.path1.tag_loaded && stop_on_zero_tag && qwc == Reg128::ZERO {
+            return false;
+        }
+
+        let next_addr = addr.wrapping_add(1) & VU1_DATA_QWC_MASK;
+        self.path1.active_addr = Some(next_addr);
+        self.path1.qwc_count = self.path1.qwc_count.saturating_add(1);
+        self.path1_qwc_sent = self.path1_qwc_sent.saturating_add(1);
+
+        let mut sink = MtvuGifSink {
+            gif_tx,
+            shared,
+            path2_packets_sent: &mut self.path2_packets_sent,
+            disconnected: self.disconnected,
+        };
+        sink.push_event_blocking(MtvuGifEvent::Path1Qwc(qwc));
+
+        let mut packet_done = false;
+        let mut aborted = false;
+        if !self.path1.tag_loaded {
+            let tag = GifTag::from_qwc(qwc);
+            let nloop = u32::from(tag.nloop);
+            if nloop == 0 {
+                if tag.eop {
+                    packet_done = true;
+                }
+            } else {
+                let nreg = if tag.nregs == 0 {
+                    16u32
+                } else {
+                    u32::from(tag.nregs)
+                };
+                let payload_qwc = match tag.format {
+                    GifDataFormat::Packed => nloop.saturating_mul(nreg),
+                    GifDataFormat::Reglist => nloop.saturating_mul(nreg).div_ceil(2),
+                    GifDataFormat::Image => nloop,
+                };
+                if payload_qwc == 0 {
+                    if tag.eop {
+                        packet_done = true;
+                    }
+                } else {
+                    self.path1.tag_loaded = true;
+                    self.path1.tag_eop = tag.eop;
+                    self.path1.remaining_payload_qwc = payload_qwc;
+                }
+            }
+        } else {
+            self.path1.remaining_payload_qwc = self.path1.remaining_payload_qwc.saturating_sub(1);
+            if self.path1.remaining_payload_qwc == 0 {
+                self.path1.tag_loaded = false;
+                if self.path1.tag_eop {
+                    packet_done = true;
+                }
+            }
+        }
+
+        if !packet_done && self.path1.qwc_count >= MAX_PATH1_QWC_PER_KICK {
+            tracing::warn!(
+                max_qwc = MAX_PATH1_QWC_PER_KICK,
+                addr = next_addr,
+                "MTVU XGKICK hit safety QWC limit without EOP; truncating PATH1 packet"
+            );
+            packet_done = true;
+            aborted = true;
+        }
+
+        if packet_done {
+            sink.push_event_blocking(MtvuGifEvent::Path1End { aborted });
+            shared.wake_main.wake_if_parked();
+            self.path1.tag_loaded = false;
+            self.path1.tag_eop = false;
+            self.path1.remaining_payload_qwc = 0;
+            self.path1.qwc_count = 0;
+            if let Some(queued) = self.path1.queued_addr.take() {
+                self.path1.active_addr = Some(queued);
+                self.vu1.xgkick_stall = false;
+                sink.push_event_blocking(MtvuGifEvent::Path1Start);
+            } else {
+                self.path1.active_addr = None;
+                self.vu1.xgkick_stall = false;
+            }
+        }
+
+        self.disconnected = sink.disconnected;
+        true
+    }
+
+    /// Drain ready `PATH1` QWCs into `MtvuGifRing`. When `force_close` is `false`, stops cleanly
+    /// if an `EOP == 0` continuation arrives at an all-zero QWC awaiting later writes; when
+    /// `force_close` is `true`, drains through `EOP == 1` or `MAX_PATH1_QWC_PER_KICK`.
+    fn drain_path1(
+        &mut self,
+        force_close: bool,
+        gif_tx: &mut SpscProducer<MtvuGifEvent>,
+        shared: &MtvuShared,
+    ) {
+        let mut steps = 0u32;
+        while self.path1.is_active() && !self.disconnected && steps <= MAX_PATH1_QWC_PER_KICK + 1 {
+            if !self.step_path1_one_qwc(!force_close, gif_tx, shared) {
+                break;
+            }
+            steps = steps.saturating_add(1);
+        }
+    }
+
+    /// Run `VU1` microprogram until `E`-bit halt or `MAX_MTVU_CYCLES_PER_KICK` safety bound,
+    /// pacing active `XGKICK` (`PATH1`) reads at exact hardware BUSCLK (`1` QWC / `2` VU1 cycles)
+    /// while `VU1` runs concurrently.
+    fn run_vu1_to_completion<R: VuMicroRunner>(
+        &mut self,
+        vu_runner: &mut R,
+        gif_tx: &mut SpscProducer<MtvuGifEvent>,
+        shared: &MtvuShared,
+    ) {
+        let mut kick_cycles = 0u32;
+        while self.vu1.running && kick_cycles < MAX_MTVU_CYCLES_PER_KICK && !self.disconnected {
+            // If `VU1` is stalled on a second `XGKICK`, step the active first `XGKICK` until it
+            // finishes (`EOP == 1` or cap), promoting the queued kick and releasing `xgkick_stall`.
+            if self.vu1.xgkick_stall {
+                if !self.path1.is_active() {
+                    self.vu1.xgkick_stall = false;
+                } else {
+                    let mut guard = 0u32;
+                    while self.vu1.xgkick_stall
+                        && self.path1.is_active()
+                        && !self.disconnected
+                        && guard <= MAX_PATH1_QWC_PER_KICK
+                    {
+                        let _ = self.step_path1_one_qwc(false, gif_tx, shared);
+                        guard = guard.saturating_add(1);
+                    }
+                    if self.vu1.xgkick_stall {
+                        break;
+                    }
+                }
+            }
+
+            // Full-speed `4096`-cycle chunks when `PATH1` is idle; exact `2`-cycle BUSCLK beats
+            // while an `XGKICK` streams concurrently with `VU1` writes to `vu1_data_mem`.
+            let chunk_cap = if self.path1.is_active() {
+                2
+            } else {
+                MTVU_VU1_CHUNK_CYCLES
+            };
+            let budget = chunk_cap.min(MAX_MTVU_CYCLES_PER_KICK - kick_cycles);
+            let io = VuMicroIo {
+                vif_top: self.vif1.top,
+                vif_itop: self.vif1.itop,
+                is_vu1: true,
+            };
+            let (ran, outcome) = vu_runner.run_vu_cycles(
+                VuUnit::Vu1,
+                &mut self.vu1,
+                self.vu1_code_mem.as_slice(),
+                self.vu1_data_mem.as_mut_slice(),
+                self.vu1_code_epoch,
+                io,
+                budget,
+            );
+            kick_cycles = kick_cycles.saturating_add(ran);
+            self.vu1_cycles_run = self.vu1_cycles_run.saturating_add(u64::from(ran));
+
+            if self.path1.is_active() && ran > 0 {
+                self.path1.cycle_accum = self.path1.cycle_accum.saturating_add(ran);
+                while self.path1.cycle_accum >= 2 && self.path1.is_active() && !self.disconnected {
+                    self.path1.cycle_accum -= 2;
+                    if !self.step_path1_one_qwc(true, gif_tx, shared) {
+                        break;
+                    }
+                }
+            }
+
+            if let Some(addr) = outcome.xgkick_addr {
+                self.kick_path1(addr, gif_tx, shared);
+            }
+            if ran == 0 {
+                break;
+            }
+        }
+        if self.vu1.running && kick_cycles >= MAX_MTVU_CYCLES_PER_KICK {
+            self.vu1_kick_cap_hits = self.vu1_kick_cap_hits.saturating_add(1);
+            tracing::warn!(
+                tpc = format_args!("0x{:03X}", self.vu1.tpc),
+                cap = MAX_MTVU_CYCLES_PER_KICK,
+                "MTVU VU1 kick exceeded cycle cap; yielding to command loop"
+            );
+        }
+        if !self.vu1.running && self.path1.is_active() {
+            // Drain all ready valid QWCs of the completed microprogram's `XGKICK` immediately,
+            // while pausing cleanly if an `EOP == 0` continuation tag is still zeroed awaiting
+            // following `VIF1`/`VU1` data.
+            self.drain_path1(false, gif_tx, shared);
+        }
+    }
+
+    /// Advance `VIF1` and `VU1` until quiescent (idle, needs more FIFO input, stalled on
+    /// `VIS`/`VSS`/`VFS`/`ER0`/`ER1`, or waiting on Thread 1's `GIF` `VGW`).
+    fn step_vif1_and_vu1<R: VuMicroRunner>(
+        &mut self,
+        vu_runner: &mut R,
+        gif_tx: &mut SpscProducer<MtvuGifEvent>,
+        shared: &MtvuShared,
+    ) {
+        for _ in 0..MAX_VIF_VU_STEP_ITERS {
+            if self.disconnected {
+                break;
+            }
+            let moved = self.drain_staged_into_vif1();
+
+            let raised_irq = {
+                let mut sink = MtvuGifSink {
+                    gif_tx,
+                    shared,
+                    path2_packets_sent: &mut self.path2_packets_sent,
+                    disconnected: self.disconnected,
+                };
+                let irq = self.vif1.step_with_sink(
+                    &mut self.vu1,
+                    self.vu1_code_mem.as_mut_slice(),
+                    self.vu1_data_mem.as_mut_slice(),
+                    Some(&mut sink),
+                );
+                self.disconnected = sink.disconnected;
+                irq
+            };
+            if raised_irq {
+                shared.vif1_irq_pending.store(true, Ordering::Release);
+            }
+            if self.vif1.take_micro_mem_written() {
+                self.vu1_code_epoch = self.vu1_code_epoch.wrapping_add(1);
+            }
+            if !self.vu1.running && self.path1.is_active() {
+                self.drain_path1(false, gif_tx, shared);
+            }
+
+            if self.vu1.running {
+                self.run_vu1_to_completion(vu_runner, gif_tx, shared);
+                // If `vu1` hit the single-kick cap and is still running, yield back to cmd loop so
+                // `FBRST` / `Shutdown` can be processed without spinning.
+                if self.vu1.running {
+                    break;
+                }
+                // `vu1` halted: loop once more so `VIF1` can resume any pending `MSCAL`/`FLUSH`/`MPG`.
+                continue;
+            }
+
+            if self.vif1.is_stalled() || self.vif1.is_waiting_on_gif() {
+                break;
+            }
+            if !moved && self.staged_words.is_empty() {
+                break;
+            }
+        }
+    }
+
+    fn apply_vu1_mem_write(&mut self, offset: u16, len: u8, data: Reg128) {
+        let off = usize::from(offset);
+        let bytes = data.0.to_le_bytes();
+        let (slice, is_micro) = if off < VU1_DATA_MEM_SIZE {
+            (self.vu1_code_mem.as_mut_slice(), true)
+        } else {
+            (self.vu1_data_mem.as_mut_slice(), false)
+        };
+        let local = off & (VU1_DATA_MEM_SIZE - 1);
+        let copy_len = usize::from(len).min(16).min(VU1_DATA_MEM_SIZE - local);
+        slice[local..local + copy_len].copy_from_slice(&bytes[..copy_len]);
+        if is_micro {
+            self.vu1_code_epoch = self.vu1_code_epoch.wrapping_add(1);
+        }
+    }
+
+    fn fill_snapshot<R: VuMicroRunner>(&self, vu_runner: &R, dst: &mut MtvuSnapshot) {
+        dst.vif1 = self.vif1.clone();
+        dst.vu1 = self.vu1.clone();
+        dst.vu1_code_mem
+            .copy_from_slice(self.vu1_code_mem.as_slice());
+        dst.vu1_data_mem
+            .copy_from_slice(self.vu1_data_mem.as_slice());
+        dst.vu1_code_epoch = self.vu1_code_epoch;
+        dst.xgkicks_sent = self.xgkicks_sent;
+        dst.path1_qwc_sent = self.path1_qwc_sent;
+        dst.path2_packets_sent = self.path2_packets_sent;
+        dst.vu1_cycles_run = self.vu1_cycles_run;
+        dst.vu1_kick_cap_hits = self.vu1_kick_cap_hits;
+        dst.vu1_telemetry = vu_runner.vu1_telemetry();
+    }
+}
+
+fn worker_loop<R: VuMicroRunner>(
+    init: MtvuInitState,
+    mut cmd_rx: SpscConsumer<MtvuCmd>,
+    mut gif_tx: SpscProducer<MtvuGifEvent>,
+    mut ack_tx: SpscProducer<(u64, Box<MtvuSnapshot>)>,
+    shared: Arc<MtvuShared>,
+    mut vu_runner: R,
+) {
+    let _alive_guard = WorkerAliveGuard {
+        shared: Arc::clone(&shared),
+    };
+    shared.wake_worker.register_sleeper(thread::current());
+
+    let mut state = MtvuWorkerState::from_init(init);
+    let mut spins = 0u32;
+    let mut last_gif_flags = shared.gif_thread1_flags.load(Ordering::Acquire);
+
+    loop {
+        if let Some(cmd) = cmd_rx.try_pop() {
+            spins = 0;
+            match cmd {
+                MtvuCmd::PushVif1Qwc { qwc, work_seq } => {
+                    for &w in qwc.u32_lanes() {
+                        state.push_word_or_stage(w);
+                    }
+                    state.processed_work_seq = work_seq;
+                    state.step_vif1_and_vu1(&mut vu_runner, &mut gif_tx, &shared);
+                }
+                MtvuCmd::PushVif1Tte { lo, hi, work_seq } => {
+                    state.push_word_or_stage(lo);
+                    state.push_word_or_stage(hi);
+                    state.processed_work_seq = work_seq;
+                    state.step_vif1_and_vu1(&mut vu_runner, &mut gif_tx, &shared);
+                }
+                MtvuCmd::PushVif1Word { word, work_seq } => {
+                    state.push_word_or_stage(word);
+                    state.processed_work_seq = work_seq;
+                    state.step_vif1_and_vu1(&mut vu_runner, &mut gif_tx, &shared);
+                }
+                MtvuCmd::WriteVif1Reg {
+                    paddr,
+                    val,
+                    work_seq,
+                } => {
+                    state.vif1.write32(paddr, val);
+                    if (paddr & 0x03F0) == 0x010 && (val & 0x01) != 0 {
+                        // `VIF1_FBRST.RST`: discard any overflow staged words as well.
+                        state.staged_words.clear();
+                    }
+                    state.processed_work_seq = work_seq;
+                    state.step_vif1_and_vu1(&mut vu_runner, &mut gif_tx, &shared);
+                }
+                MtvuCmd::WriteVu1Mem {
+                    offset,
+                    len,
+                    data,
+                    work_seq,
+                } => {
+                    state.apply_vu1_mem_write(offset, len, data);
+                    state.processed_work_seq = work_seq;
+                    if state.path1.is_active() && !state.vu1.running {
+                        state.drain_path1(false, &mut gif_tx, &shared);
+                    }
+                }
+                MtvuCmd::StartVu1Cmsar1 { tpc, work_seq } => {
+                    state.vu1.cmsar1 = tpc;
+                    if !state.vu1.running {
+                        state.vu1.start_micro(tpc, VU1_TPC_MASK);
+                    }
+                    state.processed_work_seq = work_seq;
+                    state.step_vif1_and_vu1(&mut vu_runner, &mut gif_tx, &shared);
+                }
+                MtvuCmd::Vu1Fbrst { val, work_seq } => {
+                    if (val & 0x0100) != 0 {
+                        state.vu1.running = false;
+                    }
+                    if (val & 0x0200) != 0 {
+                        state.vu1.reset_unit();
+                        if state.path1.is_active() {
+                            let mut sink = MtvuGifSink {
+                                gif_tx: &mut gif_tx,
+                                shared: &shared,
+                                path2_packets_sent: &mut state.path2_packets_sent,
+                                disconnected: state.disconnected,
+                            };
+                            sink.push_event_blocking(MtvuGifEvent::Path1End { aborted: true });
+                            shared.wake_main.wake_if_parked();
+                            state.disconnected = sink.disconnected;
+                            state.path1.reset();
+                        }
+                    }
+                    state.processed_work_seq = work_seq;
+                    state.step_vif1_and_vu1(&mut vu_runner, &mut gif_tx, &shared);
+                }
+                MtvuCmd::Sync { seq, mut buf } => {
+                    state.step_vif1_and_vu1(&mut vu_runner, &mut gif_tx, &shared);
+                    state.fill_snapshot(&vu_runner, &mut buf);
+                    shared
+                        .completed_work_seq
+                        .store(state.processed_work_seq, Ordering::Release);
+                    let mut pending = (seq, buf);
+                    loop {
+                        match ack_tx.try_push(pending) {
+                            Ok(_) => {
+                                shared.wake_main.wake_if_parked();
+                                break;
+                            }
+                            Err(PushError::Full(item)) => {
+                                pending = item;
+                                shared.wake_main.wake_if_parked();
+                                core::hint::spin_loop();
+                            }
+                            Err(PushError::Disconnected(_)) => {
+                                state.disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                MtvuCmd::Shutdown => break,
+            }
+
+            if state.disconnected {
+                break;
+            }
+            if cmd_rx.is_empty() && !state.vu1.running {
+                shared
+                    .completed_work_seq
+                    .store(state.processed_work_seq, Ordering::Release);
+            }
+            continue;
+        }
+
+        // If `VIF1` was previously blocked on `VGW` and Thread 1 updated `GIF` pause/PATH3/IMT
+        // status flags, re-step cleanly before parking.
+        let cur_gif_flags = shared.gif_thread1_flags.load(Ordering::Acquire);
+        if state.vif1.is_waiting_on_gif() && cur_gif_flags != last_gif_flags {
+            last_gif_flags = cur_gif_flags;
+            state.step_vif1_and_vu1(&mut vu_runner, &mut gif_tx, &shared);
+            shared
+                .completed_work_seq
+                .store(state.processed_work_seq, Ordering::Release);
+            continue;
+        }
+
+        if cmd_rx.is_disconnected() || gif_tx.is_disconnected() || ack_tx.is_disconnected() {
+            break;
+        }
+
+        if spins < WORKER_SPIN_ITERS {
+            spins += 1;
+            core::hint::spin_loop();
+        } else {
+            shared
+                .completed_work_seq
+                .store(state.processed_work_seq, Ordering::Release);
+            shared.wake_worker.park_if_still_idle(|| {
+                let gif_changed = state.vif1.is_waiting_on_gif()
+                    && shared.gif_thread1_flags.load(Ordering::Acquire) != last_gif_flags;
+                !gif_changed
+                    && cmd_rx.is_empty()
+                    && !cmd_rx.is_disconnected()
+                    && !gif_tx.is_disconnected()
+            });
+            spins = 0;
+        }
+    }
+}
+
+/// Thread-1 handle owning the `MTVU` worker thread and lock-free SPSC ring endpoints.
+///
+/// Concrete (non-generic, `0` `unsafe`, `0` `dyn Trait`) so [`crate::bus::Bus`] holds
+/// `Option<MtvuHandle>` cleanly without creating a crate dependency on `ps2-jit`.
+pub struct MtvuHandle {
+    cmd_tx: SpscProducer<MtvuCmd>,
+    gif_rx: SpscConsumer<MtvuGifEvent>,
+    ack_rx: SpscConsumer<(u64, Box<MtvuSnapshot>)>,
+    shared: Arc<MtvuShared>,
+    join_handle: Option<JoinHandle<()>>,
+    /// Single pre-allocated recycled snapshot buffer (zero allocations per `sync_mtvu`).
+    recycle_snapshot: Option<Box<MtvuSnapshot>>,
+    submitted_work_seq: u64,
+    next_sync_seq: u64,
+    /// `true` while draining an active `PATH1` (`XGKICK`) burst from `gif_rx`.
+    in_path1_burst: bool,
+    /// `true` while draining an active `PATH2` (`DIRECT`/`DIRECTHL`) burst from `gif_rx`.
+    in_path2_burst: bool,
+    pub stats: MtvuStats,
+}
+
+/// Read-only [`DmaFifoSink`] view used by `Bus::can_any_fifo_dma_progress(&self)` to query
+/// `DMAC D1` readiness without mutable access.
+pub(crate) struct MtvuQuerySink<'a>(pub &'a MtvuHandle);
+
+impl DmaFifoSink for MtvuQuerySink<'_> {
+    #[inline(always)]
+    fn supports_tte(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn can_accept_qwc(&self) -> bool {
+        self.0.is_worker_alive() && self.0.cmd_tx.free_slots() >= 1
+    }
+
+    #[inline(always)]
+    fn push_dma_qwc(&mut self, _qwc: Reg128) {}
+
+    #[inline(always)]
+    fn can_accept_tte(&self) -> bool {
+        self.0.is_worker_alive() && self.0.cmd_tx.free_slots() >= 1
+    }
+
+    #[inline(always)]
+    fn push_dma_tte(&mut self, _lo: u32, _hi: u32) {}
+}
+
+/// Static-dispatch [`DmaFifoSink`] adapter feeding `DMAC D1` (`VIF1` `DIR == 1`) directly into
+/// [`MtvuHandle`]'s lock-free `MtvuCmdRing` on Thread 1.
+pub(crate) struct MtvuDmaSink<'a> {
+    pub handle: &'a mut MtvuHandle,
+    pub pushed_any: bool,
+}
+
+impl DmaFifoSink for MtvuDmaSink<'_> {
+    #[inline(always)]
+    fn supports_tte(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn can_accept_qwc(&self) -> bool {
+        self.handle.is_worker_alive() && self.handle.cmd_tx.free_slots() >= 1
+    }
+
+    #[inline]
+    fn push_dma_qwc(&mut self, qwc: Reg128) {
+        self.handle.push_vif1_qwc_nonblocking_hint(qwc);
+        self.pushed_any = true;
+    }
+
+    #[inline(always)]
+    fn can_accept_tte(&self) -> bool {
+        self.handle.is_worker_alive() && self.handle.cmd_tx.free_slots() >= 1
+    }
+
+    #[inline]
+    fn push_dma_tte(&mut self, lo: u32, hi: u32) {
+        self.handle.push_vif1_tte_nonblocking_hint(lo, hi);
+        self.pushed_any = true;
+    }
+}
+
+impl MtvuHandle {
+    /// Spawn Thread 2 (`ps2-mtvu`) executing `VIF1` + `VU1` with the statically monomorphized
+    /// runner constructed by `make_runner` on Thread 2.
+    pub fn spawn<R, F>(make_runner: F, init: MtvuInitState) -> std::io::Result<Self>
+    where
+        R: VuMicroRunner,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        let wake_worker = Arc::new(ThreadWakeSignal::new_unbound());
+        let wake_main = Arc::new(ThreadWakeSignal::new(thread::current()));
+
+        let (cmd_tx, cmd_rx) = spsc_channel_with_wakes::<MtvuCmd>(
+            MTVU_CMD_RING_CAP,
+            Some(Arc::clone(&wake_worker)),
+            Some(Arc::clone(&wake_main)),
+        );
+        let (gif_tx, gif_rx) = spsc_channel_with_wakes::<MtvuGifEvent>(
+            MTVU_GIF_RING_CAP,
+            Some(Arc::clone(&wake_main)),
+            Some(Arc::clone(&wake_worker)),
+        );
+        let (ack_tx, ack_rx) = spsc_channel_with_wakes::<(u64, Box<MtvuSnapshot>)>(
+            MTVU_ACK_RING_CAP,
+            Some(Arc::clone(&wake_main)),
+            Some(Arc::clone(&wake_worker)),
+        );
+
+        let shared = Arc::new(MtvuShared {
+            wake_worker: Arc::clone(&wake_worker),
+            wake_main: Arc::clone(&wake_main),
+            completed_work_seq: CachePadded::new(AtomicU64::new(0)),
+            vif1_irq_pending: CachePadded::new(AtomicBool::new(false)),
+            gif_thread1_flags: CachePadded::new(AtomicU8::new(0)),
+            worker_alive: CachePadded::new(AtomicBool::new(true)),
+        });
+
+        let thread_shared = Arc::clone(&shared);
+        let join_handle = thread::Builder::new()
+            .name("ps2-mtvu".to_owned())
+            .spawn(move || {
+                let runner = make_runner();
+                worker_loop(init, cmd_rx, gif_tx, ack_tx, thread_shared, runner);
+            })?;
+        wake_worker.register_sleeper(join_handle.thread().clone());
+
+        Ok(Self {
+            cmd_tx,
+            gif_rx,
+            ack_rx,
+            shared,
+            join_handle: Some(join_handle),
+            recycle_snapshot: Some(MtvuSnapshot::new_zeroed()),
+            submitted_work_seq: 0,
+            next_sync_seq: 1,
+            in_path1_burst: false,
+            in_path2_burst: false,
+            stats: MtvuStats::default(),
+        })
+    }
+
+    #[inline(always)]
+    pub fn is_worker_alive(&self) -> bool {
+        self.shared.worker_alive.load(Ordering::Acquire) && !self.cmd_tx.is_disconnected()
+    }
+
+    #[inline(always)]
+    pub fn has_inflight_work(&mut self) -> bool {
+        self.submitted_work_seq != self.shared.completed_work_seq.load(Ordering::Acquire)
+            || !self.gif_rx.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn has_gif_events(&mut self) -> bool {
+        !self.gif_rx.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn take_vif1_irq(&self) -> bool {
+        self.shared.vif1_irq_pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// Publish Thread 1's `GifUnit` pause / `PATH3` / `IMT` status bits to Thread 2's `MtvuGifSink`.
+    #[inline(always)]
+    pub fn publish_gif_flags(&self, flags: u8) {
+        let prev = self.shared.gif_thread1_flags.swap(flags, Ordering::Release);
+        if prev != flags {
+            self.shared.wake_worker.wake_if_parked();
+        }
+    }
+
+    /// Wake Thread 2 if it parked (called at burst boundaries such as DMA completion or sync).
+    #[inline(always)]
+    pub fn wake_worker_burst(&self) {
+        self.shared.wake_worker.wake_if_parked();
+    }
+
+    #[inline]
+    fn next_work_seq(&mut self) -> u64 {
+        self.submitted_work_seq = self.submitted_work_seq.wrapping_add(1);
+        self.stats.cmds_pushed = self.stats.cmds_pushed.saturating_add(1);
+        self.submitted_work_seq
+    }
+
+    #[inline]
+    fn push_vif1_qwc_nonblocking_hint(&mut self, qwc: Reg128) {
+        let work_seq = self.next_work_seq();
+        if let Ok(was_empty) = self.cmd_tx.try_push(MtvuCmd::PushVif1Qwc { qwc, work_seq }) {
+            if was_empty {
+                self.shared.wake_worker.wake_if_parked();
+            }
+        }
+    }
+
+    #[inline]
+    fn push_vif1_tte_nonblocking_hint(&mut self, lo: u32, hi: u32) {
+        let work_seq = self.next_work_seq();
+        if let Ok(was_empty) = self
+            .cmd_tx
+            .try_push(MtvuCmd::PushVif1Tte { lo, hi, work_seq })
+        {
+            if was_empty {
+                self.shared.wake_worker.wake_if_parked();
+            }
+        }
+    }
+
+    /// Push a command into `MtvuCmdRing`, pumping `drain_gif` on any backpressure so circular wait
+    /// with `MtvuGifRing` is impossible, and aborting cleanly if Thread 2 disconnects.
+    pub(crate) fn push_cmd_with_drain(
+        &mut self,
+        cmd: MtvuCmd,
+        wake_burst: bool,
+        mut pump_gif: impl FnMut(&mut Self),
+    ) -> bool {
+        let mut pending = cmd;
+        let mut spins = 0u32;
+        loop {
+            match self.cmd_tx.try_push(pending) {
+                Ok(was_empty) => {
+                    if was_empty || wake_burst {
+                        self.shared.wake_worker.wake_if_parked();
+                    }
+                    return true;
+                }
+                Err(PushError::Full(item)) => {
+                    pending = item;
+                    self.shared.wake_worker.wake_if_parked();
+                    pump_gif(self);
+                    if !self.is_worker_alive() {
+                        return false;
+                    }
+                    if spins < 64 {
+                        spins += 1;
+                        core::hint::spin_loop();
+                    } else {
+                        let shared = Arc::clone(&self.shared);
+                        let cmd_tx = &self.cmd_tx;
+                        let gif_rx = &mut self.gif_rx;
+                        shared.wake_main.park_if_still_idle(|| {
+                            shared.worker_alive.load(Ordering::Acquire)
+                                && !cmd_tx.is_disconnected()
+                                && cmd_tx.free_slots() == 0
+                                && gif_rx.is_empty()
+                        });
+                        spins = 0;
+                    }
+                }
+                Err(PushError::Disconnected(_)) => return false,
+            }
+        }
+    }
+
+    /// Enqueue a 128-bit `VIF1_FIFO` write asynchronously.
+    pub(crate) fn push_vif1_qwc(&mut self, qwc: Reg128, pump_gif: impl FnMut(&mut Self)) {
+        let work_seq = self.next_work_seq();
+        let _ = self.push_cmd_with_drain(MtvuCmd::PushVif1Qwc { qwc, work_seq }, false, pump_gif);
+    }
+
+    /// Enqueue a 32-bit `VIF1_FIFO` write asynchronously.
+    pub(crate) fn push_vif1_word(&mut self, word: u32, pump_gif: impl FnMut(&mut Self)) {
+        let work_seq = self.next_work_seq();
+        let _ = self.push_cmd_with_drain(MtvuCmd::PushVif1Word { word, work_seq }, false, pump_gif);
+    }
+
+    /// Enqueue a `VIF1` register write (`ERR`/`MARK`/`FBRST.STC`) asynchronously in stream order.
+    pub(crate) fn push_vif1_reg(
+        &mut self,
+        paddr: u32,
+        val: u32,
+        wake_burst: bool,
+        pump_gif: impl FnMut(&mut Self),
+    ) {
+        let work_seq = self.next_work_seq();
+        let _ = self.push_cmd_with_drain(
+            MtvuCmd::WriteVif1Reg {
+                paddr,
+                val,
+                work_seq,
+            },
+            wake_burst,
+            pump_gif,
+        );
+    }
+
+    /// Enqueue an EE direct write to `VU1` Micro/Data Memory (`offset` in `0..0x8000`) asynchronously.
+    pub(crate) fn push_vu1_mem_write(
+        &mut self,
+        offset: u16,
+        len: u8,
+        data: Reg128,
+        pump_gif: impl FnMut(&mut Self),
+    ) {
+        let work_seq = self.next_work_seq();
+        let _ = self.push_cmd_with_drain(
+            MtvuCmd::WriteVu1Mem {
+                offset,
+                len,
+                data,
+                work_seq,
+            },
+            false,
+            pump_gif,
+        );
+    }
+
+    /// Enqueue `CTC2 $31` (`CMSAR1`) `VU1` start asynchronously and wake Thread 2 immediately.
+    pub(crate) fn push_start_vu1_cmsar1(&mut self, tpc: u16, pump_gif: impl FnMut(&mut Self)) {
+        let work_seq = self.next_work_seq();
+        let _ = self.push_cmd_with_drain(MtvuCmd::StartVu1Cmsar1 { tpc, work_seq }, true, pump_gif);
+    }
+
+    /// Enqueue `CTC2 $28` (`VU1` force-break/reset) and wake Thread 2 immediately.
+    pub(crate) fn push_vu1_fbrst(&mut self, val: u16, pump_gif: impl FnMut(&mut Self)) {
+        let work_seq = self.next_work_seq();
+        let _ = self.push_cmd_with_drain(MtvuCmd::Vu1Fbrst { val, work_seq }, true, pump_gif);
+    }
+
+    /// Drain ready events from `MtvuGifRing` into `gif` while enforcing the **Packet-Boundary
+    /// Barrier** (`PATH1` <-> `PATH2` <-> `MSKPATH3` strict causal ordering).
+    ///
+    /// Returns `(any_pushed_to_gif, blocked_on_barrier_or_full)`.
+    pub(crate) fn drain_gif_events_into(&mut self, gif: &mut GifUnit) -> (bool, bool) {
+        let mut pushed_any = false;
+        let mut blocked = false;
+        let mut popped_count = 0u32;
+
+        while let Some(&ev) = self.gif_rx.peek() {
+            match ev {
+                MtvuGifEvent::Path1Start => {
+                    if gif.is_path2_busy() || self.in_path2_burst {
+                        blocked = true;
+                        break;
+                    }
+                    let _ = self.gif_rx.try_pop();
+                    self.in_path1_burst = true;
+                    popped_count += 1;
+                }
+                MtvuGifEvent::Path1Qwc(qwc) => {
+                    if !gif.can_accept_path1_qwc() {
+                        blocked = true;
+                        break;
+                    }
+                    let _ = self.gif_rx.try_pop();
+                    let _ = gif.push_path1_qwc(qwc);
+                    pushed_any = true;
+                    popped_count += 1;
+                }
+                MtvuGifEvent::Path1End { aborted } => {
+                    let _ = self.gif_rx.try_pop();
+                    if aborted {
+                        gif.abort_truncated_path1_queue();
+                    }
+                    self.in_path1_burst = false;
+                    popped_count += 1;
+                }
+                MtvuGifEvent::Path2Begin {
+                    declared_qwc,
+                    is_hl,
+                } => {
+                    if gif.is_path1_busy() || self.in_path1_burst {
+                        blocked = true;
+                        break;
+                    }
+                    let _ = self.gif_rx.try_pop();
+                    gif.begin_vif1_direct(declared_qwc, is_hl);
+                    self.in_path2_burst = true;
+                    pushed_any = true;
+                    popped_count += 1;
+                }
+                MtvuGifEvent::Path2Qwc(qwc) => {
+                    if !gif.can_accept_path2_qwc() {
+                        blocked = true;
+                        break;
+                    }
+                    let _ = self.gif_rx.try_pop();
+                    gif.push_vif1_direct_qwc(qwc);
+                    pushed_any = true;
+                    popped_count += 1;
+                }
+                MtvuGifEvent::Path2End => {
+                    let _ = self.gif_rx.try_pop();
+                    gif.finish_vif1_direct();
+                    self.in_path2_burst = false;
+                    popped_count += 1;
+                }
+                MtvuGifEvent::SetMskPath3(masked) => {
+                    if gif.is_path1_or_path2_busy() || self.in_path1_burst || self.in_path2_burst {
+                        blocked = true;
+                        break;
+                    }
+                    let _ = self.gif_rx.try_pop();
+                    gif.m3p_vif1 = masked;
+                    pushed_any = true;
+                    popped_count += 1;
+                }
+            }
+        }
+
+        if popped_count > 0 {
+            // Wake Thread 2 in case it was parked waiting on `MtvuGifRing` free slots.
+            self.shared.wake_worker.wake_if_parked();
+        }
+        (pushed_any, blocked)
+    }
+
+    /// Execute a hard lock-free synchronization barrier with Thread 2, continuously pumping
+    /// `MtvuGifRing` via `pump_gif` while waiting (breaking circular wait), and invoke `apply`
+    /// with the returned [`MtvuSnapshot`] before recycling the buffer for future syncs.
+    pub(crate) fn sync_and_apply(
+        &mut self,
+        reason: MtvuSyncReason,
+        mut pump_gif: impl FnMut(&mut Self),
+        apply: impl FnOnce(&MtvuSnapshot),
+    ) {
+        if !self.is_worker_alive() {
+            pump_gif(self);
+            return;
+        }
+
+        let start = Instant::now();
+        self.stats.sync_total = self.stats.sync_total.saturating_add(1);
+        match reason {
+            MtvuSyncReason::Vu1MemRead => {
+                self.stats.sync_vu1_mem_read = self.stats.sync_vu1_mem_read.saturating_add(1);
+            }
+            MtvuSyncReason::Vif1RegRead => {
+                self.stats.sync_vif1_reg_read = self.stats.sync_vif1_reg_read.saturating_add(1);
+            }
+            MtvuSyncReason::Cfc2VpuStat => {
+                self.stats.sync_cfc2_vpu_stat = self.stats.sync_cfc2_vpu_stat.saturating_add(1);
+            }
+            MtvuSyncReason::D1Readback => {
+                self.stats.sync_d1_readback = self.stats.sync_d1_readback.saturating_add(1);
+            }
+            MtvuSyncReason::GifPath3OrReg => {
+                self.stats.sync_gif_path3_or_reg =
+                    self.stats.sync_gif_path3_or_reg.saturating_add(1);
+            }
+            MtvuSyncReason::GsPrivileged => {
+                self.stats.sync_gs_privileged = self.stats.sync_gs_privileged.saturating_add(1);
+            }
+            MtvuSyncReason::Vif1Control => {
+                self.stats.sync_vif1_ctrl = self.stats.sync_vif1_ctrl.saturating_add(1);
+            }
+            MtvuSyncReason::VBlank => {
+                self.stats.sync_vblank = self.stats.sync_vblank.saturating_add(1);
+            }
+            MtvuSyncReason::Explicit => {
+                self.stats.sync_explicit = self.stats.sync_explicit.saturating_add(1);
+            }
+        }
+
+        let seq = self.next_sync_seq;
+        self.next_sync_seq = self.next_sync_seq.wrapping_add(1);
+        let buf = self
+            .recycle_snapshot
+            .take()
+            .unwrap_or_else(MtvuSnapshot::new_zeroed);
+
+        if !self.push_cmd_with_drain(MtvuCmd::Sync { seq, buf }, true, &mut pump_gif) {
+            pump_gif(self);
+            return;
+        }
+
+        let mut spins = 0u32;
+        loop {
+            pump_gif(self);
+            if let Some((ack_seq, snap)) = self.ack_rx.try_pop() {
+                if ack_seq == seq {
+                    self.stats.xgkicks_sent = snap.xgkicks_sent;
+                    self.stats.path1_qwc_sent = snap.path1_qwc_sent;
+                    self.stats.path2_packets_sent = snap.path2_packets_sent;
+                    self.stats.vu1_cycles_run = snap.vu1_cycles_run;
+                    self.stats.vu1_kick_cap_hits = snap.vu1_kick_cap_hits;
+                    self.stats.vu1_telemetry = snap.vu1_telemetry;
+                    apply(&snap);
+                    self.recycle_snapshot = Some(snap);
+                    break;
+                }
+                self.recycle_snapshot = Some(snap);
+            }
+
+            if !self.is_worker_alive() && self.ack_rx.is_empty() {
+                break;
+            }
+
+            if spins < 128 {
+                spins += 1;
+                core::hint::spin_loop();
+            } else {
+                self.shared.wake_worker.wake_if_parked();
+                let shared = Arc::clone(&self.shared);
+                let cmd_tx = &self.cmd_tx;
+                let ack_rx = &mut self.ack_rx;
+                let gif_rx = &mut self.gif_rx;
+                shared.wake_main.park_if_still_idle(|| {
+                    shared.worker_alive.load(Ordering::Acquire)
+                        && !cmd_tx.is_disconnected()
+                        && ack_rx.is_empty()
+                        && gif_rx.is_empty()
+                });
+                spins = 0;
+            }
+        }
+
+        pump_gif(self);
+        self.stats.sync_wait_ns = self
+            .stats
+            .sync_wait_ns
+            .saturating_add(start.elapsed().as_nanos() as u64);
+    }
+}
+
+impl Drop for MtvuHandle {
+    fn drop(&mut self) {
+        if self.is_worker_alive() {
+            let mut pending = MtvuCmd::Shutdown;
+            for _ in 0..4096 {
+                match self.cmd_tx.try_push(pending) {
+                    Ok(_) | Err(PushError::Disconnected(_)) => break,
+                    Err(PushError::Full(cmd)) => {
+                        pending = cmd;
+                        while self.gif_rx.try_pop().is_some() {}
+                        self.shared.wake_worker.wake_unconditional();
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            self.shared.wake_worker.wake_unconditional();
+        }
+        // Drain outbound rings before joining so Thread 2 can never stay parked on `gif_tx` full.
+        while self.gif_rx.try_pop().is_some() {}
+        self.shared.wake_worker.wake_unconditional();
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::dmac::chcr_bits;
+    use crate::bus::{Bus, IntcFlags};
+    use crate::vu::{VuInterpreterRunner, VuMicroIo, VuMicroStepOutcome};
+    use ps2_gs::{gs_reg, PixelFormat};
+
+    const VU_UPPER_NOP: u32 = 0x0000_02FF;
+    const VU_UPPER_NOP_E: u32 = 0x4000_02FF;
+    const VU_LOWER_NOP: u32 = 0x8000_033C;
+
+    fn vu_iaddiu(it: u32, is: u32, imm15: u16) -> u32 {
+        (0x08 << 25)
+            | ((u32::from(imm15 >> 11) & 0xF) << 21)
+            | ((it & 0xF) << 16)
+            | ((is & 0xF) << 11)
+            | (u32::from(imm15) & 0x7FF)
+    }
+
+    fn vu_isubiu(it: u32, is: u32, imm15: u16) -> u32 {
+        (0x09 << 25)
+            | ((u32::from(imm15 >> 11) & 0xF) << 21)
+            | ((it & 0xF) << 16)
+            | ((is & 0xF) << 11)
+            | (u32::from(imm15) & 0x7FF)
+    }
+
+    fn vu_ibne(it: u32, is: u32, rel_off: i16) -> u32 {
+        (0x29 << 25) | ((it & 0xF) << 16) | ((is & 0xF) << 11) | ((rel_off as u32) & 0x7FF)
+    }
+
+    fn vu_xgkick(is: u32) -> u32 {
+        0x8000_06FC | ((is & 0xF) << 11)
+    }
+
+    fn vu_lq(ft: u32, imm11: i16, is: u32) -> u32 {
+        (0xF << 21) | ((ft & 0x1F) << 16) | ((is & 0xF) << 11) | ((imm11 as u32) & 0x7FF)
+    }
+
+    fn vu_sq(fs: u32, imm11: i16, it: u32) -> u32 {
+        (0x01 << 25)
+            | (0xF << 21)
+            | ((it & 0xF) << 16)
+            | ((fs & 0x1F) << 11)
+            | ((imm11 as u32) & 0x7FF)
+    }
+
+    fn vu_add_xyzw(fd: u32, fs: u32, ft: u32) -> u32 {
+        (0xF << 21) | ((ft & 0x1F) << 16) | ((fs & 0x1F) << 11) | ((fd & 0x1F) << 6) | 0x28
+    }
+
+    fn make_giftag_ad(nloop: u16, eop: bool) -> Reg128 {
+        let lo = u64::from(nloop & 0x7FFF) | (u64::from(eop) << 15) | (1u64 << 60); // NREG=1, FLG=PACKED
+        let hi = 0xEu64; // REG0 = A+D
+        Reg128::from_u64_pair(lo, hi)
+    }
+
+    fn ad_reg(reg: u8, val: u64) -> Reg128 {
+        Reg128::from_u64_pair(val, u64::from(reg))
+    }
+
+    fn write_ram_words(bus: &mut Bus, addr: u32, words: &[u32]) {
+        for (i, &w) in words.iter().enumerate() {
+            bus.write32(addr + (i as u32) * 4, w);
+        }
+    }
+
+    fn push_qwc_words(out: &mut Vec<u32>, qwc: Reg128) {
+        for &w in qwc.u32_lanes() {
+            out.push(w);
+        }
+    }
+
+    fn push_sprite_packet(
+        out: &mut Vec<u32>,
+        x0: u16,
+        y0: u16,
+        x1: u16,
+        y1: u16,
+        rgba: u32,
+        include_setup: bool,
+    ) {
+        let nloop = if include_setup { 8u16 } else { 4u16 };
+        push_qwc_words(out, make_giftag_ad(nloop, true));
+        if include_setup {
+            // FRAME_1: FBP=0, FBW=1 (64px), PSM=PSMCT32 (0)
+            push_qwc_words(out, ad_reg(gs_reg::FRAME_1, 1u64 << 16));
+            // SCISSOR_1: 0..63 x 0..63
+            push_qwc_words(
+                out,
+                ad_reg(gs_reg::SCISSOR_1, (63u64 << 16) | (63u64 << 48)),
+            );
+            // XYOFFSET_1: (0, 0)
+            push_qwc_words(out, ad_reg(gs_reg::XYOFFSET_1, 0));
+            // TEST_1: disable depth/alpha test
+            push_qwc_words(out, ad_reg(gs_reg::TEST_1, 0));
+        }
+        // PRIM = SPRITE (6)
+        push_qwc_words(out, ad_reg(gs_reg::PRIM, 6));
+        // RGBAQ
+        let r = u64::from(rgba & 0xFF);
+        let g = u64::from((rgba >> 8) & 0xFF);
+        let b = u64::from((rgba >> 16) & 0xFF);
+        let a = u64::from((rgba >> 24) & 0xFF);
+        push_qwc_words(
+            out,
+            ad_reg(gs_reg::RGBAQ, r | (g << 8) | (b << 16) | (a << 24)),
+        );
+        // XYZ2 top-left (12.4 fixed point)
+        let xyz0 = (u64::from(x0) << 4) | ((u64::from(y0) << 4) << 16);
+        let xyz1 = (u64::from(x1) << 4) | ((u64::from(y1) << 4) << 16);
+        push_qwc_words(out, ad_reg(gs_reg::XYZ2, xyz0));
+        push_qwc_words(out, ad_reg(gs_reg::XYZ2, xyz1));
+    }
+
+    fn kick_d1_normal(bus: &mut Bus, addr: u32, qwc: u32) {
+        bus.write32(0x1000_E000, 1); // D_CTRL.DMAE = 1
+        bus.write32(0x1000_9010, addr); // D1_MADR
+        bus.write32(0x1000_9020, qwc); // D1_QWC
+        bus.write32(0x1000_9000, chcr_bits::DIR | chcr_bits::STR); // Normal EE -> VIF1
+    }
+
+    fn run_3d_pipeline_scenario(enable_mtvu: bool) -> (Vec<u32>, u64, Option<MtvuStats>) {
+        let mut bus = Bus::new();
+        if enable_mtvu {
+            bus.attach_mtvu(|| VuInterpreterRunner)
+                .expect("MTVU worker should spawn");
+        }
+
+        // Build a D1 VIF1 stream:
+        // 1. MPG at addr 0 (3 LIW instructions):
+        //    PC 0: IADDIU vi01, vi00, 0   | NOP
+        //    PC 1: XGKICK vi01            | NOP (E-bit)
+        //    PC 2: NOP                    | NOP (E-bit delay slot)
+        // 2. UNPACK V4-32 at VU1 Data QWC 0 (9 QWCs = sprite GIFtag + 8 A+D setup/draw regs)
+        // 3. MSCAL 0
+        // 4. FLUSHA (pad to 16-byte QWC)
+        let mut words = vec![
+            (0x4A << 24) | (3 << 16), // MPG num=3, addr=0
+            vu_iaddiu(1, 0, 0),
+            VU_UPPER_NOP,
+            vu_xgkick(1),
+            VU_UPPER_NOP_E,
+            VU_LOWER_NOP,
+            VU_UPPER_NOP,
+        ];
+
+        let mut sprite_words = Vec::new();
+        push_sprite_packet(&mut sprite_words, 2, 2, 10, 10, 0xFF33_66CC, true);
+        let sprite_qwc = (sprite_words.len() / 4) as u32;
+        assert_eq!(sprite_qwc, 9);
+        // STCYCL CL=1, WL=1
+        words.push((0x01 << 24) | 0x0101);
+        // UNPACK V4-32 (0x6C), num=9, addr=0
+        words.push((0x6C << 24) | (sprite_qwc << 16));
+        words.extend_from_slice(&sprite_words);
+        // MSCAL 0
+        words.push(0x14 << 24);
+        // Pad to QWC boundary
+        while !words.len().is_multiple_of(4) {
+            words.push(0);
+        }
+
+        let d1_addr = 0x0010_0000;
+        write_ram_words(&mut bus, d1_addr, &words);
+        kick_d1_normal(&mut bus, d1_addr, (words.len() / 4) as u32);
+
+        for _ in 0..400 {
+            bus.step_timers(16);
+        }
+
+        // Now perform a real hardware Local->Host VRAM readback (4x4 pixels at (2,2)) via
+        // GS_BUSDIR = 1 + VIF1_STAT.FDR = 1 + D1 DIR = 0 into EE RAM at 0x0011_0000!
+        // First issue BITBLTBUF + TRXPOS + TRXREG + TRXDIR=1 via VIF1 DIRECT!
+        let mut readback_setup = Vec::new();
+        let mut rb_gif = Vec::new();
+        push_qwc_words(&mut rb_gif, make_giftag_ad(4, true));
+        // BITBLTBUF: sbp=0, sbw=1, spsm=PSMCT32
+        push_qwc_words(&mut rb_gif, ad_reg(gs_reg::BITBLTBUF, 1u64 << 16));
+        // TRXPOS: ssax=2, ssay=2
+        push_qwc_words(&mut rb_gif, ad_reg(gs_reg::TRXPOS, 2u64 | (2u64 << 16)));
+        // TRXREG: rrw=4, rrh=4 (16 pixels = 4 QWCs)
+        push_qwc_words(&mut rb_gif, ad_reg(gs_reg::TRXREG, 4u64 | (4u64 << 32)));
+        // TRXDIR = 1 (Local -> Host)
+        push_qwc_words(&mut rb_gif, ad_reg(gs_reg::TRXDIR, 1));
+        readback_setup.push(0); // NOP
+        readback_setup.push(0); // NOP
+        readback_setup.push(0); // NOP
+        readback_setup.push((0x50 << 24) | ((rb_gif.len() / 4) as u32)); // DIRECT
+        readback_setup.extend_from_slice(&rb_gif);
+
+        let rb_cmd_addr = 0x0010_4000;
+        write_ram_words(&mut bus, rb_cmd_addr, &readback_setup);
+        kick_d1_normal(&mut bus, rb_cmd_addr, (readback_setup.len() / 4) as u32);
+        for _ in 0..200 {
+            bus.step_timers(16);
+        }
+
+        // Switch GS_BUSDIR = 1, VIF1_STAT.FDR = 1, kick D1 DIR = 0 (4 QWCs -> 0x0011_0000).
+        bus.write64(0x1200_1040, 1); // GS_BUSDIR = 1
+        bus.write32(0x1000_3C00, 1 << 23); // VIF1_STAT.FDR = 1
+        let rb_dst = 0x0011_0000;
+        bus.write32(0x1000_9010, rb_dst);
+        bus.write32(0x1000_9020, 4);
+        bus.write32(0x1000_9000, chcr_bits::STR); // DIR = 0 (GS -> EE)
+        for _ in 0..100 {
+            bus.step_timers(16);
+        }
+
+        let stats = bus.detach_mtvu();
+        let mut pixels = Vec::with_capacity(16);
+        for i in 0..16u32 {
+            pixels.push(bus.read32(rb_dst + i * 4));
+        }
+        (pixels, bus.gs.internal_write_count, stats)
+    }
+
+    #[test]
+    fn mtvu_3d_pipeline_matches_synchronous_pixel_for_pixel() {
+        let (sync_px, sync_writes, _) = run_3d_pipeline_scenario(false);
+        let (mtvu_px, mtvu_writes, stats) = run_3d_pipeline_scenario(true);
+
+        assert_eq!(sync_px.len(), 16);
+        assert!(sync_px.iter().all(|&p| p == 0xFF33_66CC));
+        assert_eq!(mtvu_px, sync_px);
+        assert_eq!(mtvu_writes, sync_writes);
+        let st = stats.expect("MTVU stats should be returned");
+        assert_eq!(st.xgkicks_sent, 1);
+        assert_eq!(st.path2_packets_sent, 1);
+        assert!(st.sync_d1_readback >= 1);
+    }
+
+    fn run_path1_path2_interleave_scenario(enable_mtvu: bool) -> Vec<u32> {
+        let mut bus = Bus::new();
+        if enable_mtvu {
+            bus.attach_mtvu(|| VuInterpreterRunner)
+                .expect("MTVU worker should spawn");
+        }
+
+        // Upload two VU1 microprograms via MPG:
+        // - PC 0..=2: XGKICK from QWC 0 (green 8x8 at 4..12)
+        // - PC 4..=6: XGKICK from QWC 16 (white 2x2 at 7..9)
+        let mut words = vec![
+            (0x4A << 24) | (7 << 16), // MPG num=7, addr=0
+            // PC 0
+            vu_iaddiu(1, 0, 0),
+            VU_UPPER_NOP,
+            // PC 1
+            vu_xgkick(1),
+            VU_UPPER_NOP_E,
+            // PC 2 (delay slot)
+            VU_LOWER_NOP,
+            VU_UPPER_NOP,
+            // PC 3 (padding)
+            VU_LOWER_NOP,
+            VU_UPPER_NOP,
+            // PC 4
+            vu_iaddiu(1, 0, 16),
+            VU_UPPER_NOP,
+            // PC 5
+            vu_xgkick(1),
+            VU_UPPER_NOP_E,
+            // PC 6 (delay slot)
+            VU_LOWER_NOP,
+            VU_UPPER_NOP,
+        ];
+
+        let mut green_vu = Vec::new();
+        push_sprite_packet(&mut green_vu, 4, 4, 12, 12, 0xFF00_FF00, false);
+        let mut white_vu = Vec::new();
+        push_sprite_packet(&mut white_vu, 7, 7, 9, 9, 0xFFFF_FFFF, false);
+        words.push((0x01 << 24) | 0x0101); // STCYCL 1,1
+        words.push((0x6C << 24) | (((green_vu.len() / 4) as u32) << 16)); // UNPACK addr=0
+        words.extend_from_slice(&green_vu);
+        words.push((0x6C << 24) | (((white_vu.len() / 4) as u32) << 16) | 16); // UNPACK addr=16
+        words.extend_from_slice(&white_vu);
+
+        // Interleave in ONE single D1 stream:
+        // 1. PATH2 DIRECT: setup + 16x16 RED (0..16)
+        let mut red_direct = Vec::new();
+        push_sprite_packet(&mut red_direct, 0, 0, 16, 16, 0xFF00_00FF, true);
+        while words.len() % 4 != 3 {
+            words.push(0);
+        }
+        words.push((0x50 << 24) | ((red_direct.len() / 4) as u32));
+        words.extend_from_slice(&red_direct);
+
+        // 2. PATH1 MSCAL 0 (green 4..12) + FLUSH (0x11)
+        words.push(0x14 << 24);
+        words.push(0x11 << 24);
+
+        // 3. PATH2 DIRECT: 4x4 BLUE (6..10)
+        let mut blue_direct = Vec::new();
+        push_sprite_packet(&mut blue_direct, 6, 6, 10, 10, 0xFFFF_0000, false);
+        while words.len() % 4 != 3 {
+            words.push(0);
+        }
+        words.push((0x50 << 24) | ((blue_direct.len() / 4) as u32));
+        words.extend_from_slice(&blue_direct);
+
+        // 4. PATH1 MSCAL 4 (white 7..9)
+        words.push((0x14 << 24) | 4);
+        while !words.len().is_multiple_of(4) {
+            words.push(0);
+        }
+
+        let addr = 0x0012_0000;
+        write_ram_words(&mut bus, addr, &words);
+        kick_d1_normal(&mut bus, addr, (words.len() / 4) as u32);
+        for _ in 0..800 {
+            bus.step_timers(16);
+        }
+        bus.sync_mtvu();
+        let _ = bus.detach_mtvu();
+
+        let mut img = Vec::with_capacity(16 * 16);
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                img.push(
+                    bus.gs
+                        .core
+                        .vram
+                        .read_pixel_raw(PixelFormat::Psmct32, 0, 1, x, y),
+                );
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn mtvu_packet_boundary_barrier_preserves_path1_path2_causal_order() {
+        let sync_img = run_path1_path2_interleave_scenario(false);
+        let mtvu_img = run_path1_path2_interleave_scenario(true);
+        assert_eq!(mtvu_img, sync_img);
+        // Spot-check all 4 concentric layers: Red (0,0), Green (4,4), Blue (6,6), White (7,7).
+        assert_eq!(mtvu_img[0], 0xFF00_00FF);
+        assert_eq!(mtvu_img[4 * 16 + 4], 0xFF00_FF00);
+        assert_eq!(mtvu_img[6 * 16 + 6], 0xFFFF_0000);
+        assert_eq!(mtvu_img[7 * 16 + 7], 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn mtvu_vif1_vis_stall_over_24_qwc_does_not_deadlock_and_resumes_on_stc() {
+        let mut bus = Bus::new();
+        bus.attach_mtvu(|| VuInterpreterRunner)
+            .expect("MTVU worker should spawn");
+
+        // Build a 32-QWC (>20 QWC) D1 transfer:
+        // Word 0: STCYCL 1,1
+        // Word 1: NOP with I-bit (0x8000_0000) -> triggers VIS stall + VIF1 IRQ!
+        // Word 2: NOP
+        // Word 3: UNPACK V4-32 num=31, addr=0
+        // Words 4..128: 31 QWCs of distinct sentinel words!
+        let mut words = Vec::with_capacity(32 * 4);
+        words.push((0x01 << 24) | 0x0101);
+        words.push(0x8000_0000);
+        words.push(0);
+        words.push((0x6C << 24) | (31 << 16));
+        for i in 0..(31 * 4) {
+            words.push(0xA500_0000 | (i as u32));
+        }
+        assert_eq!(words.len(), 32 * 4);
+
+        let addr = 0x0013_0000;
+        write_ram_words(&mut bus, addr, &words);
+        kick_d1_normal(&mut bus, addr, 32);
+
+        for _ in 0..300 {
+            bus.step_timers(16);
+        }
+
+        // Reading VIF1_STAT triggers `sync_mtvu` while VIF1 is stalled in `VIS` with >20 QWCs
+        // staged behind it — MUST NOT deadlock!
+        let stat = bus.read32(0x1000_3C00);
+        assert_ne!(
+            stat & (1 << 11),
+            0,
+            "expected VIF1_STAT.VIS == 1, got 0x{stat:08X}"
+        );
+        assert_ne!(
+            bus.read32(0x1000_F000) & IntcFlags::VIF1.bits(),
+            0,
+            "expected IntcFlags::VIF1 to be raised"
+        );
+
+        // Resume via VIF1_FBRST.STC (bit 3) and verify all 31 QWCs land cleanly in VU1 Data Mem.
+        bus.write32(0x1000_3C10, 0x08);
+        for _ in 0..200 {
+            bus.step_timers(16);
+        }
+        for q in 0..31u32 {
+            let got = bus.read128(0x1100_C000 + q * 16);
+            let base = q * 4;
+            let expected = Reg128::from_u32x4(
+                0xA500_0000 | base,
+                0xA500_0000 | (base + 1),
+                0xA500_0000 | (base + 2),
+                0xA500_0000 | (base + 3),
+            );
+            assert_eq!(got, expected, "mismatch at VU1 data QWC {q}");
+        }
+        let _ = bus.detach_mtvu();
+    }
+
+    #[test]
+    fn mtvu_direct_vu1_mem_writes_and_cmsar1_kick_parity() {
+        let run = |enable_mtvu: bool| -> (Reg128, Option<MtvuStats>) {
+            let mut bus = Bus::new();
+            if enable_mtvu {
+                bus.attach_mtvu(|| VuInterpreterRunner)
+                    .expect("MTVU worker should spawn");
+            }
+            // Write input vectors at VU1 Data QWC 0 and QWC 1 via EE `write128`:
+            let v0 = Reg128::from_u32x4(
+                1.5f32.to_bits(),
+                2.25f32.to_bits(),
+                3.0f32.to_bits(),
+                4.5f32.to_bits(),
+            );
+            let v1 = Reg128::from_u32x4(
+                10.0f32.to_bits(),
+                20.0f32.to_bits(),
+                30.0f32.to_bits(),
+                40.0f32.to_bits(),
+            );
+            bus.write128(0x1100_C000, v0);
+            bus.write128(0x1100_C010, v1);
+
+            // Write 5-instruction VU1 microprogram via EE `write64` to 0x1100_8000:
+            // PC 0: LQ vf01, 0(vi00) | NOP
+            // PC 1: LQ vf02, 1(vi00) | NOP
+            // PC 2: NOP              | ADD.xyzw vf03, vf01, vf02
+            // PC 3: SQ vf03, 2(vi00) | NOP (E-bit)
+            // PC 4: NOP              | NOP
+            let prog: [(u32, u32); 5] = [
+                (vu_lq(1, 0, 0), VU_UPPER_NOP),
+                (vu_lq(2, 1, 0), VU_UPPER_NOP),
+                (VU_LOWER_NOP, vu_add_xyzw(3, 1, 2)),
+                (vu_sq(3, 2, 0), VU_UPPER_NOP_E),
+                (VU_LOWER_NOP, VU_UPPER_NOP),
+            ];
+            for (i, &(lo, hi)) in prog.iter().enumerate() {
+                bus.write64(
+                    0x1100_8000 + (i as u32) * 8,
+                    u64::from(lo) | (u64::from(hi) << 32),
+                );
+            }
+
+            // Kick via CTC2 $31 (CMSAR1 = 0).
+            bus.write_ctc2(31, 0);
+            for _ in 0..64 {
+                bus.step_timers(8);
+            }
+            // Poll CFC2 $29 (VPU-STAT) through the same hook COP2 uses.
+            bus.sync_mtvu_for_cfc2(29);
+            assert_eq!(bus.read_cfc2(29) & (1 << 8), 0);
+            let out = bus.read128(0x1100_C020);
+            let st = bus.detach_mtvu();
+            (out, st)
+        };
+
+        let (sync_out, _) = run(false);
+        let (mtvu_out, st) = run(true);
+        assert_eq!(mtvu_out, sync_out);
+        assert_eq!(
+            mtvu_out,
+            Reg128::from_u32x4(
+                11.5f32.to_bits(),
+                22.25f32.to_bits(),
+                33.0f32.to_bits(),
+                44.5f32.to_bits(),
+            )
+        );
+        let stats = st.expect("stats");
+        assert!(stats.sync_cfc2_vpu_stat >= 1);
+        assert!(stats.sync_vu1_mem_read >= 1);
+    }
+
+    #[test]
+    fn mtvu_xgkick_backpressure_and_sync_no_circular_wait() {
+        let run = |enable_mtvu: bool| -> (u64, Option<MtvuStats>) {
+            let mut bus = Bus::new();
+            if enable_mtvu {
+                bus.attach_mtvu(|| VuInterpreterRunner)
+                    .expect("MTVU worker should spawn");
+            }
+            // Prepare a 10-QWC GIF packet at VU1 Data QWC 0 (GIFtag NLOOP=9, A+D FOGCOL writes).
+            bus.write128(0x1100_C000, make_giftag_ad(9, true));
+            for i in 0..9u32 {
+                bus.write128(
+                    0x1100_C000 + (i + 1) * 16,
+                    ad_reg(gs_reg::FOGCOL, u64::from(0x0010_0000 + i)),
+                );
+            }
+            // VU1 microprogram: loop 100 times calling XGKICK vi00 (QWC 0):
+            // PC 0: IADDIU vi01, vi00, 100  | NOP
+            // PC 1: XGKICK vi00             | NOP
+            // PC 2: ISUBIU vi01, vi01, 1    | NOP
+            // PC 3: IBNE vi01, vi00, -3     | NOP   (branch target = (3+1) - 3 = 1)
+            // PC 4: NOP                     | NOP   (delay slot)
+            // PC 5: NOP                     | NOP (E-bit)
+            // PC 6: NOP                     | NOP
+            let prog: [(u32, u32); 7] = [
+                (vu_iaddiu(1, 0, 100), VU_UPPER_NOP),
+                (vu_xgkick(0), VU_UPPER_NOP),
+                (vu_isubiu(1, 1, 1), VU_UPPER_NOP),
+                (vu_ibne(1, 0, -3), VU_UPPER_NOP),
+                (VU_LOWER_NOP, VU_UPPER_NOP),
+                (VU_LOWER_NOP, VU_UPPER_NOP_E),
+                (VU_LOWER_NOP, VU_UPPER_NOP),
+            ];
+            for (i, &(lo, hi)) in prog.iter().enumerate() {
+                bus.write64(
+                    0x1100_8000 + (i as u32) * 8,
+                    u64::from(lo) | (u64::from(hi) << 32),
+                );
+            }
+            bus.write_ctc2(31, 0);
+            if enable_mtvu {
+                // Immediately sync while Thread 2 emits 1,000+ QWCs across MtvuGifRing.
+                bus.sync_mtvu();
+            } else {
+                for _ in 0..3_000 {
+                    bus.step_timers(16);
+                }
+            }
+            let st = bus.detach_mtvu();
+            (bus.gs.internal_write_count, st)
+        };
+
+        let (sync_writes, _) = run(false);
+        let (mtvu_writes, st) = run(true);
+        assert_eq!(sync_writes, 900);
+        assert_eq!(mtvu_writes, 900);
+        assert_eq!(st.expect("stats").xgkicks_sent, 100);
+    }
+
+    #[test]
+    fn mtvu_worker_panic_disconnect_does_not_deadlock() {
+        struct PanickingVuRunner;
+        impl VuMicroRunner for PanickingVuRunner {
+            fn run_vu_cycles(
+                &mut self,
+                _unit: VuUnit,
+                _vu: &mut VuState,
+                _code_mem: &[u8],
+                _data_mem: &mut [u8],
+                _code_epoch: u64,
+                _io: VuMicroIo,
+                _max_cycles: u32,
+            ) -> (u32, VuMicroStepOutcome) {
+                panic!("intentional MTVU worker panic for deadlock-freedom verification");
+            }
+        }
+
+        let mut bus = Bus::new();
+        bus.attach_mtvu(|| PanickingVuRunner)
+            .expect("MTVU worker should spawn");
+        // Kick VU1 so Thread 2 executes `PanickingVuRunner` and exits abnormally.
+        bus.write_ctc2(31, 0);
+        // None of these calls may hang when Thread 2 drops its ring endpoints on unwind!
+        bus.sync_mtvu();
+        let _ = bus.read32(0x1100_C000);
+        let _ = bus.detach_mtvu();
+        assert!(!bus.is_mtvu_active());
+    }
+
+    #[test]
+    fn mtvu_chained_eop0_xgkick_written_concurrently_by_vu1_matches_sync() {
+        // Regression test for retail `OSDSYS` (`scph10000.bin` `tpc=0x019 -> 0x05F`):
+        // VU1 kicks an `EOP=0` setup GIFtag at QWC 0 (NLOOP=2 -> QWCs 0,1,2) while QWC 3 is still
+        // zeroed, then writes the continuation `EOP=1` GIFtag + payload at QWC 3..4 in subsequent
+        // VU1 cycles before halting (and issues a second XGKICK at QWC 3).
+        let run = |enable_mtvu: bool| -> (u64, u64, Option<MtvuStats>) {
+            let mut bus = Bus::new();
+            if enable_mtvu {
+                bus.attach_mtvu(|| VuInterpreterRunner)
+                    .expect("MTVU worker should spawn");
+            }
+            // QWC 0..2: EOP=0 GIFtag (NLOOP=2, A+D FOGCOL=0x11, FOGCOL=0x22)
+            bus.write128(0x1100_C000, make_giftag_ad(2, false));
+            bus.write128(0x1100_C010, ad_reg(gs_reg::FOGCOL, 0x0011_2233));
+            bus.write128(0x1100_C020, ad_reg(gs_reg::FOGCOL, 0x0044_5566));
+            // QWC 3..4: ZEROED initially! Staging source sits at QWC 8..9:
+            bus.write128(0x1100_C080, make_giftag_ad(1, true));
+            bus.write128(0x1100_C090, ad_reg(gs_reg::FOGCOL, 0x0077_8899));
+
+            // VU1 microprogram:
+            // PC 0: LQ vf01, 8(vi00)  | NOP          (load EOP=1 GIFtag)
+            // PC 1: LQ vf02, 9(vi00)  | NOP          (load A+D payload)
+            // PC 2: XGKICK vi00       | NOP          (kick QWC 0 with EOP=0 while QWC 3 == 0!)
+            // PC 3: SQ vf01, 3(vi00)  | NOP          (write continuation EOP=1 tag at QWC 3!)
+            // PC 4: SQ vf02, 4(vi00)  | NOP          (write continuation payload at QWC 4!)
+            // PC 5: IADDIU vi01, vi00, 3 | NOP
+            // PC 6: XGKICK vi01       | NOP (E-bit)  (second XGKICK at QWC 3!)
+            // PC 7: NOP               | NOP
+            let prog: [(u32, u32); 8] = [
+                (vu_lq(1, 8, 0), VU_UPPER_NOP),
+                (vu_lq(2, 9, 0), VU_UPPER_NOP),
+                (vu_xgkick(0), VU_UPPER_NOP),
+                (vu_sq(1, 3, 0), VU_UPPER_NOP),
+                (vu_sq(2, 4, 0), VU_UPPER_NOP),
+                (vu_iaddiu(1, 0, 3), VU_UPPER_NOP),
+                (vu_xgkick(1), VU_UPPER_NOP_E),
+                (VU_LOWER_NOP, VU_UPPER_NOP),
+            ];
+            for (i, &(lo, hi)) in prog.iter().enumerate() {
+                bus.write64(
+                    0x1100_8000 + (i as u32) * 8,
+                    u64::from(lo) | (u64::from(hi) << 32),
+                );
+            }
+            bus.write_ctc2(31, 0);
+            for _ in 0..128 {
+                bus.step_timers(8);
+            }
+            let st = bus.detach_mtvu();
+            (
+                bus.gs.internal_write_count,
+                bus.gs.internal_reg(gs_reg::FOGCOL),
+                st,
+            )
+        };
+
+        let (sync_writes, sync_fog, _) = run(false);
+        let (mtvu_writes, mtvu_fog, st) = run(true);
+        assert_eq!(sync_writes, 4); // 2 from QWC 0..2 + 1 from QWC 3..4 continuation + 1 from second XGKICK
+        assert_eq!(mtvu_writes, sync_writes);
+        assert_eq!(mtvu_fog, sync_fog);
+        assert_eq!(mtvu_fog, 0x0077_8899);
+        let stats = st.expect("MTVU stats");
+        assert_eq!(stats.xgkicks_sent, 2);
+        assert_eq!(stats.path1_qwc_sent, 7); // 5 QWCs for kick #1 (0..=4) + 2 QWCs for kick #2 (3..=4)
+    }
+}

@@ -11,7 +11,7 @@ pub mod liveness;
 pub mod x64;
 
 use ps2_core::vu::micro::{step_micro_liw_with_io, VuMicroIo, VuMicroStepOutcome};
-use ps2_core::vu::{VuMicroRunner, VuState, VuUnit};
+use ps2_core::vu::{VuMicroRunner, VuRunnerTelemetry, VuState, VuUnit};
 
 use crate::cpu_features::HostCpuFeatures;
 use crate::JitFpuMode;
@@ -312,6 +312,20 @@ impl VuMicroRunner for VuJit {
             }
 
             (total_consumed, VuMicroStepOutcome::NONE)
+        }
+    }
+
+    #[inline]
+    fn vu1_telemetry(&self) -> VuRunnerTelemetry {
+        let s = self.cache.stats;
+        VuRunnerTelemetry {
+            vu1_programs_compiled: s.vu1_programs_compiled,
+            vu1_jit_cycles: s.vu1_jit_cycles,
+            vu1_interp_cycles: s.vu1_interp_cycles,
+            vu1_flags_elided: s.vu1_flags_elided,
+            vu1_flags_kept: s.vu1_flags_kept,
+            epoch_hash_hits: s.epoch_hash_hits,
+            epoch_recompiles: s.epoch_recompiles,
         }
     }
 }

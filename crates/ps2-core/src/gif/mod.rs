@@ -23,8 +23,8 @@ pub const PATH3_FIFO_CAPACITY: usize = 16;
 /// Pre-allocated `PATH2` input/staging FIFO capacity (quadwords).
 const PATH2_QUEUE_CAPACITY: usize = 4096;
 
-/// Pre-allocated `PATH1` queue capacity (quadwords; legacy unit-test fallback when VU1 memory is not attached).
-const PATH1_QUEUE_CAPACITY: usize = 256;
+/// Pre-allocated `PATH1` queue capacity (quadwords; matches `PATH2` capacity for async MTVU `XGKICK` bursts).
+const PATH1_QUEUE_CAPACITY: usize = 4096;
 
 /// Size in bytes of `VU1` Data Memory (`16 KB` = `1024` quadwords; `ps2tek` `#memorymap`, `FETCHED`).
 pub const VU1_DATA_MEM_SIZE: usize = 0x4000;
@@ -276,6 +276,12 @@ impl GifUnit {
         self.paused
     }
 
+    /// Return `true` when `GIF_MODE.IMT` (intermittent `PATH3` mode) is set.
+    #[inline(always)]
+    pub const fn is_imt(&self) -> bool {
+        self.imt
+    }
+
     /// Return `true` if `PATH3` is currently executing an `IMAGE` (`FLG=2|3`) primitive.
     #[inline]
     pub fn path3_image_active(&self) -> bool {
@@ -315,14 +321,46 @@ impl GifUnit {
         }
     }
 
-    /// Return `true` if `PATH1` or `PATH2` has active or queued work (`VIF1 FLUSH` / `MSCALF`).
+    /// Return `true` if `PATH1` has active or queued work.
     #[inline]
-    pub fn is_path1_or_path2_busy(&self) -> bool {
+    pub fn is_path1_busy(&self) -> bool {
         self.path1_active_addr.is_some()
             || self.path1_queued_addr.is_some()
             || !self.path1_queue.is_empty()
-            || !self.path2_queue.is_empty()
-            || matches!(self.active_path, Some(GifPath::Path1 | GifPath::Path2))
+            || self.active_path == Some(GifPath::Path1)
+    }
+
+    /// Return `true` if `PATH2` has active or queued work.
+    #[inline]
+    pub fn is_path2_busy(&self) -> bool {
+        !self.path2_queue.is_empty() || self.active_path == Some(GifPath::Path2)
+    }
+
+    /// Return `true` if `PATH3` has active, interrupted, or queued work.
+    #[inline]
+    pub fn is_path3_busy(&self) -> bool {
+        !self.path3_queue.is_empty()
+            || self.active_path == Some(GifPath::Path3)
+            || self.ip3
+            || self.path3_dma_ongoing
+    }
+
+    /// Return `true` if `PATH1` or `PATH2` has active or queued work (`VIF1 FLUSH` / `MSCALF`).
+    #[inline]
+    pub fn is_path1_or_path2_busy(&self) -> bool {
+        self.is_path1_busy() || self.is_path2_busy()
+    }
+
+    /// Return `true` if `PATH1` queue has space for another quadword (`MTVU` drain backpressure).
+    #[inline(always)]
+    pub fn can_accept_path1_qwc(&self) -> bool {
+        !self.path1_queue.is_full()
+    }
+
+    /// Return `true` if `PATH2` queue has space for another quadword (`MTVU` drain backpressure).
+    #[inline(always)]
+    pub fn can_accept_path2_qwc(&self) -> bool {
+        !self.path2_queue.is_full()
     }
 
     /// Return `true` if any GIF path has active, interrupted, or queued work (`VIF1 FLUSHA`).
@@ -352,10 +390,19 @@ impl GifUnit {
         self.path3_queue.push(qwc)
     }
 
-    /// Push one 128-bit quadword into the `PATH1` queue (Phase 2a unit tests; `XGKICK` in Phase 2b).
+    /// Push one 128-bit quadword into the `PATH1` queue (Phase 2a unit tests; `XGKICK` in Phase 2b / `MTVU`).
     #[inline]
     pub fn push_path1_qwc(&mut self, qwc: Reg128) -> bool {
         self.path1_queue.push(qwc)
+    }
+
+    /// Abort a truncated queued `PATH1` (`MTVU`) packet that reached `MAX_PATH1_QWC_PER_KICK`
+    /// without `EOP == 1`, mirroring the live `PATH1` safety bound so `GifUnit` never wedges.
+    pub fn abort_truncated_path1_queue(&mut self) {
+        self.cursors[GifPath::Path1.cursor_index()].reset();
+        if self.active_path == Some(GifPath::Path1) {
+            let _ = self.finish_path_packet(GifPath::Path1);
+        }
     }
 
     /// Called when `DMAC D2` starts so `GIF_MODE.M3R` defers until DMA end.
@@ -429,7 +476,51 @@ impl GifUnit {
             self.capture_active = false;
         }
     }
+}
 
+impl crate::vif::VifGifSink for GifUnit {
+    #[inline(always)]
+    fn set_mskpath3(&mut self, masked: bool) {
+        self.m3p_vif1 = masked;
+    }
+
+    #[inline(always)]
+    fn is_path1_or_path2_busy(&self) -> bool {
+        GifUnit::is_path1_or_path2_busy(self)
+    }
+
+    #[inline(always)]
+    fn is_any_path_busy(&self) -> bool {
+        GifUnit::is_any_path_busy(self)
+    }
+
+    #[inline(always)]
+    fn is_paused(&self) -> bool {
+        GifUnit::is_paused(self)
+    }
+
+    #[inline(always)]
+    fn can_accept_vif1_direct(&self, is_hl: bool) -> bool {
+        GifUnit::can_accept_vif1_direct(self, is_hl)
+    }
+
+    #[inline(always)]
+    fn begin_vif1_direct(&mut self, declared_qwc: u32, is_hl: bool) {
+        GifUnit::begin_vif1_direct(self, declared_qwc, is_hl);
+    }
+
+    #[inline(always)]
+    fn push_vif1_direct_qwc(&mut self, qwc: Reg128) {
+        GifUnit::push_vif1_direct_qwc(self, qwc);
+    }
+
+    #[inline(always)]
+    fn finish_vif1_direct(&mut self) {
+        GifUnit::finish_vif1_direct(self);
+    }
+}
+
+impl GifUnit {
     /// Return the most recent `VIF1` `DIRECT`/`DIRECTHL` packet metadata (Step 3 diagnostics).
     pub fn last_packet(&self) -> Option<GifPacketMeta> {
         if self.capture_count == 0 {

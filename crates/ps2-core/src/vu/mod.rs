@@ -40,6 +40,19 @@ impl VuUnit {
     }
 }
 
+/// Lightweight telemetry snapshot exported by a [`VuMicroRunner`] implementation (e.g. `VuJit`
+/// running on Thread 2 inside `MTVU`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VuRunnerTelemetry {
+    pub vu1_programs_compiled: u64,
+    pub vu1_jit_cycles: u64,
+    pub vu1_interp_cycles: u64,
+    pub vu1_flags_elided: u64,
+    pub vu1_flags_kept: u64,
+    pub epoch_hash_hits: u64,
+    pub epoch_recompiles: u64,
+}
+
 /// Static-dispatch (monomorphized) runner seam for `VU0`/`VU1` microprogram execution.
 ///
 /// Implemented by [`VuInterpreterRunner`] (zero-sized default inside `ps2-core`) and by
@@ -60,6 +73,12 @@ pub trait VuMicroRunner {
         io: VuMicroIo,
         max_cycles: u32,
     ) -> (u32, VuMicroStepOutcome);
+
+    /// Optional `VU1` JIT/interpreter telemetry snapshot (default zero for interpreter).
+    #[inline]
+    fn vu1_telemetry(&self) -> VuRunnerTelemetry {
+        VuRunnerTelemetry::default()
+    }
 }
 
 /// Zero-sized reference interpreter implementation of [`VuMicroRunner`].

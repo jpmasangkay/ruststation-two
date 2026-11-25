@@ -231,6 +231,7 @@ impl EeCpuState {
                 if interlock {
                     self.wait_vu0_interlock_with_vu(bus, false, vu_runner);
                 }
+                bus.sync_mtvu_for_cfc2(fs);
                 let val = bus.read_cfc2(fs);
                 self.set_gpr_sext32(rt, val as i32);
                 StepOutcome::Normal

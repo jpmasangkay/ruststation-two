@@ -221,8 +221,8 @@ struct FifoDmaState {
     stalled: bool,
 }
 
-/// Static-dispatch adapter for scheduler-driven 128-bit peripheral FIFO targets (`VIF0`, `VIF1`, `GIF`).
-trait DmaFifoSink {
+/// Static-dispatch adapter for scheduler-driven 128-bit peripheral FIFO targets (`VIF0`, `VIF1`, `GIF`, `MTVU`).
+pub(crate) trait DmaFifoSink {
     fn supports_tte(&self) -> bool;
     fn can_accept_qwc(&self) -> bool;
     fn push_dma_qwc(&mut self, qwc: ps2_common::Reg128);
@@ -775,10 +775,22 @@ impl EeDmac {
 
     /// Return `true` if `ch_idx` (`VIF0` or `VIF1`) is active and not currently blocked on VIF FIFO,
     /// `REFS`, or `GS -> EE` readback readiness (`D1 DIR == 0`, `VIF1_STAT.FDR == 1`, `GS_BUSDIR == 1`).
+    #[inline]
     pub fn vif_channel_can_step(
         &self,
         ch_idx: usize,
         vif: &VifUnit,
+        gs: &GsPrivilegedStub,
+    ) -> bool {
+        self.vif_channel_can_step_with_sink(ch_idx, vif, vif.fdr, gs)
+    }
+
+    /// Generic static-dispatch variant of [`Self::vif_channel_can_step`] supporting async `MTVU`.
+    pub(crate) fn vif_channel_can_step_with_sink<S: DmaFifoSink>(
+        &self,
+        ch_idx: usize,
+        sink: &S,
+        vif1_fdr: bool,
         gs: &GsPrivilegedStub,
     ) -> bool {
         if !self.dma_enabled() || ch_idx > dmac_ch::VIF1 {
@@ -792,16 +804,16 @@ impl EeDmac {
             if (ch.chcr & chcr_bits::DIR) == 0 {
                 // Hardware `GS -> EE` Local-to-Host VRAM readback travels `GS -> GIF (BUSDIR=1) ->
                 // VIF1 (FDR=1) -> DMAC D1 (DIR=0, MOD=0)` (`ps2tek` `#dmacio`, `Play! Vif1.cpp`, `FETCHED`).
-                return vif.fdr
+                return vif1_fdr
                     && gs.busdir_gs_to_ee()
                     && ch.mode() == 0
                     && (ch.qwc == 0 || gs.is_local_to_host_active());
             }
-            if vif.fdr {
+            if vif1_fdr {
                 return false;
             }
         }
-        self.fifo_channel_can_step_inner(ch_idx, vif)
+        self.fifo_channel_can_step_inner(ch_idx, sink)
     }
 
     /// Return `true` if `D2` (`GIF` `PATH3`) is active and can transfer a beat to the `PATH3` FIFO.
@@ -1100,10 +1112,25 @@ impl EeDmac {
     ///
     /// Returns `true` if the channel advanced or completed (so another BUSCLK tick may be needed),
     /// or `false` if blocked (DMAC disabled/suspended, VIF FIFO full, `REFS` stall, or GS readback not ready).
+    #[inline]
     pub fn step_vif_channel(
         &mut self,
         ch_idx: usize,
         vif: &mut VifUnit,
+        gs: &mut GsPrivilegedStub,
+        ram: &mut [u8],
+        scratchpad: &mut [u8],
+    ) -> bool {
+        let vif1_fdr = vif.fdr;
+        self.step_vif_channel_with_sink(ch_idx, vif, vif1_fdr, gs, ram, scratchpad)
+    }
+
+    /// Generic static-dispatch variant of [`Self::step_vif_channel`] supporting async `MTVU`.
+    pub(crate) fn step_vif_channel_with_sink<S: DmaFifoSink>(
+        &mut self,
+        ch_idx: usize,
+        sink: &mut S,
+        vif1_fdr: bool,
         gs: &mut GsPrivilegedStub,
         ram: &mut [u8],
         scratchpad: &mut [u8],
@@ -1117,16 +1144,16 @@ impl EeDmac {
         }
         if ch_idx == dmac_ch::VIF1 {
             if (self.channels[ch_idx].chcr & chcr_bits::DIR) == 0 {
-                if !vif.fdr || !gs.busdir_gs_to_ee() || self.channels[ch_idx].mode() != 0 {
+                if !vif1_fdr || !gs.busdir_gs_to_ee() || self.channels[ch_idx].mode() != 0 {
                     return false;
                 }
                 return self.step_gs_readback_channel(dmac_ch::VIF1, gs, ram, scratchpad);
             }
-            if vif.fdr {
+            if vif1_fdr {
                 return false;
             }
         }
-        self.step_fifo_channel_inner(ch_idx, vif, ram, scratchpad)
+        self.step_fifo_channel_inner(ch_idx, sink, ram, scratchpad)
     }
 
     /// Pull one 128-bit quadword from an active GS `Local -> Host` (`TRXDIR == 1`) transfer into

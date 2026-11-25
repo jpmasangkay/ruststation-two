@@ -1,6 +1,6 @@
 # Performance Targets & Reference Devices (`docs/PERFORMANCE_TARGETS.md`)
 
-> **Current Phase Scope (Phase 3b Step 3a — Full x86-64 EE + IOP + VU0/VU1 JITs):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC` (incl. `MFIFO` & `IPU` Ch 3/4), `VIF`, `GIF`, `IPU` (full MPEG-1/2 decoder), lazy event-driven `EeTimers`, `ps2-cdvd` (`.iso`/`.bin+.cue`/`.cso`/`.zso`/`.chd`), `ps2-spu2`, `SIO2` (`PAD`/8 MiB `.ps2` `MemCard`), event-driven `cycle_countdown` batching, reference single-threaded CPU software GS (`ps2-gs`), and **Phase 3b Steps 1–3a (`ps2-common` 4 GiB OS Fastmem + `ps2-jit` x86-64 EE JIT, IOP R3000A JIT, and VU0/VU1 Micro-JIT with whole-CFG 4-cycle dead-flag elimination)** are complete and boot all 4 BIOS families to `OSDSYS` with bit-exact parity (`fastmem_active=true`, `divergent_tlb_pages=0`, `88.7%` of `OSDSYS` `VU1` cycles executed natively with `63/71` FMAC flags elided). Phase 3b Step 3b (lock-free SPSC `MTVU` thread), Phase 4 (`MTGS` + Vulkan 1.1 `ash` HW GS), and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench` (interpreter & JIT)**.
+> **Current Phase Scope (Phase 3b COMPLETE — Steps 1–3b: Full x86-64 EE + IOP + VU0/VU1 JITs + Lock-Free SPSC `MTVU` Thread):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC` (incl. `MFIFO` & `IPU` Ch 3/4), `VIF`, `GIF`, `IPU` (full MPEG-1/2 decoder), lazy event-driven `EeTimers`, `ps2-cdvd` (`.iso`/`.bin+.cue`/`.cso`/`.zso`/`.chd`), `ps2-spu2`, `SIO2` (`PAD`/8 MiB `.ps2` `MemCard`), event-driven `cycle_countdown` batching, reference single-threaded CPU software GS (`ps2-gs`), and **all of Phase 3b (`ps2-common` 4 GiB OS Fastmem + lock-free `#[repr(align(64))]` SPSC ring buffers, `ps2-jit` x86-64 EE/IOP/VU0/VU1 JITs with whole-CFG 4-cycle dead-flag elimination, and Thread-2 `MTVU` worker)** are complete and boot all 4 BIOS families to `OSDSYS` with bit-exact parity (`fastmem_active=true`, `divergent_tlb_pages=0`, `parity=EXACT` under `--diff-mtvu`). Phase 4 (`MTGS` + Vulkan 1.1 `ash` HW GS) and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench` (interpreter & JIT) and `--bench-mtvu` (Thread 1 + Thread 2 concurrency)**.
 
 ---
 
@@ -32,6 +32,26 @@
 - **GPU API support to verify (do not assume):**
   - When Phase 4 (**Vulkan 1.1 (`ash`) primary HW GS + SW GS fallback** behind a static backend enum; raw Metal / D3D11.1 / D3D12 left as optional future phases) is built, **verify actual Vulkan 1.1 device/driver feature support** on the target Windows GTX 1050 Ti driver (`4 GB` VRAM) rather than assuming feature availability — specifically `dualSrcBlend`, runtime-probed interlock/barrier extensions (`VK_EXT_fragment_shader_interlock`, never assuming ROV/interlock speed on Pascal/Tier A) for recursive blending/`DATE`/`FBMASK`/`COLCLIP`, and VRAM footprint inside `4 GB`.
 - **Memory headroom (`8 GB` DDR4):** Track host memory consumption across fastmem backing, texture cache staging, shader pipelines, and Windows OS overhead.
+
+---
+
+## Measured Milestone M5 — Developer Machine (Phase 3b Step 3b Lock-Free SPSC `MTVU` Thread)
+
+Measured at **Phase 3b Step 3b** (`ps2-common::spsc` cache-line-aligned lock-free SPSC rings + `ps2-core::mtvu` Thread-2 `VIF1`/`VU1` worker executing `VuJit` concurrently with Thread-1 `EeJit`) with the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`):
+
+- **Synthetic Heavy EE + VU1 Concurrency Benchmark (`--bench-mtvu`):** `cargo run --release -p ps2-autotest -- --bench-mtvu`
+  - **Host SIMD detected:** `AVX2+FMA`
+  - **Workload:** Self-contained MIPS R5900 ELF submitting `8 frames × 64 draws = 512 draws` over `DMAC D1 -> VIF1 (FLUSH + UNPACK + MSCAL) -> VU1 (VuJit 4-lane FMAC transform + XGKICK) -> GIF PATH1 -> ps2-gs`, overlapping `60,000` EE physics iterations/draw (`215,047,299` total EE cycles) on Thread 1 with `1,200` VU1 matrix iterations/draw (`9,835,008` total VU1 cycles, `512` `XGKICK`s, `100%` FMAC flag elision `4/0`) on Thread 2, syncing via `CFC2 $29` once per frame (`8` frame syncs + `43` VBlank syncs + `1` explicit detach = `52` total syncs, `20.659 ms` sync wait).
+  - **Measured runs (3 passes):**
+    - `Run 1`: Sync `110.95 ms` | MTVU `75.42 ms` | Speedup **`1.47x`**
+    - `Run 2`: Sync `110.78 ms` | MTVU `76.73 ms` | Speedup **`1.44x`**
+    - `Run 3`: Sync `110.45 ms` | MTVU `70.68 ms` | Speedup **`1.56x`**
+  - **Summary:** Sync median **`110.78 ms`** (best `110.45 ms`) vs MTVU median **`75.42 ms`** (best `70.68 ms`) -> **`1.47x` median (`1.56x` best) true dual-core speedup** with **100% BIT-EXACT parity** across `ee_cycles` (`215,047,299`), EE RAM checksum (`0x2C457005`), `gs_writes` (`2,052`), all `4,096/4,096` `64×64` GS VRAM pixels, and final `VU1` output QWC.
+- **Retail 4-BIOS `OSDSYS` `--diff-mtvu` Verification (`30` PCRTC VBlanks; note `OSDSYS` is light on `VU1` at `1,163` cycles total and heavy on `PATH2` `DIRECT` + SW GS rasterization, so `MTVU` sync wait is only `1.435–2.118 ms` total while proving 100% pixel-exact retail compatibility):**
+  - `scph10000.bin`: `parity=EXACT` (`55,199` px, `368,698` writes, `cmds=399,286`, `xgkicks=7 / path1_qwc=94`, `path2=14,507`, `syncs=116 / wait=1.671 ms`, `vu1_jit_cyc=1,158 / interp=5`, `vu1_flags=63/8`)
+  - `SCPH-39001`: `parity=EXACT` (`54,993` px, `381,612` writes, `cmds=420,478`, `xgkicks=7 / path1_qwc=94`, `path2=15,041`, `syncs=113 / wait=1.560 ms`, `vu1_jit_cyc=1,158 / interp=5`, `vu1_flags=63/8`)
+  - `SCPH-70004` PAL: `parity=EXACT` (`63,402` px, `351,634` writes, `cmds=390,466`, `xgkicks=7 / path1_qwc=94`, `path2=15,041`, `syncs=114 / wait=1.435 ms`, `vu1_jit_cyc=1,158 / interp=5`, `vu1_flags=63/8`)
+  - `SCPH-70012`: `parity=EXACT` (`54,918` px, `381,612` writes, `cmds=420,478`, `xgkicks=7 / path1_qwc=94`, `path2=15,041`, `syncs=113 / wait=2.118 ms`, `vu1_jit_cyc=1,158 / interp=5`, `vu1_flags=63/8`)
 
 ---
 

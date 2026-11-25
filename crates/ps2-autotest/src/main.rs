@@ -22,28 +22,40 @@ use ps2_core::iop::{
     is_irx_binary, load_irx, IopCpuState, IopHleState, IopStepResult, IrxError, LoadedIrx,
     UnimplementedIopImport,
 };
-use ps2_core::vu::VuState;
+use ps2_core::mtvu::MtvuStats;
+use ps2_core::vu::{VuInterpreterRunner, VuState};
 use ps2_core::{load_elf32, ElfError, LoadedElf};
 use ps2_jit::{
-    EeJit, HostCpuFeatures, IopJit, IopJitStats, JitConfig, JitFpuMode, JitStats, VuJitStats,
+    EeJit, HostCpuFeatures, IopJit, IopJitStats, JitConfig, JitFpuMode, JitStats, VuJit,
+    VuJitConfig, VuJitStats,
 };
 use similar::TextDiff;
 
-/// Emotion Engine execution backend selected via `--jit`, `--diff-jit`, `--no-fastmem`, and `--jit-fast-fpu`.
+/// Emotion Engine execution backend selected via `--jit`, `--diff-jit`, `--mtvu`, `--diff-mtvu`,
+/// `--no-fastmem`, and `--jit-fast-fpu`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EeExecMode {
-    /// Reference Step 5c EE interpreter.
-    Interpreter,
-    /// `ps2-jit` x86-64 dynamic recompiler.
-    Jit { fastmem: bool, fpu_mode: JitFpuMode },
-    /// Differential oracle: run both Step 5c interpreter and `ps2-jit` (`Exact` FPU) and verify exact parity.
+    /// Reference Step 5c EE interpreter (optional `--mtvu` worker using `VuInterpreterRunner`).
+    Interpreter { mtvu: bool },
+    /// `ps2-jit` x86-64 dynamic recompiler (optional `--mtvu` Thread-2 `VuJit` worker).
+    Jit {
+        fastmem: bool,
+        fpu_mode: JitFpuMode,
+        mtvu: bool,
+    },
+    /// Differential oracle: run both Step 5c interpreter and synchronous `ps2-jit` (`Exact` FPU) and verify exact parity.
     DiffJit { fastmem: bool },
+    /// Differential MTVU oracle: run synchronous `ps2-jit` vs async `ps2-jit --mtvu` and verify
+    /// observable output parity (byte-exact stdout, GS register writes, and PCRTC display pixels).
+    DiffMtvu { fastmem: bool, fpu_mode: JitFpuMode },
 }
 
 impl EeExecMode {
     fn from_flags(
         jit: bool,
         diff_jit: bool,
+        diff_mtvu: bool,
+        mtvu: bool,
         no_fastmem: bool,
         jit_fast_fpu: bool,
     ) -> Result<Self, &'static str> {
@@ -52,42 +64,94 @@ impl EeExecMode {
                 "--jit-fast-fpu cannot be combined with --diff-jit (--diff-jit requires exact ps2float parity)",
             );
         }
+        if diff_jit && (mtvu || diff_mtvu) {
+            return Err(
+                "--mtvu/--diff-mtvu cannot be combined with --diff-jit (--diff-jit requires cycle-exact synchronous VU1; use --diff-mtvu instead)",
+            );
+        }
         let fastmem = !no_fastmem;
         let fpu_mode = if jit_fast_fpu {
             JitFpuMode::FastHostClamp
         } else {
             JitFpuMode::Exact
         };
-        if diff_jit {
+        if diff_mtvu {
+            Ok(Self::DiffMtvu { fastmem, fpu_mode })
+        } else if diff_jit {
             Ok(Self::DiffJit { fastmem })
         } else if jit {
-            Ok(Self::Jit { fastmem, fpu_mode })
+            Ok(Self::Jit {
+                fastmem,
+                fpu_mode,
+                mtvu,
+            })
         } else {
-            Ok(Self::Interpreter)
+            Ok(Self::Interpreter { mtvu })
         }
     }
 
     const fn label(self) -> &'static str {
         match self {
-            Self::Interpreter => "interpreter",
+            Self::Interpreter { mtvu: false } => "interpreter",
+            Self::Interpreter { mtvu: true } => "interpreter (MTVU=on)",
             Self::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::Exact,
+                mtvu: false,
             } => "JIT (fastmem=on, fpu=exact)",
             Self::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::Exact,
+                mtvu: false,
             } => "JIT (fastmem=off, fpu=exact)",
             Self::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::FastHostClamp,
+                mtvu: false,
             } => "JIT (fastmem=on, fpu=fast-clamp)",
             Self::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::FastHostClamp,
+                mtvu: false,
             } => "JIT (fastmem=off, fpu=fast-clamp)",
+            Self::Jit {
+                fastmem: true,
+                fpu_mode: JitFpuMode::Exact,
+                mtvu: true,
+            } => "JIT+MTVU (fastmem=on, fpu=exact)",
+            Self::Jit {
+                fastmem: false,
+                fpu_mode: JitFpuMode::Exact,
+                mtvu: true,
+            } => "JIT+MTVU (fastmem=off, fpu=exact)",
+            Self::Jit {
+                fastmem: true,
+                fpu_mode: JitFpuMode::FastHostClamp,
+                mtvu: true,
+            } => "JIT+MTVU (fastmem=on, fpu=fast-clamp)",
+            Self::Jit {
+                fastmem: false,
+                fpu_mode: JitFpuMode::FastHostClamp,
+                mtvu: true,
+            } => "JIT+MTVU (fastmem=off, fpu=fast-clamp)",
             Self::DiffJit { fastmem: true } => "DIFF-JIT (fastmem=on)",
             Self::DiffJit { fastmem: false } => "DIFF-JIT (fastmem=off)",
+            Self::DiffMtvu {
+                fastmem: true,
+                fpu_mode: JitFpuMode::Exact,
+            } => "DIFF-MTVU (fastmem=on, fpu=exact)",
+            Self::DiffMtvu {
+                fastmem: false,
+                fpu_mode: JitFpuMode::Exact,
+            } => "DIFF-MTVU (fastmem=off, fpu=exact)",
+            Self::DiffMtvu {
+                fastmem: true,
+                fpu_mode: JitFpuMode::FastHostClamp,
+            } => "DIFF-MTVU (fastmem=on, fpu=fast-clamp)",
+            Self::DiffMtvu {
+                fastmem: false,
+                fpu_mode: JitFpuMode::FastHostClamp,
+            } => "DIFF-MTVU (fastmem=off, fpu=fast-clamp)",
         }
     }
 }
@@ -118,6 +182,18 @@ struct Args {
     /// Differential oracle mode: run both reference interpreter and `ps2-jit`, asserting exact stdout, cycle, and CPU register parity.
     #[arg(long)]
     diff_jit: bool,
+
+    /// Opt-in Multi-Threaded Vector Unit 1 (`MTVU`, Thread 2) worker executing `VIF1` + `VU1` asynchronously over lock-free SPSC rings.
+    #[arg(long)]
+    mtvu: bool,
+
+    /// Differential MTVU oracle mode: run synchronous `--jit` vs async `--jit --mtvu`, asserting exact observable stdout/GS/pixel parity.
+    #[arg(long)]
+    diff_mtvu: bool,
+
+    /// Run a self-contained synthetic heavy EE+VU1 concurrency benchmark comparing synchronous `--jit` vs `--jit --mtvu` wall time and bit-exact VRAM parity.
+    #[arg(long)]
+    bench_mtvu: bool,
 
     /// Disable the 4 GiB OS virtual-memory fastmem arena (forces `ps2-jit` through software `vtlb` slow paths).
     #[arg(long)]
@@ -433,16 +509,35 @@ fn compare_iop_run_parity(interp: &DetailedIrxRun, jit: &DetailedIrxRun) -> Opti
     }
 }
 
-/// Full execution snapshot returned by [`run_elf_bytes_detailed`] for differential JIT verification.
+/// Full execution snapshot returned by [`run_elf_bytes_detailed`] for differential JIT/MTVU verification.
 struct DetailedElfRun {
     report: ElfRunReport,
     cpu: EeCpuState,
     vu0: VuState,
     vu1: VuState,
     vu1_data: Vec<u8>,
+    gs_writes: u64,
+    gs_siglblid: u64,
     scheduler_ee_cycle: u64,
     jit_stats: Option<JitStats>,
     vu_jit_stats: Option<VuJitStats>,
+    mtvu_stats: Option<MtvuStats>,
+}
+
+fn attach_mtvu_worker(bus: &mut Bus, use_jit: bool, fpu_mode: JitFpuMode) {
+    let res = if use_jit {
+        let vu_cfg = VuJitConfig {
+            fpu_mode,
+            feature_clamp: None,
+            exact_vu1_exit_flags: false,
+        };
+        bus.attach_mtvu(move || VuJit::new(vu_cfg))
+    } else {
+        bus.attach_mtvu(|| VuInterpreterRunner)
+    };
+    if let Err(err) = res {
+        tracing::error!(error = %err, "Failed to spawn MTVU worker thread; continuing synchronously");
+    }
 }
 
 fn run_elf_bytes_detailed(
@@ -451,6 +546,7 @@ fn run_elf_bytes_detailed(
     use_jit: bool,
     fastmem: bool,
     fpu_mode: JitFpuMode,
+    use_mtvu: bool,
 ) -> Result<DetailedElfRun, ElfError> {
     let mut cpu = EeCpuState::new();
     let mut bus = if use_jit && fastmem {
@@ -472,6 +568,9 @@ fn run_elf_bytes_detailed(
     };
 
     let loaded = load_elf32(elf_bytes, &mut cpu, &mut bus)?;
+    if use_mtvu {
+        attach_mtvu_worker(&mut bus, use_jit, fpu_mode);
+    }
     let mut cycles = 0u64;
     let stop_reason = loop {
         if cycles >= max_cycles {
@@ -507,6 +606,7 @@ fn run_elf_bytes_detailed(
         }
     };
 
+    let mtvu_stats = bus.detach_mtvu();
     let raw_stdout = String::from_utf8_lossy(&bus.stdout_buffer);
     let stdout = normalize_newlines(&raw_stdout);
     let scheduler_ee_cycle = bus.scheduler.current_ee_cycle;
@@ -524,10 +624,82 @@ fn run_elf_bytes_detailed(
         vu0: bus.vu0.clone(),
         vu1: bus.vu1.clone(),
         vu1_data: bus.vu_mem[0xC000..0x10000].to_vec(),
+        gs_writes: bus.gs.internal_write_count,
+        gs_siglblid: bus.gs.siglblid,
         scheduler_ee_cycle,
         jit_stats,
         vu_jit_stats,
+        mtvu_stats,
     })
+}
+
+/// Compare synchronous `--jit` and asynchronous `--jit --mtvu` observable outputs (`stop_reason`,
+/// byte-exact `stdout`, `GS` internal write count, and `SIGLBLID`).
+fn compare_mtvu_elf_parity(sync_run: &DetailedElfRun, mtvu_run: &DetailedElfRun) -> Option<String> {
+    let mut diffs = Vec::new();
+    if sync_run.report.stop_reason != mtvu_run.report.stop_reason {
+        diffs.push(format!(
+            "stop_reason: sync={} vs mtvu={}",
+            sync_run.report.stop_reason, mtvu_run.report.stop_reason
+        ));
+    }
+    if sync_run.report.stdout != mtvu_run.report.stdout {
+        diffs.push(format!(
+            "stdout mismatch:\n{}",
+            format_expected_diff(&sync_run.report.stdout, &mtvu_run.report.stdout)
+        ));
+    }
+    if sync_run.gs_writes != mtvu_run.gs_writes {
+        diffs.push(format!(
+            "gs_writes: sync={} vs mtvu={}",
+            sync_run.gs_writes, mtvu_run.gs_writes
+        ));
+    }
+    if sync_run.gs_siglblid != mtvu_run.gs_siglblid {
+        diffs.push(format!(
+            "gs_siglblid: sync=0x{:016X} vs mtvu=0x{:016X}",
+            sync_run.gs_siglblid, mtvu_run.gs_siglblid
+        ));
+    }
+    if diffs.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "DIFF-MTVU PARITY FAILURE:\n  {}\n",
+            diffs.join("\n  ")
+        ))
+    }
+}
+
+fn format_mtvu_stats_lines(st: &MtvuStats) -> String {
+    let wait_ms = (st.sync_wait_ns as f64) / 1_000_000.0;
+    let vt = st.vu1_telemetry;
+    format!(
+        "MTVU: cmds={} | xgkicks={} (path1_qwc={}) | path2={} | syncs={} (wait={wait_ms:.3} ms) [vu1_mem={}, vif1_reg={}, cfc2={}, d1_rb={}, gif={}, gs={}, vif1_ctrl={}, vblank={}, explicit={}] | vu1_cyc={} (cap_hits={})\nMTVU-VU1-JIT: vu1_progs={} | hash_hits={} recompiles={} | vu1_jit_cyc={} vu1_interp_cyc={} | vu1_flags={}/{}",
+        st.cmds_pushed,
+        st.xgkicks_sent,
+        st.path1_qwc_sent,
+        st.path2_packets_sent,
+        st.sync_total,
+        st.sync_vu1_mem_read,
+        st.sync_vif1_reg_read,
+        st.sync_cfc2_vpu_stat,
+        st.sync_d1_readback,
+        st.sync_gif_path3_or_reg,
+        st.sync_gs_privileged,
+        st.sync_vif1_ctrl,
+        st.sync_vblank,
+        st.sync_explicit,
+        st.vu1_cycles_run,
+        st.vu1_kick_cap_hits,
+        vt.vu1_programs_compiled,
+        vt.epoch_hash_hits,
+        vt.epoch_recompiles,
+        vt.vu1_jit_cycles,
+        vt.vu1_interp_cycles,
+        vt.vu1_flags_elided,
+        vt.vu1_flags_kept
+    )
 }
 
 /// Compare reference interpreter and `ps2-jit` final architectural state and scheduler cycles.
@@ -764,7 +936,15 @@ fn diagnose_first_jit_divergence(elf_bytes: &[u8], max_cycles: u64, fastmem: boo
 /// Load and execute an ELF32 binary image headlessly for up to `max_cycles` EE cycles using the
 /// reference Step 5c interpreter.
 pub fn run_elf_bytes(elf_bytes: &[u8], max_cycles: u64) -> Result<ElfRunReport, ElfError> {
-    run_elf_bytes_detailed(elf_bytes, max_cycles, false, false, JitFpuMode::Exact).map(|d| d.report)
+    run_elf_bytes_detailed(
+        elf_bytes,
+        max_cycles,
+        false,
+        false,
+        JitFpuMode::Exact,
+        false,
+    )
+    .map(|d| d.report)
 }
 
 /// Normalize CRLF (`\r\n`) to LF (`\n`) for cross-platform `.expected` comparison.
@@ -794,7 +974,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
     let mut jit_stats_line: Option<String> = None;
     let (stdout, stop_reason, cycles, entry_pc, label) = if is_irx_binary(&elf_bytes) {
         match mode {
-            EeExecMode::Interpreter => {
+            EeExecMode::Interpreter { .. } => {
                 let detailed = match run_irx_bytes_detailed(&elf_bytes, max_cycles, false) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -810,7 +990,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     "IOP",
                 )
             }
-            EeExecMode::Jit { .. } => {
+            EeExecMode::Jit { .. } | EeExecMode::DiffMtvu { .. } => {
                 let detailed = match run_irx_bytes_detailed(&elf_bytes, max_cycles, true) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -875,13 +1055,14 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
         }
     } else {
         match mode {
-            EeExecMode::Interpreter => {
+            EeExecMode::Interpreter { mtvu } => {
                 let detailed = match run_elf_bytes_detailed(
                     &elf_bytes,
                     max_cycles,
                     false,
                     false,
                     JitFpuMode::Exact,
+                    mtvu,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -889,23 +1070,31 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                         return ExitCode::FAILURE;
                     }
                 };
+                if let Some(ref mst) = detailed.mtvu_stats {
+                    jit_stats_line = Some(format_mtvu_stats_lines(mst));
+                }
                 (
                     detailed.report.stdout,
                     detailed.report.stop_reason,
                     detailed.report.cycles,
                     detailed.report.loaded.entry_pc,
-                    "EE",
+                    if mtvu { "EE-MTVU" } else { "EE" },
                 )
             }
-            EeExecMode::Jit { fastmem, fpu_mode } => {
-                let detailed =
-                    match run_elf_bytes_detailed(&elf_bytes, max_cycles, true, fastmem, fpu_mode) {
-                        Ok(rep) => rep,
-                        Err(err) => {
-                            eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
-                            return ExitCode::FAILURE;
-                        }
-                    };
+            EeExecMode::Jit {
+                fastmem,
+                fpu_mode,
+                mtvu,
+            } => {
+                let detailed = match run_elf_bytes_detailed(
+                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, mtvu,
+                ) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
                 if let Some(st) = detailed.jit_stats {
                     let mut line = format!(
                         "=== JIT ({}): compiled={}, executed={}, links={}/{}, smc_inv={}, icache_inv={}, tlb_inv={}, bytes={} ===",
@@ -939,6 +1128,10 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                             ));
                         }
                     }
+                    if let Some(ref mst) = detailed.mtvu_stats {
+                        line.push('\n');
+                        line.push_str(&format_mtvu_stats_lines(mst));
+                    }
                     jit_stats_line = Some(line);
                 }
                 (
@@ -946,7 +1139,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     detailed.report.stop_reason,
                     detailed.report.cycles,
                     detailed.report.loaded.entry_pc,
-                    "EE-JIT",
+                    if mtvu { "EE-MTVU" } else { "EE-JIT" },
                 )
             }
             EeExecMode::DiffJit { fastmem } => {
@@ -956,6 +1149,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     false,
                     false,
                     JitFpuMode::Exact,
+                    false,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -969,6 +1163,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     true,
                     fastmem,
                     JitFpuMode::Exact,
+                    false,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -1003,6 +1198,37 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     jit.report.cycles,
                     jit.report.loaded.entry_pc,
                     "EE-DIFF-JIT",
+                )
+            }
+            EeExecMode::DiffMtvu { fastmem, fpu_mode } => {
+                let sync_run = match run_elf_bytes_detailed(
+                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, false,
+                ) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let mtvu_run = match run_elf_bytes_detailed(
+                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, true,
+                ) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Some(ref mst) = mtvu_run.mtvu_stats {
+                    jit_stats_line = Some(format_mtvu_stats_lines(mst));
+                }
+                diff_failure = compare_mtvu_elf_parity(&sync_run, &mtvu_run);
+                (
+                    mtvu_run.report.stdout,
+                    mtvu_run.report.stop_reason,
+                    mtvu_run.report.cycles,
+                    mtvu_run.report.loaded.entry_pc,
+                    "EE-DMTVU",
                 )
             }
         }
@@ -1209,7 +1435,7 @@ fn execute_suite_bytes(
     let (stdout, stop_reason, cycles, ee_cycles, iop_cycles, target_label) =
         if is_irx_binary(bin_bytes) {
             match mode {
-                EeExecMode::Interpreter => {
+                EeExecMode::Interpreter { .. } => {
                     match run_irx_bytes_detailed(bin_bytes, max_cycles, false) {
                         Ok(d) => (
                             d.report.stdout,
@@ -1232,28 +1458,29 @@ fn execute_suite_bytes(
                         }
                     }
                 }
-                EeExecMode::Jit { .. } => match run_irx_bytes_detailed(bin_bytes, max_cycles, true)
-                {
-                    Ok(d) => (
-                        d.report.stdout,
-                        d.report.stop_reason,
-                        d.report.iop_cycles,
-                        0,
-                        d.report.iop_cycles,
-                        "IOP-JIT",
-                    ),
-                    Err(err) => {
-                        return SuiteExecSummary {
-                            target_label: "IOP-JIT",
-                            cycles: 0,
-                            ee_cycles: 0,
-                            iop_cycles: 0,
-                            outcome: GateOutcome::Fail,
-                            stop_display: format!("LoadError({err})"),
-                            failure_diff: Some(format!("IRX load error: {err}\n")),
-                        };
+                EeExecMode::Jit { .. } | EeExecMode::DiffMtvu { .. } => {
+                    match run_irx_bytes_detailed(bin_bytes, max_cycles, true) {
+                        Ok(d) => (
+                            d.report.stdout,
+                            d.report.stop_reason,
+                            d.report.iop_cycles,
+                            0,
+                            d.report.iop_cycles,
+                            "IOP-JIT",
+                        ),
+                        Err(err) => {
+                            return SuiteExecSummary {
+                                target_label: "IOP-JIT",
+                                cycles: 0,
+                                ee_cycles: 0,
+                                iop_cycles: 0,
+                                outcome: GateOutcome::Fail,
+                                stop_display: format!("LoadError({err})"),
+                                failure_diff: Some(format!("IRX load error: {err}\n")),
+                            };
+                        }
                     }
-                },
+                }
                 EeExecMode::DiffJit { .. } => {
                     let interp = match run_irx_bytes_detailed(bin_bytes, max_cycles, false) {
                         Ok(d) => d,
@@ -1296,13 +1523,14 @@ fn execute_suite_bytes(
             }
         } else {
             match mode {
-                EeExecMode::Interpreter => {
+                EeExecMode::Interpreter { mtvu } => {
                     match run_elf_bytes_detailed(
                         bin_bytes,
                         max_cycles,
                         false,
                         false,
                         JitFpuMode::Exact,
+                        mtvu,
                     ) {
                         Ok(d) => (
                             d.report.stdout,
@@ -1310,7 +1538,7 @@ fn execute_suite_bytes(
                             d.report.cycles,
                             d.report.cycles,
                             0,
-                            "EE",
+                            if mtvu { "EE-MTV" } else { "EE" },
                         ),
                         Err(err) => {
                             return SuiteExecSummary {
@@ -1325,19 +1553,25 @@ fn execute_suite_bytes(
                         }
                     }
                 }
-                EeExecMode::Jit { fastmem, fpu_mode } => {
-                    match run_elf_bytes_detailed(bin_bytes, max_cycles, true, fastmem, fpu_mode) {
+                EeExecMode::Jit {
+                    fastmem,
+                    fpu_mode,
+                    mtvu,
+                } => {
+                    match run_elf_bytes_detailed(
+                        bin_bytes, max_cycles, true, fastmem, fpu_mode, mtvu,
+                    ) {
                         Ok(d) => (
                             d.report.stdout,
                             d.report.stop_reason,
                             d.report.cycles,
                             d.report.cycles,
                             0,
-                            "EE-JIT",
+                            if mtvu { "EE-MTV" } else { "EE-JIT" },
                         ),
                         Err(err) => {
                             return SuiteExecSummary {
-                                target_label: "EE-JIT",
+                                target_label: if mtvu { "EE-MTV" } else { "EE-JIT" },
                                 cycles: 0,
                                 ee_cycles: 0,
                                 iop_cycles: 0,
@@ -1355,6 +1589,7 @@ fn execute_suite_bytes(
                         false,
                         false,
                         JitFpuMode::Exact,
+                        false,
                     ) {
                         Ok(d) => d,
                         Err(err) => {
@@ -1375,6 +1610,7 @@ fn execute_suite_bytes(
                         true,
                         fastmem,
                         JitFpuMode::Exact,
+                        false,
                     ) {
                         Ok(d) => d,
                         Err(err) => {
@@ -1397,6 +1633,49 @@ fn execute_suite_bytes(
                         jit.report.cycles,
                         0,
                         "EE-DIF",
+                    )
+                }
+                EeExecMode::DiffMtvu { fastmem, fpu_mode } => {
+                    let sync_run = match run_elf_bytes_detailed(
+                        bin_bytes, max_cycles, true, fastmem, fpu_mode, false,
+                    ) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return SuiteExecSummary {
+                                target_label: "EE-DMV",
+                                cycles: 0,
+                                ee_cycles: 0,
+                                iop_cycles: 0,
+                                outcome: GateOutcome::Fail,
+                                stop_display: format!("LoadError({err})"),
+                                failure_diff: Some(format!("ELF load error: {err}\n")),
+                            };
+                        }
+                    };
+                    let mtvu_run = match run_elf_bytes_detailed(
+                        bin_bytes, max_cycles, true, fastmem, fpu_mode, true,
+                    ) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return SuiteExecSummary {
+                                target_label: "EE-DMV",
+                                cycles: 0,
+                                ee_cycles: 0,
+                                iop_cycles: 0,
+                                outcome: GateOutcome::Fail,
+                                stop_display: format!("LoadError({err})"),
+                                failure_diff: Some(format!("ELF load error: {err}\n")),
+                            };
+                        }
+                    };
+                    diff_mismatch = compare_mtvu_elf_parity(&sync_run, &mtvu_run);
+                    (
+                        mtvu_run.report.stdout,
+                        mtvu_run.report.stop_reason,
+                        mtvu_run.report.cycles,
+                        mtvu_run.report.cycles,
+                        0,
+                        "EE-DMV",
                     )
                 }
             }
@@ -1456,7 +1735,7 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64, mode: EeExecMode) -> Exi
         + PHASE3A_KERNEL_GATE_SUITES.len();
     let mut failure_diffs: Vec<(String, String)> = Vec::new();
 
-    if mode != EeExecMode::Interpreter {
+    if mode != (EeExecMode::Interpreter { mtvu: false }) {
         let features = HostCpuFeatures::detect();
         println!(
             "=== EE EXEC MODE: {} | Host SIMD: {} ===",
@@ -1845,7 +2124,7 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize, mode: EeExecM
     let iop_worst_mcps = mcycles_per_sec(total_iop_cycles, iop_worst_s);
 
     let bench_header = match mode {
-        EeExecMode::Interpreter => "headless interpreter".to_owned(),
+        EeExecMode::Interpreter { mtvu: false } => "headless interpreter".to_owned(),
         _ => format!(
             "headless {}, SIMD={}",
             mode.label(),
@@ -2182,6 +2461,7 @@ struct BiosBootReport {
     jit_stats: Option<JitStats>,
     iop_jit_stats: Option<IopJitStats>,
     vu_jit_stats: Option<VuJitStats>,
+    mtvu_stats: Option<MtvuStats>,
     fastmem_active: bool,
     bus: Bus,
 }
@@ -2196,10 +2476,15 @@ fn run_bios_boot_with_options(
 ) -> Result<BiosBootReport, &'static str> {
     let mut ee = EeCpuState::new();
     let mut iop = IopCpuState::new();
-    let (use_jit, fastmem, fpu_mode) = match mode {
-        EeExecMode::Interpreter => (false, false, JitFpuMode::Exact),
-        EeExecMode::Jit { fastmem, fpu_mode } => (true, fastmem, fpu_mode),
-        EeExecMode::DiffJit { fastmem } => (true, fastmem, JitFpuMode::Exact),
+    let (use_jit, fastmem, fpu_mode, use_mtvu) = match mode {
+        EeExecMode::Interpreter { mtvu } => (false, false, JitFpuMode::Exact, mtvu),
+        EeExecMode::Jit {
+            fastmem,
+            fpu_mode,
+            mtvu,
+        } => (true, fastmem, fpu_mode, mtvu),
+        EeExecMode::DiffJit { fastmem } => (true, fastmem, JitFpuMode::Exact, false),
+        EeExecMode::DiffMtvu { fastmem, fpu_mode } => (true, fastmem, fpu_mode, true),
     };
     let mut bus = if use_jit && fastmem {
         Bus::new_with_vmem(VmemConfig {
@@ -2227,6 +2512,9 @@ fn run_bios_boot_with_options(
     }
 
     bus.enable_iop_timeslice();
+    if use_mtvu {
+        attach_mtvu_worker(&mut bus, use_jit, fpu_mode);
+    }
 
     let mut ee_cycles = 0u64;
     let mut iop_cycles = 0u64;
@@ -2325,6 +2613,7 @@ fn run_bios_boot_with_options(
         }
     };
 
+    let mtvu_stats = bus.detach_mtvu();
     let jit_stats = jit.as_ref().map(EeJit::stats);
     let iop_jit_stats = iop_jit.as_ref().map(IopJit::stats);
     let vu_jit_stats = jit.as_ref().map(EeJit::vu_stats);
@@ -2342,6 +2631,7 @@ fn run_bios_boot_with_options(
         jit_stats,
         iop_jit_stats,
         vu_jit_stats,
+        mtvu_stats,
         fastmem_active,
         bus,
     })
@@ -2436,6 +2726,41 @@ fn run_bios_boot(
         None
     };
 
+    let mut diff_mtvu_sync_report: Option<(BiosBootReport, f64)> = None;
+    if let EeExecMode::DiffMtvu { fastmem, fpu_mode } = mode {
+        let sync_disc = match disc_path {
+            Some(dp) => match open_disc_image(dp) {
+                Ok(img) => Some(img),
+                Err(err) => {
+                    eprintln!("ERROR: failed to reopen disc image {}: {err}", dp.display());
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
+        let t0 = Instant::now();
+        let sync_rep = match run_bios_boot_with_options(
+            &bios_bytes,
+            companions.as_ref(),
+            sync_disc,
+            stop_after_pcrtc_vblanks,
+            max_ee_cycles,
+            EeExecMode::Jit {
+                fastmem,
+                fpu_mode,
+                mtvu: false,
+            },
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("ERROR: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        diff_mtvu_sync_report = Some((sync_rep, t0.elapsed().as_secs_f64()));
+    }
+
+    let mtvu_t0 = Instant::now();
     let report = match run_bios_boot_with_options(
         &bios_bytes,
         companions.as_ref(),
@@ -2450,6 +2775,7 @@ fn run_bios_boot(
             return ExitCode::FAILURE;
         }
     };
+    let main_elapsed_s = mtvu_t0.elapsed().as_secs_f64();
 
     let bios_label = resolved_path
         .file_name()
@@ -2562,6 +2888,9 @@ fn run_bios_boot(
             vst.vu1_flags_kept
         );
     }
+    if let Some(ref mst) = report.mtvu_stats {
+        println!("{}", format_mtvu_stats_lines(mst));
+    }
     println!(
         "SIF: mscom=0x{:08X} smcom=0x{:08X} msflg=0x{:08X} smflg=0x{:08X} ctrl=0x{:08X} sif0={}w sif1={}w",
         report.bus.sif.mscom,
@@ -2638,6 +2967,601 @@ fn run_bios_boot(
         );
     }
 
+    if let Some((sync_rep, sync_s)) = diff_mtvu_sync_report {
+        let sync_field = ps2_gs::VsyncField::from_raw(((sync_rep.bus.gs.csr >> 13) & 1) as u8);
+        let sync_frame = sync_rep.bus.gs.core.readout_pcrtc_frame(sync_field);
+        let mtvu_frame = report.bus.gs.core.readout_pcrtc_frame(field);
+        let mut diffs = Vec::new();
+        if sync_rep.pcrtc_active_vblanks != report.pcrtc_active_vblanks {
+            diffs.push(format!(
+                "pcrtc_vblanks: sync={} vs mtvu={}",
+                sync_rep.pcrtc_active_vblanks, report.pcrtc_active_vblanks
+            ));
+        }
+        if sync_rep.bus.gs.internal_write_count != report.bus.gs.internal_write_count {
+            diffs.push(format!(
+                "gs_writes: sync={} vs mtvu={}",
+                sync_rep.bus.gs.internal_write_count, report.bus.gs.internal_write_count
+            ));
+        }
+        match (sync_frame, mtvu_frame) {
+            (Some(sf), Some(mf)) => {
+                if sf.width != mf.width || sf.height != mf.height {
+                    diffs.push(format!(
+                        "frame_dims: sync={}x{} vs mtvu={}x{}",
+                        sf.width, sf.height, mf.width, mf.height
+                    ));
+                } else if sf.rgb != mf.rgb {
+                    let diff_px = sf
+                        .rgb
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .zip(mf.rgb.as_chunks::<3>().0.iter())
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    diffs.push(format!("frame_rgb: {diff_px} differing pixels"));
+                }
+            }
+            (None, None) => {}
+            (s, m) => diffs.push(format!(
+                "pcrtc_active: sync={} vs mtvu={}",
+                s.is_some(),
+                m.is_some()
+            )),
+        }
+        println!(
+            "DIFF-MTVU BIOS: sync={sync_s:.3} s vs mtvu={main_elapsed_s:.3} s | parity={}",
+            if diffs.is_empty() {
+                "EXACT"
+            } else {
+                "MISMATCH"
+            }
+        );
+        if !diffs.is_empty() {
+            eprintln!("DIFF-MTVU BIOS MISMATCH:\n  {}", diffs.join("\n  "));
+            return ExitCode::FAILURE;
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+/// Self-contained synthetic heavy EE + VU1 concurrency benchmark (`--bench-mtvu`) measuring true
+/// Thread-1 (`EeJit`) / Thread-2 (`MTVU` `VuJit`) overlap speedup and verifying 100% bit-exact GS
+/// VRAM + EE RAM + VU1 output parity.
+struct MtvuBenchRunResult {
+    wall_secs: f64,
+    ee_cycles: u64,
+    ee_checksum: u32,
+    gs_writes: u64,
+    vram_pixels: Vec<u32>,
+    vu1_out_qwc: [u32; 4],
+    mtvu_stats: Option<MtvuStats>,
+}
+
+fn build_synthetic_mtvu_bench_elf(
+    frames: u32,
+    draws_per_frame: u32,
+    ee_iters_per_draw: u32,
+    vu1_iters_per_draw: u16,
+) -> (Vec<u8>, Vec<(u32, Vec<u32>)>) {
+    const VU_UPPER_NOP: u32 = 0x0000_02FF;
+    const VU_UPPER_NOP_E: u32 = 0x4000_02FF;
+    const VU_LOWER_NOP: u32 = 0x8000_033C;
+
+    let vu_iaddiu = |it: u32, is: u32, imm15: u16| -> u32 {
+        (0x08 << 25)
+            | ((u32::from(imm15 >> 11) & 0xF) << 21)
+            | ((it & 0xF) << 16)
+            | ((is & 0xF) << 11)
+            | (u32::from(imm15) & 0x7FF)
+    };
+    let vu_isubiu = |it: u32, is: u32, imm15: u16| -> u32 {
+        (0x09 << 25)
+            | ((u32::from(imm15 >> 11) & 0xF) << 21)
+            | ((it & 0xF) << 16)
+            | ((is & 0xF) << 11)
+            | (u32::from(imm15) & 0x7FF)
+    };
+    let vu_ibne = |it: u32, is: u32, rel_off: i16| -> u32 {
+        (0x29 << 25) | ((it & 0xF) << 16) | ((is & 0xF) << 11) | ((rel_off as u32) & 0x7FF)
+    };
+    let vu_xgkick = |is: u32| -> u32 { 0x8000_06FC | ((is & 0xF) << 11) };
+    let vu_lq = |ft: u32, imm11: i16, is: u32| -> u32 {
+        (0xF << 21) | ((ft & 0x1F) << 16) | ((is & 0xF) << 11) | ((imm11 as u32) & 0x7FF)
+    };
+    let vu_sq = |fs: u32, imm11: i16, it: u32| -> u32 {
+        (0x01 << 25)
+            | (0xF << 21)
+            | ((it & 0xF) << 16)
+            | ((fs & 0x1F) << 11)
+            | ((imm11 as u32) & 0x7FF)
+    };
+    let vu_add = |fd: u32, fs: u32, ft: u32| -> u32 {
+        (0xF << 21) | ((ft & 0x1F) << 16) | ((fs & 0x1F) << 11) | ((fd & 0x1F) << 6) | 0x28
+    };
+    let vu_mul = |fd: u32, fs: u32, ft: u32| -> u32 {
+        (0xF << 21) | ((ft & 0x1F) << 16) | ((fs & 0x1F) << 11) | ((fd & 0x1F) << 6) | 0x2A
+    };
+
+    let push_qwc = |dst: &mut Vec<u32>, lo: u64, hi: u64| {
+        dst.push(lo as u32);
+        dst.push((lo >> 32) as u32);
+        dst.push(hi as u32);
+        dst.push((hi >> 32) as u32);
+    };
+    let make_ad_tag = |nloop: u16| -> (u64, u64) {
+        (
+            u64::from(nloop & 0x7FFF) | (1u64 << 15) | (1u64 << 60),
+            0xEu64,
+        )
+    };
+
+    // 1. Build INIT D1 packet at 0x0012_0000:
+    //    - MPG uploading a 13-LIW VU1 microprogram at Micro PC 0:
+    //      PC 0..4: load vf01..vf05 from VU1 Data QWC 0..4
+    //      PC 5:    IADDIU vi01, vi00, vu1_iters_per_draw
+    //      PC 6:    IADDIU vi02, vi00, 8 (XGKICK packet base)
+    //      PC 7:    MUL vf06, vf01, vf05 | ISUBIU vi01, vi01, 1
+    //      PC 8:    ADD vf06, vf06, vf02 | NOP
+    //      PC 9:    MUL vf07, vf03, vf06 | IBNE vi01, vi00, -3   (target = (9+1)-3 = 7)
+    //      PC 10:   ADD vf05, vf07, vf04 | NOP (branch delay slot)
+    //      PC 11:   NOP (E-bit)          | SQ vf05, 5(vi00)
+    //      PC 12:   NOP                  | XGKICK vi02 (E-bit delay slot)
+    let mut init_words = Vec::new();
+    init_words.push((0x4A << 24) | (13 << 16)); // MPG num=13, addr=0
+    let vu_prog: [(u32, u32); 13] = [
+        (vu_lq(1, 0, 0), VU_UPPER_NOP),
+        (vu_lq(2, 1, 0), VU_UPPER_NOP),
+        (vu_lq(3, 2, 0), VU_UPPER_NOP),
+        (vu_lq(4, 3, 0), VU_UPPER_NOP),
+        (vu_lq(5, 4, 0), VU_UPPER_NOP),
+        (vu_iaddiu(1, 0, vu1_iters_per_draw), VU_UPPER_NOP),
+        (vu_iaddiu(2, 0, 8), VU_UPPER_NOP),
+        (vu_isubiu(1, 1, 1), vu_mul(6, 1, 5)),
+        (VU_LOWER_NOP, vu_add(6, 6, 2)),
+        (vu_ibne(1, 0, -3), vu_mul(7, 3, 6)),
+        (VU_LOWER_NOP, vu_add(5, 7, 4)),
+        (vu_sq(5, 5, 0), VU_UPPER_NOP_E),
+        (vu_xgkick(2), VU_UPPER_NOP),
+    ];
+    for &(lo, hi) in &vu_prog {
+        init_words.push(lo);
+        init_words.push(hi);
+    }
+    // UNPACK 4 constant transform vectors into VU1 Data QWC 0..4:
+    init_words.push((0x01 << 24) | 0x0101); // STCYCL 1,1
+    init_words.push((0x6C << 24) | (4 << 16)); // UNPACK V4-32 num=4, addr=0
+    for &v in &[
+        [0.5f32, 0.5, 0.5, 0.5],
+        [1.0f32, 2.0, 3.0, 4.0],
+        [0.75f32, 0.75, 0.75, 0.75],
+        [0.25f32, 0.5, 0.75, 1.0],
+    ] {
+        for lane in v {
+            init_words.push(lane.to_bits());
+        }
+    }
+    // DIRECT GS setup (FRAME_1 64x64 PSMCT32, SCISSOR_1 0..63, XYOFFSET_1 0, TEST_1 0):
+    while init_words.len() % 4 != 3 {
+        init_words.push(0);
+    }
+    init_words.push((0x50 << 24) | 5); // DIRECT 5 QWCs
+    let (tlo, thi) = make_ad_tag(4);
+    push_qwc(&mut init_words, tlo, thi);
+    push_qwc(
+        &mut init_words,
+        1u64 << 16,
+        u64::from(ps2_gs::gs_reg::FRAME_1),
+    );
+    push_qwc(
+        &mut init_words,
+        (63u64 << 16) | (63u64 << 48),
+        u64::from(ps2_gs::gs_reg::SCISSOR_1),
+    );
+    push_qwc(&mut init_words, 0, u64::from(ps2_gs::gs_reg::XYOFFSET_1));
+    push_qwc(&mut init_words, 0, u64::from(ps2_gs::gs_reg::TEST_1));
+    assert!(init_words.len().is_multiple_of(4));
+    let init_qwc = (init_words.len() / 4) as u32;
+
+    // 2. Build `draws_per_frame` per-draw D1 packets at 0x0013_0000 (stride 128 bytes = 8 QWCs each):
+    const INIT_PKT_ADDR: u32 = 0x0012_0000;
+    const DRAW_PKT_BASE: u32 = 0x0013_0000;
+    const DRAW_PKT_QWC: u32 = 8;
+    let mut draw_words = Vec::with_capacity((draws_per_frame as usize) * 32);
+    for d in 0..draws_per_frame {
+        let start_len = draw_words.len();
+        draw_words.push(0x11 << 24); // FLUSH (authentic PS2 sync before overwriting VU1 data)
+        draw_words.push((0x01 << 24) | 0x0101); // STCYCL 1,1
+        draw_words.push((0x6C << 24) | (1 << 16) | 4); // UNPACK V4-32 num=1, addr=4
+        let seed = (d + 1) as f32;
+        draw_words.push((seed * 0.125).to_bits());
+        draw_words.push((seed * 0.25).to_bits());
+        draw_words.push((seed * 0.5).to_bits());
+        draw_words.push(1.0f32.to_bits());
+        draw_words.push((0x6C << 24) | (5 << 16) | 8); // UNPACK V4-32 num=5, addr=8
+        let (glo, ghi) = make_ad_tag(4);
+        push_qwc(&mut draw_words, glo, ghi);
+        push_qwc(&mut draw_words, 6, u64::from(ps2_gs::gs_reg::PRIM)); // SPRITE
+        let r = u64::from((d * 17 + 31) & 0xFF);
+        let g = u64::from((d * 37 + 71) & 0xFF);
+        let b = u64::from((d * 53 + 113) & 0xFF);
+        push_qwc(
+            &mut draw_words,
+            r | (g << 8) | (b << 16) | (0xFFu64 << 24),
+            u64::from(ps2_gs::gs_reg::RGBAQ),
+        );
+        let gx = (d % 8) * 8;
+        let gy = ((d / 8) % 8) * 8;
+        let xyz0 = (u64::from(gx) << 4) | ((u64::from(gy) << 4) << 16);
+        let xyz1 = (u64::from(gx + 8) << 4) | ((u64::from(gy + 8) << 4) << 16);
+        push_qwc(&mut draw_words, xyz0, u64::from(ps2_gs::gs_reg::XYZ2));
+        push_qwc(&mut draw_words, xyz1, u64::from(ps2_gs::gs_reg::XYZ2));
+        draw_words.push(0x14 << 24); // MSCAL 0
+        while draw_words.len() - start_len < (DRAW_PKT_QWC as usize) * 4 {
+            draw_words.push(0); // NOP pad to exact 8 QWCs
+        }
+        assert_eq!(draw_words.len() - start_len, (DRAW_PKT_QWC as usize) * 4);
+    }
+
+    // 3. Build EE MIPS R5900 ELF at 0x0010_0000:
+    //    $s0 (16) = 0x1000_0000 (DMAC/IO base)
+    //    $s1 (17) = frame counter (`frames` down to 0)
+    //    $s2 (18) = draw counter (`draws_per_frame` down to 0)
+    //    $s3 (19) = current draw packet pointer
+    //    $s4 (20) = EE physics checksum accumulator
+    //    $s5 (21) = 0x0018_0000 (EE scratch output RAM address)
+    //    $t0 (8)..$t4 (12) = temporaries
+    let lui = |rt: u32, imm: u16| (0x0F << 26) | (rt << 16) | u32::from(imm);
+    let ori = |rt: u32, rs: u32, imm: u16| (0x0D << 26) | (rs << 21) | (rt << 16) | u32::from(imm);
+    let addiu = |rt: u32, rs: u32, imm: i16| {
+        (0x09 << 26) | (rs << 21) | (rt << 16) | (u32::from(imm as u16))
+    };
+    let lw = |rt: u32, off: i16, rs: u32| {
+        (0x23 << 26) | (rs << 21) | (rt << 16) | (u32::from(off as u16))
+    };
+    let sw = |rt: u32, off: i16, rs: u32| {
+        (0x2B << 26) | (rs << 21) | (rt << 16) | (u32::from(off as u16))
+    };
+    let andi = |rt: u32, rs: u32, imm: u16| (0x0C << 26) | (rs << 21) | (rt << 16) | u32::from(imm);
+    let bne = |rs: u32, rt: u32, off: i16| {
+        (0x05 << 26) | (rs << 21) | (rt << 16) | (u32::from(off as u16))
+    };
+    let addu = |rd: u32, rs: u32, rt: u32| (rs << 21) | (rt << 16) | (rd << 11) | 0x21;
+    let xor = |rd: u32, rs: u32, rt: u32| (rs << 21) | (rt << 16) | (rd << 11) | 0x26;
+    let sll = |rd: u32, rt: u32, sa: u32| (rt << 16) | (rd << 11) | ((sa & 0x1F) << 6);
+    let srl = |rd: u32, rt: u32, sa: u32| (rt << 16) | (rd << 11) | ((sa & 0x1F) << 6) | 0x02;
+    let cfc2 = |rt: u32, rd: u32| (0x12 << 26) | (0x02 << 21) | (rt << 16) | (rd << 11);
+
+    // Base registers + enable DMAC + kick INIT D1 packet:
+    let mut code: Vec<u32> = vec![
+        lui(16, 0x1000),     // $s0 = 0x1000_0000
+        lui(21, 0x0018),     // $s5 = 0x0018_0000
+        ori(20, 0, 0x1357),  // $s4 = initial checksum seed
+        ori(8, 0, 1),        // $t0 = 1
+        lui(9, 0x1000),      // $t1 = 0x1000_E000 (D_CTRL)
+        ori(9, 9, 0xE000),   //
+        sw(8, 0, 9),         // D_CTRL.DMAE = 1
+        ori(16, 16, 0x9000), // $s0 = 0x1000_9000 (D1 base)
+        lui(8, (INIT_PKT_ADDR >> 16) as u16),
+        sw(8, 0x10, 16), // D1_MADR
+        ori(8, 0, init_qwc as u16),
+        sw(8, 0x20, 16),   // D1_QWC
+        ori(8, 0, 0x0101), // DIR=1 | STR=1
+        sw(8, 0x00, 16),   // D1_CHCR
+    ];
+    // Wait for INIT D1 completion
+    let wait_init = code.len();
+    code.push(lw(8, 0x00, 16));
+    code.push(andi(8, 8, 0x0100));
+    code.push(bne(8, 0, (wait_init as i32 - code.len() as i32 - 1) as i16));
+    code.push(0); // delay slot nop
+
+    // Outer frame loop: $s1 = frames
+    code.push(ori(17, 0, frames as u16));
+    let frame_loop = code.len();
+    code.push(ori(18, 0, draws_per_frame as u16)); // $s2 = draws_per_frame
+    code.push(lui(19, (DRAW_PKT_BASE >> 16) as u16)); // $s3 = DRAW_PKT_BASE
+
+    let draw_loop = code.len();
+    // Wait until previous D1 finished streaming to VIF1/MtvuCmdRing
+    let wait_d1 = code.len();
+    code.push(lw(8, 0x00, 16));
+    code.push(andi(8, 8, 0x0100));
+    code.push(bne(8, 0, (wait_d1 as i32 - code.len() as i32 - 1) as i16));
+    code.push(0);
+    // Kick draw packet: D1_MADR = $s3, D1_QWC = 8, D1_CHCR = 0x0101
+    code.push(sw(19, 0x10, 16));
+    code.push(ori(8, 0, DRAW_PKT_QWC as u16));
+    code.push(sw(8, 0x20, 16));
+    code.push(ori(8, 0, 0x0101));
+    code.push(sw(8, 0x00, 16));
+
+    // EE Thread-1 gameplay/physics loop (`ee_iters_per_draw` iterations * 6 cycles/iter):
+    code.push(ori(10, 0, ee_iters_per_draw as u16)); // $t2 = ee_iters_per_draw
+    let ee_work_loop = code.len();
+    code.push(sll(11, 20, 3)); // $t3 = $s4 << 3
+    code.push(srl(12, 20, 5)); // $t4 = $s4 >> 5
+    code.push(xor(20, 20, 11)); // $s4 ^= $t3
+    code.push(addu(20, 20, 12)); // $s4 += $t4
+    code.push(addiu(10, 10, -1)); // $t2 -= 1
+    code.push(bne(
+        10,
+        0,
+        (ee_work_loop as i32 - code.len() as i32 - 1) as i16,
+    ));
+    code.push(addu(20, 20, 18)); // delay slot: mix draw idx into checksum
+
+    // Advance draw pointer & loop
+    code.push(addiu(19, 19, (DRAW_PKT_QWC * 16) as i16));
+    code.push(addiu(18, 18, -1));
+    code.push(bne(
+        18,
+        0,
+        (draw_loop as i32 - code.len() as i32 - 1) as i16,
+    ));
+    code.push(0);
+
+    // End-of-frame sync (ONE `CFC2 $t0, $29` VPU-STAT poll per frame, matching real PS2 games)
+    let wait_vu1 = code.len();
+    code.push(cfc2(8, 29));
+    code.push(andi(8, 8, 0x0100));
+    code.push(bne(8, 0, (wait_vu1 as i32 - code.len() as i32 - 1) as i16));
+    code.push(0);
+
+    // Advance frame loop
+    code.push(addiu(17, 17, -1));
+    code.push(bne(
+        17,
+        0,
+        (frame_loop as i32 - code.len() as i32 - 1) as i16,
+    ));
+    code.push(0);
+
+    // Store final EE checksum at 0x0018_0000 and Exit(0)
+    code.push(sw(20, 0, 21));
+    code.push(addiu(4, 0, 0)); // $a0 = 0
+    code.push(addiu(3, 0, 0x04)); // $v1 = Exit
+    code.push(0x0000_000C); // syscall
+
+    // Wrap into minimal ELF32 at 0x0010_0000
+    let entry_vaddr = 0x0010_0000u32;
+    let mut payload = Vec::with_capacity(code.len() * 4);
+    for &w in &code {
+        payload.extend_from_slice(&w.to_le_bytes());
+    }
+    let filesz = payload.len() as u32;
+    let memsz = filesz + 64;
+    let phoff = 52u32;
+    let data_off = 128u32;
+    let mut elf = vec![0u8; (data_off + filesz) as usize];
+    elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    elf[4] = 1;
+    elf[5] = 1;
+    elf[6] = 1;
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&8u16.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..28].copy_from_slice(&entry_vaddr.to_le_bytes());
+    elf[28..32].copy_from_slice(&phoff.to_le_bytes());
+    elf[40..42].copy_from_slice(&52u16.to_le_bytes());
+    elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+    elf[44..46].copy_from_slice(&1u16.to_le_bytes());
+    let ph = &mut elf[52..84];
+    ph[0..4].copy_from_slice(&1u32.to_le_bytes());
+    ph[4..8].copy_from_slice(&data_off.to_le_bytes());
+    ph[8..12].copy_from_slice(&entry_vaddr.to_le_bytes());
+    ph[12..16].copy_from_slice(&entry_vaddr.to_le_bytes());
+    ph[16..20].copy_from_slice(&filesz.to_le_bytes());
+    ph[20..24].copy_from_slice(&memsz.to_le_bytes());
+    ph[24..28].copy_from_slice(&7u32.to_le_bytes());
+    ph[28..32].copy_from_slice(&16u32.to_le_bytes());
+    elf[data_off as usize..].copy_from_slice(&payload);
+
+    (
+        elf,
+        vec![(INIT_PKT_ADDR, init_words), (DRAW_PKT_BASE, draw_words)],
+    )
+}
+
+fn execute_mtvu_bench_once(
+    elf: &[u8],
+    ram_blobs: &[(u32, Vec<u32>)],
+    fastmem: bool,
+    fpu_mode: JitFpuMode,
+    use_mtvu: bool,
+) -> Result<MtvuBenchRunResult, String> {
+    let mut cpu = EeCpuState::new();
+    let mut bus = if fastmem {
+        Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        })
+    } else {
+        Bus::new()
+    };
+    let mut hle = EeHleState::new();
+    let mut jit = EeJit::new(JitConfig {
+        enable_fastmem: fastmem,
+        fpu_mode,
+        feature_clamp: None,
+    });
+
+    load_elf32(elf, &mut cpu, &mut bus).map_err(|e| format!("ELF load error: {e}"))?;
+    for (base, words) in ram_blobs {
+        for (i, &w) in words.iter().enumerate() {
+            bus.write32(*base + (i as u32) * 4, w);
+        }
+    }
+    if use_mtvu {
+        attach_mtvu_worker(&mut bus, true, fpu_mode);
+    }
+
+    let t0 = Instant::now();
+    let mut ee_cycles = 0u64;
+    let max_cycles = 500_000_000u64;
+    loop {
+        if ee_cycles >= max_cycles {
+            return Err("synthetic MTVU benchmark hit max cycle cap".to_owned());
+        }
+        let (ran, res) = jit.run_batch_hle(&mut cpu, &mut bus, &mut hle, 65_536);
+        ee_cycles += u64::from(ran);
+        match res {
+            HleStepResult::Continue => {}
+            HleStepResult::Exited(0) => break,
+            other => return Err(format!("unexpected stop in MTVU bench: {other:?}")),
+        }
+    }
+    let mtvu_stats = bus.detach_mtvu();
+    let wall_secs = t0.elapsed().as_secs_f64();
+
+    let ee_checksum = bus.read32(0x0018_0000);
+    let mut vram_pixels = Vec::with_capacity(64 * 64);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            vram_pixels.push(bus.gs.core.vram.read_pixel_raw(
+                ps2_gs::PixelFormat::Psmct32,
+                0,
+                1,
+                x,
+                y,
+            ));
+        }
+    }
+    let vu1_out = bus.read128(0x1100_C050);
+    let vu1_out_qwc = *vu1_out.u32_lanes();
+
+    Ok(MtvuBenchRunResult {
+        wall_secs,
+        ee_cycles,
+        ee_checksum,
+        gs_writes: bus.gs.internal_write_count,
+        vram_pixels,
+        vu1_out_qwc,
+        mtvu_stats,
+    })
+}
+
+fn run_mtvu_bench(bench_runs: usize, fastmem: bool, fpu_mode: JitFpuMode) -> ExitCode {
+    const FRAMES: u32 = 8;
+    const DRAWS_PER_FRAME: u32 = 64;
+    const EE_ITERS_PER_DRAW: u32 = 60_000;
+    const VU1_ITERS_PER_DRAW: u16 = 1_200;
+
+    let runs = bench_runs.max(1);
+    let (elf, blobs) = build_synthetic_mtvu_bench_elf(
+        FRAMES,
+        DRAWS_PER_FRAME,
+        EE_ITERS_PER_DRAW,
+        VU1_ITERS_PER_DRAW,
+    );
+
+    let mut sync_times = Vec::with_capacity(runs);
+    let mut mtvu_times = Vec::with_capacity(runs);
+    let mut last_sync: Option<MtvuBenchRunResult> = None;
+    let mut last_mtvu: Option<MtvuBenchRunResult> = None;
+
+    for run_idx in 0..runs {
+        let sync_res = match execute_mtvu_bench_once(&elf, &blobs, fastmem, fpu_mode, false) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("ERROR (sync run {}): {err}", run_idx + 1);
+                return ExitCode::FAILURE;
+            }
+        };
+        let mtvu_res = match execute_mtvu_bench_once(&elf, &blobs, fastmem, fpu_mode, true) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("ERROR (mtvu run {}): {err}", run_idx + 1);
+                return ExitCode::FAILURE;
+            }
+        };
+        if sync_res.ee_checksum != mtvu_res.ee_checksum
+            || sync_res.gs_writes != mtvu_res.gs_writes
+            || sync_res.vram_pixels != mtvu_res.vram_pixels
+            || sync_res.vu1_out_qwc != mtvu_res.vu1_out_qwc
+        {
+            eprintln!(
+                "ERROR: MTVU BENCH PARITY MISMATCH on run {}: ee_chk=0x{:08X}/0x{:08X}, gs_writes={}/{}, vram_eq={}, vu1_out={:08X?}/{:08X?}",
+                run_idx + 1,
+                sync_res.ee_checksum,
+                mtvu_res.ee_checksum,
+                sync_res.gs_writes,
+                mtvu_res.gs_writes,
+                sync_res.vram_pixels == mtvu_res.vram_pixels,
+                sync_res.vu1_out_qwc,
+                mtvu_res.vu1_out_qwc
+            );
+            return ExitCode::FAILURE;
+        }
+        sync_times.push(sync_res.wall_secs);
+        mtvu_times.push(mtvu_res.wall_secs);
+        last_sync = Some(sync_res);
+        last_mtvu = Some(mtvu_res);
+    }
+
+    let (sync_best, sync_med, sync_worst) = summarize_secs(&sync_times);
+    let (mtvu_best, mtvu_med, mtvu_worst) = summarize_secs(&mtvu_times);
+    let speedup_med = if mtvu_med > 0.0 {
+        sync_med / mtvu_med
+    } else {
+        0.0
+    };
+    let speedup_best = if mtvu_best > 0.0 {
+        sync_best / mtvu_best
+    } else {
+        0.0
+    };
+
+    println!(
+        "=== MTVU CONCURRENCY BENCHMARK (EE+D1+VIF1+VU1-JIT+XGKICK+GS, SIMD={}) ===",
+        HostCpuFeatures::detect().tier_label()
+    );
+    println!(
+        "Workload    : {} frames x {} draws ({} total draws) | {} EE iters/draw + {} VU1 matrix iters/draw | fastmem={} fpu={:?} | runs={}",
+        FRAMES,
+        DRAWS_PER_FRAME,
+        FRAMES * DRAWS_PER_FRAME,
+        EE_ITERS_PER_DRAW,
+        VU1_ITERS_PER_DRAW,
+        fastmem,
+        fpu_mode,
+        runs
+    );
+    for i in 0..runs {
+        println!(
+            "  Run {:>2}    : Sync {:>7.2} ms | MTVU {:>7.2} ms | Speedup {:.2}x",
+            i + 1,
+            sync_times[i] * 1_000.0,
+            mtvu_times[i] * 1_000.0,
+            sync_times[i] / mtvu_times[i]
+        );
+    }
+    println!(
+        "Summary     : Sync median {:.2} ms (best {:.2} ms, worst {:.2} ms) | MTVU median {:.2} ms (best {:.2} ms, worst {:.2} ms)",
+        sync_med * 1_000.0,
+        sync_best * 1_000.0,
+        sync_worst * 1_000.0,
+        mtvu_med * 1_000.0,
+        mtvu_best * 1_000.0,
+        mtvu_worst * 1_000.0
+    );
+    println!("Speedup     : {speedup_med:.2}x median ({speedup_best:.2}x best)");
+    if let (Some(sr), Some(mr)) = (last_sync, last_mtvu) {
+        let non_black = mr.vram_pixels.iter().filter(|&&p| p != 0).count();
+        println!(
+            "Parity      : BIT-EXACT (ee_cycles={}/{}, ee_chk=0x{:08X}, gs_writes={}, vram_64x64_non_black={}/4096, vu1_out={:08X?})",
+            sr.ee_cycles,
+            mr.ee_cycles,
+            mr.ee_checksum,
+            mr.gs_writes,
+            non_black,
+            mr.vu1_out_qwc
+        );
+        if let Some(ref mst) = mr.mtvu_stats {
+            println!("{}", format_mtvu_stats_lines(mst));
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -2647,14 +3571,28 @@ fn main() -> ExitCode {
         .init();
 
     let args = Args::parse();
-    let mode =
-        match EeExecMode::from_flags(args.jit, args.diff_jit, args.no_fastmem, args.jit_fast_fpu) {
-            Ok(m) => m,
-            Err(msg) => {
-                eprintln!("ERROR: {msg}");
-                return ExitCode::FAILURE;
-            }
+    let mode = match EeExecMode::from_flags(
+        args.jit,
+        args.diff_jit,
+        args.diff_mtvu,
+        args.mtvu,
+        args.no_fastmem,
+        args.jit_fast_fpu,
+    ) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("ERROR: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.bench_mtvu {
+        let fpu_mode = if args.jit_fast_fpu {
+            JitFpuMode::FastHostClamp
+        } else {
+            JitFpuMode::Exact
         };
+        return run_mtvu_bench(args.bench_runs, !args.no_fastmem, fpu_mode);
+    }
     if let Some(ref boot_arg) = args.boot_bios {
         let target_bios = boot_arg.as_deref().unwrap_or(args.bios.as_path());
         return run_bios_boot(
@@ -2900,7 +3838,7 @@ mod tests {
             None,
             None,
             20_000_000,
-            EeExecMode::Interpreter,
+            EeExecMode::Interpreter { mtvu: false },
         )
         .expect("4 MB BIOS image should load cleanly");
         assert!(
@@ -3043,12 +3981,15 @@ mod tests {
             EeExecMode::from_flags(
                 flag_bios.jit,
                 flag_bios.diff_jit,
+                flag_bios.diff_mtvu,
+                flag_bios.mtvu,
                 flag_bios.no_fastmem,
                 flag_bios.jit_fast_fpu
             ),
             Ok(EeExecMode::Jit {
                 fastmem: false,
-                fpu_mode: JitFpuMode::Exact
+                fpu_mode: JitFpuMode::Exact,
+                mtvu: false,
             })
         );
 
@@ -3059,6 +4000,8 @@ mod tests {
             EeExecMode::from_flags(
                 diff_parsed.jit,
                 diff_parsed.diff_jit,
+                diff_parsed.diff_mtvu,
+                diff_parsed.mtvu,
                 diff_parsed.no_fastmem,
                 diff_parsed.jit_fast_fpu
             ),
@@ -3072,15 +4015,61 @@ mod tests {
             EeExecMode::from_flags(
                 fast_fpu.jit,
                 fast_fpu.diff_jit,
+                fast_fpu.diff_mtvu,
+                fast_fpu.mtvu,
                 fast_fpu.no_fastmem,
                 fast_fpu.jit_fast_fpu
             ),
             Ok(EeExecMode::Jit {
                 fastmem: true,
-                fpu_mode: JitFpuMode::FastHostClamp
+                fpu_mode: JitFpuMode::FastHostClamp,
+                mtvu: false,
             })
         );
-        assert!(EeExecMode::from_flags(false, true, false, true).is_err());
+        assert!(EeExecMode::from_flags(false, true, false, false, false, true).is_err());
+
+        // Phase 3b Step 3b: --mtvu, --diff-mtvu, --bench-mtvu parse cleanly; --diff-jit + --mtvu rejected.
+        let mtvu_parsed = Args::try_parse_from(["ps2-autotest", "--gate", "--jit", "--mtvu"])
+            .expect("--gate --jit --mtvu should parse");
+        assert!(mtvu_parsed.mtvu);
+        assert_eq!(
+            EeExecMode::from_flags(
+                mtvu_parsed.jit,
+                mtvu_parsed.diff_jit,
+                mtvu_parsed.diff_mtvu,
+                mtvu_parsed.mtvu,
+                mtvu_parsed.no_fastmem,
+                mtvu_parsed.jit_fast_fpu
+            ),
+            Ok(EeExecMode::Jit {
+                fastmem: true,
+                fpu_mode: JitFpuMode::Exact,
+                mtvu: true,
+            })
+        );
+        let diff_mtvu_parsed = Args::try_parse_from(["ps2-autotest", "--gate", "--diff-mtvu"])
+            .expect("--gate --diff-mtvu should parse");
+        assert!(diff_mtvu_parsed.diff_mtvu);
+        assert_eq!(
+            EeExecMode::from_flags(
+                diff_mtvu_parsed.jit,
+                diff_mtvu_parsed.diff_jit,
+                diff_mtvu_parsed.diff_mtvu,
+                diff_mtvu_parsed.mtvu,
+                diff_mtvu_parsed.no_fastmem,
+                diff_mtvu_parsed.jit_fast_fpu
+            ),
+            Ok(EeExecMode::DiffMtvu {
+                fastmem: true,
+                fpu_mode: JitFpuMode::Exact,
+            })
+        );
+        assert!(EeExecMode::from_flags(false, true, false, true, false, false).is_err());
+        let bench_mtvu_parsed =
+            Args::try_parse_from(["ps2-autotest", "--bench-mtvu", "--bench-runs", "1"])
+                .expect("--bench-mtvu should parse");
+        assert!(bench_mtvu_parsed.bench_mtvu);
+        assert_eq!(bench_mtvu_parsed.bench_runs, 1);
     }
 
     #[test]
@@ -3101,16 +4090,37 @@ mod tests {
             0x0000_000C, // syscall
         ];
         let elf = build_synthetic_mips_elf(0x0010_0000, &code, &[]);
-        let interp = run_elf_bytes_detailed(&elf, 1_000, false, false, JitFpuMode::Exact)
+        let interp = run_elf_bytes_detailed(&elf, 1_000, false, false, JitFpuMode::Exact, false)
             .expect("interp run");
-        let jit_fast = run_elf_bytes_detailed(&elf, 1_000, true, true, JitFpuMode::Exact)
+        let jit_fast = run_elf_bytes_detailed(&elf, 1_000, true, true, JitFpuMode::Exact, false)
             .expect("jit fastmem run");
-        let jit_nofast = run_elf_bytes_detailed(&elf, 1_000, true, false, JitFpuMode::Exact)
+        let jit_nofast = run_elf_bytes_detailed(&elf, 1_000, true, false, JitFpuMode::Exact, false)
             .expect("jit no-fastmem run");
+        let jit_mtvu = run_elf_bytes_detailed(&elf, 1_000, true, true, JitFpuMode::Exact, true)
+            .expect("jit mtvu run");
 
         assert_eq!(jit_fast.report.stdout, "JIT\n");
         assert_eq!(compare_ee_run_parity(&interp, &jit_fast), None);
         assert_eq!(compare_ee_run_parity(&interp, &jit_nofast), None);
+        assert_eq!(compare_mtvu_elf_parity(&jit_fast, &jit_mtvu), None);
+    }
+
+    #[test]
+    fn synthetic_mtvu_bench_has_bit_exact_vram_and_vu1_parity() {
+        let (elf, blobs) = build_synthetic_mtvu_bench_elf(1, 8, 256, 64);
+        let sync_res = execute_mtvu_bench_once(&elf, &blobs, true, JitFpuMode::Exact, false)
+            .expect("sync bench run");
+        let mtvu_res = execute_mtvu_bench_once(&elf, &blobs, true, JitFpuMode::Exact, true)
+            .expect("mtvu bench run");
+
+        assert_eq!(sync_res.ee_checksum, mtvu_res.ee_checksum);
+        assert_eq!(sync_res.gs_writes, mtvu_res.gs_writes);
+        assert_eq!(sync_res.vram_pixels, mtvu_res.vram_pixels);
+        assert_eq!(sync_res.vu1_out_qwc, mtvu_res.vu1_out_qwc);
+        assert!(mtvu_res.vram_pixels.iter().any(|&px| px != 0));
+        let st = mtvu_res.mtvu_stats.expect("MTVU stats");
+        assert_eq!(st.xgkicks_sent, 8);
+        assert!(st.vu1_telemetry.vu1_jit_cycles > 0);
     }
 
     #[test]

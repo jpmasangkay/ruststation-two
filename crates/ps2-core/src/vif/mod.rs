@@ -29,6 +29,19 @@ const MAX_FIFO_WORDS: usize = VIF1_FIFO_QWC * 4;
 /// Inferred 4-QWC (`16`-word) pre-decode staging buffer between `dma_fifo` and the VIF decoder.
 const WORK_WORD_CAP: usize = 16;
 
+/// Static-dispatch GIF sink consumed by [`VifUnit::step_with_sink`] (`GifUnit` on Thread 1 in
+/// synchronous mode, or [`crate::mtvu::MtvuGifSink`] on Thread 2 in async MTVU mode).
+pub trait VifGifSink {
+    fn set_mskpath3(&mut self, masked: bool);
+    fn is_path1_or_path2_busy(&self) -> bool;
+    fn is_any_path_busy(&self) -> bool;
+    fn is_paused(&self) -> bool;
+    fn can_accept_vif1_direct(&self, is_hl: bool) -> bool;
+    fn begin_vif1_direct(&mut self, declared_qwc: u32, is_hl: bool);
+    fn push_vif1_direct_qwc(&mut self, qwc: Reg128);
+    fn finish_vif1_direct(&mut self);
+}
+
 /// Identifies whether a [`VifUnit`] instance is `VIF0` (VU0) or `VIF1` (VU1 + GIF).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VifKind {
@@ -279,6 +292,12 @@ impl VifUnit {
     #[inline]
     pub const fn is_stalled(&self) -> bool {
         self.stat_vss || self.stat_vfs || self.stat_vis || self.stat_er0 || self.stat_er1
+    }
+
+    /// Return `true` when `VIF1` is blocked waiting on `GIF` (`STAT.VGW == 1`).
+    #[inline]
+    pub const fn is_waiting_on_gif(&self) -> bool {
+        self.stat_vgw
     }
 
     /// Push one 128-bit quadword from DMAC or CPU `*VIFn_FIFO` into `dma_fifo`.
@@ -546,12 +565,25 @@ impl VifUnit {
     ///
     /// Returns `true` if `STAT.INT` transitioned `false -> true` during this step (caller must
     /// assert the matching `INTC` flag `IntcFlags::VIF0` or `IntcFlags::VIF1`).
+    #[inline]
     pub fn step(
         &mut self,
         vu: &mut VuState,
         vu_micro_mem: &mut [u8],
         vu_data_mem: &mut [u8],
-        mut gif: Option<&mut GifUnit>,
+        gif: Option<&mut GifUnit>,
+    ) -> bool {
+        self.step_with_sink(vu, vu_micro_mem, vu_data_mem, gif)
+    }
+
+    /// Generic static-dispatch variant of [`Self::step`] parameterized over [`VifGifSink`] so both
+    /// synchronous Thread-1 `GifUnit` and async Thread-2 `MTVU` share 100% identical VIF1 decoding.
+    pub fn step_with_sink<G: VifGifSink>(
+        &mut self,
+        vu: &mut VuState,
+        vu_micro_mem: &mut [u8],
+        vu_data_mem: &mut [u8],
+        mut gif: Option<&mut G>,
     ) -> bool {
         let mut raised_irq = false;
         let data_qwc_mask = self.kind.data_qwc_mask();
@@ -902,7 +934,7 @@ impl VifUnit {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_command(
+    fn decode_command<G: VifGifSink>(
         &mut self,
         cmd_raw: u32,
         cmd_id: u8,
@@ -910,7 +942,7 @@ impl VifUnit {
         imm: u16,
         i_bit: bool,
         micro_mask: usize,
-        gif: Option<&mut GifUnit>,
+        gif: Option<&mut G>,
     ) -> bool {
         match cmd_id {
             0x00 => true, // `NOP`
@@ -950,7 +982,7 @@ impl VifUnit {
                     return false;
                 }
                 if let Some(gif_ref) = gif {
-                    gif_ref.m3p_vif1 = (imm & 0x8000) != 0;
+                    gif_ref.set_mskpath3((imm & 0x8000) != 0);
                 }
                 true
             }

@@ -33,6 +33,10 @@ use ps2_spu2::Spu2;
 
 use crate::gif::GifUnit;
 use crate::mmu::{Tlb, TlbEntry, TranslatedAddr, Vtlb, VtlbTarget};
+use crate::mtvu::{
+    MtvuDmaSink, MtvuHandle, MtvuInitState, MtvuQuerySink, MtvuStats, MtvuSyncReason, GIF_FLAG_IMT,
+    GIF_FLAG_PATH3_BUSY, GIF_FLAG_PATH3_IMAGE, GIF_FLAG_PAUSED,
+};
 use crate::scheduler::{
     HardwareEventKind, Scheduler, IOP_TIMESLICE_EE_CYCLES, SPU2_BATCH_EE_CYCLES,
     SPU2_SAMPLE_EE_CYCLES,
@@ -615,6 +619,8 @@ pub struct Bus {
     pub vif0: VifUnit,
     /// Vector Unit Interface 1 (`VIF1`, `0x1000_3C00..=0x1000_3D70`, `0x1000_5000..=0x1000_5FFF`).
     pub vif1: VifUnit,
+    /// Optional asynchronous Thread-2 `MTVU` worker owning `VIF1` + `VU1` (`None` = synchronous oracle).
+    mtvu: Option<MtvuHandle>,
     /// Central event-driven hardware scheduler (`294.912 MHz` EE cycle timebase).
     pub scheduler: Scheduler,
     /// Tracks whether a `HardwareEventKind::DmacTick` is currently queued in `scheduler`.
@@ -745,6 +751,7 @@ impl Bus {
             gif: GifUnit::new(),
             vif0: VifUnit::new(VifKind::Vif0),
             vif1: VifUnit::new(VifKind::Vif1),
+            mtvu: None,
             scheduler: Scheduler::new(),
             dmac_tick_scheduled: false,
             gif_tick_scheduled: false,
@@ -830,6 +837,266 @@ impl Bus {
         match unit {
             VuUnit::Vu0 => self.vu0_code_epoch = self.vu0_code_epoch.wrapping_add(1),
             VuUnit::Vu1 => self.vu1_code_epoch = self.vu1_code_epoch.wrapping_add(1),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Lock-free MTVU (Thread 2) lifecycle, non-blocking poll, and hard sync
+    // -------------------------------------------------------------------------
+
+    /// Spawn and attach Thread 2 (`MTVU`) running `VIF1` + `VU1` via the statically monomorphized
+    /// `VuMicroRunner` constructed on Thread 2 by `make_runner`.
+    ///
+    /// Copies current `vif1`, `vu1`, `VU1` micro/data memory (`0x8000..0x10000`), and
+    /// `vu1_code_epoch` into Thread 2. If an `MTVU` worker is already attached, detaches it cleanly
+    /// first.
+    pub fn attach_mtvu<R, F>(&mut self, make_runner: F) -> std::io::Result<()>
+    where
+        R: VuMicroRunner,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        if self.mtvu.is_some() {
+            self.detach_mtvu();
+        }
+        let mut vu1_code_mem = Box::new([0u8; 0x4000]);
+        let mut vu1_data_mem = Box::new([0u8; 0x4000]);
+        vu1_code_mem.copy_from_slice(&self.vu_mem[0x8000..0xC000]);
+        vu1_data_mem.copy_from_slice(&self.vu_mem[0xC000..0x10000]);
+        let init = MtvuInitState {
+            vif1: self.vif1.clone(),
+            vu1: self.vu1.clone(),
+            vu1_code_mem,
+            vu1_data_mem,
+            vu1_code_epoch: self.vu1_code_epoch,
+        };
+        let handle = MtvuHandle::spawn(make_runner, init)?;
+        handle.publish_gif_flags(Self::encode_mtvu_gif_flags(&self.gif, &self.dmac));
+        self.mtvu = Some(handle);
+        Ok(())
+    }
+
+    /// Return `true` when asynchronous `MTVU` (Thread 2) is currently attached.
+    #[inline(always)]
+    pub const fn is_mtvu_active(&self) -> bool {
+        self.mtvu.is_some()
+    }
+
+    /// Return current cumulative `MTVU` statistics (if attached). Call [`Self::sync_mtvu`] first
+    /// to ensure Thread 2's latest `VU1` counters and `VuRunnerTelemetry` are reflected.
+    #[inline]
+    pub fn mtvu_stats(&self) -> Option<MtvuStats> {
+        self.mtvu.as_ref().map(|m| m.stats)
+    }
+
+    /// Perform a hard synchronization barrier with Thread 2, draining all emitted `PATH1`/`PATH2`
+    /// events into `GifUnit`/`GsPrivilegedStub` and copying `VIF1`/`VU1` state back to Thread 1.
+    pub fn sync_mtvu(&mut self) {
+        if self.mtvu.is_some() {
+            self.sync_mtvu_reason(MtvuSyncReason::Explicit);
+        }
+    }
+
+    /// Synchronize Thread 2, shut it down cleanly, join the worker thread, and return final stats.
+    pub fn detach_mtvu(&mut self) -> Option<MtvuStats> {
+        self.mtvu.as_ref()?;
+        self.sync_mtvu_reason(MtvuSyncReason::Explicit);
+        let handle = self.mtvu.take()?;
+        let stats = handle.stats;
+        drop(handle);
+        Some(stats)
+    }
+
+    /// Synchronize `MTVU` before an EE `CFC2` read of `VPU-STAT` (`$29`).
+    #[inline]
+    pub fn sync_mtvu_for_cfc2(&mut self, reg: usize) {
+        if (reg & 0x1F) == 29 && self.mtvu.is_some() {
+            self.sync_mtvu_reason(MtvuSyncReason::Cfc2VpuStat);
+        }
+    }
+
+    #[inline(always)]
+    fn encode_mtvu_gif_flags(gif: &GifUnit, dmac: &EeDmac) -> u8 {
+        let mut flags = 0u8;
+        if gif.is_paused() {
+            flags |= GIF_FLAG_PAUSED;
+        }
+        if gif.is_path3_busy() || dmac.is_channel_active(dmac::dmac_ch::GIF) {
+            flags |= GIF_FLAG_PATH3_BUSY;
+        }
+        if gif.path3_image_active() {
+            flags |= GIF_FLAG_PATH3_IMAGE;
+        }
+        if gif.is_imt() {
+            flags |= GIF_FLAG_IMT;
+        }
+        flags
+    }
+
+    #[inline(always)]
+    fn publish_mtvu_gif_flags(&self) {
+        if let Some(ref mtvu) = self.mtvu {
+            mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(&self.gif, &self.dmac));
+        }
+    }
+
+    /// Drain ready events from `mtvu`'s `MtvuGifRing` into `gif`, optionally stepping `gif` when
+    /// blocked on the Packet-Boundary Barrier or queue backpressure (preventing circular wait).
+    fn pump_mtvu_gif_fields(
+        mtvu: &mut MtvuHandle,
+        gif: &mut GifUnit,
+        gs: &mut GsPrivilegedStub,
+        intc: &mut EeIntc,
+        dmac: &EeDmac,
+        step_gif_on_block: bool,
+    ) -> bool {
+        if mtvu.take_vif1_irq() {
+            intc.raise_irq(IntcFlags::VIF1);
+        }
+        let mut any_pushed = false;
+        let max_iters = if step_gif_on_block { 4096usize } else { 1usize };
+        for _ in 0..max_iters {
+            let (pushed, blocked) = mtvu.drain_gif_events_into(gif);
+            any_pushed |= pushed;
+            if !step_gif_on_block || !blocked {
+                break;
+            }
+            let outcome = gif.step_with_vu1_mem(None, gs, intc);
+            mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
+            if !outcome.progressed {
+                break;
+            }
+        }
+        if any_pushed {
+            mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
+        }
+        any_pushed
+    }
+
+    /// Opportunistically poll `MTVU` without blocking: forward any `VIF1` IRQ, drain ready
+    /// `MtvuGifRing` packets into `GifUnit`, and reschedule `GifTick`/`DmacTick` when unblocked.
+    #[inline]
+    fn poll_mtvu_nonblocking(&mut self) {
+        if self.mtvu.is_none() {
+            return;
+        }
+        let pushed = if let Some(mut mtvu) = self.mtvu.take() {
+            let any = Self::pump_mtvu_gif_fields(
+                &mut mtvu,
+                &mut self.gif,
+                &mut self.gs,
+                &mut self.intc,
+                &self.dmac,
+                false,
+            );
+            self.mtvu = Some(mtvu);
+            any
+        } else {
+            false
+        };
+        if pushed {
+            self.schedule_gif_tick_if_needed();
+        }
+        if !self.dmac_tick_scheduled && self.dmac.is_channel_active(dmac::dmac_ch::VIF1) {
+            self.schedule_dmac_tick_if_needed();
+        }
+    }
+
+    /// Sync `MTVU` only if Thread 2 has unacknowledged in-flight commands or unread `MtvuGifRing`
+    /// events (or queued `PATH1`/`PATH2` packets still awaiting GS flush for GS-visible barriers).
+    #[inline]
+    fn sync_mtvu_if_inflight(&mut self, reason: MtvuSyncReason) {
+        let needs_sync = match self.mtvu.as_mut() {
+            Some(mtvu) => {
+                mtvu.has_inflight_work()
+                    || (matches!(
+                        reason,
+                        MtvuSyncReason::GsPrivileged
+                            | MtvuSyncReason::D1Readback
+                            | MtvuSyncReason::VBlank
+                            | MtvuSyncReason::Explicit
+                    ) && self.gif.is_path1_or_path2_busy())
+            }
+            None => false,
+        };
+        if needs_sync {
+            self.sync_mtvu_reason(reason);
+        }
+    }
+
+    /// Unconditionally execute a hard lock-free `MTVU` sync barrier, apply the architectural
+    /// snapshot back to `self.vif1`/`self.vu1`/`self.vu_mem[0x8000..0x10000]`, and drain ready
+    /// `MtvuGifRing` bursts into `GifUnit` (flushing `PATH1`/`PATH2` into `GS` for GS-visible barriers).
+    fn sync_mtvu_reason(&mut self, reason: MtvuSyncReason) {
+        let Some(mut mtvu) = self.mtvu.take() else {
+            return;
+        };
+        let gif = &mut self.gif;
+        let gs = &mut self.gs;
+        let intc = &mut self.intc;
+        let dmac = &self.dmac;
+        let vif1_dst = &mut self.vif1;
+        let vu1_dst = &mut self.vu1;
+        let vu_mem_dst = &mut self.vu_mem;
+        let vu1_epoch_dst = &mut self.vu1_code_epoch;
+
+        mtvu.sync_and_apply(
+            reason,
+            |m| {
+                let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+            },
+            |snap| {
+                *vif1_dst = snap.vif1.clone();
+                *vu1_dst = snap.vu1.clone();
+                vu_mem_dst[0x8000..0xC000].copy_from_slice(&snap.vu1_code_mem);
+                vu_mem_dst[0xC000..0x10000].copy_from_slice(&snap.vu1_data_mem);
+                *vu1_epoch_dst = snap.vu1_code_epoch;
+            },
+        );
+
+        let flush_to_gs = matches!(
+            reason,
+            MtvuSyncReason::GsPrivileged
+                | MtvuSyncReason::D1Readback
+                | MtvuSyncReason::VBlank
+                | MtvuSyncReason::Explicit
+        );
+        // Drain all remaining `MtvuGifRing` events (stepping GIF across Packet-Boundary Barriers),
+        // and for GS-visible barriers flush `PATH1`/`PATH2` completely into `GS` unless paused.
+        let mut flush_iters = 0usize;
+        const MAX_SYNC_GIF_FLUSH_ITERS: usize = 65_536;
+        while flush_iters < MAX_SYNC_GIF_FLUSH_ITERS {
+            let _ = Self::pump_mtvu_gif_fields(&mut mtvu, gif, gs, intc, dmac, true);
+            let need_step = mtvu.has_gif_events() || (flush_to_gs && gif.is_path1_or_path2_busy());
+            if !need_step {
+                break;
+            }
+            let outcome = gif.step_with_vu1_mem(None, gs, intc);
+            mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
+            if !outcome.progressed {
+                break;
+            }
+            flush_iters += 1;
+        }
+        if mtvu.take_vif1_irq() {
+            intc.raise_irq(IntcFlags::VIF1);
+        }
+        mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
+        self.mtvu = Some(mtvu);
+        self.schedule_gif_tick_if_needed();
+        self.schedule_dmac_tick_if_needed();
+    }
+
+    #[inline]
+    fn push_mtvu_vu1_mem_write(&mut self, offset: u16, len: u8, data: Reg128) {
+        if let Some(mut mtvu) = self.mtvu.take() {
+            let gif = &mut self.gif;
+            let gs = &mut self.gs;
+            let intc = &mut self.intc;
+            let dmac = &self.dmac;
+            mtvu.push_vu1_mem_write(offset, len, data, |m| {
+                let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+            });
+            self.mtvu = Some(mtvu);
         }
     }
 
@@ -1009,7 +1276,13 @@ impl Bus {
             VtlbTarget::Scratchpad => self.scratchpad[(offset as usize) & (SCRATCHPAD_SIZE - 1)],
             VtlbTarget::Bios => self.bios[(offset as usize) & (BIOS_SIZE - 1)],
             VtlbTarget::IopRam => self.iop_ram[(offset as usize) & (IOP_RAM_SIZE - 1)],
-            VtlbTarget::VuMem => self.vu_mem[normalize_vu_mem_offset(offset)],
+            VtlbTarget::VuMem => {
+                let norm = normalize_vu_mem_offset(offset);
+                if norm >= 0x8000 && self.mtvu.is_some() {
+                    self.sync_mtvu_reason(MtvuSyncReason::Vu1MemRead);
+                }
+                self.vu_mem[norm]
+            }
             VtlbTarget::Mmio => self.read_mmio8(offset),
             VtlbTarget::Unmapped => {
                 self.record_unimplemented_ee_reg(vaddr, 1, false, 0);
@@ -1031,7 +1304,13 @@ impl Bus {
             VtlbTarget::IopRam => {
                 read_le_u16(&self.iop_ram, (offset as usize) & (IOP_RAM_SIZE - 2))
             }
-            VtlbTarget::VuMem => read_le_u16(&self.vu_mem, normalize_vu_mem_offset(offset & !1)),
+            VtlbTarget::VuMem => {
+                let norm = normalize_vu_mem_offset(offset & !1);
+                if norm >= 0x8000 && self.mtvu.is_some() {
+                    self.sync_mtvu_reason(MtvuSyncReason::Vu1MemRead);
+                }
+                read_le_u16(&self.vu_mem, norm)
+            }
             VtlbTarget::Mmio => self.read_mmio16(offset & !1),
             VtlbTarget::Unmapped => {
                 self.record_unimplemented_ee_reg(vaddr, 2, false, 0);
@@ -1053,7 +1332,13 @@ impl Bus {
             VtlbTarget::IopRam => {
                 read_le_u32(&self.iop_ram, (offset as usize) & (IOP_RAM_SIZE - 4))
             }
-            VtlbTarget::VuMem => read_le_u32(&self.vu_mem, normalize_vu_mem_offset(offset & !3)),
+            VtlbTarget::VuMem => {
+                let norm = normalize_vu_mem_offset(offset & !3);
+                if norm >= 0x8000 && self.mtvu.is_some() {
+                    self.sync_mtvu_reason(MtvuSyncReason::Vu1MemRead);
+                }
+                read_le_u32(&self.vu_mem, norm)
+            }
             VtlbTarget::Mmio => self.read_mmio32(offset & !3),
             VtlbTarget::Unmapped => {
                 self.record_unimplemented_ee_reg(vaddr, 4, false, 0);
@@ -1075,7 +1360,13 @@ impl Bus {
             VtlbTarget::IopRam => {
                 read_le_u64(&self.iop_ram, (offset as usize) & (IOP_RAM_SIZE - 8))
             }
-            VtlbTarget::VuMem => read_le_u64(&self.vu_mem, normalize_vu_mem_offset(offset & !7)),
+            VtlbTarget::VuMem => {
+                let norm = normalize_vu_mem_offset(offset & !7);
+                if norm >= 0x8000 && self.mtvu.is_some() {
+                    self.sync_mtvu_reason(MtvuSyncReason::Vu1MemRead);
+                }
+                read_le_u64(&self.vu_mem, norm)
+            }
             VtlbTarget::Mmio => self.read_mmio64(offset & !7),
             VtlbTarget::Unmapped => {
                 self.record_unimplemented_ee_reg(vaddr, 8, false, 0);
@@ -1102,7 +1393,11 @@ impl Bus {
                 read_le_reg128(&self.iop_ram, (offset as usize) & (IOP_RAM_SIZE - 16))
             }
             VtlbTarget::VuMem => {
-                read_le_reg128(&self.vu_mem, normalize_vu_mem_offset(offset & !0xF))
+                let norm = normalize_vu_mem_offset(offset & !0xF);
+                if norm >= 0x8000 && self.mtvu.is_some() {
+                    self.sync_mtvu_reason(MtvuSyncReason::Vu1MemRead);
+                }
+                read_le_reg128(&self.vu_mem, norm)
             }
             VtlbTarget::Mmio => {
                 let addr = offset & !0xF;
@@ -1153,8 +1448,16 @@ impl Bus {
             }
             VtlbTarget::VuMem => {
                 let norm = normalize_vu_mem_offset(offset);
-                self.vu_mem[norm] = val;
-                self.mark_vu_mem_code_dirty(norm);
+                if norm >= 0x8000 && self.mtvu.is_some() {
+                    self.push_mtvu_vu1_mem_write(
+                        (norm - 0x8000) as u16,
+                        1,
+                        Reg128::from_u64_pair(u64::from(val), 0),
+                    );
+                } else {
+                    self.vu_mem[norm] = val;
+                    self.mark_vu_mem_code_dirty(norm);
+                }
             }
             VtlbTarget::Bios => {
                 tracing::debug!(
@@ -1193,8 +1496,16 @@ impl Bus {
             }
             VtlbTarget::VuMem => {
                 let norm = normalize_vu_mem_offset(offset & !1);
-                write_le_u16(&mut self.vu_mem, norm, val);
-                self.mark_vu_mem_code_dirty(norm);
+                if norm >= 0x8000 && self.mtvu.is_some() {
+                    self.push_mtvu_vu1_mem_write(
+                        (norm - 0x8000) as u16,
+                        2,
+                        Reg128::from_u64_pair(u64::from(val), 0),
+                    );
+                } else {
+                    write_le_u16(&mut self.vu_mem, norm, val);
+                    self.mark_vu_mem_code_dirty(norm);
+                }
             }
             VtlbTarget::Bios => {
                 tracing::debug!(
@@ -1233,8 +1544,16 @@ impl Bus {
             }
             VtlbTarget::VuMem => {
                 let norm = normalize_vu_mem_offset(offset & !3);
-                write_le_u32(&mut self.vu_mem, norm, val);
-                self.mark_vu_mem_code_dirty(norm);
+                if norm >= 0x8000 && self.mtvu.is_some() {
+                    self.push_mtvu_vu1_mem_write(
+                        (norm - 0x8000) as u16,
+                        4,
+                        Reg128::from_u64_pair(u64::from(val), 0),
+                    );
+                } else {
+                    write_le_u32(&mut self.vu_mem, norm, val);
+                    self.mark_vu_mem_code_dirty(norm);
+                }
             }
             VtlbTarget::Bios => {
                 tracing::debug!(
@@ -1273,8 +1592,16 @@ impl Bus {
             }
             VtlbTarget::VuMem => {
                 let norm = normalize_vu_mem_offset(offset & !7);
-                write_le_u64(&mut self.vu_mem, norm, val);
-                self.mark_vu_mem_code_dirty(norm);
+                if norm >= 0x8000 && self.mtvu.is_some() {
+                    self.push_mtvu_vu1_mem_write(
+                        (norm - 0x8000) as u16,
+                        8,
+                        Reg128::from_u64_pair(val, 0),
+                    );
+                } else {
+                    write_le_u64(&mut self.vu_mem, norm, val);
+                    self.mark_vu_mem_code_dirty(norm);
+                }
             }
             VtlbTarget::Bios => {
                 tracing::debug!(
@@ -1317,8 +1644,12 @@ impl Bus {
             }
             VtlbTarget::VuMem => {
                 let norm = normalize_vu_mem_offset(offset & !0xF);
-                write_le_reg128(&mut self.vu_mem, norm, val);
-                self.mark_vu_mem_code_dirty(norm);
+                if norm >= 0x8000 && self.mtvu.is_some() {
+                    self.push_mtvu_vu1_mem_write((norm - 0x8000) as u16, 16, val);
+                } else {
+                    write_le_reg128(&mut self.vu_mem, norm, val);
+                    self.mark_vu_mem_code_dirty(norm);
+                }
             }
             VtlbTarget::Bios => {
                 tracing::debug!(
@@ -1335,17 +1666,34 @@ impl Bus {
                         self.schedule_dmac_tick_if_needed();
                     }
                     0x1000_5000..=0x1000_5FFF => {
-                        let _ = self.vif1.push_cpu_fifo_qwc(val);
-                        self.step_vifs();
-                        self.schedule_dmac_tick_if_needed();
-                        self.schedule_gif_tick_if_needed();
+                        if let Some(mut mtvu) = self.mtvu.take() {
+                            let gif = &mut self.gif;
+                            let gs = &mut self.gs;
+                            let intc = &mut self.intc;
+                            let dmac = &self.dmac;
+                            mtvu.push_vif1_qwc(val, |m| {
+                                let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                            });
+                            self.mtvu = Some(mtvu);
+                            self.poll_mtvu_nonblocking();
+                            self.schedule_gif_tick_if_needed();
+                        } else {
+                            let _ = self.vif1.push_cpu_fifo_qwc(val);
+                            self.step_vifs();
+                            self.schedule_dmac_tick_if_needed();
+                            self.schedule_gif_tick_if_needed();
+                        }
                     }
                     0x1000_6000..=0x1000_6FFF => {
                         if self.gs.busdir_gs_to_ee() {
                             // TODO(verify): `GS_BUSDIR == 1` reverses FIFO to GS->EE; CPU writes unsupported.
                             self.record_unimplemented_ee_reg(addr, 16, true, val.lo_u64() as u32);
                         } else {
+                            if self.mtvu.is_some() {
+                                self.sync_mtvu_if_inflight(MtvuSyncReason::GifPath3OrReg);
+                            }
                             let _ = self.gif.push_path3_qwc(val);
+                            self.publish_mtvu_gif_flags();
                             self.schedule_gif_tick_if_needed();
                         }
                     }
@@ -1424,9 +1772,10 @@ impl Bus {
     #[inline]
     pub fn step_timers_with_vu<R: VuMicroRunner>(&mut self, ee_cycles: u32, vu_runner: &mut R) {
         self.last_vu0_m_bit_hit = false;
-        if self.vu0.running || self.vu1.running {
+        let mtvu_active = self.mtvu.is_some();
+        if self.vu0.running || (!mtvu_active && self.vu1.running) {
             let vu0_was_running = self.vu0.running;
-            let vu1_was_running = self.vu1.running;
+            let vu1_was_running = !mtvu_active && self.vu1.running;
             let mut vu1_kicked_path1 = false;
             // Both VU0 and VU1 run at `294.912 MHz` (1:1 with the EE core; `ps2tek` `#vuarchitecture`, `FETCHED`).
             let mut rem0 = ee_cycles;
@@ -1455,35 +1804,37 @@ impl Bus {
                 rem0 = rem0.saturating_sub(ran);
             }
 
-            let mut rem1 = ee_cycles;
-            while rem1 > 0 && self.vu1.running && !self.vu1.xgkick_stall {
-                let (_, vu1_half) = self.vu_mem.split_at_mut(0x8000);
-                let (vu1_code, vu1_data) = vu1_half.split_at_mut(0x4000);
-                let io1 = VuMicroIo {
-                    vif_top: self.vif1.top,
-                    vif_itop: self.vif1.itop,
-                    is_vu1: true,
-                };
-                let (ran, outcome) = vu_runner.run_vu_cycles(
-                    VuUnit::Vu1,
-                    &mut self.vu1,
-                    vu1_code,
-                    vu1_data,
-                    self.vu1_code_epoch,
-                    io1,
-                    rem1,
-                );
-                if let Some(addr) = outcome.xgkick_addr {
-                    let should_stall = self.gif.kick_path1_xgkick(addr);
-                    if should_stall && self.vu1.running {
-                        self.vu1.xgkick_stall = true;
+            if !mtvu_active {
+                let mut rem1 = ee_cycles;
+                while rem1 > 0 && self.vu1.running && !self.vu1.xgkick_stall {
+                    let (_, vu1_half) = self.vu_mem.split_at_mut(0x8000);
+                    let (vu1_code, vu1_data) = vu1_half.split_at_mut(0x4000);
+                    let io1 = VuMicroIo {
+                        vif_top: self.vif1.top,
+                        vif_itop: self.vif1.itop,
+                        is_vu1: true,
+                    };
+                    let (ran, outcome) = vu_runner.run_vu_cycles(
+                        VuUnit::Vu1,
+                        &mut self.vu1,
+                        vu1_code,
+                        vu1_data,
+                        self.vu1_code_epoch,
+                        io1,
+                        rem1,
+                    );
+                    if let Some(addr) = outcome.xgkick_addr {
+                        let should_stall = self.gif.kick_path1_xgkick(addr);
+                        if should_stall && self.vu1.running {
+                            self.vu1.xgkick_stall = true;
+                        }
+                        vu1_kicked_path1 = true;
                     }
-                    vu1_kicked_path1 = true;
+                    if ran == 0 {
+                        break;
+                    }
+                    rem1 = rem1.saturating_sub(ran);
                 }
-                if ran == 0 {
-                    break;
-                }
-                rem1 = rem1.saturating_sub(ran);
             }
 
             if vu1_kicked_path1 {
@@ -1493,6 +1844,9 @@ impl Bus {
                 self.step_vifs();
                 self.schedule_dmac_tick_if_needed();
             }
+        }
+        if mtvu_active {
+            self.poll_mtvu_nonblocking();
         }
         self.advance_scheduler_only(ee_cycles);
     }
@@ -1522,7 +1876,7 @@ impl Bus {
                     self.dmac_tick_scheduled = false;
                     let progressed = self.tick_dmac_once();
                     let next_cycle = event.trigger_cycle + 2;
-                    if progressed && self.can_any_fifo_dma_progress() {
+                    if !self.dmac_tick_scheduled && progressed && self.can_any_fifo_dma_progress() {
                         self.dmac_tick_scheduled = true;
                         self.scheduler
                             .schedule_at(next_cycle, HardwareEventKind::DmacTick);
@@ -1531,21 +1885,32 @@ impl Bus {
                 }
                 HardwareEventKind::GifTick => {
                     self.gif_tick_scheduled = false;
-                    let outcome = self.gif.step_with_vu1_mem(
-                        Some(&self.vu_mem[0xC000..0x10000]),
-                        &mut self.gs,
-                        &mut self.intc,
-                    );
+                    let vu1_slice = if self.mtvu.is_some() {
+                        None
+                    } else {
+                        Some(&self.vu_mem[0xC000..0x10000])
+                    };
+                    let outcome =
+                        self.gif
+                            .step_with_vu1_mem(vu1_slice, &mut self.gs, &mut self.intc);
                     if outcome.path1_stall_released {
                         self.vu1.xgkick_stall = false;
+                    }
+                    if self.mtvu.is_some() {
+                        self.poll_mtvu_nonblocking();
+                        self.publish_mtvu_gif_flags();
                     }
                     if outcome.progressed {
                         let next_cycle = event.trigger_cycle + 2;
                         self.step_vifs();
                         self.schedule_dmac_tick_at_if_needed(next_cycle);
-                        if self
-                            .gif
-                            .can_step_with_vu1_mem(&self.gs, Some(&self.vu_mem[0xC000..0x10000]))
+                        let vu1_slice_after = if self.mtvu.is_some() {
+                            None
+                        } else {
+                            Some(&self.vu_mem[0xC000..0x10000])
+                        };
+                        if !self.gif_tick_scheduled
+                            && self.gif.can_step_with_vu1_mem(&self.gs, vu1_slice_after)
                         {
                             self.gif_tick_scheduled = true;
                             self.scheduler
@@ -1584,6 +1949,9 @@ impl Bus {
                     self.scheduler.schedule_at(next, HardwareEventKind::HBlank);
                 }
                 HardwareEventKind::VBlankStart => {
+                    if self.mtvu.is_some() {
+                        self.sync_mtvu_if_inflight(MtvuSyncReason::VBlank);
+                    }
                     self.timers.on_vblank_start(
                         event.trigger_cycle,
                         &mut self.intc,
@@ -1653,6 +2021,10 @@ impl Bus {
         }
         if self.vif0.take_micro_mem_written() {
             self.vu0_code_epoch = self.vu0_code_epoch.wrapping_add(1);
+        }
+        if self.mtvu.is_some() {
+            self.poll_mtvu_nonblocking();
+            return;
         }
         if self
             .vif1
@@ -2210,16 +2582,43 @@ impl Bus {
             &mut self.ram,
             &mut self.scratchpad,
         );
-        progressed |= self.dmac.step_vif_channel(
-            dmac::dmac_ch::VIF1,
-            &mut self.vif1,
-            &mut self.gs,
-            &mut self.ram,
-            &mut self.scratchpad,
-        );
-        progressed |= self
+        if let Some(mut mtvu) = self.mtvu.take() {
+            let d1_was_active = self.dmac.is_channel_active(dmac::dmac_ch::VIF1);
+            let mut sink = MtvuDmaSink {
+                handle: &mut mtvu,
+                pushed_any: false,
+            };
+            let d1_prog = self.dmac.step_vif_channel_with_sink(
+                dmac::dmac_ch::VIF1,
+                &mut sink,
+                self.vif1.fdr,
+                &mut self.gs,
+                &mut self.ram,
+                &mut self.scratchpad,
+            );
+            let pushed_any = sink.pushed_any;
+            let d1_still_active = self.dmac.is_channel_active(dmac::dmac_ch::VIF1);
+            if pushed_any && d1_was_active && !d1_still_active {
+                mtvu.wake_worker_burst();
+            }
+            self.mtvu = Some(mtvu);
+            progressed |= d1_prog;
+        } else {
+            progressed |= self.dmac.step_vif_channel(
+                dmac::dmac_ch::VIF1,
+                &mut self.vif1,
+                &mut self.gs,
+                &mut self.ram,
+                &mut self.scratchpad,
+            );
+        }
+        let d2_prog = self
             .dmac
             .step_gif_channel(&mut self.gif, &self.ram, &self.scratchpad);
+        if d2_prog && self.mtvu.is_some() {
+            self.publish_mtvu_gif_flags();
+        }
+        progressed |= d2_prog;
         progressed |= self
             .dmac
             .step_to_ipu_channel(&mut self.ipu, &self.ram, &self.scratchpad);
@@ -2242,11 +2641,21 @@ impl Bus {
 
     #[inline]
     fn can_any_fifo_dma_progress(&self) -> bool {
+        let vif1_can_step = if let Some(ref mtvu) = self.mtvu {
+            let sink = MtvuQuerySink(mtvu);
+            self.dmac.vif_channel_can_step_with_sink(
+                dmac::dmac_ch::VIF1,
+                &sink,
+                self.vif1.fdr,
+                &self.gs,
+            )
+        } else {
+            self.dmac
+                .vif_channel_can_step(dmac::dmac_ch::VIF1, &self.vif1, &self.gs)
+        };
         self.dmac
             .vif_channel_can_step(dmac::dmac_ch::VIF0, &self.vif0, &self.gs)
-            || self
-                .dmac
-                .vif_channel_can_step(dmac::dmac_ch::VIF1, &self.vif1, &self.gs)
+            || vif1_can_step
             || self.dmac.gif_channel_can_step(&self.gif)
             || self.dmac.from_ipu_channel_can_step(&self.ipu)
             || self.dmac.to_ipu_channel_can_step(&self.ipu)
@@ -2280,11 +2689,12 @@ impl Bus {
 
     #[inline]
     fn schedule_gif_tick_at_if_needed(&mut self, trigger_cycle: u64) {
-        if !self.gif_tick_scheduled
-            && self
-                .gif
-                .can_step_with_vu1_mem(&self.gs, Some(&self.vu_mem[0xC000..0x10000]))
-        {
+        let vu1_slice = if self.mtvu.is_some() {
+            None
+        } else {
+            Some(&self.vu_mem[0xC000..0x10000])
+        };
+        if !self.gif_tick_scheduled && self.gif.can_step_with_vu1_mem(&self.gs, vu1_slice) {
             self.gif_tick_scheduled = true;
             self.scheduler
                 .schedule_at(trigger_cycle, HardwareEventKind::GifTick);
@@ -2368,11 +2778,25 @@ impl Bus {
                 if (val & 0x0002) != 0 {
                     self.vu0.reset_unit();
                 }
-                if (val & 0x0100) != 0 {
-                    self.vu1.running = false;
-                }
-                if (val & 0x0200) != 0 {
-                    self.vu1.reset_unit();
+                if (val & 0x0300) != 0 {
+                    if let Some(mut mtvu) = self.mtvu.take() {
+                        let gif = &mut self.gif;
+                        let gs = &mut self.gs;
+                        let intc = &mut self.intc;
+                        let dmac = &self.dmac;
+                        mtvu.push_vu1_fbrst(val as u16, |m| {
+                            let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                        });
+                        self.mtvu = Some(mtvu);
+                        self.sync_mtvu_reason(MtvuSyncReason::Vif1Control);
+                    } else {
+                        if (val & 0x0100) != 0 {
+                            self.vu1.running = false;
+                        }
+                        if (val & 0x0200) != 0 {
+                            self.vu1.reset_unit();
+                        }
+                    }
                 }
                 if (val & 0x0303) != 0 {
                     self.step_vifs();
@@ -2382,7 +2806,16 @@ impl Bus {
             29 | 30 => {}
             31 => {
                 self.vu1.cmsar1 = val as u16;
-                if !self.vu1.running {
+                if let Some(mut mtvu) = self.mtvu.take() {
+                    let gif = &mut self.gif;
+                    let gs = &mut self.gs;
+                    let intc = &mut self.intc;
+                    let dmac = &self.dmac;
+                    mtvu.push_start_vu1_cmsar1(val as u16, |m| {
+                        let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                    });
+                    self.mtvu = Some(mtvu);
+                } else if !self.vu1.running {
                     self.start_vu1_micro(val as u16);
                 }
             }
@@ -2515,9 +2948,19 @@ impl Bus {
                 .timers
                 .read32_at(paddr, self.scheduler.current_ee_cycle),
             0x1000_2000..=0x1000_203F => self.ipu.read32(paddr),
-            0x1000_3000..=0x1000_30FF => self.gif.read32(paddr, self.gs.busdir_gs_to_ee()),
+            0x1000_3000..=0x1000_30FF => {
+                if self.mtvu.is_some() {
+                    self.sync_mtvu_if_inflight(MtvuSyncReason::GifPath3OrReg);
+                }
+                self.gif.read32(paddr, self.gs.busdir_gs_to_ee())
+            }
             0x1000_3800..=0x1000_39FF => self.vif0.read32(paddr),
-            0x1000_3C00..=0x1000_3DFF => self.vif1.read32(paddr),
+            0x1000_3C00..=0x1000_3DFF => {
+                if self.mtvu.is_some() {
+                    self.sync_mtvu_reason(MtvuSyncReason::Vif1RegRead);
+                }
+                self.vif1.read32(paddr)
+            }
             0x1000_4000..=0x1000_5FFF => 0,
             0x1000_6000..=0x1000_6FFF => {
                 if self.gs.busdir_gs_to_ee() {
@@ -2534,7 +2977,12 @@ impl Bus {
             0x1000_8000..=0x1000_E060 | 0x1000_F500 | 0x1000_F510 | 0x1000_F520 | 0x1000_F590 => {
                 self.dmac.read32(paddr)
             }
-            0x1000_F000 => self.intc.read_stat(),
+            0x1000_F000 => {
+                if self.mtvu.is_some() {
+                    self.poll_mtvu_nonblocking();
+                }
+                self.intc.read_stat()
+            }
             0x1000_F010 => self.intc.read_mask(),
             0x1000_F100 => self.sio.lcr,
             0x1000_F110 => self.sio.lsr,
@@ -2546,7 +2994,12 @@ impl Bus {
             0x1000_F1C0 => self.sio.rxfifo,
             0x1000_F200..=0x1000_F260 => self.sif.read32_ee(paddr),
             0x1000_F400..=0x1000_F4F0 if (paddr & 0xF) == 0 => self.rdram_mch.read32(paddr),
-            0x1200_0000..=0x1200_1FFF => self.gs.read32(paddr),
+            0x1200_0000..=0x1200_1FFF => {
+                if self.mtvu.is_some() {
+                    self.sync_mtvu_if_inflight(MtvuSyncReason::GsPrivileged);
+                }
+                self.gs.read32(paddr)
+            }
             0x1A00_0000..=0x1A00_001F => self.early_dve.read32(paddr - 0x1A00_0000),
             0x1F40_2000..=0x1F40_203C => {
                 let b0 = u32::from(self.ee_read_cdvd8(paddr));
@@ -2579,7 +3032,12 @@ impl Bus {
                 self.schedule_dmac_tick_if_needed();
                 val
             }
-            0x1200_0000..=0x1200_1FFF => self.gs.read64(paddr),
+            0x1200_0000..=0x1200_1FFF => {
+                if self.mtvu.is_some() {
+                    self.sync_mtvu_if_inflight(MtvuSyncReason::GsPrivileged);
+                }
+                self.gs.read64(paddr)
+            }
             _ => {
                 let lo = u64::from(self.read_mmio32(paddr));
                 let hi = u64::from(self.read_mmio32(paddr.wrapping_add(4)));
@@ -2754,11 +3212,15 @@ impl Bus {
                 _ => {}
             },
             0x1000_3000..=0x1000_30FF => {
+                if self.mtvu.is_some() {
+                    self.sync_mtvu_if_inflight(MtvuSyncReason::GifPath3OrReg);
+                }
                 if (paddr & 0xFF) == 0 && (val & 1) != 0 {
                     self.vu1.xgkick_stall = false;
                 }
                 let path3_dma_ongoing = self.dmac.is_channel_active(dmac::dmac_ch::GIF);
                 self.gif.write32(paddr, val, path3_dma_ongoing);
+                self.publish_mtvu_gif_flags();
                 self.step_vifs();
                 self.schedule_dmac_tick_if_needed();
                 self.schedule_gif_tick_if_needed();
@@ -2769,10 +3231,30 @@ impl Bus {
                 self.schedule_dmac_tick_if_needed();
             }
             0x1000_3C00..=0x1000_3DFF => {
-                self.vif1.write32(paddr, val);
-                self.step_vifs();
-                self.schedule_dmac_tick_if_needed();
-                self.schedule_gif_tick_if_needed();
+                if let Some(mut mtvu) = self.mtvu.take() {
+                    let needs_sync = (paddr & 0x03F0) == 0x000
+                        || ((paddr & 0x03F0) == 0x010 && (val & 0x07) != 0);
+                    let gif = &mut self.gif;
+                    let gs = &mut self.gs;
+                    let intc = &mut self.intc;
+                    let dmac = &self.dmac;
+                    mtvu.push_vif1_reg(paddr, val, true, |m| {
+                        let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                    });
+                    self.mtvu = Some(mtvu);
+                    if needs_sync {
+                        self.sync_mtvu_reason(MtvuSyncReason::Vif1Control);
+                    } else {
+                        self.poll_mtvu_nonblocking();
+                    }
+                    self.schedule_dmac_tick_if_needed();
+                    self.schedule_gif_tick_if_needed();
+                } else {
+                    self.vif1.write32(paddr, val);
+                    self.step_vifs();
+                    self.schedule_dmac_tick_if_needed();
+                    self.schedule_gif_tick_if_needed();
+                }
             }
             0x1000_4000..=0x1000_4FFF => {
                 let _ = self.vif0.push_cpu_fifo_word(val);
@@ -2780,10 +3262,23 @@ impl Bus {
                 self.schedule_dmac_tick_if_needed();
             }
             0x1000_5000..=0x1000_5FFF => {
-                let _ = self.vif1.push_cpu_fifo_word(val);
-                self.step_vifs();
-                self.schedule_dmac_tick_if_needed();
-                self.schedule_gif_tick_if_needed();
+                if let Some(mut mtvu) = self.mtvu.take() {
+                    let gif = &mut self.gif;
+                    let gs = &mut self.gs;
+                    let intc = &mut self.intc;
+                    let dmac = &self.dmac;
+                    mtvu.push_vif1_word(val, |m| {
+                        let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                    });
+                    self.mtvu = Some(mtvu);
+                    self.poll_mtvu_nonblocking();
+                    self.schedule_gif_tick_if_needed();
+                } else {
+                    let _ = self.vif1.push_cpu_fifo_word(val);
+                    self.step_vifs();
+                    self.schedule_dmac_tick_if_needed();
+                    self.schedule_gif_tick_if_needed();
+                }
             }
             0x1000_6000..=0x1000_6FFF => {
                 if self.gs.busdir_gs_to_ee() {
@@ -2796,6 +3291,16 @@ impl Bus {
                 self.schedule_dmac_tick_if_needed();
             }
             0x1000_8000..=0x1000_E060 | 0x1000_F500 | 0x1000_F510 | 0x1000_F520 | 0x1000_F590 => {
+                if self.mtvu.is_some() {
+                    if paddr == 0x1000_9000
+                        && (val & dmac::chcr_bits::STR) != 0
+                        && (val & dmac::chcr_bits::DIR) == 0
+                    {
+                        self.sync_mtvu_reason(MtvuSyncReason::D1Readback);
+                    } else if paddr == 0x1000_A000 && (val & dmac::chcr_bits::STR) != 0 {
+                        self.sync_mtvu_if_inflight(MtvuSyncReason::GifPath3OrReg);
+                    }
+                }
                 self.dmac.write32(
                     paddr,
                     val,
@@ -2803,7 +3308,10 @@ impl Bus {
                     &mut self.scratchpad,
                     &mut self.scheduler,
                 );
-                if matches!(
+                if paddr == 0x1000_A000 && self.mtvu.is_some() {
+                    self.publish_mtvu_gif_flags();
+                }
+                if (matches!(
                     paddr,
                     0x1000_8000
                         | 0x1000_9000
@@ -2812,7 +3320,8 @@ impl Bus {
                         | 0x1000_B400
                         | 0x1000_C000
                         | 0x1000_C400
-                ) && (val & dmac::chcr_bits::STR) != 0
+                ) && (val & dmac::chcr_bits::STR) != 0)
+                    || matches!(paddr, 0x1000_E000 | 0x1000_F590)
                 {
                     self.scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
                     self.dmac_tick_scheduled = false;
@@ -2838,6 +3347,9 @@ impl Bus {
             }
             0x1000_F400..=0x1000_F4F0 if (paddr & 0xF) == 0 => self.rdram_mch.write32(paddr, val),
             0x1200_0000..=0x1200_1FFF => {
+                if self.mtvu.is_some() {
+                    self.sync_mtvu_if_inflight(MtvuSyncReason::GsPrivileged);
+                }
                 self.gs.write32(paddr, val);
                 self.schedule_gif_tick_if_needed();
                 self.schedule_dmac_tick_if_needed();
@@ -2895,6 +3407,9 @@ impl Bus {
                 self.schedule_dmac_tick_if_needed();
             }
             0x1200_0000..=0x1200_1FFF => {
+                if self.mtvu.is_some() {
+                    self.sync_mtvu_if_inflight(MtvuSyncReason::GsPrivileged);
+                }
                 self.gs.write64(paddr, val);
                 self.schedule_gif_tick_if_needed();
                 self.schedule_dmac_tick_if_needed();
