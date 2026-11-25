@@ -13,7 +13,7 @@ use crate::texture::{expand_rgb24_with_texa, expand_rgb5551_with_texa, ClutCache
 use crate::vram::{compute_page_mask, GsVram, PageMask, PixelFormat, VRAM_PAGES};
 
 use super::context::VulkanContext;
-use super::pipeline::MIP_DESCRIPTOR_BINDINGS;
+use super::pipeline::TOTAL_DESCRIPTOR_BINDINGS;
 use super::target::{
     cmd_image_barrier, color_subresource_layers, color_subresource_range, GpuBuffer,
 };
@@ -21,6 +21,8 @@ use super::VulkanGsError;
 
 /// Maximum GS mipmap levels (`0..=6`).
 pub const MAX_MIP_LEVELS: usize = 7;
+/// Total static image-view slots per descriptor set (`0..=6` mip/src/clut + `7` `dst_snap`).
+pub const DESC_VIEW_SLOTS: usize = TOTAL_DESCRIPTOR_BINDINGS as usize;
 /// Default hard cap on cached GPU textures in the Source Pool.
 pub const MAX_CACHED_TEXTURES: usize = 512;
 /// Default hard cap on Source Pool GPU VRAM bytes (`128 MiB`, well below Tier A 4 GB VRAM).
@@ -284,10 +286,12 @@ pub fn compute_clut_page_mask(tex0: Tex0Reg, texclut: TexClutReg) -> PageMask {
 }
 
 /// Resolved palette snapshot for a paletted texture draw (`16` entries for 4-bit, `256` for 8-bit).
+#[derive(Clone)]
 pub struct ResolvedPalette {
     pub entries: [[u8; 4]; 256],
     pub count: usize,
     pub hash: u64,
+    pub max_alpha: u8,
 }
 
 impl ResolvedPalette {
@@ -296,11 +300,13 @@ impl ResolvedPalette {
         let count = if is_idtex4 { 16usize } else { 256usize };
         let mut entries = [[0u8; 4]; 256];
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut max_alpha = 0u8;
         h ^= u64::from(is_idtex4);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
         for (i, slot) in entries.iter_mut().take(count).enumerate() {
             let px = clut.lookup(tex0, texa, is_idtex4, i as u8);
             *slot = px;
+            max_alpha = max_alpha.max(px[3]);
             h ^= u64::from(u32::from_le_bytes(px));
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
@@ -308,6 +314,7 @@ impl ResolvedPalette {
             entries,
             count,
             hash: h,
+            max_alpha,
         }
     }
 }
@@ -352,6 +359,7 @@ pub struct CachedTexture {
     pub byte_size: u64,
     pub page_mask: PageMask,
     pub epoch_digest: u64,
+    pub max_alpha: u8,
     pub lru_tick: u64,
     pub pinned_batch: u64,
 }
@@ -447,6 +455,7 @@ impl CachedTexture {
             byte_size: u64::from(width) * u64::from(height) * 4,
             page_mask,
             epoch_digest,
+            max_alpha: 0xFF,
             lru_tick,
             pinned_batch,
         })
@@ -493,10 +502,15 @@ pub struct TexCacheStats {
     pub misses: u64,
     pub evictions: u64,
     pub rt_fast_copies: u64,
+    pub channel_shuffles_folded: u64,
+    pub channel_shuffle_strips: u64,
+    pub cpu_rt_readbacks: u64,
+    pub dual_src_draws: u64,
+    pub feedback_draws: u64,
 }
 
 /// Bounded LRU Source Pool, reusable staging uploader, `1×1` dummy view, and per-flush
-/// deduplicated `VkDescriptorPool` for 7-level Vulkan 1.1 mipmap texturing.
+/// deduplicated `VkDescriptorPool` for 8-binding (`0..=6` mip/src/clut + `7` `dst_snap`) draws.
 pub struct GsTextureCache {
     entries: FxHashMap<TexCacheKey, CachedTexture>,
     total_bytes: u64,
@@ -507,6 +521,11 @@ pub struct GsTextureCache {
     misses: u64,
     evictions: u64,
     rt_fast_copies: u64,
+    pub channel_shuffles_folded: u64,
+    pub channel_shuffle_strips: u64,
+    pub cpu_rt_readbacks: u64,
+    pub dual_src_draws: u64,
+    pub feedback_draws: u64,
     dummy_tex: CachedTexture,
     descriptor_pool: vk::DescriptorPool,
     upload_staging_buf: Option<GpuBuffer>,
@@ -514,8 +533,7 @@ pub struct GsTextureCache {
     pending_tex_uploads: Vec<PendingTexUpload>,
     pending_rt_copies: Vec<PendingRtCopy>,
     batch_bindings: Vec<[vk::ImageView; MAX_MIP_LEVELS]>,
-    batch_desc_sets: Vec<vk::DescriptorSet>,
-    batch_desc_dedup: FxHashMap<[u64; MAX_MIP_LEVELS], vk::DescriptorSet>,
+    batch_desc_dedup: FxHashMap<[u64; DESC_VIEW_SLOTS], vk::DescriptorSet>,
     deferred_destroys: Vec<CachedTexture>,
 }
 
@@ -577,7 +595,7 @@ impl GsTextureCache {
 
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::SAMPLED_IMAGE)
-            .descriptor_count(MAX_BATCH_DESCRIPTOR_SETS * MIP_DESCRIPTOR_BINDINGS)];
+            .descriptor_count(MAX_BATCH_DESCRIPTOR_SETS * TOTAL_DESCRIPTOR_BINDINGS)];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(MAX_BATCH_DESCRIPTOR_SETS)
             .pool_sizes(&pool_sizes);
@@ -601,6 +619,11 @@ impl GsTextureCache {
             misses: 0,
             evictions: 0,
             rt_fast_copies: 0,
+            channel_shuffles_folded: 0,
+            channel_shuffle_strips: 0,
+            cpu_rt_readbacks: 0,
+            dual_src_draws: 0,
+            feedback_draws: 0,
             dummy_tex,
             descriptor_pool,
             upload_staging_buf: None,
@@ -608,7 +631,6 @@ impl GsTextureCache {
             pending_tex_uploads: Vec::with_capacity(64),
             pending_rt_copies: Vec::with_capacity(16),
             batch_bindings: Vec::with_capacity(64),
-            batch_desc_sets: Vec::with_capacity(64),
             batch_desc_dedup: FxHashMap::default(),
             deferred_destroys: Vec::new(),
         })
@@ -628,6 +650,11 @@ impl GsTextureCache {
             misses: self.misses,
             evictions: self.evictions,
             rt_fast_copies: self.rt_fast_copies,
+            channel_shuffles_folded: self.channel_shuffles_folded,
+            channel_shuffle_strips: self.channel_shuffle_strips,
+            cpu_rt_readbacks: self.cpu_rt_readbacks,
+            dual_src_draws: self.dual_src_draws,
+            feedback_draws: self.feedback_draws,
         }
     }
 
@@ -649,8 +676,8 @@ impl GsTextureCache {
     }
 
     #[inline]
-    pub fn batch_descriptor_set(&self, binding_id: u32) -> Option<vk::DescriptorSet> {
-        self.batch_desc_sets.get(binding_id as usize).copied()
+    pub fn batch_binding_views(&self, binding_id: u32) -> Option<[vk::ImageView; MAX_MIP_LEVELS]> {
+        self.batch_bindings.get(binding_id as usize).copied()
     }
 
     /// Register a 7-mip `[vk::ImageView; 7]` binding chain for the current batch and return its ID.
@@ -667,6 +694,7 @@ impl GsTextureCache {
     }
 
     /// Fetch or decode-and-stage one mip level from `edram` into the Source Pool.
+    /// Returns `(image_view, max_alpha)` for static `H1` `C <= 0x80` checking.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_from_edram(
         &mut self,
@@ -678,7 +706,7 @@ impl GsTextureCache {
         texa: TexAReg,
         palette: Option<&ResolvedPalette>,
         batch_id: u64,
-    ) -> Result<vk::ImageView, VulkanGsError> {
+    ) -> Result<(vk::ImageView, u8), VulkanGsError> {
         self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
         let tick = self.lru_clock;
 
@@ -687,7 +715,7 @@ impl GsTextureCache {
                 entry.lru_tick = tick;
                 entry.pinned_batch = batch_id;
                 self.hits += 1;
-                return Ok(entry.view);
+                return Ok((entry.view, entry.max_alpha));
             }
         }
 
@@ -702,9 +730,12 @@ impl GsTextureCache {
             .resize(staging_offset + pixel_bytes, 0);
         let dst_slice =
             &mut self.pending_upload_bytes[staging_offset..staging_offset + pixel_bytes];
-        decode_level_to_rgba8(
+        let max_alpha = decode_level_to_rgba8(
             edram, key.psm, key.tbp, key.tbw, key.width, key.height, texa, palette, dst_slice,
         );
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.max_alpha = max_alpha;
+        }
 
         self.pending_tex_uploads.push(PendingTexUpload {
             dst_image,
@@ -712,7 +743,7 @@ impl GsTextureCache {
             height: key.height,
             staging_offset: staging_offset as u64,
         });
-        Ok(view)
+        Ok((view, max_alpha))
     }
 
     /// Fetch or schedule a zero-readback `vkCmdCopyImage` Tex-in-RT copy (`PSMCT32` ONLY).
@@ -725,7 +756,7 @@ impl GsTextureCache {
         level_mask: PageMask,
         epoch_digest: u64,
         batch_id: u64,
-    ) -> Result<vk::ImageView, VulkanGsError> {
+    ) -> Result<(vk::ImageView, u8), VulkanGsError> {
         debug_assert_eq!(key.psm, PixelFormat::Psmct32);
         self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
         let tick = self.lru_clock;
@@ -735,7 +766,7 @@ impl GsTextureCache {
                 entry.lru_tick = tick;
                 entry.pinned_batch = batch_id;
                 self.hits += 1;
-                return Ok(entry.view);
+                return Ok((entry.view, entry.max_alpha));
             }
         }
 
@@ -743,6 +774,9 @@ impl GsTextureCache {
         self.rt_fast_copies += 1;
         let (dst_image, view) =
             self.acquire_or_reuse_slot(ctx, key, level_mask, epoch_digest, tick, batch_id)?;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.max_alpha = 0xFF;
+        }
 
         self.pending_rt_copies.push(PendingRtCopy {
             src_image: src_rt_image,
@@ -750,7 +784,7 @@ impl GsTextureCache {
             width: key.width,
             height: key.height,
         });
-        Ok(view)
+        Ok((view, 0xFF))
     }
 
     fn acquire_or_reuse_slot(
@@ -840,68 +874,62 @@ impl GsTextureCache {
         Ok(())
     }
 
-    /// Reset the per-flush descriptor pool and allocate deduplicated descriptor sets for all
-    /// `[vk::ImageView; 7]` binding chains queued in this batch.
+    /// Reset the per-flush descriptor pool prior to allocating deduplicated 8-binding descriptor
+    /// sets for all textured, shuffle, and feedback draws in this flush.
     ///
     /// Caller ensures the GPU is idle (`submit_and_wait` completed on the prior flush).
-    pub fn build_batch_descriptor_sets(
-        &mut self,
-        device: &ash::Device,
-        desc_set_layout: vk::DescriptorSetLayout,
-    ) -> Result<(), VulkanGsError> {
+    pub fn begin_batch_descriptors(&mut self, device: &ash::Device) -> Result<(), VulkanGsError> {
         // SAFETY: Prior `submit_and_wait` guaranteed GPU idle before resetting the pool.
         unsafe {
             device
                 .reset_descriptor_pool(self.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
                 .map_err(|err| VulkanGsError::VkCall("vkResetDescriptorPool", err))?;
         }
-        self.batch_desc_sets.clear();
         self.batch_desc_dedup.clear();
-
-        if self.batch_bindings.is_empty() {
-            return Ok(());
-        }
-
-        for views in &self.batch_bindings {
-            let raw_key: [u64; MAX_MIP_LEVELS] =
-                core::array::from_fn(|i| vk::Handle::as_raw(views[i]));
-            if let Some(&existing) = self.batch_desc_dedup.get(&raw_key) {
-                self.batch_desc_sets.push(existing);
-                continue;
-            }
-
-            let layouts = [desc_set_layout];
-            let alloc_info = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(self.descriptor_pool)
-                .set_layouts(&layouts);
-            // SAFETY: `descriptor_pool` has capacity `MAX_BATCH_DESCRIPTOR_SETS` >= batch draws.
-            let sets = unsafe { device.allocate_descriptor_sets(&alloc_info) }
-                .map_err(|err| VulkanGsError::VkCall("vkAllocateDescriptorSets", err))?;
-            let set = sets[0];
-
-            let image_infos: [vk::DescriptorImageInfo; MAX_MIP_LEVELS] =
-                core::array::from_fn(|i| {
-                    vk::DescriptorImageInfo::default()
-                        .sampler(vk::Sampler::null())
-                        .image_view(views[i])
-                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                });
-            let writes: [vk::WriteDescriptorSet<'_>; MAX_MIP_LEVELS] = core::array::from_fn(|i| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(i as u32)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(core::slice::from_ref(&image_infos[i]))
-            });
-            // SAFETY: Every `views[i]` is a live `R8G8B8A8_UNORM` sampled image view (cached or dummy).
-            unsafe {
-                device.update_descriptor_sets(&writes, &[]);
-            }
-            self.batch_desc_dedup.insert(raw_key, set);
-            self.batch_desc_sets.push(set);
-        }
-
         Ok(())
+    }
+
+    /// Retrieve or allocate a deduplicated 8-binding `VkDescriptorSet` (`0..=6` mip/src/clut + `7` `dst_snap`).
+    pub fn get_or_alloc_descriptor_set(
+        &mut self,
+        device: &ash::Device,
+        desc_set_layout: vk::DescriptorSetLayout,
+        views: [vk::ImageView; DESC_VIEW_SLOTS],
+    ) -> Result<vk::DescriptorSet, VulkanGsError> {
+        let raw_key: [u64; DESC_VIEW_SLOTS] =
+            core::array::from_fn(|i| vk::Handle::as_raw(views[i]));
+        if let Some(&existing) = self.batch_desc_dedup.get(&raw_key) {
+            return Ok(existing);
+        }
+
+        let layouts = [desc_set_layout];
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(&layouts);
+        // SAFETY: `descriptor_pool` has capacity `MAX_BATCH_DESCRIPTOR_SETS` >= batch draws.
+        let sets = unsafe { device.allocate_descriptor_sets(&alloc_info) }
+            .map_err(|err| VulkanGsError::VkCall("vkAllocateDescriptorSets", err))?;
+        let set = sets[0];
+
+        let image_infos: [vk::DescriptorImageInfo; DESC_VIEW_SLOTS] = core::array::from_fn(|i| {
+            vk::DescriptorImageInfo::default()
+                .sampler(vk::Sampler::null())
+                .image_view(views[i])
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        });
+        let writes: [vk::WriteDescriptorSet<'_>; DESC_VIEW_SLOTS] = core::array::from_fn(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(i as u32)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(core::slice::from_ref(&image_infos[i]))
+        });
+        // SAFETY: Every `views[i]` is a live `R8G8B8A8_UNORM` sampled image view (cached/target/feedback/dummy).
+        unsafe {
+            device.update_descriptor_sets(&writes, &[]);
+        }
+        self.batch_desc_dedup.insert(raw_key, set);
+        Ok(set)
     }
 
     /// Record all queued CPU->GPU staging texture uploads and `PSMCT32` Tex-in-RT GPU copies
@@ -1036,7 +1064,6 @@ impl GsTextureCache {
         self.pending_tex_uploads.clear();
         self.pending_rt_copies.clear();
         self.batch_bindings.clear();
-        self.batch_desc_sets.clear();
         self.batch_desc_dedup.clear();
         for mut old in self.deferred_destroys.drain(..) {
             old.destroy(ctx);
@@ -1062,6 +1089,11 @@ impl GsTextureCache {
         self.misses = 0;
         self.evictions = 0;
         self.rt_fast_copies = 0;
+        self.channel_shuffles_folded = 0;
+        self.channel_shuffle_strips = 0;
+        self.cpu_rt_readbacks = 0;
+        self.dual_src_draws = 0;
+        self.feedback_draws = 0;
     }
 
     /// Destroy all Vulkan resources owned by `GsTextureCache` before `VulkanContext::drop`.
@@ -1080,6 +1112,7 @@ impl GsTextureCache {
 }
 
 /// Decode one swizzled GS eDRAM mip level into linear `R8G8B8A8_UNORM` bytes matching `texture.rs`.
+/// Returns the maximum alpha channel value across all decoded texels (`0..=255`).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_level_to_rgba8(
     edram: &GsVram,
@@ -1091,15 +1124,18 @@ pub fn decode_level_to_rgba8(
     texa: TexAReg,
     palette: Option<&ResolvedPalette>,
     dst_rgba: &mut [u8],
-) {
+) -> u8 {
     debug_assert_eq!(dst_rgba.len(), (width as usize) * (height as usize) * 4);
     let mut out_idx = 0usize;
+    let mut max_a = 0u8;
     match psm {
         PixelFormat::Psmct32 | PixelFormat::Psmz32 => {
             for y in 0..height {
                 for x in 0..width {
                     let word = edram.read_pixel_raw(psm, tbp, tbw, x, y);
-                    dst_rgba[out_idx..out_idx + 4].copy_from_slice(&word.to_le_bytes());
+                    let bytes = word.to_le_bytes();
+                    max_a = max_a.max(bytes[3]);
+                    dst_rgba[out_idx..out_idx + 4].copy_from_slice(&bytes);
                     out_idx += 4;
                 }
             }
@@ -1109,6 +1145,7 @@ pub fn decode_level_to_rgba8(
                 for x in 0..width {
                     let word = edram.read_pixel_raw(psm, tbp, tbw, x, y);
                     let px = expand_rgb24_with_texa(word, texa);
+                    max_a = max_a.max(px[3]);
                     dst_rgba[out_idx..out_idx + 4].copy_from_slice(&px);
                     out_idx += 4;
                 }
@@ -1122,6 +1159,7 @@ pub fn decode_level_to_rgba8(
                 for x in 0..width {
                     let raw = edram.read_pixel_raw(psm, tbp, tbw, x, y) as u16;
                     let px = expand_rgb5551_with_texa(raw, texa);
+                    max_a = max_a.max(px[3]);
                     dst_rgba[out_idx..out_idx + 4].copy_from_slice(&px);
                     out_idx += 4;
                 }
@@ -1133,6 +1171,7 @@ pub fn decode_level_to_rgba8(
                 for x in 0..width {
                     let idx = (edram.read_pixel_raw(psm, tbp, tbw, x, y) as usize) & 0xFF;
                     let px = entries.map_or([0, 0, 0, 0x80], |tbl| tbl[idx]);
+                    max_a = max_a.max(px[3]);
                     dst_rgba[out_idx..out_idx + 4].copy_from_slice(&px);
                     out_idx += 4;
                 }
@@ -1144,12 +1183,14 @@ pub fn decode_level_to_rgba8(
                 for x in 0..width {
                     let idx = (edram.read_pixel_raw(psm, tbp, tbw, x, y) as usize) & 0x0F;
                     let px = entries.map_or([0, 0, 0, 0x80], |tbl| tbl[idx]);
+                    max_a = max_a.max(px[3]);
                     dst_rgba[out_idx..out_idx + 4].copy_from_slice(&px);
                     out_idx += 4;
                 }
             }
         }
     }
+    max_a
 }
 
 #[cfg(test)]

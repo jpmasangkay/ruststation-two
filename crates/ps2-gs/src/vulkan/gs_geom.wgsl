@@ -1,31 +1,18 @@
-// Phase 4 Step 1 core non-textured PS2 GS geometry shader (WGSL -> SPIR-V 1.3 via naga).
-//
-// Coordinates enter in GS pixel space (12.4 fixed-point / 16.0); the uniform `+0.5` offset maps
-// PS2 integer pixel centers `(px, py)` onto Vulkan pixel centers `(px + 0.5, py + 0.5)` across
-// triangles, lines, sprites, and expanded 1x1 points.
+// Phase 4 Step 3 non-textured PS2 GS shader body (prefixed with `gs_frag_common.wgsl`).
 
-struct PushConstants {
-    rt_size: vec2<f32>,
-    half_pixel_offset: f32,
-    flags: u32,
-    tex_size_log2: vec2<u32>,
-    clamp_min: vec2<u32>,
-    clamp_max: vec2<u32>,
-    lod_k: f32,
-    sprite_q: f32,
-};
-
-var<immediate> pc: PushConstants;
+@group(0) @binding(7) var dst_snap: texture_2d<f32>;
 
 struct VsInput {
     @location(0) pos_xy: vec2<f32>,
     @location(1) z_ndc: f32,
     @location(2) rgba: vec4<f32>,
+    @location(4) fog: f32,
 };
 
 struct VsOutput {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(2) @interpolate(linear) fog: f32,
 };
 
 @vertex
@@ -35,15 +22,54 @@ fn vs_main(in: VsInput) -> VsOutput {
     let ndc = (px * 2.0 - pc.rt_size) / pc.rt_size;
     out.clip_pos = vec4<f32>(ndc.x, ndc.y, in.z_ndc, 1.0);
     out.color = in.rgba;
+    out.fog = in.fog;
     return out;
+}
+
+fn geom_shade_source(in: VsOutput) -> vec4<u32> {
+    let clamped = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
+    let vc = vec4<u32>(floor(clamped * 255.0 + vec4<f32>(0.00004)));
+    let rgb = frag_apply_fog(vc.rgb, in.fog);
+    return vec4<u32>(rgb, vc.a);
 }
 
 @fragment
 fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
-    // PS2 GS Gouraud shading truncates interpolated 8-bit channels toward zero rather than
-    // rounding to nearest; +4e-5 rescues exact edge vertices (e.g. 254.99997 in 07_ztest_overlap)
-    // without bumping near-integer fractions (e.g. 198.999947 in 08_scissor_clip) across integer bounds.
-    let clamped = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
-    let truncated = floor(clamped * 255.0 + vec4<f32>(0.00004));
-    return truncated * (1.0 / 255.0);
+    let px = u32(in.clip_pos.x);
+    let py = u32(in.clip_pos.y);
+    let src = geom_shade_source(in);
+    return frag_finish_single(src.rgb, src.a, px, py);
+}
+
+@fragment
+fn fs_main_discard(in: VsOutput) -> @location(0) vec4<f32> {
+    let px = u32(in.clip_pos.x);
+    let py = u32(in.clip_pos.y);
+    if (frag_scanmsk_rejects(py)) {
+        discard;
+    }
+    let src = geom_shade_source(in);
+    if (frag_ate_should_discard(src.a)) {
+        discard;
+    }
+    return frag_finish_single(src.rgb, src.a, px, py);
+}
+
+@fragment
+fn fs_main_feedback(in: VsOutput) -> @location(0) vec4<f32> {
+    let px = u32(in.clip_pos.x);
+    let py = u32(in.clip_pos.y);
+    if (frag_scanmsk_rejects(py)) {
+        discard;
+    }
+    let src = geom_shade_source(in);
+    if (frag_ate_should_discard(src.a)) {
+        discard;
+    }
+    let dst_f = textureLoad(dst_snap, vec2<i32>(i32(px), i32(py)), 0);
+    let dst_rgba = vec4<u32>(round(clamp(dst_f, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+    if (!frag_date_passed(dst_rgba.a)) {
+        discard;
+    }
+    return frag_finish_feedback_inner(src.rgb, src.a, dst_rgba, px, py);
 }

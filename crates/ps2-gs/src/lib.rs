@@ -39,8 +39,9 @@ pub use coverage::{
     ACTIVE_COVERAGE,
 };
 pub use geometry::{
-    DepthCompareOp, GeomPipelineKey, GeomTopology, GsDrawCmd, GsGeometryAssembler, GsGpuVertex,
-    RenderTargetDesc, ScissorRect, TexDrawState,
+    BlendAccuracy, ChannelShuffleMode, DepthCompareOp, DualSrcSubmode, FragDrawState, FragPassMode,
+    FragShaderVariant, GeomPipelineKey, GeomTopology, GsDrawCmd, GsGeometryAssembler, GsGpuVertex,
+    HwBlendMode, KickOptions, RenderTargetDesc, ScissorRect, ShuffleDrawState, TexDrawState,
 };
 pub use packet::{
     decode_packed_qwc, execute_gsp_script, execute_gsp_script_backend, parse_gsp_script,

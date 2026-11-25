@@ -33,29 +33,38 @@ use ps2_jit::{
 use similar::TextDiff;
 
 /// Emotion Engine execution backend selected via `--jit`, `--diff-jit`, `--mtvu`, `--diff-mtvu`,
-/// `--mtgs`, `--diff-mtgs`, `--no-fastmem`, and `--jit-fast-fpu`.
+/// `--mtgs`, `--diff-mtgs`, `--vulkan`, `--no-fastmem`, and `--jit-fast-fpu`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EeExecMode {
     /// Reference Step 5c EE interpreter (optional `--mtvu` and/or `--mtgs` worker threads).
-    Interpreter { mtvu: bool, mtgs: bool },
+    Interpreter {
+        mtvu: bool,
+        mtgs: bool,
+        vulkan: bool,
+        vulkan_exact_blend: bool,
+    },
     /// `ps2-jit` x86-64 dynamic recompiler (optional `--mtvu` Thread-2 and `--mtgs` Thread-3).
     Jit {
         fastmem: bool,
         fpu_mode: JitFpuMode,
         mtvu: bool,
         mtgs: bool,
+        vulkan: bool,
+        vulkan_exact_blend: bool,
     },
     /// Differential oracle: run both Step 5c interpreter and synchronous `ps2-jit` (`Exact` FPU) and verify exact parity.
     DiffJit { fastmem: bool },
     /// Differential MTVU oracle: run synchronous `ps2-jit` vs async `ps2-jit --mtvu` and verify
     /// observable output parity (byte-exact stdout, GS register writes, and PCRTC display pixels).
     DiffMtvu { fastmem: bool, fpu_mode: JitFpuMode },
-    /// Differential MTGS oracle: run synchronous GS vs async Thread-3 `--mtgs` and verify
-    /// byte-exact stdout, GS register writes, `SIGLBLID`, and 4 MiB VRAM / PCRTC parity.
+    /// Differential MTGS oracle: run synchronous GS vs async Thread-3 `--mtgs` (SW or `--vulkan`)
+    /// and verify stdout, `gs_writes`, `SIGLBLID`, and VRAM / PCRTC parity.
     DiffMtgs {
         fastmem: bool,
         fpu_mode: JitFpuMode,
         mtvu: bool,
+        vulkan: bool,
+        vulkan_exact_blend: bool,
     },
 }
 
@@ -70,19 +79,24 @@ impl EeExecMode {
         mtgs: bool,
         no_fastmem: bool,
         jit_fast_fpu: bool,
+        vulkan: bool,
+        vulkan_exact_blend: bool,
     ) -> Result<Self, &'static str> {
+        if vulkan_exact_blend && !vulkan {
+            return Err("--vulkan-exact-blend requires --vulkan");
+        }
         if diff_jit && jit_fast_fpu {
             return Err(
                 "--jit-fast-fpu cannot be combined with --diff-jit (--diff-jit requires exact ps2float parity)",
             );
         }
-        if diff_jit && (mtvu || diff_mtvu || mtgs || diff_mtgs) {
+        if diff_jit && (mtvu || diff_mtvu || mtgs || diff_mtgs || vulkan) {
             return Err(
-                "--mtvu/--diff-mtvu/--mtgs/--diff-mtgs cannot be combined with --diff-jit (--diff-jit requires cycle-exact synchronous VU1/GS)",
+                "--mtvu/--diff-mtvu/--mtgs/--diff-mtgs/--vulkan cannot be combined with --diff-jit (--diff-jit requires cycle-exact synchronous VU1/GS)",
             );
         }
-        if diff_mtvu && diff_mtgs {
-            return Err("--diff-mtvu and --diff-mtgs cannot be combined in one invocation");
+        if diff_mtvu && (diff_mtgs || vulkan) {
+            return Err("--diff-mtvu cannot be combined with --diff-mtgs or --vulkan");
         }
         let fastmem = !no_fastmem;
         let fpu_mode = if jit_fast_fpu {
@@ -90,11 +104,14 @@ impl EeExecMode {
         } else {
             JitFpuMode::Exact
         };
+        let eff_mtgs = mtgs || vulkan;
         if diff_mtgs {
             Ok(Self::DiffMtgs {
                 fastmem,
                 fpu_mode,
                 mtvu,
+                vulkan,
+                vulkan_exact_blend,
             })
         } else if diff_mtvu {
             Ok(Self::DiffMtvu { fastmem, fpu_mode })
@@ -105,10 +122,17 @@ impl EeExecMode {
                 fastmem,
                 fpu_mode,
                 mtvu,
-                mtgs,
+                mtgs: eff_mtgs,
+                vulkan,
+                vulkan_exact_blend,
             })
         } else {
-            Ok(Self::Interpreter { mtvu, mtgs })
+            Ok(Self::Interpreter {
+                mtvu,
+                mtgs: eff_mtgs,
+                vulkan,
+                vulkan_exact_blend,
+            })
         }
     }
 
@@ -117,115 +141,177 @@ impl EeExecMode {
             Self::Interpreter {
                 mtvu: false,
                 mtgs: false,
+                ..
             } => "interpreter",
             Self::Interpreter {
                 mtvu: true,
                 mtgs: false,
+                ..
             } => "interpreter (MTVU=on)",
             Self::Interpreter {
                 mtvu: false,
                 mtgs: true,
+                vulkan: false,
+                ..
             } => "interpreter (MTGS=on)",
+            Self::Interpreter {
+                mtvu: false,
+                mtgs: true,
+                vulkan: true,
+                ..
+            } => "interpreter (MTGS=Vulkan)",
             Self::Interpreter {
                 mtvu: true,
                 mtgs: true,
+                vulkan: false,
+                ..
             } => "interpreter (MTVU+MTGS=on)",
+            Self::Interpreter {
+                mtvu: true,
+                mtgs: true,
+                vulkan: true,
+                ..
+            } => "interpreter (MTVU+MTGS=Vulkan)",
             Self::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: false,
                 mtgs: false,
+                ..
             } => "JIT (fastmem=on, fpu=exact)",
             Self::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: false,
                 mtgs: false,
+                ..
             } => "JIT (fastmem=off, fpu=exact)",
             Self::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::FastHostClamp,
                 mtvu: false,
                 mtgs: false,
+                ..
             } => "JIT (fastmem=on, fpu=fast-clamp)",
             Self::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::FastHostClamp,
                 mtvu: false,
                 mtgs: false,
+                ..
             } => "JIT (fastmem=off, fpu=fast-clamp)",
             Self::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: true,
                 mtgs: false,
+                ..
             } => "JIT+MTVU (fastmem=on, fpu=exact)",
             Self::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: true,
                 mtgs: false,
+                ..
             } => "JIT+MTVU (fastmem=off, fpu=exact)",
             Self::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::FastHostClamp,
                 mtvu: true,
                 mtgs: false,
+                ..
             } => "JIT+MTVU (fastmem=on, fpu=fast-clamp)",
             Self::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::FastHostClamp,
                 mtvu: true,
                 mtgs: false,
+                ..
             } => "JIT+MTVU (fastmem=off, fpu=fast-clamp)",
             Self::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: false,
                 mtgs: true,
+                vulkan: false,
+                ..
             } => "JIT+MTGS (fastmem=on, fpu=exact)",
             Self::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: false,
                 mtgs: true,
+                vulkan: false,
+                ..
             } => "JIT+MTGS (fastmem=off, fpu=exact)",
             Self::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::FastHostClamp,
                 mtvu: false,
                 mtgs: true,
+                vulkan: false,
+                ..
             } => "JIT+MTGS (fastmem=on, fpu=fast-clamp)",
             Self::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::FastHostClamp,
                 mtvu: false,
                 mtgs: true,
+                vulkan: false,
+                ..
             } => "JIT+MTGS (fastmem=off, fpu=fast-clamp)",
+            Self::Jit {
+                mtvu: false,
+                mtgs: true,
+                vulkan: true,
+                ..
+            } => "JIT+MTGS-Vulkan",
             Self::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: true,
                 mtgs: true,
+                vulkan: false,
+                ..
             } => "JIT+MTVU+MTGS (fastmem=on, fpu=exact)",
             Self::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: true,
                 mtgs: true,
+                vulkan: false,
+                ..
             } => "JIT+MTVU+MTGS (fastmem=off, fpu=exact)",
             Self::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::FastHostClamp,
                 mtvu: true,
                 mtgs: true,
+                vulkan: false,
+                ..
             } => "JIT+MTVU+MTGS (fastmem=on, fpu=fast-clamp)",
             Self::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::FastHostClamp,
                 mtvu: true,
                 mtgs: true,
+                vulkan: false,
+                ..
             } => "JIT+MTVU+MTGS (fastmem=off, fpu=fast-clamp)",
+            Self::Jit {
+                mtvu: true,
+                mtgs: true,
+                vulkan: true,
+                vulkan_exact_blend: false,
+                ..
+            } => "JIT+MTVU+MTGS-Vulkan (DualSrcFast)",
+            Self::Jit {
+                mtvu: true,
+                mtgs: true,
+                vulkan: true,
+                vulkan_exact_blend: true,
+                ..
+            } => "JIT+MTVU+MTGS-Vulkan (ExactFeedback)",
             Self::DiffJit { fastmem: true } => "DIFF-JIT (fastmem=on)",
             Self::DiffJit { fastmem: false } => "DIFF-JIT (fastmem=off)",
             Self::DiffMtvu {
@@ -247,23 +333,51 @@ impl EeExecMode {
             Self::DiffMtgs {
                 fastmem: true,
                 mtvu: false,
+                vulkan: false,
                 ..
             } => "DIFF-MTGS (fastmem=on)",
             Self::DiffMtgs {
                 fastmem: false,
                 mtvu: false,
+                vulkan: false,
                 ..
             } => "DIFF-MTGS (fastmem=off)",
             Self::DiffMtgs {
                 fastmem: true,
                 mtvu: true,
+                vulkan: false,
                 ..
             } => "DIFF-MTGS+MTVU (fastmem=on)",
             Self::DiffMtgs {
                 fastmem: false,
                 mtvu: true,
+                vulkan: false,
                 ..
             } => "DIFF-MTGS+MTVU (fastmem=off)",
+            Self::DiffMtgs {
+                mtvu: false,
+                vulkan: true,
+                vulkan_exact_blend: false,
+                ..
+            } => "DIFF-MTGS-Vulkan (DualSrcFast)",
+            Self::DiffMtgs {
+                mtvu: false,
+                vulkan: true,
+                vulkan_exact_blend: true,
+                ..
+            } => "DIFF-MTGS-Vulkan (ExactFeedback)",
+            Self::DiffMtgs {
+                mtvu: true,
+                vulkan: true,
+                vulkan_exact_blend: false,
+                ..
+            } => "DIFF-MTGS+MTVU-Vulkan (DualSrcFast)",
+            Self::DiffMtgs {
+                mtvu: true,
+                vulkan: true,
+                vulkan_exact_blend: true,
+                ..
+            } => "DIFF-MTGS+MTVU-Vulkan (ExactFeedback)",
         }
     }
 }
@@ -318,6 +432,16 @@ struct Args {
     /// Run a self-contained synthetic heavy EE+GS fill-rate concurrency benchmark comparing synchronous `--jit` vs `--jit --mtgs` wall time and bit-exact VRAM parity.
     #[arg(long)]
     bench_mtgs: bool,
+
+    /// Use the headless Vulkan 1.1 hardware GS backend on Thread 3 (`MTGS`); auto-enables `--mtgs`.
+    #[cfg(feature = "vulkan")]
+    #[arg(long)]
+    vulkan: bool,
+
+    /// Force exact integer destination-feedback blending on Vulkan (`BlendAccuracy::ExactFeedback`, requires `--vulkan`).
+    #[cfg(feature = "vulkan")]
+    #[arg(long)]
+    vulkan_exact_blend: bool,
 
     /// Disable the 4 GiB OS virtual-memory fastmem arena (forces `ps2-jit` through software `vtlb` slow paths).
     #[arg(long)]
@@ -675,12 +799,24 @@ fn attach_mtvu_worker(bus: &mut Bus, use_jit: bool, fpu_mode: JitFpuMode) {
     }
 }
 
-fn attach_mtgs_worker(bus: &mut Bus) {
-    if let Err(err) = bus.attach_mtgs() {
-        tracing::error!(error = %err, "Failed to spawn MTGS worker thread; continuing synchronously");
+fn attach_mtgs_worker(
+    bus: &mut Bus,
+    use_vulkan: bool,
+    vulkan_exact_blend: bool,
+) -> Result<(), String> {
+    if use_vulkan {
+        let accuracy = if vulkan_exact_blend {
+            ps2_gs::BlendAccuracy::ExactFeedback
+        } else {
+            ps2_gs::BlendAccuracy::DualSrcFast
+        };
+        bus.attach_mtgs_vulkan(accuracy)
+    } else {
+        bus.attach_mtgs().map_err(|e| e.to_string())
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_elf_bytes_detailed(
     elf_bytes: &[u8],
     max_cycles: u64,
@@ -689,6 +825,8 @@ fn run_elf_bytes_detailed(
     fpu_mode: JitFpuMode,
     use_mtvu: bool,
     use_mtgs: bool,
+    use_vulkan: bool,
+    vulkan_exact_blend: bool,
 ) -> Result<DetailedElfRun, ElfError> {
     let mut cpu = EeCpuState::new();
     let mut bus = if use_jit && fastmem {
@@ -714,7 +852,9 @@ fn run_elf_bytes_detailed(
         attach_mtvu_worker(&mut bus, use_jit, fpu_mode);
     }
     if use_mtgs {
-        attach_mtgs_worker(&mut bus);
+        if let Err(err) = attach_mtgs_worker(&mut bus, use_vulkan, vulkan_exact_blend) {
+            tracing::error!(error = %err, "Failed to spawn MTGS worker thread; continuing synchronously");
+        }
     }
     let mut cycles = 0u64;
     let stop_reason = loop {
@@ -810,7 +950,10 @@ fn compare_mtgs_elf_parity(sync_run: &DetailedElfRun, mtgs_run: &DetailedElfRun)
             sync_run.gs_siglblid, mtgs_run.gs_siglblid
         ));
     }
-    if sync_run.gs_vram_hash != mtgs_run.gs_vram_hash {
+    let is_vulkan = mtgs_run
+        .mtgs_stats
+        .is_some_and(|s| s.backend_kind_is_vulkan);
+    if !is_vulkan && sync_run.gs_vram_hash != mtgs_run.gs_vram_hash {
         diffs.push(format!(
             "gs_vram_hash: sync=0x{:016X} vs mtgs=0x{:016X}",
             sync_run.gs_vram_hash, mtgs_run.gs_vram_hash
@@ -1160,6 +1303,8 @@ pub fn run_elf_bytes(elf_bytes: &[u8], max_cycles: u64) -> Result<ElfRunReport, 
         JitFpuMode::Exact,
         false,
         false,
+        false,
+        false,
     )
     .map(|d| d.report)
 }
@@ -1272,7 +1417,12 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
         }
     } else {
         match mode {
-            EeExecMode::Interpreter { mtvu, mtgs } => {
+            EeExecMode::Interpreter {
+                mtvu,
+                mtgs,
+                vulkan,
+                vulkan_exact_blend,
+            } => {
                 let detailed = match run_elf_bytes_detailed(
                     &elf_bytes,
                     max_cycles,
@@ -1281,6 +1431,8 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     JitFpuMode::Exact,
                     mtvu,
                     mtgs,
+                    vulkan,
+                    vulkan_exact_blend,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -1316,9 +1468,19 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                 fpu_mode,
                 mtvu,
                 mtgs,
+                vulkan,
+                vulkan_exact_blend,
             } => {
                 let detailed = match run_elf_bytes_detailed(
-                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, mtvu, mtgs,
+                    &elf_bytes,
+                    max_cycles,
+                    true,
+                    fastmem,
+                    fpu_mode,
+                    mtvu,
+                    mtgs,
+                    vulkan,
+                    vulkan_exact_blend,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -1374,11 +1536,13 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     detailed.report.stop_reason,
                     detailed.report.cycles,
                     detailed.report.loaded.entry_pc,
-                    match (mtvu, mtgs) {
-                        (true, true) => "EE-3THR",
-                        (true, false) => "EE-MTVU",
-                        (false, true) => "EE-MTGS",
-                        (false, false) => "EE-JIT",
+                    match (mtvu, mtgs, vulkan) {
+                        (true, true, true) => "EE-3VK",
+                        (true, true, false) => "EE-3THR",
+                        (true, false, _) => "EE-MTVU",
+                        (false, true, true) => "EE-VKGS",
+                        (false, true, false) => "EE-MTGS",
+                        (false, false, _) => "EE-JIT",
                     },
                 )
             }
@@ -1389,6 +1553,8 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     false,
                     false,
                     JitFpuMode::Exact,
+                    false,
+                    false,
                     false,
                     false,
                 ) {
@@ -1404,6 +1570,8 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     true,
                     fastmem,
                     JitFpuMode::Exact,
+                    false,
+                    false,
                     false,
                     false,
                 ) {
@@ -1444,7 +1612,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
             }
             EeExecMode::DiffMtvu { fastmem, fpu_mode } => {
                 let sync_run = match run_elf_bytes_detailed(
-                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, false, false,
+                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, false, false, false, false,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -1453,7 +1621,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     }
                 };
                 let mtvu_run = match run_elf_bytes_detailed(
-                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, true, false,
+                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, true, false, false, false,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -1477,9 +1645,11 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                 fastmem,
                 fpu_mode,
                 mtvu,
+                vulkan,
+                vulkan_exact_blend,
             } => {
                 let sync_run = match run_elf_bytes_detailed(
-                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, mtvu, false,
+                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, mtvu, false, false, false,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -1488,7 +1658,15 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     }
                 };
                 let mtgs_run = match run_elf_bytes_detailed(
-                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, mtvu, true,
+                    &elf_bytes,
+                    max_cycles,
+                    true,
+                    fastmem,
+                    fpu_mode,
+                    mtvu,
+                    true,
+                    vulkan,
+                    vulkan_exact_blend,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -1505,7 +1683,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     mtgs_run.report.stop_reason,
                     mtgs_run.report.cycles,
                     mtgs_run.report.loaded.entry_pc,
-                    "EE-DMTGS",
+                    if vulkan { "EE-DVK" } else { "EE-DMTGS" },
                 )
             }
         }
@@ -1802,7 +1980,12 @@ fn execute_suite_bytes(
             }
         } else {
             match mode {
-                EeExecMode::Interpreter { mtvu, mtgs } => {
+                EeExecMode::Interpreter {
+                    mtvu,
+                    mtgs,
+                    vulkan,
+                    vulkan_exact_blend,
+                } => {
                     match run_elf_bytes_detailed(
                         bin_bytes,
                         max_cycles,
@@ -1811,6 +1994,8 @@ fn execute_suite_bytes(
                         JitFpuMode::Exact,
                         mtvu,
                         mtgs,
+                        vulkan,
+                        vulkan_exact_blend,
                     ) {
                         Ok(d) => (
                             d.report.stdout,
@@ -1818,11 +2003,13 @@ fn execute_suite_bytes(
                             d.report.cycles,
                             d.report.cycles,
                             0,
-                            match (mtvu, mtgs) {
-                                (true, true) => "EE-3TH",
-                                (true, false) => "EE-MTV",
-                                (false, true) => "EE-MTG",
-                                (false, false) => "EE",
+                            match (mtvu, mtgs, vulkan) {
+                                (true, true, true) => "EE-3VK",
+                                (true, true, false) => "EE-3TH",
+                                (true, false, _) => "EE-MTV",
+                                (false, true, true) => "EE-VKG",
+                                (false, true, false) => "EE-MTG",
+                                (false, false, _) => "EE",
                             },
                         ),
                         Err(err) => {
@@ -1843,15 +2030,27 @@ fn execute_suite_bytes(
                     fpu_mode,
                     mtvu,
                     mtgs,
+                    vulkan,
+                    vulkan_exact_blend,
                 } => {
-                    let lbl = match (mtvu, mtgs) {
-                        (true, true) => "EE-3TH",
-                        (true, false) => "EE-MTV",
-                        (false, true) => "EE-MTG",
-                        (false, false) => "EE-JIT",
+                    let lbl = match (mtvu, mtgs, vulkan) {
+                        (true, true, true) => "EE-3VK",
+                        (true, true, false) => "EE-3TH",
+                        (true, false, _) => "EE-MTV",
+                        (false, true, true) => "EE-VKG",
+                        (false, true, false) => "EE-MTG",
+                        (false, false, _) => "EE-JIT",
                     };
                     match run_elf_bytes_detailed(
-                        bin_bytes, max_cycles, true, fastmem, fpu_mode, mtvu, mtgs,
+                        bin_bytes,
+                        max_cycles,
+                        true,
+                        fastmem,
+                        fpu_mode,
+                        mtvu,
+                        mtgs,
+                        vulkan,
+                        vulkan_exact_blend,
                     ) {
                         Ok(d) => (
                             d.report.stdout,
@@ -1883,6 +2082,8 @@ fn execute_suite_bytes(
                         JitFpuMode::Exact,
                         false,
                         false,
+                        false,
+                        false,
                     ) {
                         Ok(d) => d,
                         Err(err) => {
@@ -1903,6 +2104,8 @@ fn execute_suite_bytes(
                         true,
                         fastmem,
                         JitFpuMode::Exact,
+                        false,
+                        false,
                         false,
                         false,
                     ) {
@@ -1931,7 +2134,7 @@ fn execute_suite_bytes(
                 }
                 EeExecMode::DiffMtvu { fastmem, fpu_mode } => {
                     let sync_run = match run_elf_bytes_detailed(
-                        bin_bytes, max_cycles, true, fastmem, fpu_mode, false, false,
+                        bin_bytes, max_cycles, true, fastmem, fpu_mode, false, false, false, false,
                     ) {
                         Ok(d) => d,
                         Err(err) => {
@@ -1947,7 +2150,7 @@ fn execute_suite_bytes(
                         }
                     };
                     let mtvu_run = match run_elf_bytes_detailed(
-                        bin_bytes, max_cycles, true, fastmem, fpu_mode, true, false,
+                        bin_bytes, max_cycles, true, fastmem, fpu_mode, true, false, false, false,
                     ) {
                         Ok(d) => d,
                         Err(err) => {
@@ -1976,9 +2179,11 @@ fn execute_suite_bytes(
                     fastmem,
                     fpu_mode,
                     mtvu,
+                    vulkan,
+                    vulkan_exact_blend,
                 } => {
                     let sync_run = match run_elf_bytes_detailed(
-                        bin_bytes, max_cycles, true, fastmem, fpu_mode, mtvu, false,
+                        bin_bytes, max_cycles, true, fastmem, fpu_mode, mtvu, false, false, false,
                     ) {
                         Ok(d) => d,
                         Err(err) => {
@@ -1994,7 +2199,15 @@ fn execute_suite_bytes(
                         }
                     };
                     let mtgs_run = match run_elf_bytes_detailed(
-                        bin_bytes, max_cycles, true, fastmem, fpu_mode, mtvu, true,
+                        bin_bytes,
+                        max_cycles,
+                        true,
+                        fastmem,
+                        fpu_mode,
+                        mtvu,
+                        true,
+                        vulkan,
+                        vulkan_exact_blend,
                     ) {
                         Ok(d) => d,
                         Err(err) => {
@@ -2016,7 +2229,7 @@ fn execute_suite_bytes(
                         mtgs_run.report.cycles,
                         mtgs_run.report.cycles,
                         0,
-                        "EE-DMG",
+                        if vulkan { "EE-DVK" } else { "EE-DMG" },
                     )
                 }
             }
@@ -2076,12 +2289,14 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64, mode: EeExecMode) -> Exi
         + PHASE3A_KERNEL_GATE_SUITES.len();
     let mut failure_diffs: Vec<(String, String)> = Vec::new();
 
-    if mode
-        != (EeExecMode::Interpreter {
+    if !matches!(
+        mode,
+        EeExecMode::Interpreter {
             mtvu: false,
             mtgs: false,
-        })
-    {
+            ..
+        }
+    ) {
         let features = HostCpuFeatures::detect();
         println!(
             "=== EE EXEC MODE: {} | Host SIMD: {} ===",
@@ -2473,6 +2688,7 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize, mode: EeExecM
         EeExecMode::Interpreter {
             mtvu: false,
             mtgs: false,
+            ..
         } => "headless interpreter".to_owned(),
         _ => format!(
             "headless {}, SIMD={}",
@@ -2807,6 +3023,7 @@ struct BiosBootReport {
     ee_pc: u32,
     iop_pc: u32,
     pcrtc_active_vblanks: u64,
+    final_pcrtc_frame: Option<ps2_gs::PcrtFrame>,
     jit_stats: Option<JitStats>,
     iop_jit_stats: Option<IopJitStats>,
     vu_jit_stats: Option<VuJitStats>,
@@ -2823,25 +3040,63 @@ fn run_bios_boot_with_options(
     stop_after_pcrtc_vblanks: Option<u64>,
     max_ee_cycles: u64,
     mode: EeExecMode,
-) -> Result<BiosBootReport, &'static str> {
+) -> Result<BiosBootReport, String> {
     let mut ee = EeCpuState::new();
     let mut iop = IopCpuState::new();
-    let (use_jit, fastmem, fpu_mode, use_mtvu, use_mtgs) = match mode {
-        EeExecMode::Interpreter { mtvu, mtgs } => (false, false, JitFpuMode::Exact, mtvu, mtgs),
-        EeExecMode::Jit {
-            fastmem,
-            fpu_mode,
-            mtvu,
-            mtgs,
-        } => (true, fastmem, fpu_mode, mtvu, mtgs),
-        EeExecMode::DiffJit { fastmem } => (true, fastmem, JitFpuMode::Exact, false, false),
-        EeExecMode::DiffMtvu { fastmem, fpu_mode } => (true, fastmem, fpu_mode, true, false),
-        EeExecMode::DiffMtgs {
-            fastmem,
-            fpu_mode,
-            mtvu,
-        } => (true, fastmem, fpu_mode, mtvu, true),
-    };
+    let (use_jit, fastmem, fpu_mode, use_mtvu, use_mtgs, use_vulkan, vulkan_exact_blend) =
+        match mode {
+            EeExecMode::Interpreter {
+                mtvu,
+                mtgs,
+                vulkan,
+                vulkan_exact_blend,
+            } => (
+                false,
+                false,
+                JitFpuMode::Exact,
+                mtvu,
+                mtgs,
+                vulkan,
+                vulkan_exact_blend,
+            ),
+            EeExecMode::Jit {
+                fastmem,
+                fpu_mode,
+                mtvu,
+                mtgs,
+                vulkan,
+                vulkan_exact_blend,
+            } => (
+                true,
+                fastmem,
+                fpu_mode,
+                mtvu,
+                mtgs,
+                vulkan,
+                vulkan_exact_blend,
+            ),
+            EeExecMode::DiffJit { fastmem } => {
+                (true, fastmem, JitFpuMode::Exact, false, false, false, false)
+            }
+            EeExecMode::DiffMtvu { fastmem, fpu_mode } => {
+                (true, fastmem, fpu_mode, true, false, false, false)
+            }
+            EeExecMode::DiffMtgs {
+                fastmem,
+                fpu_mode,
+                mtvu,
+                vulkan,
+                vulkan_exact_blend,
+            } => (
+                true,
+                fastmem,
+                fpu_mode,
+                mtvu,
+                true,
+                vulkan,
+                vulkan_exact_blend,
+            ),
+        };
     let mut bus = if use_jit && fastmem {
         Bus::new_with_vmem(VmemConfig {
             enable_os_fastmem: true,
@@ -2859,7 +3114,7 @@ fn run_bios_boot_with_options(
         None
     };
     let mut iop_jit = if use_jit { Some(IopJit::new()) } else { None };
-    bus.load_bios(bios_bytes)?;
+    bus.load_bios(bios_bytes).map_err(str::to_owned)?;
     if let Some(comp) = companions {
         bus.load_bios_companions(comp);
     }
@@ -2872,7 +3127,7 @@ fn run_bios_boot_with_options(
         attach_mtvu_worker(&mut bus, use_jit, fpu_mode);
     }
     if use_mtgs {
-        attach_mtgs_worker(&mut bus);
+        attach_mtgs_worker(&mut bus, use_vulkan, vulkan_exact_blend)?;
     }
 
     let mut ee_cycles = 0u64;
@@ -2973,6 +3228,9 @@ fn run_bios_boot_with_options(
     };
 
     let mtvu_stats = bus.detach_mtvu();
+    // H6: Capture the final PCRTC frame BEFORE `bus.detach_mtgs()` drops a Vulkan backend!
+    let final_field = ps2_gs::VsyncField::from_raw(((bus.gs.csr >> 13) & 1) as u8);
+    let final_pcrtc_frame = bus.gs.readout_pcrtc_frame(final_field);
     let mtgs_stats = bus.detach_mtgs();
     let jit_stats = jit.as_ref().map(EeJit::stats);
     let iop_jit_stats = iop_jit.as_ref().map(IopJit::stats);
@@ -2988,6 +3246,7 @@ fn run_bios_boot_with_options(
         ee_pc: ee.pc,
         iop_pc: iop.pc,
         pcrtc_active_vblanks,
+        final_pcrtc_frame,
         jit_stats,
         iop_jit_stats,
         vu_jit_stats,
@@ -3096,19 +3355,30 @@ fn run_bios_boot(
                 fpu_mode,
                 mtvu: false,
                 mtgs: false,
+                vulkan: false,
+                vulkan_exact_blend: false,
             },
         )),
         EeExecMode::DiffMtgs {
             fastmem,
             fpu_mode,
             mtvu,
+            vulkan,
+            ..
         } => Some((
-            if mtvu { "DIFF-MTGS+MTVU" } else { "DIFF-MTGS" },
+            match (mtvu, vulkan) {
+                (true, true) => "DIFF-MTGS+MTVU (Vulkan)",
+                (false, true) => "DIFF-MTGS (Vulkan)",
+                (true, false) => "DIFF-MTGS+MTVU",
+                (false, false) => "DIFF-MTGS",
+            },
             EeExecMode::Jit {
                 fastmem,
                 fpu_mode,
                 mtvu: false,
                 mtgs: false,
+                vulkan: false,
+                vulkan_exact_blend: false,
             },
         )),
         _ => None,
@@ -3299,11 +3569,10 @@ fn run_bios_boot(
         println!("IOP Disassembly around 0x{:08X}:", pc_to_show);
         print_disasm_window(&report.bus, true, pc_to_show);
     }
-    let field = ps2_gs::VsyncField::from_raw(((report.bus.gs.csr >> 13) & 1) as u8);
     let pmode = report.bus.gs.pmode;
     let en1 = (pmode & 1) != 0;
     let en2 = (pmode & 2) != 0;
-    if let Some(frame) = report.bus.gs.core.readout_pcrtc_frame(field) {
+    if let Some(ref frame) = report.final_pcrtc_frame {
         let non_black = frame
             .rgb
             .as_chunks::<3>()
@@ -3312,14 +3581,15 @@ fn run_bios_boot(
             .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
             .count();
         println!(
-            "PCRTC: ACTIVE (EN1={}, EN2={}, {}x{}, non_black_px={}, pcrtc_vblanks={}, gs_writes={})",
+            "PCRTC: ACTIVE (EN1={}, EN2={}, {}x{}, non_black_px={}, pcrtc_vblanks={}, gs_writes={}, wall={:.3} s)",
             en1,
             en2,
             frame.width,
             frame.height,
             non_black,
             report.pcrtc_active_vblanks,
-            report.bus.gs.internal_write_count
+            report.bus.gs.internal_write_count,
+            main_elapsed_s
         );
         if let Some(out_path) = dump_frame {
             match write_rgb_png(out_path, frame.width, frame.height, &frame.rgb) {
@@ -3332,8 +3602,12 @@ fn run_bios_boot(
         }
     } else {
         println!(
-            "PCRTC: inactive (EN1={}, EN2={}, pcrtc_vblanks={}, gs_writes={})",
-            en1, en2, report.pcrtc_active_vblanks, report.bus.gs.internal_write_count
+            "PCRTC: inactive (EN1={}, EN2={}, pcrtc_vblanks={}, gs_writes={}, wall={:.3} s)",
+            en1,
+            en2,
+            report.pcrtc_active_vblanks,
+            report.bus.gs.internal_write_count,
+            main_elapsed_s
         );
         if let Some(out_path) = dump_frame {
             println!(
@@ -3353,9 +3627,14 @@ fn run_bios_boot(
     }
 
     if let Some((diff_tag, sync_rep, sync_s)) = diff_sync_report {
-        let sync_field = ps2_gs::VsyncField::from_raw(((sync_rep.bus.gs.csr >> 13) & 1) as u8);
-        let sync_frame = sync_rep.bus.gs.core.readout_pcrtc_frame(sync_field);
-        let mt_frame = report.bus.gs.core.readout_pcrtc_frame(field);
+        let is_vulkan_diff = report.mtgs_stats.is_some_and(|s| s.backend_kind_is_vulkan);
+        let exact_blend = matches!(
+            mode,
+            EeExecMode::DiffMtgs {
+                vulkan_exact_blend: true,
+                ..
+            }
+        );
         let mut diffs = Vec::new();
         if sync_rep.pcrtc_active_vblanks != report.pcrtc_active_vblanks {
             diffs.push(format!(
@@ -3369,23 +3648,79 @@ fn run_bios_boot(
                 sync_rep.bus.gs.internal_write_count, report.bus.gs.internal_write_count
             ));
         }
-        match (sync_frame, mt_frame) {
+        let mut vk_metric_line: Option<String> = None;
+        let mut vk_parity_label: Option<&'static str> = None;
+        match (&sync_rep.final_pcrtc_frame, &report.final_pcrtc_frame) {
             (Some(sf), Some(mf)) => {
                 if sf.width != mf.width || sf.height != mf.height {
                     diffs.push(format!(
                         "frame_dims: sync={}x{} vs async={}x{}",
                         sf.width, sf.height, mf.width, mf.height
                     ));
-                } else if sf.rgb != mf.rgb {
-                    let diff_px = sf
-                        .rgb
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .zip(mf.rgb.as_chunks::<3>().0.iter())
-                        .filter(|(a, b)| a != b)
-                        .count();
-                    diffs.push(format!("frame_rgb: {diff_px} differing pixels"));
+                } else {
+                    let s_px = sf.rgb.as_chunks::<3>().0;
+                    let m_px = mf.rgb.as_chunks::<3>().0;
+                    let total_px = s_px.len();
+                    let mut exact_px = 0usize;
+                    let mut pm1_px = 0usize;
+                    let mut gt1_px = 0usize;
+                    let mut max_ch_delta = 0u32;
+                    let mut sum_abs = 0u64;
+                    let mut sum_sq = 0u64;
+                    for (a, b) in s_px.iter().zip(m_px.iter()) {
+                        let dr = a[0].abs_diff(b[0]) as u32;
+                        let dg = a[1].abs_diff(b[1]) as u32;
+                        let db = a[2].abs_diff(b[2]) as u32;
+                        let dmax = dr.max(dg).max(db);
+                        if dmax == 0 {
+                            exact_px += 1;
+                        } else if dmax == 1 {
+                            pm1_px += 1;
+                        } else {
+                            gt1_px += 1;
+                        }
+                        max_ch_delta = max_ch_delta.max(dmax);
+                        sum_abs += u64::from(dr + dg + db);
+                        sum_sq += u64::from(dr * dr + dg * dg + db * db);
+                    }
+                    let total_ch = (total_px as f64 * 3.0).max(1.0);
+                    let exact_pct = if total_px > 0 {
+                        (exact_px as f64) * 100.0 / (total_px as f64)
+                    } else {
+                        100.0
+                    };
+                    let mae = (sum_abs as f64) / total_ch;
+                    let rmse = ((sum_sq as f64) / total_ch).sqrt();
+                    if is_vulkan_diff {
+                        vk_metric_line = Some(format!(
+                            "PCRTC metrics ({}): exact={}/{} ({:.2}%) | pm1={} | gt1={} | max_channel_delta={} | MAE={:.6} | RMSE={:.6}",
+                            if exact_blend { "ExactFeedback" } else { "DualSrcFast" },
+                            exact_px,
+                            total_px,
+                            exact_pct,
+                            pm1_px,
+                            gt1_px,
+                            max_ch_delta,
+                            mae,
+                            rmse
+                        ));
+                        // Hardware GPU rasterization on 3D scenes has documented sub-0.05% tie
+                        // differences (`LINE_LIST` diamond-exit ties, `f32` Gouraud/depth ties,
+                        // `G-038`/`G-040`). Fail if exact parity drops below 99.90% or MAE > 0.05.
+                        if exact_pct < 99.90 || mae > 0.05 {
+                            diffs.push(format!(
+                                "frame_rgb: exact={exact_pct:.2}%, pm1={pm1_px}, gt1={gt1_px}, max_channel_delta={max_ch_delta}, MAE={mae:.6}, RMSE={rmse:.6}"
+                            ));
+                        } else if pm1_px == 0 && gt1_px == 0 {
+                            vk_parity_label = Some("EXACT");
+                        } else if gt1_px == 0 {
+                            vk_parity_label = Some("PASS (±1 LSB)");
+                        } else {
+                            vk_parity_label = Some("PASS (HW-GS >=99.9% exact)");
+                        }
+                    } else if pm1_px > 0 || gt1_px > 0 {
+                        diffs.push(format!("frame_rgb: {} differing pixels", pm1_px + gt1_px));
+                    }
                 }
             }
             (None, None) => {}
@@ -3395,14 +3730,22 @@ fn run_bios_boot(
                 m.is_some()
             )),
         }
+        let speedup = if main_elapsed_s > 0.0 {
+            sync_s / main_elapsed_s
+        } else {
+            0.0
+        };
+        let parity_lbl = if !diffs.is_empty() {
+            "MISMATCH"
+        } else {
+            vk_parity_label.unwrap_or("EXACT")
+        };
         println!(
-            "{diff_tag} BIOS: sync={sync_s:.3} s vs async={main_elapsed_s:.3} s | parity={}",
-            if diffs.is_empty() {
-                "EXACT"
-            } else {
-                "MISMATCH"
-            }
+            "{diff_tag} BIOS: sync={sync_s:.3} s vs async={main_elapsed_s:.3} s (speedup={speedup:.2}x) | parity={parity_lbl}"
         );
+        if let Some(ref line) = vk_metric_line {
+            println!("  {line}");
+        }
         if !diffs.is_empty() {
             eprintln!("{diff_tag} BIOS MISMATCH:\n  {}", diffs.join("\n  "));
             return ExitCode::FAILURE;
@@ -3957,6 +4300,7 @@ struct MtgsBenchRunResult {
     ee_checksum: u32,
     gs_writes: u64,
     vram_hash: u64,
+    surface_hash: u64,
     non_black_pixels: usize,
     mtgs_stats: Option<MtgsStats>,
 }
@@ -4184,6 +4528,8 @@ fn execute_mtgs_bench_once(
     fastmem: bool,
     fpu_mode: JitFpuMode,
     use_mtgs: bool,
+    use_vulkan: bool,
+    vulkan_exact_blend: bool,
 ) -> Result<MtgsBenchRunResult, String> {
     let mut cpu = EeCpuState::new();
     let mut bus = if fastmem {
@@ -4207,7 +4553,7 @@ fn execute_mtgs_bench_once(
         }
     }
     if use_mtgs {
-        attach_mtgs_worker(&mut bus);
+        attach_mtgs_worker(&mut bus, use_vulkan, vulkan_exact_blend)?;
     }
 
     let t0 = Instant::now();
@@ -4225,25 +4571,23 @@ fn execute_mtgs_bench_once(
             other => return Err(format!("unexpected stop in MTGS bench: {other:?}")),
         }
     }
-    let mtgs_stats = bus.detach_mtgs();
+    bus.sync_mtgs();
     let wall_secs = t0.elapsed().as_secs_f64();
+
+    // Capture the 320x240 PSMCT32 surface BEFORE `bus.detach_mtgs()` drops a Vulkan backend!
+    let surface_rgba = bus.readout_surface_rgba8(0, 5, ps2_gs::PixelFormat::Psmct32, 320, 240)?;
+    let mtgs_stats = bus.detach_mtgs();
 
     let ee_checksum = bus.read32(0x0018_0000);
     let vram_hash = fnv1a_u32_slice(&bus.gs.core.vram.words);
-    let mut non_black_pixels = 0usize;
-    for y in 0..240u32 {
-        for x in 0..320u32 {
-            if bus
-                .gs
-                .core
-                .vram
-                .read_pixel_raw(ps2_gs::PixelFormat::Psmct32, 0, 5, x, y)
-                != 0
-            {
-                non_black_pixels += 1;
-            }
-        }
-    }
+    let surface_words: Vec<u32> = surface_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
+        .collect();
+    let surface_hash = fnv1a_u32_slice(&surface_words);
+    let non_black_pixels = surface_words.iter().filter(|&&w| w != 0).count();
 
     Ok(MtgsBenchRunResult {
         wall_secs,
@@ -4251,12 +4595,19 @@ fn execute_mtgs_bench_once(
         ee_checksum,
         gs_writes: bus.gs.internal_write_count,
         vram_hash,
+        surface_hash,
         non_black_pixels,
         mtgs_stats,
     })
 }
 
-fn run_mtgs_bench(bench_runs: usize, fastmem: bool, fpu_mode: JitFpuMode) -> ExitCode {
+fn run_mtgs_bench(
+    bench_runs: usize,
+    fastmem: bool,
+    fpu_mode: JitFpuMode,
+    use_vulkan: bool,
+    vulkan_exact_blend: bool,
+) -> ExitCode {
     const FRAMES: u32 = 8;
     const DRAWS_PER_FRAME: u32 = 32;
     const EE_ITERS_PER_DRAW: u32 = 80_000;
@@ -4270,31 +4621,44 @@ fn run_mtgs_bench(bench_runs: usize, fastmem: bool, fpu_mode: JitFpuMode) -> Exi
     let mut last_mtgs: Option<MtgsBenchRunResult> = None;
 
     for run_idx in 0..runs {
-        let sync_res = match execute_mtgs_bench_once(&elf, &blobs, fastmem, fpu_mode, false) {
-            Ok(r) => r,
-            Err(err) => {
-                eprintln!("ERROR (sync run {}): {err}", run_idx + 1);
-                return ExitCode::FAILURE;
-            }
-        };
-        let mtgs_res = match execute_mtgs_bench_once(&elf, &blobs, fastmem, fpu_mode, true) {
+        let sync_res =
+            match execute_mtgs_bench_once(&elf, &blobs, fastmem, fpu_mode, false, false, false) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("ERROR (sync run {}): {err}", run_idx + 1);
+                    return ExitCode::FAILURE;
+                }
+            };
+        let mtgs_res = match execute_mtgs_bench_once(
+            &elf,
+            &blobs,
+            fastmem,
+            fpu_mode,
+            true,
+            use_vulkan,
+            vulkan_exact_blend,
+        ) {
             Ok(r) => r,
             Err(err) => {
                 eprintln!("ERROR (mtgs run {}): {err}", run_idx + 1);
                 return ExitCode::FAILURE;
             }
         };
+        let vram_mismatch = !use_vulkan && sync_res.vram_hash != mtgs_res.vram_hash;
         if sync_res.ee_checksum != mtgs_res.ee_checksum
             || sync_res.gs_writes != mtgs_res.gs_writes
-            || sync_res.vram_hash != mtgs_res.vram_hash
+            || sync_res.surface_hash != mtgs_res.surface_hash
+            || vram_mismatch
         {
             eprintln!(
-                "ERROR: MTGS BENCH PARITY MISMATCH on run {}: ee_chk=0x{:08X}/0x{:08X}, gs_writes={}/{}, vram_hash=0x{:016X}/0x{:016X}",
+                "ERROR: MTGS BENCH PARITY MISMATCH on run {}: ee_chk=0x{:08X}/0x{:08X}, gs_writes={}/{}, surface_hash=0x{:016X}/0x{:016X}, vram_hash=0x{:016X}/0x{:016X}",
                 run_idx + 1,
                 sync_res.ee_checksum,
                 mtgs_res.ee_checksum,
                 sync_res.gs_writes,
                 mtgs_res.gs_writes,
+                sync_res.surface_hash,
+                mtgs_res.surface_hash,
                 sync_res.vram_hash,
                 mtgs_res.vram_hash
             );
@@ -4319,8 +4683,13 @@ fn run_mtgs_bench(bench_runs: usize, fastmem: bool, fpu_mode: JitFpuMode) -> Exi
         0.0
     };
 
+    let gs_label = if use_vulkan {
+        "Thread-3 Vulkan 1.1 GS"
+    } else {
+        "Thread-3 SW GS"
+    };
     println!(
-        "=== MTGS CONCURRENCY BENCHMARK (EE-JIT + D2 PATH3 + Thread-3 SW GS, SIMD={}) ===",
+        "=== MTGS CONCURRENCY BENCHMARK (EE-JIT + D2 PATH3 + {gs_label}, SIMD={}) ===",
         HostCpuFeatures::detect().tier_label()
     );
     println!(
@@ -4354,12 +4723,12 @@ fn run_mtgs_bench(bench_runs: usize, fastmem: bool, fpu_mode: JitFpuMode) -> Exi
     println!("Speedup     : {speedup_med:.2}x median ({speedup_best:.2}x best)");
     if let (Some(sr), Some(mr)) = (last_sync, last_mtgs) {
         println!(
-            "Parity      : BIT-EXACT (ee_cycles={}/{}, ee_chk=0x{:08X}, gs_writes={}, vram_hash=0x{:016X}, non_black_px={}/76800)",
+            "Parity      : BIT-EXACT (ee_cycles={}/{}, ee_chk=0x{:08X}, gs_writes={}, surface_hash=0x{:016X}, non_black_px={}/76800)",
             sr.ee_cycles,
             mr.ee_cycles,
             mr.ee_checksum,
             mr.gs_writes,
-            mr.vram_hash,
+            mr.surface_hash,
             mr.non_black_pixels
         );
         if let Some(ref gst) = mr.mtgs_stats {
@@ -4375,6 +4744,11 @@ fn main() -> ExitCode {
         .init();
 
     let args = Args::parse();
+    #[cfg(feature = "vulkan")]
+    let (use_vulkan, vulkan_exact_blend) = (args.vulkan, args.vulkan_exact_blend);
+    #[cfg(not(feature = "vulkan"))]
+    let (use_vulkan, vulkan_exact_blend) = (false, false);
+
     let mode = match EeExecMode::from_flags(
         args.jit,
         args.diff_jit,
@@ -4384,6 +4758,8 @@ fn main() -> ExitCode {
         args.mtgs,
         args.no_fastmem,
         args.jit_fast_fpu,
+        use_vulkan,
+        vulkan_exact_blend,
     ) {
         Ok(m) => m,
         Err(msg) => {
@@ -4405,7 +4781,13 @@ fn main() -> ExitCode {
         } else {
             JitFpuMode::Exact
         };
-        return run_mtgs_bench(args.bench_runs, !args.no_fastmem, fpu_mode);
+        return run_mtgs_bench(
+            args.bench_runs,
+            !args.no_fastmem,
+            fpu_mode,
+            use_vulkan,
+            vulkan_exact_blend,
+        );
     }
     if let Some(ref boot_arg) = args.boot_bios {
         let target_bios = boot_arg.as_deref().unwrap_or(args.bios.as_path());
@@ -4655,6 +5037,8 @@ mod tests {
             EeExecMode::Interpreter {
                 mtvu: false,
                 mtgs: false,
+                vulkan: false,
+                vulkan_exact_blend: false,
             },
         )
         .expect("4 MB BIOS image should load cleanly");
@@ -4803,13 +5187,17 @@ mod tests {
                 flag_bios.mtvu,
                 flag_bios.mtgs,
                 flag_bios.no_fastmem,
-                flag_bios.jit_fast_fpu
+                flag_bios.jit_fast_fpu,
+                false,
+                false,
             ),
             Ok(EeExecMode::Jit {
                 fastmem: false,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: false,
                 mtgs: false,
+                vulkan: false,
+                vulkan_exact_blend: false,
             })
         );
 
@@ -4825,7 +5213,9 @@ mod tests {
                 diff_parsed.mtvu,
                 diff_parsed.mtgs,
                 diff_parsed.no_fastmem,
-                diff_parsed.jit_fast_fpu
+                diff_parsed.jit_fast_fpu,
+                false,
+                false,
             ),
             Ok(EeExecMode::DiffJit { fastmem: true })
         );
@@ -4842,18 +5232,23 @@ mod tests {
                 fast_fpu.mtvu,
                 fast_fpu.mtgs,
                 fast_fpu.no_fastmem,
-                fast_fpu.jit_fast_fpu
+                fast_fpu.jit_fast_fpu,
+                false,
+                false,
             ),
             Ok(EeExecMode::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::FastHostClamp,
                 mtvu: false,
                 mtgs: false,
+                vulkan: false,
+                vulkan_exact_blend: false,
             })
         );
-        assert!(
-            EeExecMode::from_flags(false, true, false, false, false, false, false, true).is_err()
-        );
+        assert!(EeExecMode::from_flags(
+            false, true, false, false, false, false, false, true, false, false
+        )
+        .is_err());
 
         // Phase 3b Step 3b & Phase 4 Step 1: --mtvu, --diff-mtvu, --mtgs, --diff-mtgs, --bench-mtvu, --bench-mtgs.
         let mtvu_parsed =
@@ -4870,13 +5265,17 @@ mod tests {
                 mtvu_parsed.mtvu,
                 mtvu_parsed.mtgs,
                 mtvu_parsed.no_fastmem,
-                mtvu_parsed.jit_fast_fpu
+                mtvu_parsed.jit_fast_fpu,
+                false,
+                false,
             ),
             Ok(EeExecMode::Jit {
                 fastmem: true,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: true,
                 mtgs: true,
+                vulkan: false,
+                vulkan_exact_blend: false,
             })
         );
         let diff_mtvu_parsed = Args::try_parse_from(["ps2-autotest", "--gate", "--diff-mtvu"])
@@ -4891,7 +5290,9 @@ mod tests {
                 diff_mtvu_parsed.mtvu,
                 diff_mtvu_parsed.mtgs,
                 diff_mtvu_parsed.no_fastmem,
-                diff_mtvu_parsed.jit_fast_fpu
+                diff_mtvu_parsed.jit_fast_fpu,
+                false,
+                false,
             ),
             Ok(EeExecMode::DiffMtvu {
                 fastmem: true,
@@ -4910,23 +5311,60 @@ mod tests {
                 diff_mtgs_parsed.mtvu,
                 diff_mtgs_parsed.mtgs,
                 diff_mtgs_parsed.no_fastmem,
-                diff_mtgs_parsed.jit_fast_fpu
+                diff_mtgs_parsed.jit_fast_fpu,
+                false,
+                false,
             ),
             Ok(EeExecMode::DiffMtgs {
                 fastmem: true,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: false,
+                vulkan: false,
+                vulkan_exact_blend: false,
             })
         );
-        assert!(
-            EeExecMode::from_flags(false, true, false, false, true, false, false, false).is_err()
+        assert!(EeExecMode::from_flags(
+            false, true, false, false, true, false, false, false, false, false
+        )
+        .is_err());
+        assert!(EeExecMode::from_flags(
+            false, true, false, false, false, true, false, false, false, false
+        )
+        .is_err());
+        assert!(EeExecMode::from_flags(
+            false, false, true, true, false, false, false, false, false, false
+        )
+        .is_err());
+        assert!(EeExecMode::from_flags(
+            true, false, false, false, false, true, false, false, false, true
+        )
+        .is_err());
+        assert_eq!(
+            EeExecMode::from_flags(
+                true, false, false, false, true, false, false, false, true, false
+            ),
+            Ok(EeExecMode::Jit {
+                fastmem: true,
+                fpu_mode: JitFpuMode::Exact,
+                mtvu: true,
+                mtgs: true,
+                vulkan: true,
+                vulkan_exact_blend: false,
+            })
         );
-        assert!(
-            EeExecMode::from_flags(false, true, false, false, false, true, false, false).is_err()
-        );
-        assert!(
-            EeExecMode::from_flags(false, false, true, true, false, false, false, false).is_err()
-        );
+        #[cfg(feature = "vulkan")]
+        {
+            let vk_parsed = Args::try_parse_from([
+                "ps2-autotest",
+                "--diff-mtgs",
+                "--mtvu",
+                "--vulkan",
+                "--vulkan-exact-blend",
+            ])
+            .expect("--diff-mtgs --mtvu --vulkan --vulkan-exact-blend should parse");
+            assert!(vk_parsed.vulkan);
+            assert!(vk_parsed.vulkan_exact_blend);
+        }
         let bench_mtvu_parsed =
             Args::try_parse_from(["ps2-autotest", "--bench-mtvu", "--bench-runs", "1"])
                 .expect("--bench-mtvu should parse");
@@ -4957,21 +5395,66 @@ mod tests {
             0x0000_000C, // syscall
         ];
         let elf = build_synthetic_mips_elf(0x0010_0000, &code, &[]);
-        let interp =
-            run_elf_bytes_detailed(&elf, 1_000, false, false, JitFpuMode::Exact, false, false)
-                .expect("interp run");
-        let jit_fast =
-            run_elf_bytes_detailed(&elf, 1_000, true, true, JitFpuMode::Exact, false, false)
-                .expect("jit fastmem run");
-        let jit_nofast =
-            run_elf_bytes_detailed(&elf, 1_000, true, false, JitFpuMode::Exact, false, false)
-                .expect("jit no-fastmem run");
-        let jit_mtvu =
-            run_elf_bytes_detailed(&elf, 1_000, true, true, JitFpuMode::Exact, true, false)
-                .expect("jit mtvu run");
-        let jit_3thr =
-            run_elf_bytes_detailed(&elf, 1_000, true, true, JitFpuMode::Exact, true, true)
-                .expect("jit mtvu+mtgs run");
+        let interp = run_elf_bytes_detailed(
+            &elf,
+            1_000,
+            false,
+            false,
+            JitFpuMode::Exact,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("interp run");
+        let jit_fast = run_elf_bytes_detailed(
+            &elf,
+            1_000,
+            true,
+            true,
+            JitFpuMode::Exact,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("jit fastmem run");
+        let jit_nofast = run_elf_bytes_detailed(
+            &elf,
+            1_000,
+            true,
+            false,
+            JitFpuMode::Exact,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("jit no-fastmem run");
+        let jit_mtvu = run_elf_bytes_detailed(
+            &elf,
+            1_000,
+            true,
+            true,
+            JitFpuMode::Exact,
+            true,
+            false,
+            false,
+            false,
+        )
+        .expect("jit mtvu run");
+        let jit_3thr = run_elf_bytes_detailed(
+            &elf,
+            1_000,
+            true,
+            true,
+            JitFpuMode::Exact,
+            true,
+            true,
+            false,
+            false,
+        )
+        .expect("jit mtvu+mtgs run");
 
         assert_eq!(jit_fast.report.stdout, "JIT\n");
         assert_eq!(compare_ee_run_parity(&interp, &jit_fast), None);
@@ -4983,14 +5466,17 @@ mod tests {
     #[test]
     fn synthetic_mtgs_bench_has_bit_exact_vram_parity() {
         let (elf, blobs) = build_synthetic_mtgs_bench_elf(1, 4, 256);
-        let sync_res = execute_mtgs_bench_once(&elf, &blobs, true, JitFpuMode::Exact, false)
-            .expect("sync mtgs bench run");
-        let mtgs_res = execute_mtgs_bench_once(&elf, &blobs, true, JitFpuMode::Exact, true)
-            .expect("async mtgs bench run");
+        let sync_res =
+            execute_mtgs_bench_once(&elf, &blobs, true, JitFpuMode::Exact, false, false, false)
+                .expect("sync mtgs bench run");
+        let mtgs_res =
+            execute_mtgs_bench_once(&elf, &blobs, true, JitFpuMode::Exact, true, false, false)
+                .expect("async mtgs bench run");
 
         assert_eq!(sync_res.ee_checksum, mtgs_res.ee_checksum);
         assert_eq!(sync_res.gs_writes, mtgs_res.gs_writes);
         assert_eq!(sync_res.vram_hash, mtgs_res.vram_hash);
+        assert_eq!(sync_res.surface_hash, mtgs_res.surface_hash);
         assert_eq!(sync_res.non_black_pixels, mtgs_res.non_black_pixels);
         assert!(mtgs_res.non_black_pixels > 10_000);
     }

@@ -84,9 +84,9 @@ impl VulkanContext {
         }
 
         let (physical_device, caps) = best.ok_or(VulkanGsError::NoSuitableDevice)?;
-        if caps.max_push_constants_size < 48
+        if caps.max_push_constants_size < 72
             || caps.max_bound_descriptor_sets < 1
-            || caps.max_per_stage_descriptor_sampled_images < 7
+            || caps.max_per_stage_descriptor_sampled_images < 8
         {
             return Err(VulkanGsError::NoSuitableDevice);
         }

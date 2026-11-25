@@ -1,5 +1,7 @@
-//! Headless Vulkan 1.1 (`ash`) hardware GS backend (Phase 4 Steps 1 & 2: core geometry +
-//! epoch-tagged `8 KiB` page `GsTextureCache` & full texturing/CLUT/bilinear/mipmapping).
+//! Headless Vulkan 1.1 (`ash`) hardware GS backend (Phase 4 Steps 1–3: core geometry,
+//! epoch-tagged `8 KiB` page `GsTextureCache`, full PS2 fragment pipeline with Dual-Source
+//! Blending & bbox-tracked Destination-Feedback, GPU Shader-Folded Channel Shuffles, and
+//! Vulkan `PCRTC` scanout).
 //!
 //! All `unsafe` Vulkan FFI calls in `ps2-gs` are strictly confined inside `crates/ps2-gs/src/vulkan/`.
 
@@ -7,6 +9,7 @@ pub mod caps;
 mod context;
 mod pipeline;
 pub mod shaders;
+pub mod shuffle;
 mod target;
 pub mod tex_cache;
 
@@ -17,10 +20,13 @@ use rustc_hash::FxHashMap;
 use thiserror::Error;
 
 use crate::backend::readout_vram_surface_rgba8;
-use crate::geometry::{GsGeometryAssembler, MAX_RENDER_TARGET_DIM};
+use crate::geometry::{
+    bbox_union, bboxes_overlap, BlendAccuracy, ChannelShuffleMode, GsGeometryAssembler,
+    KickOptions, ShuffleDrawState, MAX_RENDER_TARGET_DIM,
+};
 use crate::pcrtc::{self, PcrtFrame, VsyncField};
 use crate::raster::{expand_rgb5551_to_rgba32, pack_rgba32_to_rgb5551};
-use crate::regs::{gs_reg, GsRegs};
+use crate::regs::{gs_reg, DispFbReg, GsRegs};
 use crate::texture::{mip_level_info, ClutCache};
 use crate::transfer::{TransferMode, TransferState};
 use crate::vram::{compute_page_mask, GsVram, PageMask, PixelFormat, BLOCKS_PER_PAGE, VRAM_PAGES};
@@ -28,9 +34,10 @@ use crate::vram::{compute_page_mask, GsVram, PageMask, PixelFormat, BLOCKS_PER_P
 pub use caps::VulkanCaps;
 use context::VulkanContext;
 use pipeline::{GsPushConstants, PipelineCache};
+use shuffle::{detect_channel_shuffle, ClutTexturePool};
 use target::{cmd_image_barrier, color_subresource_layers, ColorTarget, DepthTarget, GpuBuffer};
 use tex_cache::{
-    compute_clut_page_mask, encode_texa_key, ResolvedPalette, MAX_MIP_LEVELS,
+    compute_clut_page_mask, encode_texa_key, ResolvedPalette, DESC_VIEW_SLOTS, MAX_MIP_LEVELS,
     MAX_STAGING_UPLOAD_BYTES,
 };
 pub use tex_cache::{GsTextureCache, TexCacheKey, TexCacheStats, VramPageTable};
@@ -62,9 +69,13 @@ pub struct VulkanGsBackend {
     ctx: VulkanContext,
     pipelines: PipelineCache,
     tex_cache: GsTextureCache,
+    clut_pool: ClutTexturePool,
     page_table: VramPageTable,
     regs: GsRegs,
     clut: ClutCache,
+    clut_epoch: u64,
+    cached_palette: Option<((u64, u64, bool, u64), ResolvedPalette)>,
+    blend_accuracy: BlendAccuracy,
     assembler: GsGeometryAssembler,
     color_targets: FxHashMap<u32, ColorTarget>,
     depth_targets: FxHashMap<u32, DepthTarget>,
@@ -90,11 +101,15 @@ const _: fn() = || {
 };
 
 impl VulkanGsBackend {
-    /// Initialize a headless Vulkan 1.1 context, probe GPU capabilities, compile shaders, and
-    /// initialize the bounded LRU texture cache.
+    /// Initialize a headless Vulkan 1.1 context with default [`BlendAccuracy::DualSrcFast`].
     pub fn new() -> Result<Self, VulkanGsError> {
+        Self::new_with_accuracy(BlendAccuracy::DualSrcFast)
+    }
+
+    /// Initialize a headless Vulkan 1.1 context with an explicit [`BlendAccuracy`] mode.
+    pub fn new_with_accuracy(blend_accuracy: BlendAccuracy) -> Result<Self, VulkanGsError> {
         let mut ctx = VulkanContext::new()?;
-        let pipelines = PipelineCache::new(&ctx.device)?;
+        let pipelines = PipelineCache::new(&ctx.device, ctx.caps.dual_src_blend)?;
         let tex_cache = match GsTextureCache::new(&mut ctx) {
             Ok(tc) => tc,
             Err(err) => {
@@ -107,9 +122,13 @@ impl VulkanGsBackend {
             ctx,
             pipelines,
             tex_cache,
+            clut_pool: ClutTexturePool::new(),
             page_table: VramPageTable::new(),
             regs: GsRegs::new(),
             clut: ClutCache::new(),
+            clut_epoch: 1,
+            cached_palette: None,
+            blend_accuracy,
             assembler: GsGeometryAssembler::new(),
             color_targets: FxHashMap::default(),
             depth_targets: FxHashMap::default(),
@@ -125,6 +144,16 @@ impl VulkanGsBackend {
             batch_id: 1,
             texflush_count: 0,
         })
+    }
+
+    #[inline]
+    pub fn blend_accuracy(&self) -> BlendAccuracy {
+        self.blend_accuracy
+    }
+
+    #[inline]
+    pub fn set_blend_accuracy(&mut self, accuracy: BlendAccuracy) {
+        self.blend_accuracy = accuracy;
     }
 
     #[inline]
@@ -161,6 +190,8 @@ impl VulkanGsBackend {
     pub fn reset(&mut self) {
         self.regs = GsRegs::new();
         self.clut.reset();
+        self.clut_epoch = 1;
+        self.cached_palette = None;
         self.assembler.reset();
         self.edram.clear();
         self.transfer.reset();
@@ -171,6 +202,7 @@ impl VulkanGsBackend {
         self.batch_id = 1;
         self.texflush_count = 0;
         self.tex_cache.reset(&mut self.ctx);
+        self.clut_pool.reset(&mut self.ctx);
         self.destroy_all_targets();
     }
 
@@ -232,7 +264,278 @@ impl VulkanGsBackend {
     pub fn readout_pcrtc_frame(&mut self, field: VsyncField) -> Option<PcrtFrame> {
         self.finalize_pending_host_to_local();
         let _ = self.flush();
-        pcrtc::readout_frame(&self.regs.priv_display, &self.edram, field)
+
+        let priv_display = self.regs.priv_display;
+        let layout = pcrtc::resolve_display_layout(&priv_display)?;
+        let pmode = priv_display.pmode;
+
+        // Classify each active circuit (`RC1`, `RC2`): Fast Direct GPU `ColorTarget` vs eDRAM.
+        let mut union_resolve_mask = PageMask::EMPTY;
+        let mut needs_edram_fallback = false;
+
+        let classify_circuit =
+            |dispfb: DispFbReg,
+             rect: pcrtc::PcrtCircuitRect,
+             page_table: &VramPageTable,
+             color_targets: &FxHashMap<u32, ColorTarget>|
+             -> (Option<PixelFormat>, PageMask, Option<(u32, u32, u32)>) {
+                let Some(psm) = PixelFormat::from_raw(dispfb.psm_raw()) else {
+                    return (None, PageMask::EMPTY, None);
+                };
+                let src_h = if layout.interlaced_field {
+                    rect.height.saturating_mul(2)
+                } else {
+                    rect.height
+                };
+                let mask = compute_page_mask(
+                    dispfb.fbp() * BLOCKS_PER_PAGE,
+                    dispfb.fbw(),
+                    psm,
+                    u32::from(dispfb.dbx()),
+                    u32::from(dispfb.dby()),
+                    rect.width,
+                    src_h,
+                );
+                let is_32_or_24 = matches!(
+                    psm,
+                    PixelFormat::Psmct32
+                        | PixelFormat::Psmct24
+                        | PixelFormat::Psmz32
+                        | PixelFormat::Psmz24
+                );
+                if is_32_or_24 && !mask.intersects(page_table.cpu_dirty_mask()) {
+                    let (owners, owner_len) = page_table.gpu_dirty_owners(mask);
+                    if owner_len == 1 && u32::from(owners[0]) == dispfb.fbp() {
+                        if let Some(t) = color_targets.get(&dispfb.fbp()) {
+                            if t.fbw == dispfb.fbw() {
+                                return (Some(psm), mask, Some((dispfb.fbp(), t.width, t.height)));
+                            }
+                        }
+                    }
+                }
+                (Some(psm), mask, None)
+            };
+
+        let c1_info = layout.rect1.map(|r1| {
+            let (psm, mask, direct) = classify_circuit(
+                priv_display.dispfb1,
+                r1,
+                &self.page_table,
+                &self.color_targets,
+            );
+            if direct.is_none() && mask.intersects(self.page_table.gpu_dirty_mask()) {
+                needs_edram_fallback = true;
+                union_resolve_mask.union_assign(mask);
+            }
+            (r1, psm, direct)
+        });
+        let c2_info = layout.rect2.map(|r2| {
+            let (psm, mask, direct) = classify_circuit(
+                priv_display.dispfb2,
+                r2,
+                &self.page_table,
+                &self.color_targets,
+            );
+            if direct.is_none() && mask.intersects(self.page_table.gpu_dirty_mask()) {
+                needs_edram_fallback = true;
+                union_resolve_mask.union_assign(mask);
+            }
+            (r2, psm, direct)
+        });
+
+        let any_direct = c1_info.is_some_and(|(_, _, d)| d.is_some())
+            || c2_info.is_some_and(|(_, _, d)| d.is_some());
+
+        if needs_edram_fallback || !any_direct {
+            if !union_resolve_mask.is_empty() {
+                let _ = self.resolve_gpu_dirty_pages_to_edram(union_resolve_mask);
+            }
+            return pcrtc::readout_frame(&self.regs.priv_display, &self.edram, field);
+        }
+
+        // Fast Direct GPU `ColorTarget` PCRTC scanout (zero 4 MiB eDRAM swizzle round-trip!).
+        let read_circuit_gpu = |backend: &mut Self,
+                                dispfb: DispFbReg,
+                                rect: pcrtc::PcrtCircuitRect,
+                                psm: PixelFormat,
+                                fbp: u32|
+         -> Option<Vec<u8>> {
+            let src_h = if layout.interlaced_field {
+                rect.height.saturating_mul(2)
+            } else {
+                rect.height
+            };
+            let dbx = u32::from(dispfb.dbx());
+            let dby = u32::from(dispfb.dby());
+            let (img, src_w, src_img_h) = backend
+                .color_targets
+                .get(&fbp)
+                .map(|t| (t.image, t.width, t.height))?;
+            backend
+                .readback_color_target_subrect(
+                    img, src_w, src_img_h, psm, dbx, dby, rect.width, src_h,
+                )
+                .ok()
+        };
+
+        let rc1_buf = match c1_info {
+            Some((r1, Some(psm), Some((fbp, _, _)))) => Some((
+                r1,
+                psm,
+                read_circuit_gpu(self, priv_display.dispfb1, r1, psm, fbp)?,
+            )),
+            _ => None,
+        };
+        let rc2_buf = match c2_info {
+            Some((r2, Some(psm), Some((fbp, _, _)))) => Some((
+                r2,
+                psm,
+                read_circuit_gpu(self, priv_display.dispfb2, r2, psm, fbp)?,
+            )),
+            _ => None,
+        };
+
+        let total_bytes = (layout.width as usize)
+            .checked_mul(layout.height as usize)?
+            .checked_mul(3)?;
+        let mut rgb = Vec::with_capacity(total_bytes);
+        let bg = [
+            priv_display.bgcolor.r(),
+            priv_display.bgcolor.g(),
+            priv_display.bgcolor.b(),
+        ];
+        let use_bg = pmode.slbg();
+        let use_const_alp = pmode.mmod();
+        let const_alp = pmode.alp();
+
+        let sample_buf = |buf: &[u8], rect_w: u32, psm: PixelFormat, lx: u32, ly: u32| -> [u8; 4] {
+            let row = if layout.interlaced_field {
+                ly.saturating_mul(2).saturating_add(field as u32)
+            } else {
+                ly
+            };
+            let idx = ((row as usize) * (rect_w as usize) + (lx as usize)) * 4;
+            if idx + 4 > buf.len() {
+                return [0, 0, 0, 0];
+            }
+            let a = if matches!(psm, PixelFormat::Psmct24 | PixelFormat::Psmz24) {
+                0x80
+            } else {
+                buf[idx + 3]
+            };
+            [buf[idx], buf[idx + 1], buf[idx + 2], a]
+        };
+
+        // Fast single-circuit `EN2`-only scanout (retail `OSDSYS` hot path!).
+        if layout.rect1.is_none() {
+            if let Some((r2, psm2, ref buf2)) = rc2_buf {
+                if !layout.interlaced_field
+                    && layout.base_x == r2.x
+                    && layout.base_y == r2.y
+                    && layout.width == r2.width
+                    && layout.height == r2.height
+                {
+                    for px in buf2.as_chunks::<4>().0 {
+                        rgb.extend_from_slice(&px[..3]);
+                    }
+                    debug_assert_eq!(rgb.len(), total_bytes);
+                    return Some(PcrtFrame {
+                        width: layout.width,
+                        height: layout.height,
+                        rgb,
+                    });
+                }
+                let _ = psm2;
+            }
+        }
+
+        for oy in 0..layout.height {
+            let sy = layout.base_y.saturating_add(oy);
+            for ox in 0..layout.width {
+                let sx = layout.base_x.saturating_add(ox);
+
+                let c1 = layout.rect1.and_then(|r1| {
+                    if sx >= r1.x
+                        && sx < r1.x.saturating_add(r1.width)
+                        && sy >= r1.y
+                        && sy < r1.y.saturating_add(r1.height)
+                    {
+                        if let Some((_, psm1, ref buf1)) = rc1_buf {
+                            Some(sample_buf(buf1, r1.width, psm1, sx - r1.x, sy - r1.y))
+                        } else {
+                            // Pure-eDRAM RC1 (zero GPU-dirty pages).
+                            let row_off = if layout.interlaced_field {
+                                (sy - r1.y).wrapping_mul(2).wrapping_add(field as u32)
+                            } else {
+                                sy - r1.y
+                            };
+                            let psm = PixelFormat::from_raw(priv_display.dispfb1.psm_raw())?;
+                            let raw = self.edram.read_pixel_raw(
+                                psm,
+                                priv_display.dispfb1.fbp() * BLOCKS_PER_PAGE,
+                                priv_display.dispfb1.fbw(),
+                                u32::from(priv_display.dispfb1.dbx()).wrapping_add(sx - r1.x),
+                                u32::from(priv_display.dispfb1.dby()).wrapping_add(row_off),
+                            );
+                            Some(decode_edram_pcrtc_rgba(psm, raw))
+                        }
+                    } else {
+                        None
+                    }
+                });
+
+                let c2 = layout.rect2.and_then(|r2| {
+                    if sx >= r2.x
+                        && sx < r2.x.saturating_add(r2.width)
+                        && sy >= r2.y
+                        && sy < r2.y.saturating_add(r2.height)
+                    {
+                        if let Some((_, psm2, ref buf2)) = rc2_buf {
+                            Some(sample_buf(buf2, r2.width, psm2, sx - r2.x, sy - r2.y))
+                        } else {
+                            let row_off = if layout.interlaced_field {
+                                (sy - r2.y).wrapping_mul(2).wrapping_add(field as u32)
+                            } else {
+                                sy - r2.y
+                            };
+                            let psm = PixelFormat::from_raw(priv_display.dispfb2.psm_raw())?;
+                            let raw = self.edram.read_pixel_raw(
+                                psm,
+                                priv_display.dispfb2.fbp() * BLOCKS_PER_PAGE,
+                                priv_display.dispfb2.fbw(),
+                                u32::from(priv_display.dispfb2.dbx()).wrapping_add(sx - r2.x),
+                                u32::from(priv_display.dispfb2.dby()).wrapping_add(row_off),
+                            );
+                            Some(decode_edram_pcrtc_rgba(psm, raw))
+                        }
+                    } else {
+                        None
+                    }
+                });
+
+                let out = match (c1, c2) {
+                    (Some(p1), opt_p2) => {
+                        let secondary = if use_bg {
+                            bg
+                        } else {
+                            opt_p2.map_or([0, 0, 0], |p2| [p2[0], p2[1], p2[2]])
+                        };
+                        let alpha = if use_const_alp { const_alp } else { p1[3] };
+                        pcrtc::merge_rgb_with_alpha([p1[0], p1[1], p1[2]], secondary, alpha)
+                    }
+                    (None, Some(p2)) => [p2[0], p2[1], p2[2]],
+                    (None, None) => bg,
+                };
+                rgb.extend_from_slice(&out);
+            }
+        }
+
+        debug_assert_eq!(rgb.len(), total_bytes);
+        Some(PcrtFrame {
+            width: layout.width,
+            height: layout.height,
+            rgb,
+        })
     }
 
     /// Finalize any pending `HOST_TO_LOCAL` transfer into `page_table` (coarse once-per-transfer
@@ -247,7 +550,8 @@ impl VulkanGsBackend {
     fn handle_tex_reg_write(&mut self, ctxt: usize) {
         self.finalize_pending_host_to_local();
         let tex0 = self.regs.ctx[ctxt].tex0;
-        if self.clut.will_reload(tex0) {
+        let reloaded = self.clut.will_reload(tex0);
+        if reloaded {
             let clut_mask = compute_clut_page_mask(tex0, self.regs.texclut);
             if clut_mask.intersects(self.batch_write_pages) {
                 let _ = self.flush();
@@ -257,6 +561,10 @@ impl VulkanGsBackend {
             }
         }
         self.clut.sync_clut(tex0, self.regs.texclut, &self.edram);
+        if reloaded {
+            self.clut_epoch = self.clut_epoch.wrapping_add(1).max(1);
+            self.cached_palette = None;
+        }
     }
 
     fn handle_trxdir(&mut self, trxdir: u8) {
@@ -372,10 +680,13 @@ impl VulkanGsBackend {
 
     fn handle_vertex_kick(&mut self, xyz_raw: u64, has_fog: bool, drawing_kick: bool) {
         if !self.assembler.will_emit_draw(drawing_kick) {
-            if self
-                .assembler
-                .vertex_kick_with_tex(&self.regs, xyz_raw, has_fog, drawing_kick, 0)
-            {
+            if self.assembler.vertex_kick_with_options(
+                &self.regs,
+                xyz_raw,
+                has_fog,
+                drawing_kick,
+                KickOptions::default(),
+            ) {
                 let _ = self.flush();
             }
             return;
@@ -385,34 +696,61 @@ impl VulkanGsBackend {
 
         let eff_prim = self.regs.effective_prim();
         let ctxt = eff_prim.ctxt();
-        let tex_binding_id = if eff_prim.tme() {
-            match self.prepare_texture_chain_for_context(ctxt) {
-                Ok(id) => id,
+        let dst_frame = self.regs.ctx[ctxt].frame;
+        let dst_fbp = dst_frame.fbp();
+        // Flush any queued draws to `dst_fbp` BEFORE switching target bit-depth (32 <-> 16).
+        if let Some(dst_psm) = PixelFormat::from_raw(dst_frame.psm_raw()) {
+            let depth_switch = self
+                .color_targets
+                .get(&dst_fbp)
+                .is_some_and(|t| t.fb_psm.storage_bpp() != dst_psm.storage_bpp());
+            if depth_switch && !self.assembler.is_batch_empty() {
+                let _ = self.flush();
+            }
+        }
+
+        let (tex_binding_id, max_tex_alpha, shuffle) = if eff_prim.tme() {
+            match self.prepare_texture_chain_for_context(ctxt, dst_fbp) {
+                Ok(res) => res,
                 Err(err) => {
                     tracing::error!(error = %err, "Failed to prepare Vulkan texture chain");
-                    0
+                    (0, 0xFF, None)
                 }
             }
         } else {
-            0
+            (0, 0xFF, None)
         };
 
         let prev_draws_len = self.assembler.draws().len();
-        let prev_last_bbox = self.assembler.draws().last().map(|d| d.bbox);
-        let should_flush = self.assembler.vertex_kick_with_tex(
+        let prev_vertices_len = self.assembler.vertices().len();
+        let opts = KickOptions {
+            tex_binding_id,
+            max_tex_alpha,
+            dual_src_blend_cap: self.ctx.caps.dual_src_blend,
+            blend_accuracy: self.blend_accuracy,
+            shuffle,
+        };
+        let should_flush = self.assembler.vertex_kick_with_options(
             &self.regs,
             xyz_raw,
             has_fog,
             drawing_kick,
-            tex_binding_id,
+            opts,
         );
 
-        // Determine the exact pixel bounding box just emitted (if non-degenerate & inside scissor)
-        // to handle CPU-dirty -> RT upload and incompatible format switches accurately.
-        let emitted = self.assembler.draws().last().copied().filter(|d| {
-            self.assembler.draws().len() > prev_draws_len || Some(d.bbox) != prev_last_bbox
-        });
+        let emitted = self
+            .assembler
+            .draws()
+            .last()
+            .copied()
+            .filter(|_| self.assembler.vertices().len() > prev_vertices_len);
         if let Some(draw) = emitted {
+            if shuffle.is_some() {
+                self.tex_cache.channel_shuffle_strips += 1;
+                if self.assembler.draws().len() > prev_draws_len {
+                    self.tex_cache.channel_shuffles_folded += 1;
+                }
+            }
             let bbox = draw.bbox;
             let rt_mask = compute_page_mask(
                 draw.target.fbp * BLOCKS_PER_PAGE,
@@ -423,8 +761,6 @@ impl VulkanGsBackend {
                 bbox[2] - bbox[0] + 1,
                 bbox[3] - bbox[1] + 1,
             );
-            // If an existing ColorTarget on this FBP has a different bit depth (e.g. 32 <-> 16),
-            // or if CPU-dirty pages overlap `rt_mask`, synchronize cleanly before this draw executes!
             let format_depth_switch = self
                 .color_targets
                 .get(&draw.target.fbp)
@@ -583,18 +919,43 @@ impl VulkanGsBackend {
         Ok(())
     }
 
-    /// Resolve every mip level `0..=active_mxl` for `ctxt` into the Source Pool and return the
-    /// batch binding index for `GsGeometryAssembler::vertex_kick_with_tex`.
-    fn prepare_texture_chain_for_context(&mut self, ctxt: usize) -> Result<u32, VulkanGsError> {
+    /// Cached palette snapshot avoiding redundant 256-entry CLUT hashing across consecutive sprites.
+    fn resolve_palette_cached(
+        &mut self,
+        tex0: crate::regs::Tex0Reg,
+        texa: crate::regs::TexAReg,
+        is_idtex4: bool,
+    ) -> ResolvedPalette {
+        let key = (tex0.0, texa.0, is_idtex4, self.clut_epoch);
+        if let Some((cached_key, ref pal)) = self.cached_palette {
+            if cached_key == key {
+                return pal.clone();
+            }
+        }
+        let pal = ResolvedPalette::from_clut(tex0, texa, &self.clut, is_idtex4);
+        self.cached_palette = Some((key, pal.clone()));
+        pal
+    }
+
+    /// Resolve every mip level `0..=active_mxl` (or detect a zero-CPU-readback GPU Channel Shuffle)
+    /// and return `(tex_binding_id, max_tex_alpha, Option<ShuffleDrawState>)`.
+    fn prepare_texture_chain_for_context(
+        &mut self,
+        ctxt: usize,
+        dst_fbp: u32,
+    ) -> Result<(u32, u8, Option<ShuffleDrawState>), VulkanGsError> {
         let ctx_regs = self.regs.ctx[ctxt];
         let tex0 = ctx_regs.tex0;
         let tex1 = ctx_regs.tex1;
         let texa = self.regs.texa;
         let Some(tex_fmt) = PixelFormat::from_raw(tex0.psm_raw()) else {
             let dummy = self.tex_cache.dummy_view();
-            return Ok(self
-                .tex_cache
-                .register_batch_binding([dummy; MAX_MIP_LEVELS]));
+            return Ok((
+                self.tex_cache
+                    .register_batch_binding([dummy; MAX_MIP_LEVELS]),
+                0xFF,
+                None,
+            ));
         };
 
         let active_mxl = if (2..=5).contains(&tex1.mmin()) {
@@ -619,6 +980,8 @@ impl VulkanGsBackend {
         // Flush pending batch if:
         // (1) Tex-in-RT mid-batch hazard (`union_tex_mask` overlaps `batch_write_pages`), OR
         // (2) Pending staging buffer would exceed `MAX_STAGING_UPLOAD_BYTES`.
+        // Note: A `self_sample` Channel Shuffle (`src_fbp == dst_fbp`) flushes prior draws if needed
+        // so `page_table` reflects GPU ownership before detection!
         if union_tex_mask.intersects(self.batch_write_pages)
             || self
                 .tex_cache
@@ -629,13 +992,46 @@ impl VulkanGsBackend {
             self.flush()?;
         }
 
+        // Pre-detect GPU Shader-Folded Channel Shuffle (`PSMT8H`/`PSMT8`/`PSMCT16` over 32-bit RT)
+        // BEFORE any CPU eDRAM readback occurs (`0` CPU readbacks!).
+        if active_mxl == 0 {
+            if let Some(shuffle) = detect_channel_shuffle(
+                self.assembler.prim_type(),
+                tex0,
+                tex1,
+                texa,
+                tex_fmt,
+                level_masks[0],
+                dst_fbp,
+                &self.page_table,
+                &self.color_targets,
+            ) {
+                let dummy = self.tex_cache.dummy_view();
+                let mut views = [dummy; MAX_MIP_LEVELS];
+                let max_tex_alpha = match shuffle.mode {
+                    ChannelShuffleMode::Psmt8h | ChannelShuffleMode::Psmt8 => {
+                        let pal = self.resolve_palette_cached(tex0, texa, false);
+                        let clut_view =
+                            self.clut_pool
+                                .prepare_clut(&mut self.ctx, &pal, self.batch_id)?;
+                        views[1] = clut_view;
+                        pal.max_alpha
+                    }
+                    ChannelShuffleMode::Psmct16 => texa.ta0().max(texa.ta1()),
+                };
+                self.batch_read_pages.union_assign(level_masks[0]);
+                let id = self.tex_cache.register_batch_binding(views);
+                return Ok((id, max_tex_alpha, Some(shuffle)));
+            }
+        }
+
         // Snapshot active CLUT once for paletted formats (shared across all mip levels).
         let palette = match tex_fmt {
             PixelFormat::Psmt8 | PixelFormat::Psmt8h => {
-                Some(ResolvedPalette::from_clut(tex0, texa, &self.clut, false))
+                Some(self.resolve_palette_cached(tex0, texa, false))
             }
             PixelFormat::Psmt4 | PixelFormat::Psmt4hl | PixelFormat::Psmt4hh => {
-                Some(ResolvedPalette::from_clut(tex0, texa, &self.clut, true))
+                Some(self.resolve_palette_cached(tex0, texa, true))
             }
             _ => None,
         };
@@ -647,6 +1043,7 @@ impl VulkanGsBackend {
         };
 
         let mut views = [self.tex_cache.dummy_view(); MAX_MIP_LEVELS];
+        let mut max_tex_alpha = 0u8;
         for lvl in 0..=active_mxl {
             let mip = mip_level_info(&ctx_regs, lvl);
             let level_mask = level_masks[usize::from(lvl)];
@@ -662,9 +1059,6 @@ impl VulkanGsBackend {
 
             let mut used_fast_rt_copy = false;
             if level_mask.intersects(self.page_table.gpu_dirty_mask()) {
-                // Guardrail #1: zero-readback `vkCmdCopyImage` Tex-in-RT fast path is STRICTLY
-                // restricted to aligned `PSMCT32 -> PSMCT32` targets so `PSMCT24` never leaks
-                // stale upper-byte `8H`/`4HL`/`4HH` alpha bits!
                 let fast_src_image =
                     if tex_fmt == PixelFormat::Psmct32 && (mip.tbp & (BLOCKS_PER_PAGE - 1)) == 0 {
                         let fbp = mip.tbp / BLOCKS_PER_PAGE;
@@ -686,7 +1080,7 @@ impl VulkanGsBackend {
 
                 if let Some(src_rt_image) = fast_src_image {
                     let digest = self.page_table.epoch_digest(level_mask);
-                    views[usize::from(lvl)] = self.tex_cache.prepare_from_rt_copy(
+                    let (view, ma) = self.tex_cache.prepare_from_rt_copy(
                         &mut self.ctx,
                         src_rt_image,
                         key,
@@ -694,17 +1088,17 @@ impl VulkanGsBackend {
                         digest,
                         self.batch_id,
                     )?;
+                    views[usize::from(lvl)] = view;
+                    max_tex_alpha = max_tex_alpha.max(ma);
                     used_fast_rt_copy = true;
                 } else {
-                    // Cross-format (`PSMCT24`, `PSMCT16`, `PSMT8H`/`4HL`/`4HH`), sub-page, or
-                    // partially-CPU-dirty Tex-in-RT: resolve owning GPU targets back into `edram`.
                     self.resolve_gpu_dirty_pages_to_edram(level_mask)?;
                 }
             }
 
             if !used_fast_rt_copy {
                 let digest = self.page_table.epoch_digest(level_mask);
-                views[usize::from(lvl)] = self.tex_cache.prepare_from_edram(
+                let (view, ma) = self.tex_cache.prepare_from_edram(
                     &mut self.ctx,
                     &self.edram,
                     key,
@@ -714,11 +1108,17 @@ impl VulkanGsBackend {
                     palette.as_ref(),
                     self.batch_id,
                 )?;
+                views[usize::from(lvl)] = view;
+                max_tex_alpha = max_tex_alpha.max(ma);
             }
         }
 
         self.batch_read_pages.union_assign(union_tex_mask);
-        Ok(self.tex_cache.register_batch_binding(views))
+        Ok((
+            self.tex_cache.register_batch_binding(views),
+            max_tex_alpha,
+            None,
+        ))
     }
 
     /// Resolve every GPU-dirty `ColorTarget` owning pages inside `mask` back into `self.edram`.
@@ -752,6 +1152,7 @@ impl VulkanGsBackend {
             return Ok(());
         }
 
+        self.tex_cache.cpu_rt_readbacks += 1;
         let staging_bytes = u64::from(width) * u64::from(height) * 4;
         self.ensure_readback_buffer(staging_bytes)?;
         let dst_buf = self
@@ -883,13 +1284,17 @@ impl VulkanGsBackend {
         Ok(())
     }
 
-    /// Submit all batched texture uploads, Tex-in-RT copies, and geometry/textured draws to Vulkan.
+    /// Submit all batched texture uploads, CLUT uploads, Tex-in-RT copies, feedback snapshots,
+    /// Channel Shuffles, and geometry/textured draws to Vulkan in ONE command buffer.
     pub fn flush(&mut self) -> Result<(), VulkanGsError> {
-        if self.assembler.is_batch_empty() && !self.tex_cache.has_pending_transfers() {
+        if self.assembler.is_batch_empty()
+            && !self.tex_cache.has_pending_transfers()
+            && !self.clut_pool.has_pending_uploads()
+        {
             return Ok(());
         }
 
-        // 1. Upload coalesced vertices and texture staging bytes into host-visible buffers.
+        // 1. Upload coalesced vertices, texture staging bytes, and shuffle CLUT staging bytes.
         if !self.assembler.vertices().is_empty() {
             let vbytes_len = core::mem::size_of_val(self.assembler.vertices()) as u64;
             self.ensure_vertex_buffer(vbytes_len)?;
@@ -899,8 +1304,9 @@ impl VulkanGsBackend {
             }
         }
         self.tex_cache.upload_staging_buffer(&mut self.ctx)?;
+        self.clut_pool.upload_staging_buffer(&mut self.ctx)?;
 
-        // 2. Pre-warm color/depth targets, framebuffers, pipelines, and deduplicated descriptor sets.
+        // 2. Pre-warm targets, lazy feedback copies, framebuffers, pipelines, and 8-binding desc sets.
         let draw_count = self.assembler.draws().len();
         for i in 0..draw_count {
             let draw = self.assembler.draws()[i];
@@ -935,37 +1341,205 @@ impl VulkanGsBackend {
             )?;
             self.ensure_depth_target(draw.target.zbp, unified_w, unified_h)?;
             self.ensure_framebuffer(draw.target.fbp, draw.target.zbp)?;
+            if draw.frag_state.needs_dst_feedback
+                || draw.shuffle_state.is_some_and(|s| s.self_sample)
+            {
+                if let Some(target) = self.color_targets.get_mut(&draw.target.fbp) {
+                    target.ensure_feedback_copy(&mut self.ctx)?;
+                }
+            }
             self.pipelines
                 .get_or_create(&self.ctx.device, draw.pipeline)?;
         }
 
-        self.tex_cache
-            .build_batch_descriptor_sets(&self.ctx.device, self.pipelines.tex_desc_set_layout)?;
+        self.tex_cache.begin_batch_descriptors(&self.ctx.device)?;
+        let dummy = self.tex_cache.dummy_view();
+        let mut draw_desc_sets: Vec<Option<vk::DescriptorSet>> = Vec::with_capacity(draw_count);
+        for i in 0..draw_count {
+            let draw = self.assembler.draws()[i];
+            let needs_desc = draw.pipeline.shader_variant.is_textured_or_shuffle()
+                || draw.frag_state.needs_dst_feedback;
+            if !needs_desc {
+                draw_desc_sets.push(None);
+                continue;
+            }
+            let mut views = [dummy; DESC_VIEW_SLOTS];
+            if let Some(shuf) = draw.shuffle_state {
+                // Slot 0 = `src_rt` (or its `feedback_copy` when `self_sample` per Guardrail #3).
+                if let Some(src_t) = self.color_targets.get(&shuf.src_fbp) {
+                    views[0] = if shuf.self_sample {
+                        src_t.feedback_copy.as_ref().map_or(dummy, |fc| fc.view)
+                    } else {
+                        src_t.view
+                    };
+                }
+                if let Some(tex) = draw.tex_state {
+                    if let Some(bviews) = self.tex_cache.batch_binding_views(tex.tex_binding_id) {
+                        views[1] = bviews[1];
+                    }
+                }
+            } else if let Some(tex) = draw.tex_state {
+                if let Some(bviews) = self.tex_cache.batch_binding_views(tex.tex_binding_id) {
+                    views[..MAX_MIP_LEVELS].copy_from_slice(&bviews);
+                }
+            }
+            if draw.frag_state.needs_dst_feedback {
+                if let Some(dst_t) = self.color_targets.get(&draw.target.fbp) {
+                    views[7] = dst_t.feedback_copy.as_ref().map_or(dummy, |fc| fc.view);
+                }
+            }
+            let set = self.tex_cache.get_or_alloc_descriptor_set(
+                &self.ctx.device,
+                self.pipelines.tex_desc_set_layout,
+                views,
+            )?;
+            draw_desc_sets.push(Some(set));
+        }
+
+        // 3. Plan segmented RenderPassRuns handling `(fbp, zbp)`, bbox-overlap feedback snapshots,
+        //    and Guardrail #3 external `src_fbp != dst_fbp` Channel Shuffle layout transitions.
+        struct RenderPassRun {
+            fbp: u32,
+            zbp: u32,
+            start: usize,
+            end: usize,
+            snap_bbox: Option<[u32; 4]>,
+            shuffle_srcs: Vec<u32>,
+        }
+
+        let draws = self.assembler.draws();
+        let mut runs: Vec<RenderPassRun> = Vec::new();
+        // Per-FBP bbox written since last feedback copy (`None` = `feedback_copy` is 100% globally
+        // coherent with `ColorTarget`; `Some(d)` = superset of pixels where `ColorTarget` differs).
+        let mut dirty_since_snap: FxHashMap<u32, Option<[u32; 4]>> = FxHashMap::default();
+        for (&fbp, t) in &self.color_targets {
+            dirty_since_snap.insert(
+                fbp,
+                Some([0, 0, t.width.saturating_sub(1), t.height.saturating_sub(1)]),
+            );
+        }
+
+        let clamp_rect = |r: [u32; 4], b: [u32; 4]| -> [u32; 4] {
+            [
+                r[0].min(b[2]),
+                r[1].min(b[3]),
+                r[2].min(b[2]),
+                r[3].min(b[3]),
+            ]
+        };
+
+        for (i, draw) in draws.iter().enumerate() {
+            let fbp = draw.target.fbp;
+            let zbp = draw.target.zbp;
+            let t_bounds = self.color_targets.get(&fbp).map_or([0, 0, 63, 31], |t| {
+                [0, 0, t.width.saturating_sub(1), t.height.saturating_sub(1)]
+            });
+            let reads_fb_copy = draw.frag_state.needs_dst_feedback
+                || draw.shuffle_state.is_some_and(|s| s.self_sample);
+            let req_snap_rect = if draw.shuffle_state.is_some_and(|s| s.self_sample) {
+                t_bounds
+            } else {
+                draw.bbox
+            };
+            let ext_shuffle_src = draw
+                .shuffle_state
+                .filter(|s| !s.self_sample)
+                .map(|s| s.src_fbp);
+
+            let cur_dirty = dirty_since_snap
+                .get(&fbp)
+                .copied()
+                .unwrap_or(Some(t_bounds));
+            let needs_fresh_snap =
+                reads_fb_copy && cur_dirty.is_some_and(|d| bboxes_overlap(d, req_snap_rect));
+
+            let can_extend = if let Some(last_run) = runs.last() {
+                last_run.fbp == fbp && last_run.zbp == zbp && !needs_fresh_snap
+            } else {
+                false
+            };
+
+            if can_extend {
+                if let Some(last_run) = runs.last_mut() {
+                    last_run.end = i + 1;
+                    if let Some(src_fbp) = ext_shuffle_src {
+                        if !last_run.shuffle_srcs.contains(&src_fbp) {
+                            last_run.shuffle_srcs.push(src_fbp);
+                        }
+                    }
+                }
+            } else {
+                let mut shuffle_srcs = Vec::new();
+                if let Some(src_fbp) = ext_shuffle_src {
+                    shuffle_srcs.push(src_fbp);
+                }
+                // Copy the full dirty rect (`cur_dirty` clamped to target bounds) whenever a fresh
+                // snapshot is required so `feedback_copy` becomes globally coherent everywhere on
+                // `ColorTarget` with zero uncopied holes, then clear `dirty_since_snap[fbp] = None`.
+                let snap_bbox = if needs_fresh_snap {
+                    dirty_since_snap.insert(fbp, None);
+                    Some(clamp_rect(cur_dirty.unwrap_or(t_bounds), t_bounds))
+                } else {
+                    None
+                };
+                runs.push(RenderPassRun {
+                    fbp,
+                    zbp,
+                    start: i,
+                    end: i + 1,
+                    snap_bbox,
+                    shuffle_srcs,
+                });
+            }
+
+            // Record this draw's color write into `dirty_since_snap` so any future overlapping
+            // feedback/self-shuffle draw triggers a fresh snapshot!
+            if draw.pipeline.color_write_mask != 0 {
+                let next_dirty = match dirty_since_snap.get(&fbp).copied().flatten() {
+                    Some(prev) => Some(bbox_union(prev, draw.bbox)),
+                    None => Some(draw.bbox),
+                };
+                dirty_since_snap.insert(fbp, next_dirty);
+            }
+        }
 
         let vb_handle = self.vertex_buf.as_ref().map(|vb| vb.buffer);
 
-        // 3. Record pre-pass texture uploads/copies + grouped render passes in ONE command buffer.
-        let draws = self.assembler.draws();
+        // 4. Record pre-pass texture/CLUT uploads + segmented render passes in ONE command buffer.
         let render_pass = self.pipelines.render_pass;
         let pipeline_layout = self.pipelines.pipeline_layout;
-        let color_targets = &self.color_targets;
+        let color_targets = &mut self.color_targets;
         let depth_targets = &self.depth_targets;
         let framebuffers = &self.framebuffers;
         let pipelines = &mut self.pipelines;
         let tex_cache = &self.tex_cache;
+        let clut_pool = &self.clut_pool;
 
         self.ctx.submit_and_wait(|device, cmd| {
-            // Phase A: staging texture uploads + zero-readback PSMCT32 Tex-in-RT GPU copies.
+            // Phase A: staging texture uploads, zero-readback PSMCT32 RT copies, & 256x1 CLUT uploads.
             tex_cache.record_pending_transfers(device, cmd);
+            clut_pool.record_pending_uploads(device, cmd);
 
-            // Phase B: grouped render passes per contiguous `(fbp, zbp)` run.
+            // Phase B: segmented render passes with snapshot copies & Guardrail #3 shuffle barriers.
             if let Some(vb) = vb_handle {
-                let mut idx = 0usize;
-                while idx < draws.len() {
-                    let fbp = draws[idx].target.fbp;
-                    let zbp = draws[idx].target.zbp;
-                    let color = &color_targets[&fbp];
-                    let depth = &depth_targets[&zbp];
+                for run in &runs {
+                    // 1) Snapshot `ColorTarget -> feedback_copy` outside render pass when needed.
+                    if let Some(snap_bbox) = run.snap_bbox {
+                        if let Some(ct) = color_targets.get_mut(&run.fbp) {
+                            ct.cmd_copy_bbox_to_feedback(device, cmd, snap_bbox);
+                        }
+                    }
+
+                    // 2) Guardrail #3: transition external `src_fbp != dst_fbp` shuffle sources to
+                    //    `SHADER_READ_ONLY_OPTIMAL` outside the render pass.
+                    for &src_fbp in &run.shuffle_srcs {
+                        if let Some(src_ct) = color_targets.get(&src_fbp) {
+                            src_ct.cmd_transition_to_shader_read(device, cmd);
+                        }
+                    }
+
+                    let color = &color_targets[&run.fbp];
+                    let depth = &depth_targets[&run.zbp];
                     let rt_w = color.width.min(depth.width);
                     let rt_h = color.height.min(depth.height);
                     let fb_key = (
@@ -986,7 +1560,6 @@ impl VulkanGsBackend {
                                 height: rt_h,
                             },
                         });
-
                     let viewport = vk::Viewport {
                         x: 0.0,
                         y: 0.0,
@@ -1008,10 +1581,7 @@ impl VulkanGsBackend {
                     let mut active_desc: Option<vk::DescriptorSet> = None;
                     let mut last_pc: Option<[u8; core::mem::size_of::<GsPushConstants>()]> = None;
 
-                    while idx < draws.len()
-                        && draws[idx].target.fbp == fbp
-                        && draws[idx].target.zbp == zbp
-                    {
+                    for idx in run.start..run.end {
                         let draw = draws[idx];
                         if active_pipe != Some(draw.pipeline) {
                             let pipe = pipelines.get_or_create(device, draw.pipeline)?;
@@ -1026,68 +1596,52 @@ impl VulkanGsBackend {
                             active_pipe = Some(draw.pipeline);
                         }
 
-                        if let Some(tex) = draw.tex_state {
-                            if let Some(desc_set) =
-                                tex_cache.batch_descriptor_set(tex.tex_binding_id)
-                            {
-                                if active_desc != Some(desc_set) {
-                                    // SAFETY: `desc_set` was allocated for `pipeline_layout` set 0.
-                                    unsafe {
-                                        device.cmd_bind_descriptor_sets(
-                                            cmd,
-                                            vk::PipelineBindPoint::GRAPHICS,
-                                            pipeline_layout,
-                                            0,
-                                            &[desc_set],
-                                            &[],
-                                        );
-                                    }
-                                    active_desc = Some(desc_set);
-                                }
-                            }
-                            let pc = GsPushConstants::textured(rt_w, rt_h, tex);
-                            let bytes: [u8; core::mem::size_of::<GsPushConstants>()] =
-                                *bytemuck::bytes_of(&pc)
-                                    .as_chunks::<48>()
-                                    .0
-                                    .first()
-                                    .unwrap_or(&[0u8; 48]);
-                            if last_pc != Some(bytes) {
-                                // SAFETY: `pipeline_layout` declares 48-byte `VERTEX|FRAGMENT` push constants.
+                        if let Some(desc_set) = draw_desc_sets[idx] {
+                            if active_desc != Some(desc_set) {
+                                // SAFETY: `desc_set` was allocated for `pipeline_layout` set 0.
                                 unsafe {
-                                    device.cmd_push_constants(
+                                    device.cmd_bind_descriptor_sets(
                                         cmd,
+                                        vk::PipelineBindPoint::GRAPHICS,
                                         pipeline_layout,
-                                        vk::ShaderStageFlags::VERTEX
-                                            | vk::ShaderStageFlags::FRAGMENT,
                                         0,
-                                        &bytes,
+                                        &[desc_set],
+                                        &[],
                                     );
                                 }
-                                last_pc = Some(bytes);
+                                active_desc = Some(desc_set);
                             }
+                        }
+
+                        let pc = if let Some(tex) = draw.tex_state {
+                            GsPushConstants::textured(
+                                rt_w,
+                                rt_h,
+                                tex,
+                                draw.frag_state,
+                                draw.shuffle_state,
+                            )
                         } else {
-                            let pc = GsPushConstants::non_textured(rt_w, rt_h);
-                            let bytes: [u8; core::mem::size_of::<GsPushConstants>()] =
-                                *bytemuck::bytes_of(&pc)
-                                    .as_chunks::<48>()
-                                    .0
-                                    .first()
-                                    .unwrap_or(&[0u8; 48]);
-                            if last_pc != Some(bytes) {
-                                // SAFETY: `pipeline_layout` declares 48-byte `VERTEX|FRAGMENT` push constants.
-                                unsafe {
-                                    device.cmd_push_constants(
-                                        cmd,
-                                        pipeline_layout,
-                                        vk::ShaderStageFlags::VERTEX
-                                            | vk::ShaderStageFlags::FRAGMENT,
-                                        0,
-                                        &bytes,
-                                    );
-                                }
-                                last_pc = Some(bytes);
+                            GsPushConstants::non_textured(rt_w, rt_h, draw.frag_state)
+                        };
+                        let bytes: [u8; core::mem::size_of::<GsPushConstants>()] =
+                            *bytemuck::bytes_of(&pc)
+                                .as_chunks::<72>()
+                                .0
+                                .first()
+                                .unwrap_or(&[0u8; 72]);
+                        if last_pc != Some(bytes) {
+                            // SAFETY: `pipeline_layout` declares 72-byte `VERTEX|FRAGMENT` push constants.
+                            unsafe {
+                                device.cmd_push_constants(
+                                    cmd,
+                                    pipeline_layout,
+                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                                    0,
+                                    &bytes,
+                                );
                             }
+                            last_pc = Some(bytes);
                         }
 
                         let sc_x = draw.scissor.x.max(0) as u32;
@@ -1119,50 +1673,67 @@ impl VulkanGsBackend {
                                 }
                             }
                         }
-
-                        idx += 1;
                     }
 
                     // SAFETY: Matches `cmd_begin_render_pass` above.
                     unsafe {
                         device.cmd_end_render_pass(cmd);
                     }
+
+                    // 3) Guardrail #3: restore external shuffle sources back to `COLOR_ATTACHMENT_OPTIMAL`.
+                    for &src_fbp in &run.shuffle_srcs {
+                        if let Some(src_ct) = color_targets.get(&src_fbp) {
+                            src_ct.cmd_transition_from_shader_read(device, cmd);
+                        }
+                    }
                 }
             }
             Ok(())
         })?;
 
-        // 4. Mark rendered target page footprints GPU-dirty in `page_table` and on each `ColorTarget`.
+        // 5. Mark rendered target page footprints GPU-dirty and update blend/feedback telemetry.
         for draw in self.assembler.draws() {
-            let bbox = draw.bbox;
-            let rt_mask = compute_page_mask(
-                draw.target.fbp * BLOCKS_PER_PAGE,
-                draw.target.fbw,
-                draw.target.fb_psm,
-                bbox[0],
-                bbox[1],
-                bbox[2] - bbox[0] + 1,
-                bbox[3] - bbox[1] + 1,
-            );
-            self.page_table
-                .mark_gpu_color_written(rt_mask, draw.target.fbp, draw.target.fb_psm);
-            if let Some(target) = self.color_targets.get_mut(&draw.target.fbp) {
-                target.fbw = draw.target.fbw;
-                target.fb_psm = draw.target.fb_psm;
-                target.dirty_pages.union_assign(rt_mask);
-                if matches!(
+            if draw.pipeline.hw_blend.uses_dual_src() {
+                self.tex_cache.dual_src_draws += 1;
+            }
+            if draw.frag_state.needs_dst_feedback {
+                self.tex_cache.feedback_draws += 1;
+            }
+            if draw.pipeline.color_write_mask != 0 {
+                let bbox = draw.bbox;
+                let rt_mask = compute_page_mask(
+                    draw.target.fbp * BLOCKS_PER_PAGE,
+                    draw.target.fbw,
                     draw.target.fb_psm,
-                    PixelFormat::Psmct32 | PixelFormat::Psmz32
-                ) && (draw.pipeline.color_write_mask & 0x8) != 0
-                {
-                    target.has_32bit_alpha = true;
+                    bbox[0],
+                    bbox[1],
+                    bbox[2] - bbox[0] + 1,
+                    bbox[3] - bbox[1] + 1,
+                );
+                self.page_table.mark_gpu_color_written(
+                    rt_mask,
+                    draw.target.fbp,
+                    draw.target.fb_psm,
+                );
+                if let Some(target) = self.color_targets.get_mut(&draw.target.fbp) {
+                    target.fbw = draw.target.fbw;
+                    target.fb_psm = draw.target.fb_psm;
+                    target.dirty_pages.union_assign(rt_mask);
+                    if matches!(
+                        draw.target.fb_psm,
+                        PixelFormat::Psmct32 | PixelFormat::Psmz32
+                    ) && (draw.pipeline.color_write_mask & 0x8) != 0
+                    {
+                        target.has_32bit_alpha = true;
+                    }
                 }
             }
         }
 
-        // 5. Clear batch state and destroy any evicted textures now that the GPU is idle.
+        // 6. Clear batch state and destroy any evicted textures/CLUTs now that the GPU is idle.
         self.assembler.clear_batch();
         self.tex_cache.finish_batch(&mut self.ctx);
+        self.clut_pool.finish_batch(&mut self.ctx);
         self.batch_read_pages = PageMask::EMPTY;
         self.batch_write_pages = PageMask::EMPTY;
         self.batch_id = self.batch_id.wrapping_add(1).max(1);
@@ -1246,12 +1817,15 @@ impl VulkanGsBackend {
             .map_err(|_| VulkanGsError::UnsupportedFormat(format))
     }
 
-    fn readback_color_target_direct(
+    #[allow(clippy::too_many_arguments)]
+    fn readback_color_target_subrect(
         &mut self,
         src_image: vk::Image,
         src_w: u32,
         src_h: u32,
         format: PixelFormat,
+        offset_x: u32,
+        offset_y: u32,
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, VulkanGsError> {
@@ -1259,8 +1833,11 @@ impl VulkanGsBackend {
             .saturating_mul(height as usize)
             .saturating_mul(4);
         let mut out = vec![0u8; total_bytes];
-        let copy_w = width.min(src_w);
-        let copy_h = height.min(src_h);
+        if offset_x >= src_w || offset_y >= src_h {
+            return Ok(out);
+        }
+        let copy_w = width.min(src_w - offset_x);
+        let copy_h = height.min(src_h - offset_y);
         if copy_w == 0 || copy_h == 0 {
             return Ok(out);
         }
@@ -1291,13 +1868,18 @@ impl VulkanGsBackend {
                 .buffer_row_length(copy_w)
                 .buffer_image_height(copy_h)
                 .image_subresource(color_subresource_layers())
-                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_offset(vk::Offset3D {
+                    x: offset_x as i32,
+                    y: offset_y as i32,
+                    z: 0,
+                })
                 .image_extent(vk::Extent3D {
                     width: copy_w,
                     height: copy_h,
                     depth: 1,
                 });
-            // SAFETY: `src_image` is in `TRANSFER_SRC_OPTIMAL` and `dst_buf` fits `staging_bytes`.
+            // SAFETY: `src_image` is in `TRANSFER_SRC_OPTIMAL`, offset+extent is in bounds,
+            // and `dst_buf` fits `staging_bytes`.
             unsafe {
                 device.cmd_copy_image_to_buffer(
                     cmd,
@@ -1342,6 +1924,18 @@ impl VulkanGsBackend {
             }
         }
         Ok(out)
+    }
+
+    fn readback_color_target_direct(
+        &mut self,
+        src_image: vk::Image,
+        src_w: u32,
+        src_h: u32,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, VulkanGsError> {
+        self.readback_color_target_subrect(src_image, src_w, src_h, format, 0, 0, width, height)
     }
 
     fn ensure_vertex_buffer(&mut self, required_bytes: u64) -> Result<(), VulkanGsError> {
@@ -1548,6 +2142,7 @@ impl Drop for VulkanGsBackend {
         }
         self.destroy_all_targets();
         self.tex_cache.destroy(&mut self.ctx);
+        self.clut_pool.destroy(&mut self.ctx);
         if let Some(mut vb) = self.vertex_buf.take() {
             vb.destroy(&mut self.ctx);
         }
@@ -1561,12 +2156,39 @@ impl Drop for VulkanGsBackend {
     }
 }
 
+#[inline]
+const fn decode_edram_pcrtc_rgba(psm: PixelFormat, raw: u32) -> [u8; 4] {
+    match psm {
+        PixelFormat::Psmct32 | PixelFormat::Psmz32 => [
+            raw as u8,
+            (raw >> 8) as u8,
+            (raw >> 16) as u8,
+            (raw >> 24) as u8,
+        ],
+        PixelFormat::Psmct24 | PixelFormat::Psmz24 => {
+            [raw as u8, (raw >> 8) as u8, (raw >> 16) as u8, 0x80]
+        }
+        PixelFormat::Psmct16
+        | PixelFormat::Psmct16s
+        | PixelFormat::Psmz16
+        | PixelFormat::Psmz16s => {
+            let r = ((raw & 0x1F) as u8) << 3;
+            let g = (((raw >> 5) & 0x1F) as u8) << 3;
+            let b = (((raw >> 10) & 0x1F) as u8) << 3;
+            let a = if ((raw >> 15) & 1) != 0 { 0x80 } else { 0x00 };
+            [r, g, b, a]
+        }
+        _ => [0, 0, 0, 0],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::backend::GsBackend;
     use crate::packet::execute_gsp_script_backend;
+    use crate::pcrtc::VsyncField;
     use crate::regs::gs_reg;
-    use crate::vram::PixelFormat;
+    use crate::vram::{PixelFormat, BLOCKS_PER_PAGE};
 
     fn try_vulkan_backend() -> Option<GsBackend> {
         match GsBackend::new_vulkan() {
@@ -2110,6 +2732,457 @@ mod tests {
                 0,
                 "PSMCT24 Tex-in-RT must NOT use zero-readback PSMCT32 fast GPU copy"
             );
+        }
+    }
+
+    #[test]
+    fn phase4_step3_fragment_pipeline_fixtures_17_to_20_and_secondary_16bit_match_sw_zero_diff() {
+        if try_vulkan_backend().is_none() {
+            return;
+        }
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let fixtures = [
+            "17_alpha_blend_colclamp.gsp",
+            "18_alpha_test_date_fba.gsp",
+            "19_fog_dither_scanmsk.gsp",
+            "20_tex_blend_fog_combo.gsp",
+        ];
+        for name in fixtures {
+            let path = root.join("tests").join("gs_render").join(name);
+            let script = std::fs::read_to_string(&path).expect("read fixture");
+            assert_gsp_matches_sw(&script, name);
+        }
+
+        // Verify secondary PSMCT16 surfaces on fixtures 09 (sub-byte FBMSK), 18 (DATE+FBA), 19 (DTHE+DIMX).
+        let secondary_checks: &[(&str, u32, u32, PixelFormat, u32, u32)] = &[
+            (
+                "09_fbmsk_psm16_24_adc.gsp",
+                2 * BLOCKS_PER_PAGE,
+                1,
+                PixelFormat::Psmct16,
+                16,
+                16,
+            ),
+            (
+                "18_alpha_test_date_fba.gsp",
+                16 * BLOCKS_PER_PAGE,
+                1,
+                PixelFormat::Psmct16,
+                16,
+                16,
+            ),
+            (
+                "19_fog_dither_scanmsk.gsp",
+                16 * BLOCKS_PER_PAGE,
+                1,
+                PixelFormat::Psmct16,
+                16,
+                16,
+            ),
+        ];
+        for &(name, bp, bw, fmt, w, h) in secondary_checks {
+            let path = root.join("tests").join("gs_render").join(name);
+            let script = std::fs::read_to_string(&path).expect("read secondary fixture");
+            let mut sw = GsBackend::new_sw();
+            let mut vk = try_vulkan_backend().expect("vk");
+            execute_gsp_script_backend(&mut sw, &script).expect("sw exec");
+            execute_gsp_script_backend(&mut vk, &script).expect("vk exec");
+            let px_sw = sw.readout_surface_rgba8(bp, bw, fmt, w, h).expect("sw");
+            let px_vk = vk.readout_surface_rgba8(bp, bw, fmt, w, h).expect("vk");
+            assert_eq!(
+                px_sw, px_vk,
+                "secondary 16-bit surface mismatch on {name} (bp={bp}, fmt={fmt:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn hazards_h1_alpha_gt_80_h2_overlapping_afail_h3_psmct24_date_and_g023_flat_fog_match_sw() {
+        if try_vulkan_backend().is_none() {
+            return;
+        }
+        // Exercises:
+        // - H1: C = As = 0xFF (> 0x80) SrcOver and C = FIX = 0xC0 (> 0x80) blends (must use exact feedback, never UNORM clamp).
+        // - H2: 2-pass overlapping AFAIL (FB_ONLY, ZB_ONLY, RGB_ONLY) + PSMCT16 RGB_ONLY -> FB_ONLY (G-024).
+        // - H3: PSMCT24 shared-bit-31 DATE + ALPHA C=Ad=0x80 (G-025) + self-overlapping DATE flip.
+        // - G-023: Flat-shaded (IIP=0) triangle & line linear Q8 fog interpolation.
+        let script = "\
+            surface 0 1 PSMCT32 64 32
+            reg PRMODECONT 1
+            reg XYOFFSET_1 0
+            reg SCISSOR_1 0x001F_0000_003F_0000
+            reg FRAME_1 0x0000_0000_0001_0000
+            reg ZBUF_1 0x0000_0000_0000_0030
+            reg TEST_1 0x0003_0000
+            reg COLCLAMP 1
+
+            # Clear 64x32 to RGBA(0x40, 0x60, 0x80, 0x20), Z=100
+            reg PRIM 6
+            reg RGBAQ 0x3F800000_20806040
+            reg XYZ2 0x00000064_0000_0000
+            reg XYZ2 0x00000064_0200_0400
+
+            # H1a: As = 0xFF (> 0x80) SrcOver (A=0, B=1, C=0, D=1) over [0..16, 0..16)
+            reg ALPHA_1 0x0000_0000_0000_0044
+            reg PRIM 0x0046
+            reg RGBAQ 0x3F800000_FF20A0E0
+            reg XYZ2 0x00000080_0000_0000
+            reg XYZ2 0x00000080_0100_0100
+
+            # H1b: FIX = 0xC0 (> 0x80) with (Cs - Cd)*FIX + Cd over [16..32, 0..16)
+            reg ALPHA_1 0x0000_00C0_0000_0064
+            reg RGBAQ 0x3F800000_6030C090
+            reg XYZ2 0x00000080_0000_0100
+            reg XYZ2 0x00000080_0100_0200
+
+            # H2: 2-pass ATE (ATST=GEQUAL, AREF=0x80) with AFAIL=RGB_ONLY (3), then ZB_ONLY (2), then FB_ONLY (1)
+            # Draw 1: A=0x40 fails ATE -> RGB_ONLY writes RGB=(0xE0,0x40,0x10), preserves old A=0x20 & Z=100
+            reg TEST_1 0x0003_C80D
+            reg PRIM 6
+            reg RGBAQ 0x3F800000_401040E0
+            reg XYZ2 0x00000200_0000_0200
+            reg XYZ2 0x00000200_0100_0300
+            # Draw 2: A=0x40 fails ATE -> ZB_ONLY (AFAIL=2) writes Z=300 over [36..44, 4..12)
+            reg TEST_1 0x0003_880D
+            reg RGBAQ 0x3F800000_40FFFFFF
+            reg XYZ2 0x0000012C_0040_0240
+            reg XYZ2 0x0000012C_00C0_02C0
+            # Draw 3: ZTST=GEQUAL, Z=200 over [32..48, 0..16): passes outside [36..44, 4..12) (Z=100), fails inside (Z=300)!
+            reg TEST_1 0x0007_0000
+            reg RGBAQ 0x3F800000_8011DD55
+            reg XYZ2 0x000000C8_0000_0200
+            reg XYZ2 0x000000C8_0100_0300
+
+            # H3a: Self-overlapping DATE flip on [48..64, 0..16):
+            #   First flip alpha bit 7 ON for [52..60, 4..12), then draw DATE(DATM=1) over [48..64, 0..16).
+            reg TEST_1 0x0003_0000
+            reg RGBAQ 0x3F800000_80556677
+            reg XYZ2 0x00000064_0040_0340
+            reg XYZ2 0x00000064_00C0_03C0
+            reg TEST_1 0x0003_C000
+            reg RGBAQ 0x3F800000_10AABBCC
+            reg XYZ2 0x00000064_0000_0300
+            reg XYZ2 0x00000064_0100_0400
+
+            # H3b: PSMCT24 mode on FBP=0 over [48..64, 16..32):
+            #   Write bit-31 (alpha=0x80) via PSMCT32 on [52..60, 20..28), then switch to PSMCT24
+            #   and test DATE(DATM=1) + ALPHA C=Ad (=0x80 per G-025) over [48..64, 16..32).
+            reg TEST_1 0x0003_0000
+            reg RGBAQ 0x3F800000_80224466
+            reg XYZ2 0x00000064_0140_0340
+            reg XYZ2 0x00000064_01C0_03C0
+            reg FRAME_1 0x0000_0000_0101_0000
+            reg TEST_1 0x0003_C000
+            reg ALPHA_1 0x0000_0000_0000_0054
+            reg PRIM 0x0046
+            reg RGBAQ 0x3F800000_40EE8822
+            reg XYZ2 0x00000064_0100_0300
+            reg XYZ2 0x00000064_0200_0400
+
+            # G-023: Flat-shaded (IIP=0, FGE=1) triangle over [0..32, 16..32) with varying per-vertex fog!
+            reg FRAME_1 0x0000_0000_0001_0000
+            reg TEST_1 0x0003_0000
+            reg FOGCOL 0x00E04020
+            reg PRIM 0x0023
+            reg RGBAQ 0x3F800000_802080E0
+            reg XYZF2 0x00000064_0100_0000
+            reg XYZF2 0x80000064_0100_0200
+            reg XYZF2 0xFF000064_0200_0100
+        ";
+        assert_gsp_matches_sw(script, "H1/H2/H3/G-023 hazards");
+    }
+
+    #[test]
+    fn gpu_channel_shuffles_psmt8_psmt8h_psmct16_and_self_sample_match_sw_with_zero_cpu_readbacks()
+    {
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        // Build a 64x32 PSMCT32 render target at FBP=10 (TBP=0x140) with a rich Gouraud gradient,
+        // upload a non-trivial 256-entry PSMCT32 CLUT at CBP=0x280, then perform:
+        // 1) 8 vertical strips (8 px wide) sampling FBP=10 as PSMT8 (TBW=1, TBP=0x140) -> FBP=0 [0..64, 0..8)
+        // 2) 4 vertical strips (16 px wide) sampling FBP=10 as PSMCT16 (TBW=1, TBP=0x140, TEXA) -> FBP=0 [0..64, 8..16)
+        // 3) Fullscreen PSMT8H (TBW=1, TBP=0x140) extracting Alpha channel -> FBP=0 [0..64, 16..24)
+        // 4) Self-sample PSMT8H (`src_fbp == dst_fbp == 0`) -> FBP=0 [0..64, 24..32)
+        // Assert: 0 diff pixels vs SW, 0 CPU RT readbacks, and >= 3 folded shuffles!
+        let mut script = String::from(
+            "\
+            surface 0 1 PSMCT32 64 32
+            reg PRMODECONT 1
+            reg XYOFFSET_1 0
+            reg SCISSOR_1 0x001F_0000_003F_0000
+            reg ZBUF_1 0x0000_0001_0000_0030
+            reg TEST_1 0x0003_0000
+            reg TEX1_1 0
+            reg CLAMP_1 0x5
+            reg TEXA 0x0000_0090_0000_8030
+
+            # Upload 256-entry PSMCT32 CLUT (16x16 = 64 QWC) at DBP=0x280, DBW=1
+            reg BITBLTBUF 0x0001_0280_0000_0000
+            reg TRXPOS 0
+            reg TRXREG 0x0000_0010_0000_0010
+            reg TRXDIR 0
+            ",
+        );
+        for i in (0..256u32).step_by(2) {
+            let entry = |idx: u32| -> u32 {
+                let r = (idx.wrapping_mul(3) ^ 0x5A) & 0xFF;
+                let g = (255 - idx) & 0xFF;
+                let b = (idx.wrapping_mul(7).wrapping_add(19)) & 0xFF;
+                let a = (idx >> 1) & 0xFF;
+                (a << 24) | (b << 16) | (g << 8) | r
+            };
+            let lo = u64::from(entry(i));
+            let hi = u64::from(entry(i + 1));
+            script.push_str(&format!("reg HWREG 0x{:016X}\n", (hi << 32) | lo));
+        }
+        // Render gradient into FBP=10 (64x32 PSMCT32)
+        script.push_str(
+            "\
+            reg FRAME_1 0x0000_0000_0001_000A
+            reg PRIM 0x000B
+            reg RGBAQ 0x3F800000_10FF2010
+            reg XYZ2 0x0000_0000
+            reg RGBAQ 0x3F800000_7010FF40
+            reg XYZ2 0x0000_0400
+            reg RGBAQ 0x3F800000_E04010FF
+            reg XYZ2 0x0200_0000
+            reg RGBAQ 0x3F800000_C0FFE030
+            reg XYZ2 0x0200_0400
+
+            # Switch destination to FBP=0 (64x32 PSMCT32)
+            reg FRAME_1 0x0000_0000_0001_0000
+            ",
+        );
+
+        // 1) PSMT8 (PSM=0x13) with CBP=0x280, CPSM=0, CSM=0, CLD=1, 128x64 (TW=7, TH=6), Decal, TCC=1
+        //    8 vertical 8-px strips -> FBP=0 [0..64, 0..8)
+        let tex0_t8: u64 = 0x140
+            | (1u64 << 14)
+            | (0x13u64 << 20)
+            | (7u64 << 26)
+            | (6u64 << 30)
+            | (1u64 << 34)
+            | (1u64 << 35)
+            | (0x280u64 << 37)
+            | (1u64 << 61);
+        script.push_str(&format!(
+            "reg TEX0_1 0x{tex0_t8:016X}\nreg PRIM 0x0116\nreg RGBAQ 0x3F800000_80808080\n"
+        ));
+        for s in 0..8u32 {
+            let x0 = s * 8;
+            let x1 = x0 + 8;
+            let u0 = s * 16;
+            let u1 = u0 + 8;
+            script.push_str(&format!(
+                "reg UV 0x{:08X}\nreg XYZ2 0x{:08X}\nreg UV 0x{:08X}\nreg XYZ2 0x{:08X}\n",
+                u0 * 16,
+                x0 * 16,
+                (8 * 16) << 16 | (u1 * 16),
+                (8 * 16) << 16 | (x1 * 16),
+            ));
+        }
+
+        // 2) PSMCT16 (PSM=0x02), 64x64 (TW=6, TH=6), Decal, TCC=1
+        //    4 vertical 16-px strips -> FBP=0 [0..64, 8..16)
+        let tex0_16: u64 = 0x140
+            | (1u64 << 14)
+            | (0x02u64 << 20)
+            | (6u64 << 26)
+            | (6u64 << 30)
+            | (1u64 << 34)
+            | (1u64 << 35);
+        script.push_str(&format!("reg TEX0_1 0x{tex0_16:016X}\n"));
+        for s in 0..4u32 {
+            let x0 = s * 16;
+            let x1 = x0 + 16;
+            script.push_str(&format!(
+                "reg UV 0x{:08X}\nreg XYZ2 0x{:08X}\nreg UV 0x{:08X}\nreg XYZ2 0x{:08X}\n",
+                (8 * 16) << 16 | (x0 * 16),
+                (8 * 16) << 16 | (x0 * 16),
+                (16 * 16) << 16 | (x1 * 16),
+                (16 * 16) << 16 | (x1 * 16),
+            ));
+        }
+
+        // 3) PSMT8H (PSM=0x1B) from FBP=10 (TBP=0x140), 64x32 (TW=6, TH=5) -> FBP=0 [0..64, 16..24)
+        let tex0_8h: u64 = 0x140
+            | (1u64 << 14)
+            | (0x1Bu64 << 20)
+            | (6u64 << 26)
+            | (5u64 << 30)
+            | (1u64 << 34)
+            | (1u64 << 35)
+            | (0x280u64 << 37)
+            | (1u64 << 61);
+        script.push_str(&format!(
+            "reg TEX0_1 0x{tex0_8h:016X}\n\
+             reg UV 0x{:08X}\nreg XYZ2 0x{:08X}\nreg UV 0x{:08X}\nreg XYZ2 0x{:08X}\n",
+            0u32,
+            (16 * 16) << 16,
+            (8 * 16) << 16 | (64 * 16),
+            (24 * 16) << 16 | (64 * 16),
+        ));
+
+        // 4) Self-sample PSMT8H (`src_fbp == dst_fbp == 0`, TBP=0x000) reading [0..64, 0..8) -> [0..64, 24..32)
+        let tex0_self_8h: u64 = (1u64 << 14)
+            | (0x1Bu64 << 20)
+            | (6u64 << 26)
+            | (5u64 << 30)
+            | (1u64 << 34)
+            | (1u64 << 35)
+            | (0x280u64 << 37)
+            | (1u64 << 61);
+        script.push_str(&format!(
+            "reg TEX0_1 0x{tex0_self_8h:016X}\n\
+             reg UV 0x{:08X}\nreg XYZ2 0x{:08X}\nreg UV 0x{:08X}\nreg XYZ2 0x{:08X}\n",
+            0u32,
+            (24 * 16) << 16,
+            (8 * 16) << 16 | (64 * 16),
+            (32 * 16) << 16 | (64 * 16),
+        ));
+
+        execute_gsp_script_backend(&mut sw, &script).expect("sw shuffle");
+        execute_gsp_script_backend(&mut vk, &script).expect("vk shuffle");
+        vk.flush();
+
+        if let GsBackend::Vulkan(ref v) = vk {
+            let st = v.tex_cache_stats();
+            assert_eq!(
+                st.cpu_rt_readbacks, 0,
+                "GPU Channel Shuffles must perform 0 CPU RT readbacks, got {}",
+                st.cpu_rt_readbacks
+            );
+            assert!(
+                st.channel_shuffles_folded >= 4,
+                "expected >= 4 folded channel shuffles (PSMT8 + PSMCT16 + PSMT8H + self-8H), got {}",
+                st.channel_shuffles_folded
+            );
+            assert!(
+                st.channel_shuffle_strips >= 14,
+                "expected >= 14 shuffle strips (8 + 4 + 1 + 1), got {}",
+                st.channel_shuffle_strips
+            );
+        }
+
+        let px_sw = sw
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("sw");
+        let px_vk = vk
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("vk");
+        assert_eq!(
+            px_sw, px_vk,
+            "GPU Channel Shuffles (PSMT8, PSMCT16, PSMT8H, self-sample) must match SW GS bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn vulkan_pcrtc_readout_matches_sw_across_circuits_merge_modes_formats_and_interlace() {
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        // Render two distinct surfaces:
+        // - FBP=0 (64x32 PSMCT32): gradient with varying alpha (for MMOD=0 per-pixel alpha merge)
+        // - FBP=8 (64x32 PSMCT16): solid RGB5551 sprite + CPU-uploaded corner
+        let setup = "\
+            reg PRMODECONT 1
+            reg XYOFFSET_1 0
+            reg SCISSOR_1 0x001F_0000_003F_0000
+            reg ZBUF_1 0x0000_0001_0000_0030
+            reg TEST_1 0x0003_0000
+
+            # FBP=0 PSMCT32 gradient
+            reg FRAME_1 0x0000_0000_0001_0000
+            reg PRIM 0x000B
+            reg RGBAQ 0x3F800000_201040F0
+            reg XYZ2 0x0000_0000
+            reg RGBAQ 0x3F800000_60F02010
+            reg XYZ2 0x0000_0400
+            reg RGBAQ 0x3F800000_8010F030
+            reg XYZ2 0x0200_0000
+            reg RGBAQ 0x3F800000_40E0C020
+            reg XYZ2 0x0200_0400
+
+            # FBP=8 PSMCT16 sprite
+            reg FRAME_1 0x0000_0000_0201_0008
+            reg PRIM 6
+            reg RGBAQ 0x3F800000_8030A0E0
+            reg XYZ2 0x0000_0000
+            reg XYZ2 0x0200_0400
+        ";
+        execute_gsp_script_backend(&mut sw, setup).expect("sw setup");
+        execute_gsp_script_backend(&mut vk, setup).expect("vk setup");
+
+        let write_priv = |sw: &mut GsBackend, vk: &mut GsBackend, off: u32, val: u64| {
+            sw.write_privileged_display(off, val);
+            vk.write_privileged_display(off, val);
+        };
+
+        // Helper to pack DISPLAY1/2 (DX, DY, MAGH, MAGV, DW, DH).
+        let pack_disp = |dx: u64, dy: u64, magh: u64, magv: u64, dw: u64, dh: u64| -> u64 {
+            dx | (dy << 12) | (magh << 23) | (magv << 27) | (dw << 32) | (dh << 44)
+        };
+        // Helper to pack DISPFB1/2 (FBP, FBW, PSM, DBX, DBY).
+        let pack_dispfb = |fbp: u64, fbw: u64, psm: u64, dbx: u64, dby: u64| -> u64 {
+            fbp | (fbw << 9) | (psm << 15) | (dbx << 32) | (dby << 43)
+        };
+
+        write_priv(&mut sw, &mut vk, 0x00E0, 0x0033_2211); // BGCOLOR R=0x11, G=0x22, B=0x33
+        write_priv(&mut sw, &mut vk, 0x0070, pack_dispfb(0, 1, 0, 0, 0)); // DISPFB1: FBP=0, FBW=1, PSMCT32
+        write_priv(&mut sw, &mut vk, 0x0080, pack_disp(0, 0, 0, 0, 31, 15)); // DISPLAY1: 32x16
+        write_priv(&mut sw, &mut vk, 0x0090, pack_dispfb(8, 1, 2, 4, 2)); // DISPFB2: FBP=8, FBW=1, PSMCT16, DBX=4, DBY=2
+        write_priv(&mut sw, &mut vk, 0x00A0, pack_disp(8, 4, 0, 0, 31, 15)); // DISPLAY2: offset (8,4), 32x16
+
+        let cases: &[(u64, u64, VsyncField, &str)] = &[
+            (0x0001, 0x0, VsyncField::Even, "EN1-only progressive"),
+            (
+                0x0002,
+                0x0,
+                VsyncField::Even,
+                "EN2-only PSMCT16 progressive",
+            ),
+            (
+                (0x40u64 << 8) | 0x0003,
+                0x0,
+                VsyncField::Even,
+                "EN1+EN2 MMOD=0 (alpha1) SLBG=0",
+            ),
+            (
+                (0x40u64 << 8) | (1 << 6) | 0x0003,
+                0x0,
+                VsyncField::Even,
+                "EN1+EN2 MMOD=1 (ALP=0x40) SLBG=0",
+            ),
+            (
+                (0x60u64 << 8) | (1 << 7) | (1 << 6) | 0x0003,
+                0x0,
+                VsyncField::Even,
+                "EN1+EN2 MMOD=1 SLBG=1 (BGCOLOR)",
+            ),
+            (0x0001, 0x1, VsyncField::Odd, "EN1 INT=1 FFMD=0 (Field) Odd"),
+            (
+                0x0003,
+                0x3,
+                VsyncField::Odd,
+                "EN1+EN2 INT=1 FFMD=1 (Frame) Odd",
+            ),
+        ];
+
+        for &(pmode, smode2, field, label) in cases {
+            write_priv(&mut sw, &mut vk, 0x0000, pmode);
+            write_priv(&mut sw, &mut vk, 0x0020, smode2);
+            let f_sw = sw.readout_pcrtc_frame(field);
+            let f_vk = vk.readout_pcrtc_frame(field);
+            assert_eq!(f_sw, f_vk, "PCRTC mismatch on case: {label}");
         }
     }
 }

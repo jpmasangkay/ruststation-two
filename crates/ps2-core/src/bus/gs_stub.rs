@@ -32,7 +32,9 @@ use crate::bus::intc::{EeIntc, IntcFlags};
 use crate::mtgs::{MtgsHandle, MtgsStats, MtgsSyncReason};
 use ps2_common::Reg128;
 pub use ps2_gs::gs_reg;
-use ps2_gs::{GsBackend, PcrtFrame, VsyncField};
+use ps2_gs::{
+    readout_sw_surface_rgba8, BlendAccuracy, GsBackend, PcrtFrame, PixelFormat, VsyncField,
+};
 
 /// Default read-only `REV` (`0x1B`) and `ID` (`0x55`) plus `FIFO = Empty` (`1 << 14`) in `GS_CSR`
 /// (`ps2sdk` `ee/libgs/include/libgs.h`, `SEARCH-ONLY`/`GUESS`).
@@ -162,6 +164,13 @@ impl GsPrivilegedStub {
         Ok(())
     }
 
+    /// Spawn and attach Thread 3 (`MTGS`) backed by headless Vulkan 1.1 with explicit [`BlendAccuracy`].
+    pub fn attach_mtgs_vulkan(&mut self, accuracy: BlendAccuracy) -> Result<(), String> {
+        let backend = GsBackend::new_vulkan_with_accuracy(accuracy).map_err(|e| e.to_string())?;
+        self.attach_mtgs_with_backend(backend)
+            .map_err(|e| e.to_string())
+    }
+
     /// Return `true` when Thread 3 (`MTGS`) is currently attached.
     #[inline(always)]
     pub const fn is_mtgs_active(&self) -> bool {
@@ -224,6 +233,23 @@ impl GsPrivilegedStub {
             mtgs.present_frame(field)
         } else {
             self.core.readout_pcrtc_frame(field)
+        }
+    }
+
+    /// Read an RGBA8 surface rectangle from the active GS backend (via `MTGS` if attached).
+    pub fn readout_surface_rgba8(
+        &mut self,
+        bp_blocks: u32,
+        bw: u32,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(ref mut mtgs) = self.mtgs {
+            mtgs.readout_surface_rgba8(bp_blocks, bw, format, width, height)
+        } else {
+            readout_sw_surface_rgba8(&self.core, bp_blocks, bw, format, width, height)
+                .map_err(|e| e.to_string())
         }
     }
 

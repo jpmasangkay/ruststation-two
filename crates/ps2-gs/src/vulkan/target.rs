@@ -13,6 +13,111 @@ use crate::vram::{PageMask, PixelFormat};
 use super::context::VulkanContext;
 use super::VulkanGsError;
 
+/// Lazily allocated GPU-only snapshot mirror of a [`ColorTarget`] used by the Accurate
+/// Destination-Feedback path (`DATE`, `C=Ad`, `PABE`, `COLCLAMP=0`, bitwise `FBMSK`, `PSMCT16`
+/// blending) and self-sampling Channel Shuffles (`src_fbp == dst_fbp`).
+pub struct FeedbackCopy {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub allocation: Option<Allocation>,
+    pub width: u32,
+    pub height: u32,
+    pub initialized: bool,
+}
+
+impl FeedbackCopy {
+    pub fn new(ctx: &mut VulkanContext, width: u32, height: u32) -> Result<Self, VulkanGsError> {
+        debug_assert!(width > 0 && height > 0);
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        // SAFETY: `ctx.device` is valid and `width/height > 0`.
+        let image = unsafe { ctx.device.create_image(&image_info, None) }
+            .map_err(|err| VulkanGsError::VkCall("vkCreateImage(feedback)", err))?;
+        // SAFETY: `image` belongs to `ctx.device`.
+        let reqs = unsafe { ctx.device.get_image_memory_requirements(image) };
+        let alloc = ctx
+            .allocator_mut()?
+            .allocate(&AllocationCreateDesc {
+                name: "ps2_gs_feedback_copy",
+                requirements: reqs,
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+            .map_err(|err| {
+                // SAFETY: Clean up `image` on allocation failure.
+                unsafe { ctx.device.destroy_image(image, None) };
+                VulkanGsError::Allocation(err.to_string())
+            })?;
+        // SAFETY: `alloc` satisfies `reqs` and remains owned until `destroy()`.
+        if let Err(err) = unsafe {
+            ctx.device
+                .bind_image_memory(image, alloc.memory(), alloc.offset())
+        } {
+            let _ = ctx.allocator_mut().and_then(|a| {
+                a.free(alloc)
+                    .map_err(|e| VulkanGsError::Allocation(e.to_string()))
+            });
+            // SAFETY: Clean up `image` on bind failure.
+            unsafe { ctx.device.destroy_image(image, None) };
+            return Err(VulkanGsError::VkCall("vkBindImageMemory(feedback)", err));
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(color_subresource_range());
+        // SAFETY: `image` is bound to valid device memory.
+        let view = match unsafe { ctx.device.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = ctx.allocator_mut().and_then(|a| {
+                    a.free(alloc)
+                        .map_err(|e| VulkanGsError::Allocation(e.to_string()))
+                });
+                // SAFETY: Clean up `image` on view failure.
+                unsafe { ctx.device.destroy_image(image, None) };
+                return Err(VulkanGsError::VkCall("vkCreateImageView(feedback)", err));
+            }
+        };
+        Ok(Self {
+            image,
+            view,
+            allocation: Some(alloc),
+            width,
+            height,
+            initialized: false,
+        })
+    }
+
+    pub fn destroy(&mut self, ctx: &mut VulkanContext) {
+        // SAFETY: Caller guarantees GPU is idle before freeing feedback view/image/memory.
+        unsafe {
+            ctx.device.destroy_image_view(self.view, None);
+            ctx.device.destroy_image(self.image, None);
+        }
+        if let Some(alloc) = self.allocation.take() {
+            if let Ok(allocator) = ctx.allocator_mut() {
+                let _ = allocator.free(alloc);
+            }
+        }
+    }
+}
+
 /// Offscreen `VK_FORMAT_R8G8B8A8_UNORM` color target corresponding to a PS2 GS `FBP`.
 pub struct ColorTarget {
     pub image: vk::Image,
@@ -28,6 +133,8 @@ pub struct ColorTarget {
     pub has_32bit_alpha: bool,
     /// Page footprint currently GPU-dirty on this target.
     pub dirty_pages: PageMask,
+    /// Lazily allocated destination snapshot mirror (`0` VRAM until feedback or self-shuffle runs).
+    pub feedback_copy: Option<FeedbackCopy>,
 }
 
 impl ColorTarget {
@@ -53,6 +160,7 @@ impl ColorTarget {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::SAMPLED
                     | vk::ImageUsageFlags::TRANSFER_SRC
                     | vk::ImageUsageFlags::TRANSFER_DST,
             )
@@ -123,12 +231,195 @@ impl ColorTarget {
             fb_psm,
             has_32bit_alpha: false,
             dirty_pages: PageMask::EMPTY,
+            feedback_copy: None,
         };
         if let Err(err) = target.clear_to_zero(ctx) {
             target.destroy(ctx);
             return Err(err);
         }
         Ok(target)
+    }
+
+    /// Lazily allocate (or resize) the matching-dimensions GPU-only [`FeedbackCopy`] snapshot image.
+    pub fn ensure_feedback_copy(
+        &mut self,
+        ctx: &mut VulkanContext,
+    ) -> Result<vk::ImageView, VulkanGsError> {
+        let needs_new = match &self.feedback_copy {
+            Some(fc) => fc.width != self.width || fc.height != self.height,
+            None => true,
+        };
+        if needs_new {
+            if let Some(mut old) = self.feedback_copy.take() {
+                old.destroy(ctx);
+            }
+            self.feedback_copy = Some(FeedbackCopy::new(ctx, self.width, self.height)?);
+        }
+        let view = self
+            .feedback_copy
+            .as_ref()
+            .ok_or_else(|| VulkanGsError::Allocation("feedback copy missing".to_owned()))?
+            .view;
+        Ok(view)
+    }
+
+    /// Record a GPU-only `vkCmdCopyImage` of inclusive `bbox` (or full image on first initialization)
+    /// from `self.image` (`COLOR_ATTACHMENT_OPTIMAL`) into `feedback_copy` (`SHADER_READ_ONLY_OPTIMAL`).
+    ///
+    /// Leaves `self.image` back in `COLOR_ATTACHMENT_OPTIMAL` and `feedback_copy` in
+    /// `SHADER_READ_ONLY_OPTIMAL`. Must be called OUTSIDE any active render pass.
+    pub fn cmd_copy_bbox_to_feedback(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        bbox: [u32; 4],
+    ) {
+        let Some(ref mut fb) = self.feedback_copy else {
+            return;
+        };
+        let (x0, y0, copy_w, copy_h, old_fb_layout, src_fb_stage, src_fb_access) =
+            if !fb.initialized {
+                (
+                    0u32,
+                    0u32,
+                    self.width,
+                    self.height,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::AccessFlags::empty(),
+                )
+            } else {
+                let x0 = bbox[0].min(self.width.saturating_sub(1));
+                let y0 = bbox[1].min(self.height.saturating_sub(1));
+                let x1 = bbox[2].min(self.width.saturating_sub(1));
+                let y1 = bbox[3].min(self.height.saturating_sub(1));
+                if x0 > x1 || y0 > y1 {
+                    return;
+                }
+                (
+                    x0,
+                    y0,
+                    x1 - x0 + 1,
+                    y1 - y0 + 1,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::SHADER_READ,
+                )
+            };
+
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::TRANSFER_READ,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        cmd_image_barrier(
+            device,
+            cmd,
+            fb.image,
+            vk::ImageAspectFlags::COLOR,
+            old_fb_layout,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            src_fb_access,
+            vk::AccessFlags::TRANSFER_WRITE,
+            src_fb_stage,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        let region = vk::ImageCopy::default()
+            .src_subresource(color_subresource_layers())
+            .src_offset(vk::Offset3D {
+                x: x0 as i32,
+                y: y0 as i32,
+                z: 0,
+            })
+            .dst_subresource(color_subresource_layers())
+            .dst_offset(vk::Offset3D {
+                x: x0 as i32,
+                y: y0 as i32,
+                z: 0,
+            })
+            .extent(vk::Extent3D {
+                width: copy_w,
+                height: copy_h,
+                depth: 1,
+            });
+        // SAFETY: `self.image` and `fb.image` are distinct images of equal size in transfer layouts
+        // and `[x0..x0+copy_w, y0..y0+copy_h]` lies strictly within `width x height`.
+        unsafe {
+            device.cmd_copy_image(
+                cmd,
+                self.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                fb.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::AccessFlags::TRANSFER_READ,
+            vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        );
+        cmd_image_barrier(
+            device,
+            cmd,
+            fb.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::SHADER_READ,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+        );
+        fb.initialized = true;
+    }
+
+    /// Transition `self.image` from `COLOR_ATTACHMENT_OPTIMAL` to `SHADER_READ_ONLY_OPTIMAL`
+    /// outside a render pass for zero-copy `src_fbp != dst_fbp` Channel Shuffle sampling (Guardrail #3).
+    pub fn cmd_transition_to_shader_read(&self, device: &ash::Device, cmd: vk::CommandBuffer) {
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::SHADER_READ,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+        );
+    }
+
+    /// Transition `self.image` back from `SHADER_READ_ONLY_OPTIMAL` to `COLOR_ATTACHMENT_OPTIMAL`
+    /// after a Channel Shuffle render pass completes (Guardrail #3).
+    pub fn cmd_transition_from_shader_read(&self, device: &ash::Device, cmd: vk::CommandBuffer) {
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::AccessFlags::SHADER_READ,
+            vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        );
     }
 
     /// Record a copy from a `CpuToGpu` staging buffer into `[dst_x..dst_x+copy_w, dst_y..dst_y+copy_h)`
@@ -312,6 +603,9 @@ impl ColorTarget {
     }
 
     pub fn destroy(&mut self, ctx: &mut VulkanContext) {
+        if let Some(mut fb) = self.feedback_copy.take() {
+            fb.destroy(ctx);
+        }
         // SAFETY: Caller ensures GPU is idle (`submit_and_wait` or `device_wait_idle`) before
         // destroying views, images, and freeing backing memory.
         unsafe {

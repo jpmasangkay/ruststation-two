@@ -152,7 +152,7 @@ fn sample_circuit_rgba(
 }
 
 #[inline(always)]
-fn merge_rgb_with_alpha(rc1: [u8; 3], secondary: [u8; 3], alpha_raw: u8) -> [u8; 3] {
+pub(crate) fn merge_rgb_with_alpha(rc1: [u8; 3], secondary: [u8; 3], alpha_raw: u8) -> [u8; 3] {
     // PS2 GS `0x80 = 1.0` saturation (`Play! GSH_VulkanPresent.cpp:175`, `FETCHED`; `G-016` / `G-036`).
     let w = u32::from(alpha_raw.min(0x80));
     let inv_w = 128 - w;
@@ -161,6 +161,88 @@ fn merge_rgb_with_alpha(rc1: [u8; 3], secondary: [u8; 3], alpha_raw: u8) -> [u8;
         ((u32::from(rc1[1]) * w + u32::from(secondary[1]) * inv_w) >> 7) as u8,
         ((u32::from(rc1[2]) * w + u32::from(secondary[2]) * inv_w) >> 7) as u8,
     ]
+}
+
+/// Active PCRTC circuit geometry & composite output dimensions shared by SW & Vulkan scanout.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PcrtDisplayLayout {
+    pub rect1: Option<PcrtCircuitRect>,
+    pub rect2: Option<PcrtCircuitRect>,
+    pub base_x: u32,
+    pub base_y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub interlaced_field: bool,
+}
+
+/// Derive active circuit rects and combined display bounds from `priv_display`.
+pub(crate) const fn resolve_display_layout(
+    priv_display: &PrivilegedDisplayRegs,
+) -> Option<PcrtDisplayLayout> {
+    let pmode = priv_display.pmode;
+    let smode2 = priv_display.smode2;
+    let interlaced_field = smode2.interlaced() && !smode2.ffmd();
+
+    let rect1 = if pmode.en1() {
+        circuit_rect(priv_display.display1, smode2)
+    } else {
+        None
+    };
+    let rect2 = if pmode.en2() {
+        circuit_rect(priv_display.display2, smode2)
+    } else {
+        None
+    };
+
+    let (base_x, base_y, width, height) = match (rect1, rect2) {
+        (None, None) => return None,
+        (Some(r1), None) => (r1.x, r1.y, r1.width, r1.height),
+        (None, Some(r2)) => (r2.x, r2.y, r2.width, r2.height),
+        (Some(r1), Some(r2)) => {
+            let bx = if r1.x < r2.x { r1.x } else { r2.x };
+            let by = if r1.y < r2.y { r1.y } else { r2.y };
+            let r1_max_x = r1.x.saturating_add(r1.width);
+            let r2_max_x = r2.x.saturating_add(r2.width);
+            let max_x = if r1_max_x > r2_max_x {
+                r1_max_x
+            } else {
+                r2_max_x
+            };
+            let r1_max_y = r1.y.saturating_add(r1.height);
+            let r2_max_y = r2.y.saturating_add(r2.height);
+            let max_y = if r1_max_y > r2_max_y {
+                r1_max_y
+            } else {
+                r2_max_y
+            };
+            let w_raw = max_x.saturating_sub(bx);
+            let h_raw = max_y.saturating_sub(by);
+            let w = if w_raw > MAX_PCRTC_WIDTH {
+                MAX_PCRTC_WIDTH
+            } else {
+                w_raw
+            };
+            let h = if h_raw > MAX_PCRTC_HEIGHT {
+                MAX_PCRTC_HEIGHT
+            } else {
+                h_raw
+            };
+            if w == 0 || h == 0 {
+                return None;
+            }
+            (bx, by, w, h)
+        }
+    };
+
+    Some(PcrtDisplayLayout {
+        rect1,
+        rect2,
+        base_x,
+        base_y,
+        width,
+        height,
+        interlaced_field,
+    })
 }
 
 /// Return `true` when at least one PCRTC read circuit (`EN1` or `EN2`) is enabled with non-zero
@@ -184,42 +266,16 @@ pub fn readout_frame(
     field: VsyncField,
 ) -> Option<PcrtFrame> {
     let pmode = priv_display.pmode;
-    let smode2 = priv_display.smode2;
-    // `SMODE2.FFMD`: `0 = FIELD` (read every other line `ly * 2 + field`), `1 = FRAME` (read every line `ly`).
-    let interlaced_field = smode2.interlaced() && !smode2.ffmd();
-
-    let rect1 = if pmode.en1() {
-        circuit_rect(priv_display.display1, smode2)
-    } else {
-        None
-    };
-    let rect2 = if pmode.en2() {
-        circuit_rect(priv_display.display2, smode2)
-    } else {
-        None
-    };
-
-    let (base_x, base_y, width, height) = match (rect1, rect2) {
-        (None, None) => return None,
-        (Some(r1), None) => (r1.x, r1.y, r1.width, r1.height),
-        (None, Some(r2)) => (r2.x, r2.y, r2.width, r2.height),
-        (Some(r1), Some(r2)) => {
-            let bx = r1.x.min(r2.x);
-            let by = r1.y.min(r2.y);
-            let max_x =
-                r1.x.saturating_add(r1.width)
-                    .max(r2.x.saturating_add(r2.width));
-            let max_y =
-                r1.y.saturating_add(r1.height)
-                    .max(r2.y.saturating_add(r2.height));
-            let w = max_x.saturating_sub(bx).min(MAX_PCRTC_WIDTH);
-            let h = max_y.saturating_sub(by).min(MAX_PCRTC_HEIGHT);
-            if w == 0 || h == 0 {
-                return None;
-            }
-            (bx, by, w, h)
-        }
-    };
+    let layout = resolve_display_layout(priv_display)?;
+    let PcrtDisplayLayout {
+        rect1,
+        rect2,
+        base_x,
+        base_y,
+        width,
+        height,
+        interlaced_field,
+    } = layout;
 
     let total_bytes = (width as usize)
         .checked_mul(height as usize)?

@@ -1,26 +1,6 @@
-// Phase 4 Step 2 textured PS2 GS shader (WGSL -> SPIR-V 1.3 via naga, Vulkan 1.1 core).
+// Phase 4 Step 3 textured PS2 GS shader body (prefixed with `gs_frag_common.wgsl`).
 //
-// Matches `crates/ps2-gs/src/texture.rs` (`G-017`..`G-022`, `G-030`..`G-033`):
-// - 7 static `texture_2d<f32>` mip-level bindings (`@group(0) @binding(0..=6)`) accessed via
-//   `textureLoad` (`OpImageFetch`, zero Vulkan 1.2 descriptor indexing, zero VkSampler rounding).
-// - Screen-space linear interpolation (`@interpolate(linear)` with `clip_pos.w = 1.0`) and
-//   per-fragment `S/Q, T/Q` division (plus pre-divided linear `Sprite` `ST/Q` + constant `v1.q`).
-// - Exact integer `CLAMP_1/2` (4 modes + per-mip `>> level`), 4-bit `-0.5`-shifted post-CLUT
-//   bilinear (`>> 8` floor), exact `LOD = log2(1/|Q|) * 2^L + K` (`LOD <= 0.0 -> MMAG`),
-//   all 6 `MMIN` modes (`>> 4` trilinear floor), and integer `TFX 0..=3` x `TCC 0/1`.
-
-struct PushConstants {
-    rt_size: vec2<f32>,
-    half_pixel_offset: f32,
-    flags: u32,
-    tex_size_log2: vec2<u32>,
-    clamp_min: vec2<u32>,
-    clamp_max: vec2<u32>,
-    lod_k: f32,
-    sprite_q: f32,
-};
-
-var<immediate> pc: PushConstants;
+// 7 static `texture_2d<f32>` mip bindings (`@binding(0..=6)`) + `@binding(7) dst_snap`.
 
 @group(0) @binding(0) var tex_mip0: texture_2d<f32>;
 @group(0) @binding(1) var tex_mip1: texture_2d<f32>;
@@ -29,18 +9,21 @@ var<immediate> pc: PushConstants;
 @group(0) @binding(4) var tex_mip4: texture_2d<f32>;
 @group(0) @binding(5) var tex_mip5: texture_2d<f32>;
 @group(0) @binding(6) var tex_mip6: texture_2d<f32>;
+@group(0) @binding(7) var dst_snap: texture_2d<f32>;
 
 struct VsInput {
     @location(0) pos_xy: vec2<f32>,
     @location(1) z_ndc: f32,
     @location(2) rgba: vec4<f32>,
     @location(3) tex_stq: vec3<f32>,
+    @location(4) fog: f32,
 };
 
 struct VsOutput {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) color: vec4<f32>,
     @location(1) @interpolate(linear) tex_stq: vec3<f32>,
+    @location(2) @interpolate(linear) fog: f32,
 };
 
 @vertex
@@ -51,6 +34,7 @@ fn vs_main(in: VsInput) -> VsOutput {
     out.clip_pos = vec4<f32>(ndc.x, ndc.y, in.z_ndc, 1.0);
     out.color = in.rgba;
     out.tex_stq = in.tex_stq;
+    out.fog = in.fog;
     return out;
 }
 
@@ -72,20 +56,20 @@ fn to_fp4_clamped(tex_coord: f32) -> i32 {
 fn apply_clamp_coord(coord: i32, tex_size: u32, mode: u32, min_val: u32, max_val: u32) -> i32 {
     let mask = i32(tex_size) - 1;
     switch (mode & 3u) {
-        case 0u: { // REPEAT
+        case 0u: {
             return coord & mask;
         }
-        case 1u: { // CLAMP
+        case 1u: {
             return clamp(coord, 0, mask);
         }
-        case 2u: { // REGION_CLAMP (safe even if min_val > max_val, matching texture.rs)
+        case 2u: {
             let lo = i32(min_val);
             let hi = i32(max_val);
             let floor_lo = max(coord, lo);
             let clamped = min(hi, floor_lo);
             return clamped & mask;
         }
-        default: { // REGION_REPEAT
+        default: {
             return ((coord & i32(min_val)) | i32(max_val)) & mask;
         }
     }
@@ -180,8 +164,6 @@ fn sample_level_bilinear(lvl: u32, fst: u32, u_in: f32, v_in: f32) -> vec4<u32> 
         v_fp_l = to_fp4_clamped(v_in * f32(mip_h));
     }
 
-    // Signed i32 `-8` shift + arithmetic `>> 4u` / `& 15` match `div_euclid(16)` / `rem_euclid(16)`
-    // even across negative coordinates (e.g. `u_fp_l = 0 -> u_sh = -8 -> u0 = -1, uf = 8`).
     let u_sh: i32 = u_fp_l - 8;
     let v_sh: i32 = v_fp_l - 8;
     let u0: i32 = u_sh >> 4u;
@@ -280,21 +262,21 @@ fn sample_texture(fst: u32, u_in: f32, v_in: f32, q_lod: f32) -> vec4<u32> {
 
 fn apply_tfx(vc: vec4<u32>, tc: vec4<u32>, tfx: u32, tcc: u32) -> vec4<u32> {
     switch (tfx & 3u) {
-        case 0u: { // Modulate
+        case 0u: {
             let rgb = min((vc.rgb * tc.rgb) >> vec3<u32>(7u), vec3<u32>(255u));
             let a = select(vc.a, min((vc.a * tc.a) >> 7u, 255u), tcc != 0u);
             return vec4<u32>(rgb, a);
         }
-        case 1u: { // Decal
+        case 1u: {
             let a = select(vc.a, tc.a, tcc != 0u);
             return vec4<u32>(tc.rgb, a);
         }
-        case 2u: { // Highlight
+        case 2u: {
             let rgb = min(((vc.rgb * tc.rgb) >> vec3<u32>(7u)) + vec3<u32>(vc.a), vec3<u32>(255u));
             let a = select(vc.a, min(tc.a + vc.a, 255u), tcc != 0u);
             return vec4<u32>(rgb, a);
         }
-        default: { // Highlight2
+        default: {
             let rgb = min(((vc.rgb * tc.rgb) >> vec3<u32>(7u)) + vec3<u32>(vc.a), vec3<u32>(255u));
             let a = select(vc.a, tc.a, tcc != 0u);
             return vec4<u32>(rgb, a);
@@ -302,8 +284,7 @@ fn apply_tfx(vc: vec4<u32>, tc: vec4<u32>, tfx: u32, tcc: u32) -> vec4<u32> {
     }
 }
 
-@fragment
-fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
+fn tex_shade_source(in: VsOutput) -> vec4<u32> {
     let clamped_v = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
     let vc = vec4<u32>(floor(clamped_v * 255.0 + vec4<f32>(0.00004)));
 
@@ -331,6 +312,48 @@ fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
     let tc = sample_texture(fst, u_in, v_in, q_lod);
     let tfx = (pc.flags >> 3u) & 3u;
     let tcc = (pc.flags >> 2u) & 1u;
-    let out_u32 = apply_tfx(vc, tc, tfx, tcc);
-    return vec4<f32>(out_u32) * (1.0 / 255.0);
+    let tfx_rgba = apply_tfx(vc, tc, tfx, tcc);
+    let fog_rgb = frag_apply_fog(tfx_rgba.rgb, in.fog);
+    return vec4<u32>(fog_rgb, tfx_rgba.a);
+}
+
+@fragment
+fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
+    let px = u32(in.clip_pos.x);
+    let py = u32(in.clip_pos.y);
+    let src = tex_shade_source(in);
+    return frag_finish_single(src.rgb, src.a, px, py);
+}
+
+@fragment
+fn fs_main_discard(in: VsOutput) -> @location(0) vec4<f32> {
+    let px = u32(in.clip_pos.x);
+    let py = u32(in.clip_pos.y);
+    if (frag_scanmsk_rejects(py)) {
+        discard;
+    }
+    let src = tex_shade_source(in);
+    if (frag_ate_should_discard(src.a)) {
+        discard;
+    }
+    return frag_finish_single(src.rgb, src.a, px, py);
+}
+
+@fragment
+fn fs_main_feedback(in: VsOutput) -> @location(0) vec4<f32> {
+    let px = u32(in.clip_pos.x);
+    let py = u32(in.clip_pos.y);
+    if (frag_scanmsk_rejects(py)) {
+        discard;
+    }
+    let src = tex_shade_source(in);
+    if (frag_ate_should_discard(src.a)) {
+        discard;
+    }
+    let dst_f = textureLoad(dst_snap, vec2<i32>(i32(px), i32(py)), 0);
+    let dst_rgba = vec4<u32>(round(clamp(dst_f, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+    if (!frag_date_passed(dst_rgba.a)) {
+        discard;
+    }
+    return frag_finish_feedback_inner(src.rgb, src.a, dst_rgba, px, py);
 }

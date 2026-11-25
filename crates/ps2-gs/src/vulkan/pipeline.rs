@@ -1,24 +1,32 @@
-//! Render pass, descriptor set layout, 48-byte push constants, and bounded `GeomPipelineKey` cache.
+//! Render pass, 8-binding descriptor set layout, 72-byte push constants, dual-source &
+//! single-output shader modules, and bounded `GeomPipelineKey` cache.
+
+use std::ffi::CStr;
 
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use rustc_hash::FxHashMap;
 
-use crate::geometry::{DepthCompareOp, GeomPipelineKey, GeomTopology, GsGpuVertex, TexDrawState};
+use crate::geometry::{
+    DepthCompareOp, FragDrawState, FragShaderVariant, GeomPipelineKey, GeomTopology, GsGpuVertex,
+    HwBlendMode, ShuffleDrawState, TexDrawState,
+};
 
-use super::shaders::{compile_wgsl_to_spirv, GS_GEOM_WGSL, GS_TEX_WGSL};
+use super::shaders::{
+    compile_wgsl_to_spirv, compose_dualsrc_wgsl, compose_geom_wgsl, compose_shuffle_wgsl,
+    compose_tex_wgsl, GS_GEOM_BODY_WGSL, GS_SHUFFLE_BODY_WGSL, GS_TEX_BODY_WGSL,
+};
 use super::VulkanGsError;
 
-/// Number of static mip-level `SAMPLED_IMAGE` bindings in `@group(0)` (`0..=6`).
-pub const MIP_DESCRIPTOR_BINDINGS: u32 = 7;
+/// Total static `SAMPLED_IMAGE` bindings in `@group(0)` (`0..=6` mip/src/clut + `7` `dst_snap`).
+pub const TOTAL_DESCRIPTOR_BINDINGS: u32 = 8;
 
-/// Explicit upper bound on cached graphics pipelines (`2 topo * 4 depth * 2 write * 16 masks * 2 tex`).
-const MAX_CACHED_PIPELINES: usize = 512;
+/// Explicit upper bound on cached graphics pipelines.
+const MAX_CACHED_PIPELINES: usize = 2048;
 
-/// 48-byte push-constant block shared by `gs_geom.wgsl` and `gs_tex.wgsl` (`var<immediate> pc`).
+/// 72-byte push-constant block shared across all Phase 4 Step 3 shaders (`var<immediate> pc`).
 ///
-/// Fits comfortably inside Vulkan 1.1's guaranteed `128`-byte `maxPushConstantsSize` minimum,
-/// leaving `80` bytes of headroom for Phase 4 Step 3 fragment controls.
+/// Fits comfortably inside Vulkan 1.1's guaranteed `128`-byte `maxPushConstantsSize` minimum.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct GsPushConstants {
@@ -30,11 +38,17 @@ pub struct GsPushConstants {
     pub clamp_max: [u32; 2],
     pub lod_k: f32,
     pub sprite_q: f32,
+    pub frag_flags: u32,
+    pub fogcol: u32,
+    pub alpha_spec: u32,
+    pub fbmsk: u32,
+    pub dimx_lo: u32,
+    pub dimx_hi: u32,
 }
 
-// Compile-time ABI guard matching both `gs_geom.wgsl` and `gs_tex.wgsl` `struct PushConstants`.
+// Compile-time ABI guard matching `gs_frag_common.wgsl::PushConstants`.
 const _: () = {
-    assert!(core::mem::size_of::<GsPushConstants>() == 48);
+    assert!(core::mem::size_of::<GsPushConstants>() == 72);
     assert!(core::mem::align_of::<GsPushConstants>() == 4);
     assert!(core::mem::offset_of!(GsPushConstants, rt_size) == 0);
     assert!(core::mem::offset_of!(GsPushConstants, half_pixel_offset) == 8);
@@ -44,12 +58,61 @@ const _: () = {
     assert!(core::mem::offset_of!(GsPushConstants, clamp_max) == 32);
     assert!(core::mem::offset_of!(GsPushConstants, lod_k) == 40);
     assert!(core::mem::offset_of!(GsPushConstants, sprite_q) == 44);
+    assert!(core::mem::offset_of!(GsPushConstants, frag_flags) == 48);
+    assert!(core::mem::offset_of!(GsPushConstants, fogcol) == 52);
+    assert!(core::mem::offset_of!(GsPushConstants, alpha_spec) == 56);
+    assert!(core::mem::offset_of!(GsPushConstants, fbmsk) == 60);
+    assert!(core::mem::offset_of!(GsPushConstants, dimx_lo) == 64);
+    assert!(core::mem::offset_of!(GsPushConstants, dimx_hi) == 68);
 };
 
 impl GsPushConstants {
-    /// Construct push constants for a non-textured geometry draw.
     #[inline]
-    pub const fn non_textured(rt_w: u32, rt_h: u32) -> Self {
+    fn pack_frag(frag: FragDrawState) -> (u32, u32, u32, u32, u32, u32) {
+        let mut ff = 0u32;
+        ff |= u32::from(frag.fge);
+        ff |= u32::from(frag.scanmsk.msk() & 3) << 1;
+        ff |= u32::from(frag.test.ate()) << 3;
+        ff |= u32::from(frag.test.atst() & 7) << 4;
+        // Effective AFAIL: 16-bit `RGB_ONLY` already promoted to `FB_ONLY` (`G-024`).
+        let eff_afail = if frag.fb_kind == 2 && frag.test.afail() == 3 {
+            1u8
+        } else {
+            frag.test.afail() & 3
+        };
+        ff |= u32::from(eff_afail) << 7;
+        ff |= u32::from(frag.test.date()) << 9;
+        ff |= u32::from(frag.test.datm() & 1) << 10;
+        ff |= u32::from(frag.abe) << 11;
+        ff |= u32::from(frag.pabe) << 12;
+        ff |= u32::from(frag.dthe) << 13;
+        ff |= u32::from(frag.colclamp) << 14;
+        ff |= u32::from(frag.fba) << 15;
+        ff |= u32::from(frag.fb_kind & 3) << 16;
+        ff |= u32::from((frag.pass_mode as u8) & 7) << 18;
+        ff |= u32::from((frag.dual_src_submode as u8) & 7) << 21;
+        ff |= u32::from(frag.test.aref()) << 24;
+
+        let fogcol = u32::from(frag.fogcol.fcr())
+            | (u32::from(frag.fogcol.fcg()) << 8)
+            | (u32::from(frag.fogcol.fcb()) << 16);
+
+        let alpha_spec = u32::from(frag.alpha.a() & 3)
+            | (u32::from(frag.alpha.b() & 3) << 2)
+            | (u32::from(frag.alpha.c() & 3) << 4)
+            | (u32::from(frag.alpha.d() & 3) << 6)
+            | (u32::from(frag.alpha.fix()) << 8);
+
+        let dimx_lo = frag.dimx.0 as u32;
+        let dimx_hi = (frag.dimx.0 >> 32) as u32;
+
+        (ff, fogcol, alpha_spec, frag.fbmsk, dimx_lo, dimx_hi)
+    }
+
+    /// Construct push constants for a non-textured draw.
+    #[inline]
+    pub fn non_textured(rt_w: u32, rt_h: u32, frag: FragDrawState) -> Self {
+        let (frag_flags, fogcol, alpha_spec, fbmsk, dimx_lo, dimx_hi) = Self::pack_frag(frag);
         Self {
             rt_size: [rt_w as f32, rt_h as f32],
             half_pixel_offset: 0.5,
@@ -59,13 +122,25 @@ impl GsPushConstants {
             clamp_max: [0, 0],
             lod_k: 0.0,
             sprite_q: 1.0,
+            frag_flags,
+            fogcol,
+            alpha_spec,
+            fbmsk,
+            dimx_lo,
+            dimx_hi,
         }
     }
 
-    /// Construct push constants for a textured draw from [`TexDrawState`].
+    /// Construct push constants for a textured or Channel Shuffle draw.
     #[inline]
-    pub fn textured(rt_w: u32, rt_h: u32, tex: TexDrawState) -> Self {
-        let mut flags = 1u32; // bit 0: TME = 1
+    pub fn textured(
+        rt_w: u32,
+        rt_h: u32,
+        tex: TexDrawState,
+        frag: FragDrawState,
+        shuffle: Option<ShuffleDrawState>,
+    ) -> Self {
+        let mut flags = 1u32;
         flags |= u32::from(tex.fst) << 1;
         flags |= u32::from(tex.tex0.tcc()) << 2;
         flags |= u32::from(tex.tex0.tfx() & 0x3) << 3;
@@ -78,6 +153,20 @@ impl GsPushConstants {
         flags |= u32::from(tex.clamp.wmt() & 0x3) << 17;
         flags |= u32::from(tex.is_sprite_stq) << 19;
 
+        let lod_k = if let Some(shuf) = shuffle {
+            // Pack `TEXA` + `tex_tbw` + `src_fbw` + `mode` into unused `lod_k` (`MMIN <= 1`).
+            let extra = u32::from(shuf.texa.ta0())
+                | (u32::from(shuf.texa.ta1()) << 8)
+                | (u32::from(shuf.texa.aem()) << 16)
+                | ((shuf.tex_tbw & 0x3F) << 17)
+                | ((shuf.src_fbw & 0x3F) << 23)
+                | (u32::from((shuf.mode as u8) & 0x3) << 29);
+            f32::from_bits(extra)
+        } else {
+            f32::from(tex.tex1.k_raw()) / 16.0
+        };
+
+        let (frag_flags, fogcol, alpha_spec, fbmsk, dimx_lo, dimx_hi) = Self::pack_frag(frag);
         Self {
             rt_size: [rt_w as f32, rt_h as f32],
             half_pixel_offset: 0.5,
@@ -85,48 +174,147 @@ impl GsPushConstants {
             tex_size_log2: [tex.tex0.tw_log2().min(10), tex.tex0.th_log2().min(10)],
             clamp_min: [u32::from(tex.clamp.minu()), u32::from(tex.clamp.minv())],
             clamp_max: [u32::from(tex.clamp.maxu()), u32::from(tex.clamp.maxv())],
-            lod_k: f32::from(tex.tex1.k_raw()) / 16.0,
+            lod_k,
             sprite_q: f32::from_bits(tex.sprite_q_bits),
+            frag_flags,
+            fogcol,
+            alpha_spec,
+            fbmsk,
+            dimx_lo,
+            dimx_hi,
         }
     }
 }
 
-/// Owns the shared GS offscreen render pass, 7-binding mip descriptor set layout, pipeline layout,
-/// SPIR-V shader modules (`gs_geom` + `gs_tex`), and lazily specialized graphics pipelines.
+/// Owns the shared GS offscreen render pass, 8-binding descriptor set layout, pipeline layout,
+/// SPIR-V shader modules, and lazily specialized graphics pipelines.
 pub struct PipelineCache {
     pub render_pass: vk::RenderPass,
     pub tex_desc_set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     geom_shader_module: vk::ShaderModule,
     tex_shader_module: vk::ShaderModule,
+    shuffle_shader_module: vk::ShaderModule,
+    geom_dualsrc_module: Option<vk::ShaderModule>,
+    tex_dualsrc_module: Option<vk::ShaderModule>,
+    shuffle_dualsrc_module: Option<vk::ShaderModule>,
     pipelines: FxHashMap<GeomPipelineKey, vk::Pipeline>,
 }
 
-impl PipelineCache {
-    pub fn new(device: &ash::Device) -> Result<Self, VulkanGsError> {
-        let geom_spv = compile_wgsl_to_spirv(GS_GEOM_WGSL)?;
-        let geom_info = vk::ShaderModuleCreateInfo::default().code(&geom_spv);
-        // SAFETY: `geom_spv` is validated SPIR-V 1.3 produced by `naga`.
-        let geom_shader_module = unsafe { device.create_shader_module(&geom_info, None) }
-            .map_err(|err| VulkanGsError::VkCall("vkCreateShaderModule(geom)", err))?;
+fn create_module(
+    device: &ash::Device,
+    wgsl: &str,
+    dual_src: bool,
+    label: &'static str,
+) -> Result<vk::ShaderModule, VulkanGsError> {
+    let spv = compile_wgsl_to_spirv(wgsl, dual_src)?;
+    let info = vk::ShaderModuleCreateInfo::default().code(&spv);
+    // SAFETY: `spv` is validated SPIR-V 1.3 produced by `naga`.
+    unsafe { device.create_shader_module(&info, None) }
+        .map_err(|err| VulkanGsError::VkCall(label, err))
+}
 
-        let tex_spv = match compile_wgsl_to_spirv(GS_TEX_WGSL) {
-            Ok(w) => w,
-            Err(err) => {
-                // SAFETY: Clean up `geom_shader_module` on shader compile failure.
-                unsafe { device.destroy_shader_module(geom_shader_module, None) };
-                return Err(err);
+impl PipelineCache {
+    pub fn new(device: &ash::Device, dual_src_blend: bool) -> Result<Self, VulkanGsError> {
+        let mut created_modules: Vec<vk::ShaderModule> = Vec::with_capacity(6);
+        let cleanup_modules = |mods: &[vk::ShaderModule]| {
+            // SAFETY: Cleaning up shader modules created locally before returning an error.
+            unsafe {
+                for &m in mods {
+                    device.destroy_shader_module(m, None);
+                }
             }
         };
-        let tex_info = vk::ShaderModuleCreateInfo::default().code(&tex_spv);
-        // SAFETY: `tex_spv` is validated SPIR-V 1.3 produced by `naga`.
-        let tex_shader_module = match unsafe { device.create_shader_module(&tex_info, None) } {
-            Ok(m) => m,
-            Err(err) => {
-                // SAFETY: Clean up `geom_shader_module` on failure.
-                unsafe { device.destroy_shader_module(geom_shader_module, None) };
-                return Err(VulkanGsError::VkCall("vkCreateShaderModule(tex)", err));
+
+        let geom_shader_module = create_module(
+            device,
+            &compose_geom_wgsl(),
+            false,
+            "vkCreateShaderModule(geom)",
+        )?;
+        created_modules.push(geom_shader_module);
+
+        let tex_shader_module = match create_module(
+            device,
+            &compose_tex_wgsl(),
+            false,
+            "vkCreateShaderModule(tex)",
+        ) {
+            Ok(m) => {
+                created_modules.push(m);
+                m
             }
+            Err(e) => {
+                cleanup_modules(&created_modules);
+                return Err(e);
+            }
+        };
+
+        let shuffle_shader_module = match create_module(
+            device,
+            &compose_shuffle_wgsl(),
+            false,
+            "vkCreateShaderModule(shuffle)",
+        ) {
+            Ok(m) => {
+                created_modules.push(m);
+                m
+            }
+            Err(e) => {
+                cleanup_modules(&created_modules);
+                return Err(e);
+            }
+        };
+
+        let (geom_dualsrc_module, tex_dualsrc_module, shuffle_dualsrc_module) = if dual_src_blend {
+            let g = match create_module(
+                device,
+                &compose_dualsrc_wgsl(GS_GEOM_BODY_WGSL, "geom_shade_source"),
+                true,
+                "vkCreateShaderModule(geom_dualsrc)",
+            ) {
+                Ok(m) => {
+                    created_modules.push(m);
+                    m
+                }
+                Err(e) => {
+                    cleanup_modules(&created_modules);
+                    return Err(e);
+                }
+            };
+            let t = match create_module(
+                device,
+                &compose_dualsrc_wgsl(GS_TEX_BODY_WGSL, "tex_shade_source"),
+                true,
+                "vkCreateShaderModule(tex_dualsrc)",
+            ) {
+                Ok(m) => {
+                    created_modules.push(m);
+                    m
+                }
+                Err(e) => {
+                    cleanup_modules(&created_modules);
+                    return Err(e);
+                }
+            };
+            let s = match create_module(
+                device,
+                &compose_dualsrc_wgsl(GS_SHUFFLE_BODY_WGSL, "shuffle_shade_source"),
+                true,
+                "vkCreateShaderModule(shuffle_dualsrc)",
+            ) {
+                Ok(m) => {
+                    created_modules.push(m);
+                    m
+                }
+                Err(e) => {
+                    cleanup_modules(&created_modules);
+                    return Err(e);
+                }
+            };
+            (Some(g), Some(t), Some(s))
+        } else {
+            (None, None, None)
         };
 
         let attachments = [
@@ -198,16 +386,12 @@ impl PipelineCache {
         let render_pass = match unsafe { device.create_render_pass(&rp_info, None) } {
             Ok(rp) => rp,
             Err(err) => {
-                // SAFETY: Clean up shader modules on failure.
-                unsafe {
-                    device.destroy_shader_module(tex_shader_module, None);
-                    device.destroy_shader_module(geom_shader_module, None);
-                }
+                cleanup_modules(&created_modules);
                 return Err(VulkanGsError::VkCall("vkCreateRenderPass", err));
             }
         };
 
-        let bindings: [vk::DescriptorSetLayoutBinding<'_>; MIP_DESCRIPTOR_BINDINGS as usize] =
+        let bindings: [vk::DescriptorSetLayoutBinding<'_>; TOTAL_DESCRIPTOR_BINDINGS as usize] =
             core::array::from_fn(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i as u32)
@@ -216,17 +400,14 @@ impl PipelineCache {
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT)
             });
         let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        // SAFETY: `device` is valid and `bindings` contains 7 static Vulkan 1.1 `SAMPLED_IMAGE`s.
+        // SAFETY: `device` is valid and `bindings` declares 8 static Vulkan 1.1 `SAMPLED_IMAGE`s.
         let tex_desc_set_layout =
             match unsafe { device.create_descriptor_set_layout(&dsl_info, None) } {
                 Ok(l) => l,
                 Err(err) => {
-                    // SAFETY: Clean up created handles on failure.
-                    unsafe {
-                        device.destroy_render_pass(render_pass, None);
-                        device.destroy_shader_module(tex_shader_module, None);
-                        device.destroy_shader_module(geom_shader_module, None);
-                    }
+                    // SAFETY: Clean up `render_pass` and modules on failure.
+                    unsafe { device.destroy_render_pass(render_pass, None) };
+                    cleanup_modules(&created_modules);
                     return Err(VulkanGsError::VkCall("vkCreateDescriptorSetLayout", err));
                 }
             };
@@ -239,7 +420,7 @@ impl PipelineCache {
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
             .push_constant_ranges(&push_range);
-        // SAFETY: `device` is valid and 48-byte push constant fits Vulkan 1.1's 128-byte minimum.
+        // SAFETY: `device` is valid and 72-byte push constant fits Vulkan 1.1's 128-byte minimum.
         let pipeline_layout = match unsafe { device.create_pipeline_layout(&layout_info, None) } {
             Ok(l) => l,
             Err(err) => {
@@ -247,9 +428,8 @@ impl PipelineCache {
                 unsafe {
                     device.destroy_descriptor_set_layout(tex_desc_set_layout, None);
                     device.destroy_render_pass(render_pass, None);
-                    device.destroy_shader_module(tex_shader_module, None);
-                    device.destroy_shader_module(geom_shader_module, None);
                 }
+                cleanup_modules(&created_modules);
                 return Err(VulkanGsError::VkCall("vkCreatePipelineLayout", err));
             }
         };
@@ -260,8 +440,69 @@ impl PipelineCache {
             pipeline_layout,
             geom_shader_module,
             tex_shader_module,
+            shuffle_shader_module,
+            geom_dualsrc_module,
+            tex_dualsrc_module,
+            shuffle_dualsrc_module,
             pipelines: FxHashMap::default(),
         })
+    }
+
+    fn resolve_module_and_fs_entry(
+        &self,
+        variant: FragShaderVariant,
+    ) -> Result<(vk::ShaderModule, &'static CStr), VulkanGsError> {
+        match variant {
+            FragShaderVariant::GeomFast => Ok((self.geom_shader_module, c"fs_main")),
+            FragShaderVariant::GeomDiscard => Ok((self.geom_shader_module, c"fs_main_discard")),
+            FragShaderVariant::GeomFeedback => Ok((self.geom_shader_module, c"fs_main_feedback")),
+            FragShaderVariant::GeomDualSrc => Ok((
+                self.geom_dualsrc_module.ok_or_else(|| {
+                    VulkanGsError::ShaderCompile("dualSrcBlend not enabled".to_owned())
+                })?,
+                c"fs_main_dualsrc",
+            )),
+            FragShaderVariant::GeomDualSrcDiscard => Ok((
+                self.geom_dualsrc_module.ok_or_else(|| {
+                    VulkanGsError::ShaderCompile("dualSrcBlend not enabled".to_owned())
+                })?,
+                c"fs_main_dualsrc_discard",
+            )),
+            FragShaderVariant::TexFast => Ok((self.tex_shader_module, c"fs_main")),
+            FragShaderVariant::TexDiscard => Ok((self.tex_shader_module, c"fs_main_discard")),
+            FragShaderVariant::TexFeedback => Ok((self.tex_shader_module, c"fs_main_feedback")),
+            FragShaderVariant::TexDualSrc => Ok((
+                self.tex_dualsrc_module.ok_or_else(|| {
+                    VulkanGsError::ShaderCompile("dualSrcBlend not enabled".to_owned())
+                })?,
+                c"fs_main_dualsrc",
+            )),
+            FragShaderVariant::TexDualSrcDiscard => Ok((
+                self.tex_dualsrc_module.ok_or_else(|| {
+                    VulkanGsError::ShaderCompile("dualSrcBlend not enabled".to_owned())
+                })?,
+                c"fs_main_dualsrc_discard",
+            )),
+            FragShaderVariant::ShuffleFast => Ok((self.shuffle_shader_module, c"fs_main")),
+            FragShaderVariant::ShuffleDiscard => {
+                Ok((self.shuffle_shader_module, c"fs_main_discard"))
+            }
+            FragShaderVariant::ShuffleFeedback => {
+                Ok((self.shuffle_shader_module, c"fs_main_feedback"))
+            }
+            FragShaderVariant::ShuffleDualSrc => Ok((
+                self.shuffle_dualsrc_module.ok_or_else(|| {
+                    VulkanGsError::ShaderCompile("dualSrcBlend not enabled".to_owned())
+                })?,
+                c"fs_main_dualsrc",
+            )),
+            FragShaderVariant::ShuffleDualSrcDiscard => Ok((
+                self.shuffle_dualsrc_module.ok_or_else(|| {
+                    VulkanGsError::ShaderCompile("dualSrcBlend not enabled".to_owned())
+                })?,
+                c"fs_main_dualsrc_discard",
+            )),
+        }
     }
 
     /// Retrieve or compile a graphics pipeline matching `key`.
@@ -275,11 +516,7 @@ impl PipelineCache {
         }
         debug_assert!(self.pipelines.len() < MAX_CACHED_PIPELINES);
 
-        let module = if key.textured {
-            self.tex_shader_module
-        } else {
-            self.geom_shader_module
-        };
+        let (module, fs_entry) = self.resolve_module_and_fs_entry(key.shader_variant)?;
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
@@ -288,39 +525,46 @@ impl PipelineCache {
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(module)
-                .name(c"fs_main"),
+                .name(fs_entry),
         ];
 
         let binding = [vk::VertexInputBindingDescription::default()
             .binding(0)
             .stride(core::mem::size_of::<GsGpuVertex>() as u32)
             .input_rate(vk::VertexInputRate::VERTEX)];
-        let all_attrs = [
-            vk::VertexInputAttributeDescription::default()
-                .location(0)
-                .binding(0)
-                .format(vk::Format::R32G32_SFLOAT)
-                .offset(core::mem::offset_of!(GsGpuVertex, pos_xy) as u32),
-            vk::VertexInputAttributeDescription::default()
-                .location(1)
-                .binding(0)
-                .format(vk::Format::R32_SFLOAT)
-                .offset(core::mem::offset_of!(GsGpuVertex, z_ndc) as u32),
-            vk::VertexInputAttributeDescription::default()
-                .location(2)
-                .binding(0)
-                .format(vk::Format::R8G8B8A8_UNORM)
-                .offset(core::mem::offset_of!(GsGpuVertex, rgba) as u32),
-            vk::VertexInputAttributeDescription::default()
-                .location(3)
-                .binding(0)
-                .format(vk::Format::R32G32B32_SFLOAT)
-                .offset(core::mem::offset_of!(GsGpuVertex, tex_stq) as u32),
-        ];
-        let attrs = if key.textured {
-            &all_attrs[..]
+
+        let attr_pos = vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(core::mem::offset_of!(GsGpuVertex, pos_xy) as u32);
+        let attr_z = vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32_SFLOAT)
+            .offset(core::mem::offset_of!(GsGpuVertex, z_ndc) as u32);
+        let attr_rgba = vk::VertexInputAttributeDescription::default()
+            .location(2)
+            .binding(0)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .offset(core::mem::offset_of!(GsGpuVertex, rgba) as u32);
+        let attr_stq = vk::VertexInputAttributeDescription::default()
+            .location(3)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(core::mem::offset_of!(GsGpuVertex, tex_stq) as u32);
+        let attr_fog = vk::VertexInputAttributeDescription::default()
+            .location(4)
+            .binding(0)
+            .format(vk::Format::R32_SFLOAT)
+            .offset(core::mem::offset_of!(GsGpuVertex, fog) as u32);
+
+        let tex_attrs = [attr_pos, attr_z, attr_rgba, attr_stq, attr_fog];
+        let geom_attrs = [attr_pos, attr_z, attr_rgba, attr_fog];
+        let attrs = if key.shader_variant.needs_tex_vertex_attr() {
+            &tex_attrs[..]
         } else {
-            &all_attrs[..3]
+            &geom_attrs[..]
         };
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&binding)
@@ -376,9 +620,67 @@ impl PipelineCache {
         if (key.color_write_mask & 0x8) != 0 {
             write_mask |= vk::ColorComponentFlags::A;
         }
-        let blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(false)
-            .color_write_mask(write_mask)];
+
+        let blend_state = match key.hw_blend {
+            HwBlendMode::Disabled => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(write_mask),
+            HwBlendMode::AddOneOne => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .color_write_mask(write_mask),
+            HwBlendMode::RevSubOneOne => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .color_blend_op(vk::BlendOp::REVERSE_SUBTRACT)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .color_write_mask(write_mask),
+            HwBlendMode::AddOneSrc1A => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::SRC1_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .color_write_mask(write_mask),
+            HwBlendMode::AddOneInvSrc1A => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC1_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .color_write_mask(write_mask),
+            HwBlendMode::SubOneSrc1A => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .color_blend_op(vk::BlendOp::SUBTRACT)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::SRC1_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .color_write_mask(write_mask),
+            HwBlendMode::RevSubOneSrc1A => vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .color_blend_op(vk::BlendOp::REVERSE_SUBTRACT)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::SRC1_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .color_write_mask(write_mask),
+        };
+        let blend_attachment = [blend_state];
         let color_blend =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachment);
 
@@ -420,6 +722,16 @@ impl PipelineCache {
             device.destroy_pipeline_layout(self.pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.tex_desc_set_layout, None);
             device.destroy_render_pass(self.render_pass, None);
+            if let Some(m) = self.shuffle_dualsrc_module.take() {
+                device.destroy_shader_module(m, None);
+            }
+            if let Some(m) = self.tex_dualsrc_module.take() {
+                device.destroy_shader_module(m, None);
+            }
+            if let Some(m) = self.geom_dualsrc_module.take() {
+                device.destroy_shader_module(m, None);
+            }
+            device.destroy_shader_module(self.shuffle_shader_module, None);
             device.destroy_shader_module(self.tex_shader_module, None);
             device.destroy_shader_module(self.geom_shader_module, None);
         }

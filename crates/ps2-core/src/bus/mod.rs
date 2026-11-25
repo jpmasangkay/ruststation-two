@@ -929,6 +929,27 @@ impl Bus {
         self.gs.attach_mtgs_with_backend(backend)
     }
 
+    /// Spawn and attach Thread 3 (`MTGS`) backed by headless Vulkan 1.1 with explicit [`ps2_gs::BlendAccuracy`].
+    pub fn attach_mtgs_vulkan(&mut self, accuracy: ps2_gs::BlendAccuracy) -> Result<(), String> {
+        self.gs.attach_mtgs_vulkan(accuracy)
+    }
+
+    /// Read an RGBA8 surface rectangle from the active GS backend (via `MTGS` if attached).
+    pub fn readout_surface_rgba8(
+        &mut self,
+        bp_blocks: u32,
+        bw: u32,
+        format: ps2_gs::PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        if self.mtvu.is_some() {
+            self.sync_mtvu_reason(MtvuSyncReason::Explicit);
+        }
+        self.gs
+            .readout_surface_rgba8(bp_blocks, bw, format, width, height)
+    }
+
     /// Return `true` when asynchronous `MTGS` (Thread 3) is currently attached.
     #[inline(always)]
     pub const fn is_mtgs_active(&self) -> bool {

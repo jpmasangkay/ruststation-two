@@ -1,6 +1,6 @@
 # Performance Targets & Reference Devices (`docs/PERFORMANCE_TARGETS.md`)
 
-> **Current Phase Scope (Phase 3b COMPLETE — Steps 1–3b: Full x86-64 EE + IOP + VU0/VU1 JITs + Lock-Free SPSC `MTVU` Thread):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC` (incl. `MFIFO` & `IPU` Ch 3/4), `VIF`, `GIF`, `IPU` (full MPEG-1/2 decoder), lazy event-driven `EeTimers`, `ps2-cdvd` (`.iso`/`.bin+.cue`/`.cso`/`.zso`/`.chd`), `ps2-spu2`, `SIO2` (`PAD`/8 MiB `.ps2` `MemCard`), event-driven `cycle_countdown` batching, reference single-threaded CPU software GS (`ps2-gs`), and **all of Phase 3b (`ps2-common` 4 GiB OS Fastmem + lock-free `#[repr(align(64))]` SPSC ring buffers, `ps2-jit` x86-64 EE/IOP/VU0/VU1 JITs with whole-CFG 4-cycle dead-flag elimination, and Thread-2 `MTVU` worker)** are complete and boot all 4 BIOS families to `OSDSYS` with bit-exact parity (`fastmem_active=true`, `divergent_tlb_pages=0`, `parity=EXACT` under `--diff-mtvu`). Phase 4 (`MTGS` + Vulkan 1.1 `ash` HW GS) and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench` (interpreter & JIT) and `--bench-mtvu` (Thread 1 + Thread 2 concurrency)**.
+> **Current Phase Scope (Phase 4 IN PROGRESS — Steps 1–3 complete; Step 4 remaining):** All of Phase 3a/3b (`EE`/`IOP`/`VU0`/`VU1` x86-64 JITs + 4 GiB OS Fastmem + Thread-2 `MTVU`) and **Phase 4 Steps 1–3 (Thread-3 `MTGS` over `#[repr(align(64))]` SPSC rings + full Vulkan 1.1 `ash` HW GS with `8 KiB` epoch-tagged `GsTextureCache`, Dual-Source Blending fast path + bbox-tracked destination feedback, zero-readback GPU Channel Shuffles, and Vulkan PCRTC scanout)** are complete and boot all 4 retail BIOS families through 30 PCRTC VBlanks into `OSDSYS` at `2.29–2.91 s` (`2.37x–3.19x` faster than SW sync, `99.96%–99.98%` exact pixel parity). Phase 4 Step 4 (tooling/`VkPipelineCache`/blend sweep, `--boot-disc` + `GameDb` + EE cycle-rate scaler, Bidirectional Depth Emulation, and manual Tier A `GTX 1050 Ti` Vulkan verification), Phase 5 (desktop window/swapchain, `1x–4x` resolution scaling, audio/input), and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench`, `--bench-mtvu`, `--bench-mtgs --vulkan`, and 4-BIOS Vulkan `OSDSYS`**.
 
 ---
 
@@ -32,6 +32,32 @@
 - **GPU API support to verify (do not assume):**
   - When Phase 4 (**Vulkan 1.1 (`ash`) primary HW GS + SW GS fallback** behind a static backend enum; raw Metal / D3D11.1 / D3D12 left as optional future phases) is built, **verify actual Vulkan 1.1 device/driver feature support** on the target Windows GTX 1050 Ti driver (`4 GB` VRAM) rather than assuming feature availability — specifically `dualSrcBlend`, runtime-probed interlock/barrier extensions (`VK_EXT_fragment_shader_interlock`, never assuming ROV/interlock speed on Pascal/Tier A) for recursive blending/`DATE`/`FBMASK`/`COLCLIP`, and VRAM footprint inside `4 GB`.
 - **Memory headroom (`8 GB` DDR4):** Track host memory consumption across fastmem backing, texture cache staging, shader pipelines, and Windows OS overhead.
+
+---
+
+## Measured Milestone M6 — Developer Machine (Phase 4 Step 3 Lock-Free `MTGS` + Full Vulkan 1.1 Hardware GS)
+
+Measured at **Phase 4 Step 3 (Steps 1–3 complete; Step 4 remaining)** on the developer machine (`Ryzen 9 8945HX`, `NVIDIA GeForce RTX 5070 Laptop GPU`, Vulkan `1.4.357`, `dualSrcBlend=true`, `independentBlend=true`, `subPixelPrecisionBits=8`) with the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`):
+
+- **Synthetic Heavy EE + GS Fill-Rate Benchmark (`--bench-mtgs --vulkan`):** `cargo run --release --features vulkan -p ps2-autotest -- --bench-mtgs --vulkan`
+  - **Workload:** `8 frames × 32 Gouraud triangles = 256 draws` (`320×240` `PSMCT32`, `163,843,923` EE cycles, `1,286` GS register writes, `39,204/76,800` non-black pixels) comparing synchronous Thread-1 SW GS vs Thread-3 Vulkan 1.1 `MTGS`.
+  - **Measured runs (3 passes):**
+    - `Run 1`: Sync SW `344.73 ms` | MTGS Vulkan `74.30 ms` *(cold shader/pipeline init)* | Speedup **`4.64x`**
+    - `Run 2`: Sync SW `334.29 ms` | MTGS Vulkan `36.61 ms` | Speedup **`9.13x`**
+    - `Run 3`: Sync SW `338.62 ms` | MTGS Vulkan `37.45 ms` | Speedup **`9.04x`**
+  - **Summary:** Sync SW median **`338.62 ms`** vs MTGS Vulkan median **`37.45 ms`** (best **`36.61 ms`**) -> **`9.04x` median (`9.13x` best) speedup** with **100% BIT-EXACT** `320×240` RGBA8 surface parity (`surface_hash=0x1B17F482A7A049A2`).
+- **Retail 4-BIOS `OSDSYS` Full 3-Thread Vulkan (`--jit --mtvu --mtgs --vulkan` & `--diff-mtgs --mtvu --vulkan`, `30` PCRTC VBlanks, `--max-cycles 2000000000`):**
+
+| BIOS Model | Res | Standalone Vulkan Boot | `--diff-mtgs` SW Sync vs Vulkan (Speedup) | Exact Pixels | `pm1` | `gt1` | Max Ch Delta | `MAE` | `RMSE` |
+|:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `scph10000.bin` (NTSC-J) | `640×224` | **`2.736 s`** | `7.142 s` vs `2.774 s` (**`2.57x`**) | `143,307 / 143,360` (**`99.96%`**) | `44` | `9` | `75` | `0.001344` | `0.225295` |
+| `SCPH-39001` (NTSC-U, `DualSrcFast`) | `640×224` | **`2.911 s`** | `7.887 s` vs `3.332 s` (**`2.37x`**) | `143,329 / 143,360` (**`99.98%`**) | `21` | `10` | `84` | `0.001195` | `0.218229` |
+| `SCPH-39001` (`ExactFeedback` check) | `640×224` | — | `7.724 s` vs `3.703 s` (**`2.09x`**) | `143,329 / 143,360` (**`99.98%`**) | `21` | `10` | `84` | `0.001195` | `0.218229` |
+| `SCPH-70004` (PAL) | `640×256` | **`2.755 s`** | `7.961 s` vs `2.755 s` (**`2.89x`**) | `163,801 / 163,840` (**`99.98%`**) | `18` | `21` | `88` | `0.001227` | `0.217383` |
+| `SCPH-70012` (NTSC-U) | `640×224` | **`2.288 s`** | `7.295 s` vs `2.874 s` (**`2.54x`**) | `143,312 / 143,360` (**`99.97%`**) | `25` | `23` | `39` | `0.000758` | `0.111824` |
+
+  - **vs Phase 4 Step 1 SW `MTGS` baseline (`6.3–7.5 s`):** Full 3-thread Vulkan cuts 30-VBlank `OSDSYS` boot time to **`2.29–2.91 s` (`2.3x–3.0x` faster than SW `MTGS`, `2.37x–3.19x` faster than SW sync)**, eliminating SW rasterization as the bottleneck (remaining wall time is dominated by cold EE+IOP JIT compilation of ~`28,000–40,000` blocks during BIOS boot).
+  - **Zero Dual-Source Blending regression:** `SCPH-39001` under `DualSrcFast` and `ExactFeedback` produced bit-identical PCRTC outputs (`exact=143,329/143,360`, `pm1=21`, `gt1=10`, `MAE=0.001195`), while `DualSrcFast` ran `~0.37 s` faster (`3.332 s` vs `3.703 s`).
 
 ---
 

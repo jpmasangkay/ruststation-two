@@ -23,7 +23,7 @@ use ps2_common::{
     spsc_channel_with_wakes, CachePadded, PushError, Reg128, SpscConsumer, SpscProducer,
     ThreadWakeSignal,
 };
-use ps2_gs::{GsBackend, GsBackendKind, PcrtFrame, VsyncField};
+use ps2_gs::{BlendAccuracy, GsBackend, GsBackendKind, PcrtFrame, PixelFormat, VsyncField};
 
 /// Power-of-two capacity of `Thread 1 -> Thread 3` command ring (`65,536` slots).
 pub const MTGS_CMD_RING_CAP: usize = 65_536;
@@ -94,6 +94,14 @@ enum MtgsCmd {
         field: VsyncField,
         work_seq: u64,
     },
+    ReadoutSurface {
+        bp_blocks: u32,
+        bw: u32,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+        work_seq: u64,
+    },
     Detach {
         work_seq: u64,
     },
@@ -110,6 +118,10 @@ enum MtgsAck {
     },
     PresentDone {
         frame: Option<PcrtFrame>,
+        work_seq: u64,
+    },
+    SurfaceDone {
+        rgba: Result<Vec<u8>, String>,
         work_seq: u64,
     },
     Detached {
@@ -159,6 +171,21 @@ impl std::fmt::Debug for MtgsHandle {
 }
 
 impl MtgsHandle {
+    /// Spawn Thread 3 (`MTGS`) constructing a fresh backend of `kind` (`Sw` or `Vulkan`).
+    pub fn spawn_kind(kind: GsBackendKind) -> Result<Self, String> {
+        let backend = match kind {
+            GsBackendKind::Sw => GsBackend::new_sw(),
+            GsBackendKind::Vulkan => GsBackend::new_vulkan().map_err(|e| e.to_string())?,
+        };
+        Self::spawn(backend).map_err(|e| e.to_string())
+    }
+
+    /// Spawn Thread 3 (`MTGS`) backed by headless Vulkan 1.1 with explicit [`BlendAccuracy`].
+    pub fn spawn_vulkan_with_accuracy(accuracy: BlendAccuracy) -> Result<Self, String> {
+        let backend = GsBackend::new_vulkan_with_accuracy(accuracy).map_err(|e| e.to_string())?;
+        Self::spawn(backend).map_err(|e| e.to_string())
+    }
+
     /// Spawn Thread 3 (`MTGS`) taking exclusive ownership of `backend`.
     pub fn spawn(backend: GsBackend) -> std::io::Result<Self> {
         let is_vulkan = backend.kind() == GsBackendKind::Vulkan;
@@ -383,6 +410,50 @@ impl MtgsHandle {
             .sync_wait_ns
             .saturating_add(t0.elapsed().as_nanos() as u64);
         frame_out
+    }
+
+    /// Synchronize Thread 3 and read out an RGBA8 surface rectangle directly from the active GS backend.
+    pub fn readout_surface_rgba8(
+        &mut self,
+        bp_blocks: u32,
+        bw: u32,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        let t0 = Instant::now();
+        self.flush_batch();
+        self.record_sync_reason(MtgsSyncReason::Explicit);
+        if self.disconnected.load(Ordering::Acquire) {
+            return Err("MTGS worker thread disconnected".to_owned());
+        }
+
+        self.submitted_seq = self.submitted_seq.wrapping_add(1);
+        let target = self.submitted_seq;
+        self.push_cmd(MtgsCmd::ReadoutSurface {
+            bp_blocks,
+            bw,
+            format,
+            width,
+            height,
+            work_seq: target,
+        });
+        self.cmd_wake.wake_if_parked();
+
+        let mut out = Err("MTGS worker exited before ReadoutSurface ack".to_owned());
+        while let Some(ack) = self.wait_ack() {
+            if let MtgsAck::SurfaceDone { rgba, work_seq } = ack {
+                if work_seq == target {
+                    out = rgba;
+                    break;
+                }
+            }
+        }
+        self.stats.sync_wait_ns = self
+            .stats
+            .sync_wait_ns
+            .saturating_add(t0.elapsed().as_nanos() as u64);
+        out
     }
 
     /// Flush all pending commands, move the owned [`GsBackend`] back to Thread 1, and join Thread 3.
@@ -619,6 +690,25 @@ fn mtgs_worker_loop(
                     &ack_wake,
                 );
             }
+            MtgsCmd::ReadoutSurface {
+                bp_blocks,
+                bw,
+                format,
+                width,
+                height,
+                work_seq,
+            } => {
+                backend.flush();
+                let rgba = backend
+                    .readout_surface_rgba8(bp_blocks, bw, format, width, height)
+                    .map_err(|e| e.to_string());
+                completed_seq.store(work_seq, Ordering::Release);
+                push_ack_blocking(
+                    &mut ack_tx,
+                    MtgsAck::SurfaceDone { rgba, work_seq },
+                    &ack_wake,
+                );
+            }
             MtgsCmd::Detach { work_seq } => {
                 backend.flush();
                 completed_seq.store(work_seq, Ordering::Release);
@@ -712,5 +802,59 @@ mod tests {
                 .read_pixel_raw(PixelFormat::Psmct32, 0, 1, 5, 5),
             0x80CC_BBAA
         );
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn mtgs_vulkan_worker_matches_sw_pcrtc_and_surface_readout_bit_exact() {
+        let Ok(vk_backend) = GsBackend::new_vulkan() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+        let mut mtgs = MtgsHandle::spawn(vk_backend).expect("spawn vulkan mtgs");
+        assert!(mtgs.stats.backend_kind_is_vulkan);
+
+        let setup: &[(u8, u64)] = &[
+            (gs_reg::PRMODECONT, 1),
+            (gs_reg::FRAME_1, 0x0000_0000_0001_0000),
+            (gs_reg::ZBUF_1, 0x0000_0001_0000_0030),
+            (gs_reg::XYOFFSET_1, 0),
+            (gs_reg::SCISSOR_1, 0x001F_0000_003F_0000),
+            (gs_reg::TEST_1, 0x0003_0000),
+            (gs_reg::PRIM, 6),
+            (gs_reg::XYZ2, 0x0000_0000),
+            (gs_reg::RGBAQ, 0x3F80_0000_80CC_BBAA),
+            (gs_reg::XYZ2, 0x0100_0100),
+        ];
+        for &(reg, data) in setup {
+            sw.write_internal_reg(reg, data);
+            mtgs.push_internal_reg(reg, data);
+        }
+
+        let disp: &[(u16, u64)] = &[
+            (0x0000, 0x0000_0000_0000_0001),         // PMODE EN1=1
+            (0x0070, 0x0000_0000_0000_0200),         // DISPFB1 FBP=0, FBW=1, PSMCT32
+            (0x0080, (15u64 << 44) | (15u64 << 32)), // DISPLAY1 16x16
+        ];
+        for &(off, val) in disp {
+            sw.write_privileged_display(u32::from(off), val);
+            mtgs.push_privileged_display(off, val);
+        }
+
+        let surf_sw = sw
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 16, 16)
+            .expect("sw surface");
+        let surf_vk = mtgs
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 16, 16)
+            .expect("vk surface");
+        assert_eq!(surf_sw, surf_vk);
+
+        let frame_sw = sw.readout_pcrtc_frame(VsyncField::Even).expect("sw pcrtc");
+        let frame_vk = mtgs.present_frame(VsyncField::Even).expect("vk pcrtc");
+        assert_eq!(frame_sw, frame_vk);
+
+        let (_backend, stats) = mtgs.detach();
+        assert!(stats.backend_kind_is_vulkan);
+        assert_eq!(stats.frames_presented, 1);
     }
 }

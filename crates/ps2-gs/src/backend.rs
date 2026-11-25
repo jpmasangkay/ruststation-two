@@ -5,6 +5,7 @@
 use ps2_common::Reg128;
 use thiserror::Error;
 
+use crate::geometry::BlendAccuracy;
 use crate::pcrtc::{PcrtFrame, VsyncField};
 use crate::regs::GsRegs;
 use crate::vram::PixelFormat;
@@ -58,14 +59,20 @@ impl GsBackend {
 
     /// Construct a headless Vulkan 1.1 hardware GS backend, failing fast if unavailable.
     pub fn new_vulkan() -> Result<Self, GsBackendError> {
+        Self::new_vulkan_with_accuracy(BlendAccuracy::DualSrcFast)
+    }
+
+    /// Construct a headless Vulkan 1.1 hardware GS backend with explicit [`BlendAccuracy`].
+    pub fn new_vulkan_with_accuracy(accuracy: BlendAccuracy) -> Result<Self, GsBackendError> {
         #[cfg(feature = "vulkan")]
         {
             Ok(Self::Vulkan(Box::new(
-                crate::vulkan::VulkanGsBackend::new()?
+                crate::vulkan::VulkanGsBackend::new_with_accuracy(accuracy)?,
             )))
         }
         #[cfg(not(feature = "vulkan"))]
         {
+            let _ = accuracy;
             Err(GsBackendError::VulkanFeatureDisabled)
         }
     }
