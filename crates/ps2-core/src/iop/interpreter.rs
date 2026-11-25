@@ -185,9 +185,9 @@ impl IopCpuState {
                     Ok(IopImportOutcome::Handled) => {
                         // `try_handle_import_stub` updated `$v0`; if a previous load was targeting `$v0`,
                         // cancel it so the HLE return value is preserved, then execute `jr $ra` normally.
-                        if let Some(prev) = self.pending_load {
+                        if let Some(prev) = self.pending_load() {
                             if prev.reg == 2 {
-                                self.pending_load = None;
+                                self.set_pending_load(None);
                             }
                         }
                     }
@@ -208,7 +208,7 @@ impl IopCpuState {
 
         // Pop the pending load from instruction `N - 1`. It will commit at the end of this
         // instruction unless this instruction writes to the same GPR (`lsudelay.c`).
-        let prev_load = self.pending_load.take();
+        let prev_load = self.take_pending_load();
         let mut written_reg: Option<u8> = None;
         let mut next_load: Option<PendingLoad> = None;
 
@@ -790,11 +790,28 @@ impl IopCpuState {
                 self.write_gpr(prev.reg, prev.value);
             }
         }
-        self.pending_load = next_load;
+        self.set_pending_load(next_load);
         self.gpr[0] = 0;
 
         self.finish_cycle(bus, advance_bus_timers);
         step_result
+    }
+
+    /// Synchronize `COP0.Cause.IP2` (bit 10) from [`Bus::iop_intc`].
+    #[inline(always)]
+    pub fn sync_intc_cause(&mut self, bus: &Bus) {
+        if bus.iop_intc.irq_pending() {
+            self.cop0.cause |= 1 << 10;
+        } else {
+            self.cop0.cause &= !(1 << 10);
+        }
+    }
+
+    /// Execute one fallback instruction in `IopJit` without advancing `Bus::step_timers` (the
+    /// caller accounts for cycle countdown and timers). Preserves `pending_load` and exact
+    /// exception / `IsC` / `LWL`/`LWR` semantics.
+    pub fn step_one_for_jit(&mut self, bus: &mut Bus) -> IopStepResult {
+        self.execute_cycle(bus, None, false)
     }
 
     #[inline(always)]
@@ -825,7 +842,7 @@ impl IopCpuState {
 
     #[inline]
     fn flush_pending_load(&mut self, prev_load: Option<PendingLoad>) {
-        if let Some(prev) = prev_load.or_else(|| self.pending_load.take()) {
+        if let Some(prev) = prev_load.or_else(|| self.take_pending_load()) {
             self.write_gpr(prev.reg, prev.value);
         }
     }

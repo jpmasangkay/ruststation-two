@@ -38,8 +38,10 @@ use crate::scheduler::{
     SPU2_SAMPLE_EE_CYCLES,
 };
 use crate::vif::{VifKind, VifUnit};
-use crate::vu::micro::{exec_macro_op, step_micro_liw_with_io, VuMicroIo};
-use crate::vu::{VuState, VU0_TPC_MASK, VU1_TPC_MASK, VU_REVISION_ID};
+use crate::vu::micro::{exec_macro_op, VuMicroIo};
+use crate::vu::{
+    VuInterpreterRunner, VuMicroRunner, VuState, VuUnit, VU0_TPC_MASK, VU1_TPC_MASK, VU_REVISION_ID,
+};
 
 pub use dev9::{Dev9Controller, EarlyDveI2c};
 pub use dmac::{DmaChannel, EeDmac, UnimplementedDmaTransfer};
@@ -516,6 +518,15 @@ pub struct Bus {
     pub smc_dirty_bitmap: [u64; 128],
     /// Fast summary flag indicating whether any bit in [`Self::smc_dirty_bitmap`] is set.
     pub smc_dirty_any: bool,
+    /// 256-byte IOP RAM granule dirty bitmap (`8,192` bits = `128 x u64` = `1 KiB` covering 2 MiB
+    /// IOP RAM) marked by all IOP RAM writes (EE mirror, IOP DMA, `Bus::iop_write*`) for `IopJit`.
+    pub iop_smc_dirty_bitmap: [u64; 128],
+    /// Fast summary flag indicating whether any bit in [`Self::iop_smc_dirty_bitmap`] is set.
+    pub iop_smc_dirty_any: bool,
+    /// Monotonic invalidation epoch bumped on every write to `VU0` micro memory (`0x1100_0000` / `VIF0 MPG`).
+    pub vu0_code_epoch: u64,
+    /// Monotonic invalidation epoch bumped on every write to `VU1` micro memory (`0x1100_8000` / `VIF1 MPG`).
+    pub vu1_code_epoch: u64,
     /// 2 MB IOP Main RAM (`0x1C00_0000..=0x1C1F_FFFF` on EE, `0x0000_0000..=0x001F_FFFF` on IOP).
     pub iop_ram: Box<[u8]>,
     /// 1 KB IOP Scratchpad SRAM (`0x1F80_0000..=0x1F80_03FF` on IOP, `ps2tek` `#memorymap`).
@@ -691,6 +702,10 @@ impl Bus {
             fastmem_arena,
             smc_dirty_bitmap: [0; 128],
             smc_dirty_any: false,
+            iop_smc_dirty_bitmap: [0; 128],
+            iop_smc_dirty_any: false,
+            vu0_code_epoch: 0,
+            vu1_code_epoch: 0,
             iop_ram: vec![0u8; IOP_RAM_SIZE].into_boxed_slice(),
             iop_scratchpad: vec![0u8; IOP_SCRATCHPAD_SIZE].into_boxed_slice(),
             vu_mem: vec![0u8; VU_MEM_WINDOW_SIZE].into_boxed_slice(),
@@ -762,6 +777,83 @@ impl Bus {
         let page = ((offset as usize) & (EE_RAM_SIZE - 1)) >> 12;
         self.smc_dirty_bitmap[page >> 6] |= 1u64 << (page & 63);
         self.smc_dirty_any = true;
+    }
+
+    /// Record a write to IOP Main RAM at physical offset `offset` (256-byte granule) for `IopJit` SMC.
+    #[inline(always)]
+    pub fn mark_iop_ram_smc_dirty(&mut self, offset: u32) {
+        let granule = ((offset as usize) & (IOP_RAM_SIZE - 1)) >> 8;
+        self.iop_smc_dirty_bitmap[granule >> 6] |= 1u64 << (granule & 63);
+        self.iop_smc_dirty_any = true;
+    }
+
+    /// Return `true` if any Bus/DMA/EE-mirror write has dirtied an IOP RAM 256-byte granule.
+    #[inline(always)]
+    pub const fn has_iop_smc_dirty_granules(&self) -> bool {
+        self.iop_smc_dirty_any
+    }
+
+    /// Drain all dirtied 256-byte IOP RAM granule indices (`0..8192`), invoking `on_dirty(granule)`.
+    pub fn drain_iop_smc_dirty_granules(&mut self, mut on_dirty: impl FnMut(u32)) {
+        if !self.iop_smc_dirty_any {
+            return;
+        }
+        self.iop_smc_dirty_any = false;
+        for (word_idx, slot) in self.iop_smc_dirty_bitmap.iter_mut().enumerate() {
+            let mut bits = *slot;
+            if bits == 0 {
+                continue;
+            }
+            *slot = 0;
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                let granule_idx = ((word_idx as u32) << 6) | tz;
+                on_dirty(granule_idx);
+                bits &= bits - 1;
+            }
+        }
+    }
+
+    /// Bump the `VU0` or `VU1` micro-memory epoch if a normalized `0x1100_xxxx` write hit code RAM.
+    #[inline(always)]
+    fn mark_vu_mem_code_dirty(&mut self, norm_off: usize) {
+        if norm_off < 0x4000 {
+            self.vu0_code_epoch = self.vu0_code_epoch.wrapping_add(1);
+        } else if (0x8000..0xC000).contains(&norm_off) {
+            self.vu1_code_epoch = self.vu1_code_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Explicitly bump `vu0_code_epoch` or `vu1_code_epoch` (useful for tests writing `vu_mem` directly).
+    #[inline(always)]
+    pub fn bump_vu_code_epoch(&mut self, unit: VuUnit) {
+        match unit {
+            VuUnit::Vu0 => self.vu0_code_epoch = self.vu0_code_epoch.wrapping_add(1),
+            VuUnit::Vu1 => self.vu1_code_epoch = self.vu1_code_epoch.wrapping_add(1),
+        }
+    }
+
+    /// Return a stable raw pointer to the 2 MiB IOP Main RAM buffer for `IopJit` inline fast paths.
+    #[inline(always)]
+    pub fn iop_ram_mut_ptr(&mut self) -> *mut u8 {
+        self.iop_ram.as_mut_ptr()
+    }
+
+    /// Return a stable raw pointer to the 4 MiB System BIOS ROM buffer for `IopJit` read fast paths.
+    #[inline(always)]
+    pub fn bios_ptr(&self) -> *const u8 {
+        self.bios.as_ptr()
+    }
+
+    /// Return `true` if `vaddr` maps to an IOP MMIO peripheral register (outside IOP RAM,
+    /// IOP Scratchpad, and BIOS ROM) that can mutate `IopIntc`, timers, DMAC, SIF, CDVD, SIO2, or SPU2.
+    #[inline(always)]
+    pub const fn is_iop_mmio_vaddr(vaddr: u32) -> bool {
+        let paddr = Self::iop_translate_addr(vaddr);
+        !matches!(
+            paddr,
+            0x0000_0000..=0x007F_FFFF | 0x1F80_0000..=0x1F80_03FF | 0x1FC0_0000..=0x1FFF_FFFF
+        )
     }
 
     /// Return `true` if any Bus or DMAC write has dirtied an EE RDRAM 4 KB page since the last drain.
@@ -1055,8 +1147,15 @@ impl Bus {
             VtlbTarget::Scratchpad => {
                 self.scratchpad[(offset as usize) & (SCRATCHPAD_SIZE - 1)] = val;
             }
-            VtlbTarget::IopRam => self.iop_ram[(offset as usize) & (IOP_RAM_SIZE - 1)] = val,
-            VtlbTarget::VuMem => self.vu_mem[normalize_vu_mem_offset(offset)] = val,
+            VtlbTarget::IopRam => {
+                self.iop_ram[(offset as usize) & (IOP_RAM_SIZE - 1)] = val;
+                self.mark_iop_ram_smc_dirty(offset);
+            }
+            VtlbTarget::VuMem => {
+                let norm = normalize_vu_mem_offset(offset);
+                self.vu_mem[norm] = val;
+                self.mark_vu_mem_code_dirty(norm);
+            }
             VtlbTarget::Bios => {
                 tracing::debug!(
                     vaddr = format_args!("0x{vaddr:08X}"),
@@ -1090,9 +1189,12 @@ impl Bus {
                     (offset as usize) & (IOP_RAM_SIZE - 2),
                     val,
                 );
+                self.mark_iop_ram_smc_dirty(offset);
             }
             VtlbTarget::VuMem => {
-                write_le_u16(&mut self.vu_mem, normalize_vu_mem_offset(offset & !1), val);
+                let norm = normalize_vu_mem_offset(offset & !1);
+                write_le_u16(&mut self.vu_mem, norm, val);
+                self.mark_vu_mem_code_dirty(norm);
             }
             VtlbTarget::Bios => {
                 tracing::debug!(
@@ -1127,9 +1229,12 @@ impl Bus {
                     (offset as usize) & (IOP_RAM_SIZE - 4),
                     val,
                 );
+                self.mark_iop_ram_smc_dirty(offset);
             }
             VtlbTarget::VuMem => {
-                write_le_u32(&mut self.vu_mem, normalize_vu_mem_offset(offset & !3), val);
+                let norm = normalize_vu_mem_offset(offset & !3);
+                write_le_u32(&mut self.vu_mem, norm, val);
+                self.mark_vu_mem_code_dirty(norm);
             }
             VtlbTarget::Bios => {
                 tracing::debug!(
@@ -1164,9 +1269,12 @@ impl Bus {
                     (offset as usize) & (IOP_RAM_SIZE - 8),
                     val,
                 );
+                self.mark_iop_ram_smc_dirty(offset);
             }
             VtlbTarget::VuMem => {
-                write_le_u64(&mut self.vu_mem, normalize_vu_mem_offset(offset & !7), val);
+                let norm = normalize_vu_mem_offset(offset & !7);
+                write_le_u64(&mut self.vu_mem, norm, val);
+                self.mark_vu_mem_code_dirty(norm);
             }
             VtlbTarget::Bios => {
                 tracing::debug!(
@@ -1205,13 +1313,12 @@ impl Bus {
                     (offset as usize) & (IOP_RAM_SIZE - 16),
                     val,
                 );
+                self.mark_iop_ram_smc_dirty(offset);
             }
             VtlbTarget::VuMem => {
-                write_le_reg128(
-                    &mut self.vu_mem,
-                    normalize_vu_mem_offset(offset & !0xF),
-                    val,
-                );
+                let norm = normalize_vu_mem_offset(offset & !0xF);
+                write_le_reg128(&mut self.vu_mem, norm, val);
+                self.mark_vu_mem_code_dirty(norm);
             }
             VtlbTarget::Bios => {
                 tracing::debug!(
@@ -1303,67 +1410,82 @@ impl Bus {
         }
     }
 
-    /// Advance active `VU0`/`VU1` microprograms and the central hardware [`Scheduler`] by
-    /// `ee_cycles`, dispatching due `EeTimer`, `IopTimer`, `DMAC`, `GIF`, `CDVD`, `SPU2`, `HBlank`,
-    /// `VBlank`, and `IopTimeslice` events.
+    /// Advance active `VU0`/`VU1` microprograms (using the reference interpreter) and the central
+    /// hardware [`Scheduler`] by `ee_cycles`.
     #[inline]
     pub fn step_timers(&mut self, ee_cycles: u32) {
+        let mut interp = VuInterpreterRunner;
+        self.step_timers_with_vu(ee_cycles, &mut interp);
+    }
+
+    /// Advance active `VU0`/`VU1` microprograms via a monomorphized [`VuMicroRunner`] and the
+    /// central hardware [`Scheduler`] by `ee_cycles`, dispatching due `EeTimer`, `IopTimer`,
+    /// `DMAC`, `GIF`, `CDVD`, `SPU2`, `HBlank`, `VBlank`, and `IopTimeslice` events.
+    #[inline]
+    pub fn step_timers_with_vu<R: VuMicroRunner>(&mut self, ee_cycles: u32, vu_runner: &mut R) {
         self.last_vu0_m_bit_hit = false;
         if self.vu0.running || self.vu1.running {
             let vu0_was_running = self.vu0.running;
             let vu1_was_running = self.vu1.running;
             let mut vu1_kicked_path1 = false;
             // Both VU0 and VU1 run at `294.912 MHz` (1:1 with the EE core; `ps2tek` `#vuarchitecture`, `FETCHED`).
-            let vu_steps = ee_cycles;
-            for _ in 0..vu_steps {
-                let mut stepped = false;
-                if self.vu0.running && !self.vu0.xgkick_stall {
-                    let (vu0_code, rest) = self.vu_mem.split_at_mut(0x4000);
-                    let io0 = VuMicroIo {
-                        vif_top: 0,
-                        vif_itop: self.vif0.itop,
-                        is_vu1: false,
-                    };
-                    let out0 = step_micro_liw_with_io(
-                        &mut self.vu0,
-                        &vu0_code[..0x1000],
-                        &mut rest[..0x1000],
-                        VU0_TPC_MASK,
-                        io0,
-                    );
-                    if out0.m_bit_hit {
-                        self.last_vu0_m_bit_hit = true;
-                    }
-                    stepped = true;
+            let mut rem0 = ee_cycles;
+            while rem0 > 0 && self.vu0.running && !self.vu0.xgkick_stall {
+                let (vu0_code, rest) = self.vu_mem.split_at_mut(0x4000);
+                let io0 = VuMicroIo {
+                    vif_top: 0,
+                    vif_itop: self.vif0.itop,
+                    is_vu1: false,
+                };
+                let (ran, out0) = vu_runner.run_vu_cycles(
+                    VuUnit::Vu0,
+                    &mut self.vu0,
+                    &vu0_code[..0x1000],
+                    &mut rest[..0x1000],
+                    self.vu0_code_epoch,
+                    io0,
+                    rem0,
+                );
+                if out0.m_bit_hit {
+                    self.last_vu0_m_bit_hit = true;
                 }
-                if self.vu1.running && !self.vu1.xgkick_stall {
-                    let (_, vu1_half) = self.vu_mem.split_at_mut(0x8000);
-                    let (vu1_code, vu1_data) = vu1_half.split_at_mut(0x4000);
-                    let io1 = VuMicroIo {
-                        vif_top: self.vif1.top,
-                        vif_itop: self.vif1.itop,
-                        is_vu1: true,
-                    };
-                    let outcome = step_micro_liw_with_io(
-                        &mut self.vu1,
-                        vu1_code,
-                        vu1_data,
-                        VU1_TPC_MASK,
-                        io1,
-                    );
-                    if let Some(addr) = outcome.xgkick_addr {
-                        let should_stall = self.gif.kick_path1_xgkick(addr);
-                        if should_stall && self.vu1.running {
-                            self.vu1.xgkick_stall = true;
-                        }
-                        vu1_kicked_path1 = true;
-                    }
-                    stepped = true;
-                }
-                if !stepped {
+                if ran == 0 {
                     break;
                 }
+                rem0 = rem0.saturating_sub(ran);
             }
+
+            let mut rem1 = ee_cycles;
+            while rem1 > 0 && self.vu1.running && !self.vu1.xgkick_stall {
+                let (_, vu1_half) = self.vu_mem.split_at_mut(0x8000);
+                let (vu1_code, vu1_data) = vu1_half.split_at_mut(0x4000);
+                let io1 = VuMicroIo {
+                    vif_top: self.vif1.top,
+                    vif_itop: self.vif1.itop,
+                    is_vu1: true,
+                };
+                let (ran, outcome) = vu_runner.run_vu_cycles(
+                    VuUnit::Vu1,
+                    &mut self.vu1,
+                    vu1_code,
+                    vu1_data,
+                    self.vu1_code_epoch,
+                    io1,
+                    rem1,
+                );
+                if let Some(addr) = outcome.xgkick_addr {
+                    let should_stall = self.gif.kick_path1_xgkick(addr);
+                    if should_stall && self.vu1.running {
+                        self.vu1.xgkick_stall = true;
+                    }
+                    vu1_kicked_path1 = true;
+                }
+                if ran == 0 {
+                    break;
+                }
+                rem1 = rem1.saturating_sub(ran);
+            }
+
             if vu1_kicked_path1 {
                 self.schedule_gif_tick_if_needed();
             }
@@ -1372,6 +1494,13 @@ impl Bus {
                 self.schedule_dmac_tick_if_needed();
             }
         }
+        self.advance_scheduler_only(ee_cycles);
+    }
+
+    /// Advance the central hardware [`Scheduler`] by `ee_cycles` and dispatch all due events
+    /// without stepping `VU0`/`VU1` (used by [`Self::step_timers_with_vu`] and batched `VU0` interlock).
+    #[inline]
+    pub(crate) fn advance_scheduler_only(&mut self, ee_cycles: u32) {
         self.scheduler.advance(u64::from(ee_cycles));
         while let Some(event) = self.scheduler.pop_due_event() {
             match event.kind {
@@ -1522,11 +1651,17 @@ impl Bus {
         ) {
             self.intc.raise_irq(IntcFlags::VIF0);
         }
+        if self.vif0.take_micro_mem_written() {
+            self.vu0_code_epoch = self.vu0_code_epoch.wrapping_add(1);
+        }
         if self
             .vif1
             .step(&mut self.vu1, vu1_micro, vu1_data, Some(&mut self.gif))
         {
             self.intc.raise_irq(IntcFlags::VIF1);
+        }
+        if self.vif1.take_micro_mem_written() {
+            self.vu1_code_epoch = self.vu1_code_epoch.wrapping_add(1);
         }
     }
 
@@ -1724,6 +1859,7 @@ impl Bus {
                     if st.words_left > 0 {
                         let off = (madr as usize) & (IOP_RAM_SIZE - 4);
                         write_le_u32(&mut self.iop_ram, off, w);
+                        self.mark_iop_ram_smc_dirty(off as u32);
                         madr = madr.wrapping_add(4) & 0x00FF_FFFF;
                         st.words_left -= 1;
                     } else {
@@ -1838,6 +1974,7 @@ impl Bus {
             for b in 0..4usize {
                 self.iop_ram[off + b] = self.sio2.pop_rx_byte();
             }
+            self.mark_iop_ram_smc_dirty(off as u32);
             madr = madr.wrapping_add(4) & 0x00FF_FFFF;
         }
         self.iop_dmac.channels[12].madr = madr;
@@ -1900,6 +2037,7 @@ impl Bus {
             let word = self.cdvd.read_dma_word().unwrap_or(0);
             let off = (madr as usize) & (IOP_RAM_SIZE - 4);
             write_le_u32(&mut self.iop_ram, off, word);
+            self.mark_iop_ram_smc_dirty(off as u32);
             madr = madr.wrapping_add(step_bytes) & 0x00FF_FFFF;
         }
 
@@ -2010,6 +2148,7 @@ impl Bus {
                 let w = u32::from(lo) | (u32::from(hi) << 16);
                 let off = (madr as usize) & (IOP_RAM_SIZE - 4);
                 write_le_u32(&mut self.iop_ram, off, w);
+                self.mark_iop_ram_smc_dirty(off as u32);
                 madr = madr.wrapping_add(4) & 0x00FF_FFFF;
             }
         }
@@ -2120,7 +2259,7 @@ impl Bus {
 
     /// Schedule the next BUSCLK `DmacTick` if an active `VIF`/`GIF` DMA can currently make progress.
     #[inline]
-    fn schedule_dmac_tick_if_needed(&mut self) {
+    pub(crate) fn schedule_dmac_tick_if_needed(&mut self) {
         self.schedule_dmac_tick_at_if_needed(self.scheduler.current_ee_cycle.saturating_add(2));
     }
 
@@ -3295,6 +3434,7 @@ impl Bus {
         match paddr {
             0x0000_0000..=0x007F_FFFF => {
                 self.iop_ram[(paddr as usize) & (IOP_RAM_SIZE - 1)] = val;
+                self.mark_iop_ram_smc_dirty(paddr);
             }
             0x1D00_0020..=0x1D00_0043 => {
                 let shift = (paddr & 3) * 8;
@@ -3434,6 +3574,7 @@ impl Bus {
                     (paddr as usize) & (IOP_RAM_SIZE - 2),
                     val,
                 );
+                self.mark_iop_ram_smc_dirty(paddr);
             }
             0x1D00_0020..=0x1D00_0043 => {
                 let shift = (paddr & 2) * 8;
@@ -3572,6 +3713,7 @@ impl Bus {
                     (paddr as usize) & (IOP_RAM_SIZE - 4),
                     val,
                 );
+                self.mark_iop_ram_smc_dirty(paddr);
             }
             0x1D00_0000..=0x1D00_006F => {
                 self.sif.write32_iop(paddr, val);

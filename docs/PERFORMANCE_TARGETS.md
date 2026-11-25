@@ -1,6 +1,6 @@
 # Performance Targets & Reference Devices (`docs/PERFORMANCE_TARGETS.md`)
 
-> **Current Phase Scope (Phase 3b Step 2 — Optimized x86-64 EE JIT):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC` (incl. `MFIFO` & `IPU` Ch 3/4), `VIF`, `GIF`, `IPU` (full MPEG-1/2 decoder), lazy event-driven `EeTimers`, `ps2-cdvd` (`.iso`/`.bin+.cue`/`.cso`/`.zso`/`.chd`), `ps2-spu2`, `SIO2` (`PAD`/8 MiB `.ps2` `MemCard`), event-driven `cycle_countdown` batching, reference single-threaded CPU software GS (`ps2-gs`), and **Phase 3b Steps 1–2 (`ps2-common` 4 GiB OS Fastmem + `ps2-jit` x86-64 EE JIT with strict W^X dual-mapped slabs, direct block linking, inline `JR`/`JALR` L1 tail-jump dispatch, 256-byte SMC granularity, 6-slot basic-block GPR regalloc, runtime `SSE2`/`SSE4.1`/`AVX2` MMI SIMD lowering, and native COP1 `Exact`/`FastHostClamp`)** are complete and boot all 4 BIOS families to `OSDSYS` with bit-exact parity (`fastmem_active=true`, `divergent_tlb_pages=0`). Phase 3b Step 3 (`IOP`/`VU0`/`VU1` JITs + lock-free SPSC `MTVU`), Phase 4 (`MTGS` + Vulkan 1.1 `ash` HW GS), and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench` (interpreter & EE JIT)**.
+> **Current Phase Scope (Phase 3b Step 3a — Full x86-64 EE + IOP + VU0/VU1 JITs):** The headless interpreters (`EE`, `IOP`, `VU0`, `VU1`), `DMAC` (incl. `MFIFO` & `IPU` Ch 3/4), `VIF`, `GIF`, `IPU` (full MPEG-1/2 decoder), lazy event-driven `EeTimers`, `ps2-cdvd` (`.iso`/`.bin+.cue`/`.cso`/`.zso`/`.chd`), `ps2-spu2`, `SIO2` (`PAD`/8 MiB `.ps2` `MemCard`), event-driven `cycle_countdown` batching, reference single-threaded CPU software GS (`ps2-gs`), and **Phase 3b Steps 1–3a (`ps2-common` 4 GiB OS Fastmem + `ps2-jit` x86-64 EE JIT, IOP R3000A JIT, and VU0/VU1 Micro-JIT with whole-CFG 4-cycle dead-flag elimination)** are complete and boot all 4 BIOS families to `OSDSYS` with bit-exact parity (`fastmem_active=true`, `divergent_tlb_pages=0`, `88.7%` of `OSDSYS` `VU1` cycles executed natively with `63/71` FMAC flags elided). Phase 3b Step 3b (lock-free SPSC `MTVU` thread), Phase 4 (`MTGS` + Vulkan 1.1 `ash` HW GS), and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench` (interpreter & JIT)**.
 
 ---
 
@@ -32,6 +32,27 @@
 - **GPU API support to verify (do not assume):**
   - When Phase 4 (**Vulkan 1.1 (`ash`) primary HW GS + SW GS fallback** behind a static backend enum; raw Metal / D3D11.1 / D3D12 left as optional future phases) is built, **verify actual Vulkan 1.1 device/driver feature support** on the target Windows GTX 1050 Ti driver (`4 GB` VRAM) rather than assuming feature availability — specifically `dualSrcBlend`, runtime-probed interlock/barrier extensions (`VK_EXT_fragment_shader_interlock`, never assuming ROV/interlock speed on Pascal/Tier A) for recursive blending/`DATE`/`FBMASK`/`COLCLIP`, and VRAM footprint inside `4 GB`.
 - **Memory headroom (`8 GB` DDR4):** Track host memory consumption across fastmem backing, texture cache staging, shader pipelines, and Windows OS overhead.
+
+---
+
+## Measured Milestone M4 — Developer Machine (Phase 3b Step 3a Full x86-64 EE + IOP + VU0/VU1 JITs)
+
+Measured at **Phase 3b Step 3a** (`ps2-jit` running EE JIT + IOP R3000A JIT + VU0/VU1 Micro-JIT with whole-CFG 4-cycle flag liveness) with the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`):
+
+- **Command (`Exact` default, Fastmem ON):** `cargo run --release -p ps2-autotest -- --bench --jit --tests-dir local/ps2autotests`
+  - **Host SIMD detected:** `AVX2+FMA`
+  - **Measured runs (3 passes):**
+    - `Run 1`: Wall `0.349 s` | EE `0.335 s` (`342.55 EE Mcycles/s`) | IOP `13.788 ms` (`2.23 IOP Mcycles/s`) [Phase 1: `0.231 s`, Phase 2a: `0.118 s`]
+    - `Run 2`: Wall `0.350 s` | EE `0.337 s` (`340.58 EE Mcycles/s`) | IOP `13.313 ms` (`2.31 IOP Mcycles/s`) [Phase 1: `0.231 s`, Phase 2a: `0.119 s`]
+    - `Run 3`: Wall `0.346 s` | EE `0.333 s` (`344.51 EE Mcycles/s`) | IOP `13.157 ms` (`2.34 IOP Mcycles/s`) [Phase 1: `0.229 s`, Phase 2a: `0.117 s`]
+  - **EE Summary (`Exact`, `fastmem=on`):** **Median `0.335 s` (`342.55 EE Mcycles/s`, `1.16x` of `294.912 MHz`)** | Best `0.333 s` (`344.51 EE Mcycles/s`) | Worst `0.337 s` (`340.58 EE Mcycles/s`) — Phase 1 EE median **`374.77 EE Mcycles/s`** (best `377.42`); Phase 2a EE median **`283.08 EE Mcycles/s`** (includes native `VuJit` compilation of hundreds of one-shot `vu/*` autotest microprograms so every `vu/*` vector runs natively under `--diff-jit`).
+  - **IOP Summary (`7` tiny `.irx` suites, `30,724` cycles total):** Median `13.313 ms` (`2.31 IOP Mcycles/s`) — _note: each of the 7 short `.irx` suites (down to `112` cycles for `hilodelay.irx`) constructs a fresh `IopJit` OS dual-mapped slab + trampoline inside the timed window (~`1.8 ms`/suite), whereas sustained execution across `38.7M–48.5M` IOP cycles on retail BIOS runs with `0` cache resets and `25.8` IOP cycles/dispatch inside `32`-cycle timeslices._
+  - **Correctness:** `51/52 PASSED`, `1 DEFERRED` (`vu/lower/efu.elf`), `0 FAILED`; `77/78` exact lockstep parity across all `55` EE/VU `.elf` and `23` IOP `.irx` suites (`--gate --jit` `0.437 s`, `--gate --diff-jit` `1.658 s`, `--gate --jit --no-fastmem` `0.671 s`).
+- **Retail 4-BIOS `OSDSYS` Parity & Telemetry (`30` PCRTC VBlanks, EE + IOP + VU0/VU1 JITs, SW GS still interpreted):**
+  - `scph10000.bin`: `7.066 s`, `309,491,100` EE / `38,686,368` IOP cyc, `55,199` px, `368,698` writes, `IOP-JIT compiled=9,406 resets=0`, `VU1 jit=1,030 / interp=133 (88.6% native), flags=63/8`
+  - `SCPH-39001`: `7.326–7.860 s`, `358,683,600` EE / `44,835,424` IOP cyc, `54,993` px, `381,612` writes, `IOP-JIT compiled=16,209 resets=0`, `VU1 jit=1,031 / interp=132 (88.7% native), flags=63/8`
+  - `SCPH-70004` PAL: `7.609 s`, `388,209,869` EE / `48,526,208` IOP cyc, `63,402` px, `351,634` writes, `IOP-JIT compiled=16,537 resets=0`, `VU1 jit=1,031 / interp=132 (88.7% native), flags=63/8`
+  - `SCPH-70012`: `7.058 s`, `363,602,850` EE / `45,450,336` IOP cyc, `54,918` px, `381,612` writes, `IOP-JIT compiled=16,707 resets=0`, `VU1 jit=1,031 / interp=132 (88.7% native), flags=63/8`
 
 ---
 

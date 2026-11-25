@@ -202,28 +202,43 @@ impl IopCop0 {
 
 /// R3000A I/O Processor (`IOP`) architectural state.
 ///
-/// Cache-line aligned (`#[repr(C, align(64))]`) per `AGENTS.md`.
+/// Cache-line aligned (`#[repr(C, align(64))]`) per `AGENTS.md`:
+/// - Cache Line 0 (`0x00..0x28`): hot JIT scalars (`pc`, `next_pc`, `cycle_countdown`, `hi`, `lo`,
+///   `pending_load_val`, `pending_load_reg`, `in_delay_slot`, `batch_break`, `last_error_pc`,
+///   `cycle_count`) — all within compact x86-64 `disp8` (`[rbp + 0..127]`).
+/// - `cop0` (`0x28..0x54`): `COP0` registers (`cop0.status` at `+0x44`, within `disp8`).
+/// - `gpr` (`0x54..0xD4`): thirty-two 32-bit GPRs (`gpr[0]` hardwired `0`).
 #[repr(C, align(64))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IopCpuState {
-    /// Thirty-two 32-bit General Purpose Registers (`gpr[0]` is hardwired to `0`).
-    pub gpr: [u32; 32],
     /// Current 32-bit Program Counter.
     pub pc: u32,
     /// Next 32-bit Program Counter (supports architectural 1-instruction branch delay slot).
     pub next_pc: u32,
+    /// Event-driven downcounting cycle budget for `ps2-jit` IOP basic-block batching.
+    pub cycle_countdown: i32,
     /// Multiply/Divide `HI` register (remainder for `DIV`/`DIVU`, high 32 bits for `MULT`/`MULTU`).
     pub hi: u32,
     /// Multiply/Divide `LO` register (quotient for `DIV`/`DIVU`, low 32 bits for `MULT`/`MULTU`).
     pub lo: u32,
+    /// Value of the pending 1-instruction load delay write when [`Self::pending_load_reg`] != 0.
+    pub pending_load_val: u32,
+    /// Target GPR index (`1..=31`) of an in-flight delayed load, or `0` when no load is pending.
+    pub pending_load_reg: u8,
     /// `true` if the instruction at `pc` is executing inside a branch delay slot.
     pub in_delay_slot: bool,
-    /// Pending 1-instruction load delay write scheduled by the previous instruction.
-    pub pending_load: Option<PendingLoad>,
-    /// System Control Coprocessor (`COP0`).
-    pub cop0: IopCop0,
+    /// Set by MMIO / COP0 / exception / HLE boundaries to break an active IOP JIT batch early.
+    pub batch_break: bool,
+    /// Explicit padding to align `last_error_pc` on a 4-byte boundary.
+    pub _pad0: u8,
+    /// Faulting PC recorded when an IOP MMIO diagnostic or illegal opcode aborts a batch.
+    pub last_error_pc: u32,
     /// Total R3000A IOP instruction cycles executed (`1` IOP cycle = `8` EE cycles).
     pub cycle_count: u64,
+    /// System Control Coprocessor (`COP0`).
+    pub cop0: IopCop0,
+    /// Thirty-two 32-bit General Purpose Registers (`gpr[0]` is hardwired to `0`).
+    pub gpr: [u32; 32],
 }
 
 impl Default for IopCpuState {
@@ -236,15 +251,20 @@ impl IopCpuState {
     /// Create a reset-initialized [`IopCpuState`] at `pc = 0xBFC0_0000`.
     pub const fn new() -> Self {
         Self {
-            gpr: [0; 32],
             pc: IOP_RESET_PC,
             next_pc: IOP_RESET_PC.wrapping_add(4),
+            cycle_countdown: 0,
             hi: 0,
             lo: 0,
+            pending_load_val: 0,
+            pending_load_reg: 0,
             in_delay_slot: false,
-            pending_load: None,
-            cop0: IopCop0::new(),
+            batch_break: false,
+            _pad0: 0,
+            last_error_pc: 0,
             cycle_count: 0,
+            cop0: IopCop0::new(),
+            gpr: [0; 32],
         }
     }
 
@@ -253,13 +273,50 @@ impl IopCpuState {
         *self = Self::new();
     }
 
+    /// Return the currently pending 1-instruction delayed load, if any (`pending_load_reg != 0`).
+    #[inline(always)]
+    pub const fn pending_load(&self) -> Option<PendingLoad> {
+        if self.pending_load_reg == 0 {
+            None
+        } else {
+            Some(PendingLoad {
+                reg: self.pending_load_reg,
+                value: self.pending_load_val,
+            })
+        }
+    }
+
+    /// Set or clear the pending 1-instruction delayed load (`$zero` loads are ignored).
+    #[inline(always)]
+    pub fn set_pending_load(&mut self, pl: Option<PendingLoad>) {
+        match pl {
+            Some(p) if (p.reg & 0x1F) != 0 => {
+                self.pending_load_reg = p.reg & 0x1F;
+                self.pending_load_val = p.value;
+            }
+            _ => {
+                self.pending_load_reg = 0;
+                self.pending_load_val = 0;
+            }
+        }
+    }
+
+    /// Take and clear the pending 1-instruction delayed load, returning `None` if idle.
+    #[inline(always)]
+    pub fn take_pending_load(&mut self) -> Option<PendingLoad> {
+        let out = self.pending_load();
+        self.pending_load_reg = 0;
+        self.pending_load_val = 0;
+        out
+    }
+
     /// Set the IOP Program Counter (`pc`) and `next_pc = pc + 4`, clearing delay slot state.
     #[inline]
     pub fn set_pc(&mut self, entry_pc: u32) {
         self.pc = entry_pc;
         self.next_pc = entry_pc.wrapping_add(4);
         self.in_delay_slot = false;
-        self.pending_load = None;
+        self.set_pending_load(None);
     }
 
     /// Read a 32-bit GPR (`0..32`). `gpr[0]` always returns `0`.
@@ -289,9 +346,42 @@ mod tests {
     #[test]
     fn iop_cpu_state_is_64_byte_aligned_and_r0_is_hardwired_zero() {
         assert_eq!(std::mem::align_of::<IopCpuState>(), 64);
+        assert!(std::mem::offset_of!(IopCpuState, pc) < 128);
+        assert!(std::mem::offset_of!(IopCpuState, next_pc) < 128);
+        assert!(std::mem::offset_of!(IopCpuState, cycle_countdown) < 128);
+        assert!(std::mem::offset_of!(IopCpuState, hi) < 128);
+        assert!(std::mem::offset_of!(IopCpuState, lo) < 128);
+        assert!(std::mem::offset_of!(IopCpuState, pending_load_val) < 128);
+        assert!(std::mem::offset_of!(IopCpuState, pending_load_reg) < 128);
+        assert!(std::mem::offset_of!(IopCpuState, in_delay_slot) < 128);
+        assert!(std::mem::offset_of!(IopCpuState, batch_break) < 128);
+        assert!(
+            std::mem::offset_of!(IopCpuState, cop0) + std::mem::offset_of!(IopCop0, status) < 128
+        );
+        assert!(
+            std::mem::offset_of!(IopCpuState, gpr) + 32 * 4 <= std::mem::size_of::<IopCpuState>()
+        );
         let mut iop = IopCpuState::new();
         assert_eq!(iop.pc, IOP_RESET_PC);
         assert_eq!(iop.cop0.read_reg(15), IopCop0::PS2_IOP_PRID);
+        assert_eq!(iop.pending_load(), None);
+        iop.set_pending_load(Some(PendingLoad {
+            reg: 0,
+            value: 0x1234,
+        }));
+        assert_eq!(iop.pending_load(), None);
+        iop.set_pending_load(Some(PendingLoad {
+            reg: 5,
+            value: 0xABCD,
+        }));
+        assert_eq!(
+            iop.take_pending_load(),
+            Some(PendingLoad {
+                reg: 5,
+                value: 0xABCD
+            })
+        );
+        assert_eq!(iop.pending_load(), None);
 
         iop.write_gpr(0, 0xDEAD_BEEF);
         assert_eq!(iop.read_gpr(0), 0);

@@ -37,19 +37,80 @@ impl EeCpuState {
     ///
     /// Advances EE `COP0.Count`, EE timers, `Scheduler`, and `VU0`/`VU1` 1:1 until `VU0` halts
     /// (or hits `UPPER_BIT_M` on write interlocks `QMTC2.I`/`CTC2.I`, `ps2tek` L2840, `FETCHED`).
-    fn wait_vu0_interlock(&mut self, bus: &mut Bus, allow_m_bit: bool) {
+    fn wait_vu0_interlock_with_vu<R: crate::vu::VuMicroRunner>(
+        &mut self,
+        bus: &mut Bus,
+        allow_m_bit: bool,
+        vu_runner: &mut R,
+    ) {
         const MAX_VU0_INTERLOCK_CYCLES: u32 = 65_536;
         if !bus.vu0.running {
             return;
         }
-        self.flush_batch_before_io(bus);
+        self.flush_batch_before_io_with_vu(bus, vu_runner);
         let mut waited = 0u32;
         while bus.vu0.running && waited < MAX_VU0_INTERLOCK_CYCLES {
-            self.advance_cop0_count(1);
-            bus.step_timers(1);
-            waited += 1;
-            if allow_m_bit && bus.last_vu0_m_bit_hit {
-                break;
+            if !bus.vu1.running && !bus.vu0.xgkick_stall {
+                let rem_cap = MAX_VU0_INTERLOCK_CYCLES - waited;
+                let sched_delta = bus
+                    .scheduler
+                    .next_event_cycle
+                    .saturating_sub(bus.scheduler.current_ee_cycle);
+                let mut chunk = if sched_delta == 0 {
+                    1
+                } else {
+                    sched_delta.min(u64::from(rem_cap)) as u32
+                };
+                let status = self.cop0_regs[cop0_reg::STATUS];
+                let timer_deliverable = (status
+                    & (status_bits::IE | status_bits::EIE | status_bits::IM_TIMER))
+                    == (status_bits::IE | status_bits::EIE | status_bits::IM_TIMER)
+                    && (status & (status_bits::EXL | status_bits::ERL)) == 0;
+                if timer_deliverable {
+                    let diff = self.cop0_regs[cop0_reg::COMPARE]
+                        .wrapping_sub(self.cop0_regs[cop0_reg::COUNT]);
+                    if diff > 0 && diff < chunk {
+                        chunk = diff;
+                    }
+                }
+                let chunk = chunk.max(1);
+                let (vu0_code, rest) = bus.vu_mem.split_at_mut(0x4000);
+                let io0 = crate::vu::VuMicroIo {
+                    vif_top: 0,
+                    vif_itop: bus.vif0.itop,
+                    is_vu1: false,
+                };
+                let (ran, out0) = vu_runner.run_vu_cycles(
+                    crate::vu::VuUnit::Vu0,
+                    &mut bus.vu0,
+                    &vu0_code[..0x1000],
+                    &mut rest[..0x1000],
+                    bus.vu0_code_epoch,
+                    io0,
+                    chunk,
+                );
+                let ran = ran.max(1);
+                bus.last_vu0_m_bit_hit = out0.m_bit_hit;
+                if ran > 1 {
+                    bus.advance_scheduler_only(ran - 1);
+                }
+                if !bus.vu0.running {
+                    bus.step_vifs();
+                    bus.schedule_dmac_tick_if_needed();
+                }
+                bus.advance_scheduler_only(1);
+                self.advance_cop0_count(ran);
+                waited += ran;
+                if allow_m_bit && bus.last_vu0_m_bit_hit {
+                    break;
+                }
+            } else {
+                self.advance_cop0_count(1);
+                bus.step_timers_with_vu(1, vu_runner);
+                waited += 1;
+                if allow_m_bit && bus.last_vu0_m_bit_hit {
+                    break;
+                }
             }
         }
         if self.batch_start_countdown > 0 {
@@ -60,6 +121,45 @@ impl EeCpuState {
     }
 
     /// Execute `LQC2 vt, offset(base)` (`opcode == 0x36`).
+    pub(super) fn execute_lqc2_with_vu<R: crate::vu::VuMicroRunner>(
+        &mut self,
+        rs: usize,
+        vt: usize,
+        simm16: i32,
+        bus: &mut Bus,
+        vu_runner: &mut R,
+    ) -> StepOutcome {
+        if !self.check_cop2_usable() {
+            return StepOutcome::ExceptionOrEret;
+        }
+        let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32) & !0xF;
+        self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
+        let val = bus.read128(vaddr);
+        bus.vu0.write_vf(vt, val);
+        StepOutcome::Normal
+    }
+
+    /// Execute `SQC2 vt, offset(base)` (`opcode == 0x3E`).
+    pub(super) fn execute_sqc2_with_vu<R: crate::vu::VuMicroRunner>(
+        &mut self,
+        rs: usize,
+        vt: usize,
+        simm16: i32,
+        bus: &mut Bus,
+        vu_runner: &mut R,
+    ) -> StepOutcome {
+        if !self.check_cop2_usable() {
+            return StepOutcome::ExceptionOrEret;
+        }
+        let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32) & !0xF;
+        self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
+        let val = bus.vu0.read_vf(vt);
+        bus.write128(vaddr, val);
+        StepOutcome::Normal
+    }
+
+    /// Execute `LQC2` with the reference VU interpreter (test helper).
+    #[cfg(test)]
     pub(super) fn execute_lqc2(
         &mut self,
         rs: usize,
@@ -67,17 +167,12 @@ impl EeCpuState {
         simm16: i32,
         bus: &mut Bus,
     ) -> StepOutcome {
-        if !self.check_cop2_usable() {
-            return StepOutcome::ExceptionOrEret;
-        }
-        let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32) & !0xF;
-        self.flush_batch_if_io(vaddr, bus);
-        let val = bus.read128(vaddr);
-        bus.vu0.write_vf(vt, val);
-        StepOutcome::Normal
+        let mut interp = crate::vu::VuInterpreterRunner;
+        self.execute_lqc2_with_vu(rs, vt, simm16, bus, &mut interp)
     }
 
-    /// Execute `SQC2 vt, offset(base)` (`opcode == 0x3E`).
+    /// Execute `SQC2` with the reference VU interpreter (test helper).
+    #[cfg(test)]
     pub(super) fn execute_sqc2(
         &mut self,
         rs: usize,
@@ -85,17 +180,12 @@ impl EeCpuState {
         simm16: i32,
         bus: &mut Bus,
     ) -> StepOutcome {
-        if !self.check_cop2_usable() {
-            return StepOutcome::ExceptionOrEret;
-        }
-        let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32) & !0xF;
-        self.flush_batch_if_io(vaddr, bus);
-        let val = bus.vu0.read_vf(vt);
-        bus.write128(vaddr, val);
-        StepOutcome::Normal
+        let mut interp = crate::vu::VuInterpreterRunner;
+        self.execute_sqc2_with_vu(rs, vt, simm16, bus, &mut interp)
     }
 
-    /// Execute a `COP2` (`opcode == 0x12`) instruction.
+    /// Execute a `COP2` (`opcode == 0x12`) instruction with the reference VU interpreter.
+    #[cfg(test)]
     pub(super) fn execute_cop2(
         &mut self,
         instr: u32,
@@ -103,7 +193,20 @@ impl EeCpuState {
         simm16: i32,
         bus: &mut Bus,
     ) -> StepOutcome {
-        self.flush_batch_before_io(bus);
+        let mut interp = crate::vu::VuInterpreterRunner;
+        self.execute_cop2_with_vu(instr, instr_pc, simm16, bus, &mut interp)
+    }
+
+    /// Execute a `COP2` (`opcode == 0x12`) instruction with a monomorphized [`crate::vu::VuMicroRunner`].
+    pub(super) fn execute_cop2_with_vu<R: crate::vu::VuMicroRunner>(
+        &mut self,
+        instr: u32,
+        instr_pc: u32,
+        simm16: i32,
+        bus: &mut Bus,
+        vu_runner: &mut R,
+    ) -> StepOutcome {
+        self.flush_batch_before_io_with_vu(bus, vu_runner);
         if !self.check_cop2_usable() {
             return StepOutcome::ExceptionOrEret;
         }
@@ -117,7 +220,7 @@ impl EeCpuState {
             // QMFC2[.I] rt, fs
             0x01 => {
                 if interlock {
-                    self.wait_vu0_interlock(bus, false);
+                    self.wait_vu0_interlock_with_vu(bus, false, vu_runner);
                 }
                 let val = bus.vu0.read_vf(fs);
                 self.set_gpr_128(rt, val);
@@ -126,7 +229,7 @@ impl EeCpuState {
             // CFC2[.I] rt, fs
             0x02 => {
                 if interlock {
-                    self.wait_vu0_interlock(bus, false);
+                    self.wait_vu0_interlock_with_vu(bus, false, vu_runner);
                 }
                 let val = bus.read_cfc2(fs);
                 self.set_gpr_sext32(rt, val as i32);
@@ -135,7 +238,7 @@ impl EeCpuState {
             // QMTC2[.I] rt, fs
             0x05 => {
                 if interlock {
-                    self.wait_vu0_interlock(bus, true);
+                    self.wait_vu0_interlock_with_vu(bus, true, vu_runner);
                 }
                 let val = self.gpr_128(rt);
                 bus.vu0.write_vf(fs, val);
@@ -144,7 +247,7 @@ impl EeCpuState {
             // CTC2[.I] rt, fs
             0x06 => {
                 if interlock {
-                    self.wait_vu0_interlock(bus, true);
+                    self.wait_vu0_interlock_with_vu(bus, true, vu_runner);
                 }
                 let val = self.gpr_u32(rt);
                 bus.write_ctc2(fs, val);

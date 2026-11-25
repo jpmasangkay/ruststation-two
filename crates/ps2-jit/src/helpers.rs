@@ -4,10 +4,75 @@
 //! and System V AMD64 (`rdi, rsi, rdx, rcx`) pass all arguments strictly in registers without
 //! stack spills.
 
+use std::cell::Cell;
+
 use ps2_common::ps2float;
 use ps2_core::bus::Bus;
 use ps2_core::ee::{EeCpuState, Level1ExceptionCode};
 use ps2_core::mmu::VtlbTarget;
+use ps2_core::vu::VuInterpreterRunner;
+
+use crate::vu::VuJit;
+
+thread_local! {
+    /// Non-reentrant thread-local pointer to the active [`VuJit`] while native EE blocks execute.
+    static ACTIVE_VU_JIT: Cell<*mut VuJit> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Scoped non-reentrant RAII guard arming a raw `*mut VuJit` for cold-path EE JIT helpers
+/// (`jit_exec_fallback`, `jit_slow_read`, `jit_slow_write`), cleared unconditionally on `Drop`.
+pub(crate) struct ActiveVuJitGuard {
+    prev: *mut VuJit,
+}
+
+impl ActiveVuJitGuard {
+    /// Arm `vu_jit` for the duration of a single native EE trampoline call.
+    ///
+    /// # Safety
+    /// - Caller must hold exclusive `&mut VuJit` for the entire lifetime of the returned guard
+    ///   and MUST NOT access that `VuJit` through any Rust reference (`&self` or `&mut self`)
+    ///   while this guard is alive.
+    /// - Non-reentrant: `VuJit` never calls back into `EeJit` helpers.
+    #[inline]
+    pub(crate) unsafe fn arm(vu_jit: &mut VuJit) -> Self {
+        let ptr = vu_jit as *mut VuJit;
+        let prev = ACTIVE_VU_JIT.with(|c| {
+            debug_assert!(c.get().is_null(), "ActiveVuJitGuard is non-reentrant");
+            c.replace(ptr)
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveVuJitGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_VU_JIT.with(|c| c.set(self.prev));
+    }
+}
+
+/// Dispatch a closure with the armed `&mut VuJit` if active, or `&mut VuInterpreterRunner` otherwise.
+///
+/// # Safety
+/// Must only be called synchronously from EE JIT `extern "C"` helpers while `ActiveVuJitGuard`
+/// holds exclusive ownership of the armed `VuJit` (non-reentrant, no live Rust alias exists).
+#[inline(always)]
+unsafe fn with_active_vu_runner<A, T>(
+    arg: A,
+    f_jit: impl FnOnce(A, &mut VuJit) -> T,
+    f_interp: impl FnOnce(A, &mut VuInterpreterRunner) -> T,
+) -> T {
+    let ptr = ACTIVE_VU_JIT.with(Cell::get);
+    if !ptr.is_null() {
+        // SAFETY: `ActiveVuJitGuard::arm` guarantees unique ownership of `*ptr`, `EeJit` never
+        // touches `self.vu_jit` while armed, and `VuJit` never re-enters EE JIT helpers.
+        let vu_jit = unsafe { &mut *ptr };
+        f_jit(arg, vu_jit)
+    } else {
+        let mut interp = VuInterpreterRunner;
+        f_interp(arg, &mut interp)
+    }
+}
 
 /// Encoded load kind passed in `vaddr_and_meta` bits `40..44` to [`jit_slow_read`].
 #[repr(u8)]
@@ -77,8 +142,33 @@ pub unsafe extern "C" fn jit_exec_fallback(
     let was_in_delay_slot = ((instr_and_meta >> 48) & 1) != 0;
 
     cpu.cycle_countdown -= i32::from(insns_before);
-    let broke =
-        cpu.execute_instruction_for_jit(instr, instr_pc, default_after, was_in_delay_slot, bus);
+    // SAFETY: Called synchronously inside `trampoline.run_l1_loop` while `ActiveVuJitGuard` holds
+    // exclusive non-reentrant ownership of the armed `VuJit` (if any).
+    let broke = unsafe {
+        with_active_vu_runner(
+            (&mut *cpu, &mut *bus),
+            |(cpu, bus), vu_jit| {
+                cpu.execute_instruction_for_jit_with_vu(
+                    instr,
+                    instr_pc,
+                    default_after,
+                    was_in_delay_slot,
+                    bus,
+                    vu_jit,
+                )
+            },
+            |(cpu, bus), interp| {
+                cpu.execute_instruction_for_jit_with_vu(
+                    instr,
+                    instr_pc,
+                    default_after,
+                    was_in_delay_slot,
+                    bus,
+                    interp,
+                )
+            },
+        )
+    };
     cpu.cycle_countdown -= 1;
 
     // If a fallback store (e.g. SWL/SWR/SDL/SDR/SWC1/SQC2) or DMAC kick dirtied RDRAM, exit the
@@ -140,7 +230,15 @@ pub unsafe extern "C" fn jit_slow_read(
     let is_io = bus.is_ee_io_vaddr(vaddr);
     if is_io {
         cpu.cycle_countdown -= i32::from(insns_before);
-        cpu.flush_batch_before_io(bus);
+        // SAFETY: Called synchronously inside `trampoline.run_l1_loop` while `ActiveVuJitGuard`
+        // holds exclusive non-reentrant ownership of the armed `VuJit`.
+        unsafe {
+            with_active_vu_runner(
+                (&mut *cpu, &mut *bus),
+                |(cpu, bus), vu_jit| cpu.flush_batch_before_io_with_vu(bus, vu_jit),
+                |(cpu, bus), interp| cpu.flush_batch_before_io_with_vu(bus, interp),
+            );
+        }
     }
 
     match kind {
@@ -252,7 +350,15 @@ pub unsafe extern "C" fn jit_slow_write(
     let is_io = bus.is_ee_io_vaddr(vaddr);
     if is_io {
         cpu.cycle_countdown -= i32::from(insns_before);
-        cpu.flush_batch_before_io(bus);
+        // SAFETY: Called synchronously inside `trampoline.run_l1_loop` while `ActiveVuJitGuard`
+        // holds exclusive non-reentrant ownership of the armed `VuJit`.
+        unsafe {
+            with_active_vu_runner(
+                (&mut *cpu, &mut *bus),
+                |(cpu, bus), vu_jit| cpu.flush_batch_before_io_with_vu(bus, vu_jit),
+                |(cpu, bus), interp| cpu.flush_batch_before_io_with_vu(bus, interp),
+            );
+        }
     }
 
     let translate_addr = if kind == 4 { vaddr & !0xF } else { vaddr };

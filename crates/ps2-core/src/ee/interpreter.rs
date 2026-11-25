@@ -18,6 +18,7 @@
 //!     it replaces only the low `(4 - (addr & 3))` bytes, preserving bits `24..=63` (`lsu.expected`).
 
 use crate::bus::{Bus, UnimplementedDmaTransfer};
+use crate::vu::{VuInterpreterRunner, VuMicroRunner};
 
 use super::cop0::{cause_bits, cop0_reg, status_bits, Level1ExceptionCode};
 use super::state::EeCpuState;
@@ -134,11 +135,22 @@ impl EeCpuState {
     /// into `COP0.Count` and [`Bus::step_timers`] and request a batch break after this instruction.
     #[inline(always)]
     pub fn flush_batch_before_io(&mut self, bus: &mut Bus) {
+        let mut interp = VuInterpreterRunner;
+        self.flush_batch_before_io_with_vu(bus, &mut interp);
+    }
+
+    /// Monomorphized variant of [`Self::flush_batch_before_io`] forwarding VU execution to `vu_runner`.
+    #[inline(always)]
+    pub fn flush_batch_before_io_with_vu<R: VuMicroRunner>(
+        &mut self,
+        bus: &mut Bus,
+        vu_runner: &mut R,
+    ) {
         if self.batch_start_countdown > 0 {
             let elapsed = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
             if elapsed > 0 {
                 self.advance_cop0_count(elapsed);
-                bus.step_timers(elapsed);
+                bus.step_timers_with_vu(elapsed, vu_runner);
                 self.batch_start_countdown = self.cycle_countdown;
             }
             self.batch_break = true;
@@ -149,15 +161,31 @@ impl EeCpuState {
     /// addresses and flushes before any MMIO, VU memory, IOP RAM, or unmapped access.
     #[inline(always)]
     pub fn flush_batch_if_io(&mut self, vaddr: u32, bus: &mut Bus) {
+        let mut interp = VuInterpreterRunner;
+        self.flush_batch_if_io_with_vu(vaddr, bus, &mut interp);
+    }
+
+    /// Monomorphized variant of [`Self::flush_batch_if_io`] forwarding VU execution to `vu_runner`.
+    #[inline(always)]
+    pub fn flush_batch_if_io_with_vu<R: VuMicroRunner>(
+        &mut self,
+        vaddr: u32,
+        bus: &mut Bus,
+        vu_runner: &mut R,
+    ) {
         if self.batch_start_countdown > 0 && bus.is_ee_io_vaddr(vaddr) {
-            self.flush_batch_before_io(bus);
+            self.flush_batch_before_io_with_vu(bus, vu_runner);
         }
     }
 
     /// Compute the maximum cycle budget for a single event-driven EE downcounting batch.
+    ///
+    /// Note: Does NOT clamp to `1` solely because `bus.vu1.running` is set (EE already flushes
+    /// before any `COP2`, `0x1100_xxxx` VU memory, or `VIF`/`GIF`/`DMAC` MMIO access, allowing
+    /// both `EE` and `VU1` JITs to execute full batches concurrently with `Scheduler` events).
     #[inline]
     pub fn compute_batch_budget(&self, bus: &Bus, max_cycles: u32) -> u32 {
-        if max_cycles <= 1 || bus.vu0.running || bus.vu1.running {
+        if max_cycles <= 1 || bus.vu0.running {
             return max_cycles.min(1);
         }
         let sched_delta = bus
@@ -200,11 +228,23 @@ impl EeCpuState {
     /// (including any mid-batch proportional VU0 interlock stalls).
     #[inline(always)]
     pub fn finish_batch_window(&mut self, bus: &mut Bus, budget: u32) -> u32 {
+        let mut interp = VuInterpreterRunner;
+        self.finish_batch_window_with_vu(bus, budget, &mut interp)
+    }
+
+    /// Monomorphized variant of [`Self::finish_batch_window`] forwarding VU execution to `vu_runner`.
+    #[inline(always)]
+    pub fn finish_batch_window_with_vu<R: VuMicroRunner>(
+        &mut self,
+        bus: &mut Bus,
+        budget: u32,
+        vu_runner: &mut R,
+    ) -> u32 {
         let rem = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
         self.batch_start_countdown = 0;
         if rem > 0 {
             self.advance_cop0_count(rem);
-            bus.step_timers(rem);
+            bus.step_timers_with_vu(rem, vu_runner);
         }
         let executed_in_sub = (budget as i32 - self.cycle_countdown).max(0) as u32;
         let total = executed_in_sub.saturating_add(self.batch_extra_cycles);
@@ -224,13 +264,7 @@ impl EeCpuState {
         self.batch_break
     }
 
-    /// Execute a single decoded instruction on behalf of `ps2-jit` (used by fallback stubs for
-    /// `MMI`, `COP0`, `COP1`, `COP2`, `CACHE`, unaligned LSU, traps, and exceptions).
-    ///
-    /// Expects `self.cycle_countdown` to already reflect all instructions completed prior to
-    /// `instr_pc` so any `flush_batch_before_io` / `flush_batch_if_io` flushes the exact elapsed
-    /// cycle count. Returns `true` if the JIT block must exit immediately (control-flow change,
-    /// exception/`ERET`, bus diagnostic error, or I/O/COP0/COP2 batch break).
+    /// Execute a single decoded instruction on behalf of `ps2-jit` using the reference VU interpreter.
     #[inline]
     pub fn execute_instruction_for_jit(
         &mut self,
@@ -240,10 +274,35 @@ impl EeCpuState {
         was_in_delay_slot: bool,
         bus: &mut Bus,
     ) -> bool {
+        let mut interp = VuInterpreterRunner;
+        self.execute_instruction_for_jit_with_vu(
+            instr,
+            instr_pc,
+            default_after,
+            was_in_delay_slot,
+            bus,
+            &mut interp,
+        )
+    }
+
+    /// Execute a single decoded instruction on behalf of `ps2-jit` (used by fallback stubs for
+    /// `MMI`, `COP0`, `COP1`, `COP2`, `CACHE`, unaligned LSU, traps, and exceptions), forwarding
+    /// any mid-instruction VU flushes or `VU0` interlocks to `vu_runner`.
+    #[inline]
+    pub fn execute_instruction_for_jit_with_vu<R: VuMicroRunner>(
+        &mut self,
+        instr: u32,
+        instr_pc: u32,
+        default_after: u32,
+        was_in_delay_slot: bool,
+        bus: &mut Bus,
+        vu_runner: &mut R,
+    ) -> bool {
         self.pc = instr_pc;
         self.next_pc = default_after;
         self.in_delay_slot = was_in_delay_slot;
-        let outcome = self.execute_instruction(instr, instr_pc, was_in_delay_slot, bus);
+        let outcome =
+            self.execute_instruction_with_vu(instr, instr_pc, was_in_delay_slot, bus, vu_runner);
         if bus.pending_ee_mmio_error.is_some() || bus.dmac.unimplemented_transfer.is_some() {
             self.last_error_pc = instr_pc;
             self.batch_break = true;
@@ -634,13 +693,27 @@ impl EeCpuState {
         HleStepResult::Continue
     }
 
-    /// Decode and execute `instr` fetched from `instr_pc` using a plain `match` on `opcode` and `funct`.
+    /// Decode and execute `instr` fetched from `instr_pc` using the reference VU interpreter.
+    #[inline]
     fn execute_instruction(
         &mut self,
         instr: u32,
         instr_pc: u32,
         was_in_delay_slot: bool,
         bus: &mut Bus,
+    ) -> StepOutcome {
+        let mut interp = VuInterpreterRunner;
+        self.execute_instruction_with_vu(instr, instr_pc, was_in_delay_slot, bus, &mut interp)
+    }
+
+    /// Decode and execute `instr` fetched from `instr_pc` using a monomorphized [`VuMicroRunner`].
+    fn execute_instruction_with_vu<R: VuMicroRunner>(
+        &mut self,
+        instr: u32,
+        instr_pc: u32,
+        was_in_delay_slot: bool,
+        bus: &mut Bus,
+        vu_runner: &mut R,
     ) -> StepOutcome {
         let opcode = instr >> 26;
         let rs = ((instr >> 21) & 0x1F) as usize;
@@ -773,13 +846,14 @@ impl EeCpuState {
             }
 
             // COP0 (0x10)
-            0x10 => self.execute_cop0(instr, instr_pc, rs, rt, rd, funct, simm16, bus),
+            0x10 => self
+                .execute_cop0_with_vu(instr, instr_pc, rs, rt, rd, funct, simm16, bus, vu_runner),
 
             // COP1 (0x11)
             0x11 => self.execute_cop1(instr, instr_pc, simm16),
 
             // COP2 (0x12)
-            0x12 => self.execute_cop2(instr, instr_pc, simm16, bus),
+            0x12 => self.execute_cop2_with_vu(instr, instr_pc, simm16, bus, vu_runner),
 
             // BEQL (0x14)
             0x14 => {
@@ -841,7 +915,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 29..42).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !7;
-                self.flush_batch_if_io(aligned, bus);
+                self.flush_batch_if_io_with_vu(aligned, bus, vu_runner);
                 let mem_d = bus.read64(aligned);
                 let shift = (7 - (vaddr & 7)) * 8;
                 let mask = if shift == 0 { 0 } else { (1u64 << shift) - 1 };
@@ -855,7 +929,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 29..42).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !7;
-                self.flush_batch_if_io(aligned, bus);
+                self.flush_batch_if_io_with_vu(aligned, bus, vu_runner);
                 let mem_d = bus.read64(aligned);
                 let shift = (vaddr & 7) * 8;
                 let mask = if shift == 0 {
@@ -877,7 +951,7 @@ impl EeCpuState {
                 // & `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 93..102):
                 // `LQ` masks the lowest 4 bits of the effective address (`vaddr & !0xF`).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 let qword = bus.read128(vaddr);
                 self.set_gpr_128(rt, qword);
                 StepOutcome::Normal
@@ -889,7 +963,7 @@ impl EeCpuState {
                 // & `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 160..169):
                 // `SQ` masks the lowest 4 bits of the effective address (`vaddr & !0xF`).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 let qword = self.gpr_128(rt);
                 bus.write128(vaddr, qword);
                 StepOutcome::Normal
@@ -898,7 +972,7 @@ impl EeCpuState {
             // LB (0x20)
             0x20 => {
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 let val = (bus.read8(vaddr) as i8) as i32;
                 self.set_gpr_sext32(rt, val);
                 StepOutcome::Normal
@@ -911,7 +985,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, false);
                     return StepOutcome::ExceptionOrEret;
                 }
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 let val = (bus.read16(vaddr) as i16) as i32;
                 self.set_gpr_sext32(rt, val);
                 StepOutcome::Normal
@@ -923,7 +997,7 @@ impl EeCpuState {
                 // `LWL` merges into the upper bytes of the low 32-bit word and always sign-extends
                 // bit 31 into bits 32..=63.
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
-                self.flush_batch_if_io(vaddr & !3, bus);
+                self.flush_batch_if_io_with_vu(vaddr & !3, bus, vu_runner);
                 let mem_w = bus.read32(vaddr & !3);
                 let shift = (3 - (vaddr & 3)) * 8;
                 let mask = if shift == 0 { 0 } else { (1u32 << shift) - 1 };
@@ -939,7 +1013,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, false);
                     return StepOutcome::ExceptionOrEret;
                 }
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 let val = bus.read32(vaddr) as i32;
                 self.set_gpr_sext32(rt, val);
                 StepOutcome::Normal
@@ -948,7 +1022,7 @@ impl EeCpuState {
             // LBU (0x24)
             0x24 => {
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 let val = u64::from(bus.read8(vaddr));
                 self.set_gpr_u64(rt, val);
                 StepOutcome::Normal
@@ -961,7 +1035,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, false);
                     return StepOutcome::ExceptionOrEret;
                 }
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 let val = u64::from(bus.read16(vaddr));
                 self.set_gpr_u64(rt, val);
                 StepOutcome::Normal
@@ -975,7 +1049,7 @@ impl EeCpuState {
                 // `(4 - (vaddr & 3))` bytes, preserving bits 24..=63 of `GPR[rt]`.
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let byte_off = vaddr & 3;
-                self.flush_batch_if_io(vaddr & !3, bus);
+                self.flush_batch_if_io_with_vu(vaddr & !3, bus, vu_runner);
                 let mem_w = bus.read32(vaddr & !3);
                 if byte_off == 0 {
                     self.set_gpr_sext32(rt, mem_w as i32);
@@ -996,7 +1070,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, false);
                     return StepOutcome::ExceptionOrEret;
                 }
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 let val = u64::from(bus.read32(vaddr));
                 self.set_gpr_u64(rt, val);
                 StepOutcome::Normal
@@ -1005,7 +1079,7 @@ impl EeCpuState {
             // SB (0x28)
             0x28 => {
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 bus.write8(vaddr, (self.gpr_u32(rt) & 0xFF) as u8);
                 StepOutcome::Normal
             }
@@ -1017,7 +1091,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, true);
                     return StepOutcome::ExceptionOrEret;
                 }
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 bus.write16(vaddr, (self.gpr_u32(rt) & 0xFFFF) as u16);
                 StepOutcome::Normal
             }
@@ -1027,7 +1101,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 148..159).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !3;
-                self.flush_batch_if_io(aligned, bus);
+                self.flush_batch_if_io_with_vu(aligned, bus, vu_runner);
                 let old_mem = bus.read32(aligned);
                 let shift = (3 - (vaddr & 3)) * 8;
                 let mask = if shift == 0 {
@@ -1047,7 +1121,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, true);
                     return StepOutcome::ExceptionOrEret;
                 }
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 bus.write32(vaddr, self.gpr_u32(rt));
                 StepOutcome::Normal
             }
@@ -1057,7 +1131,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 120..131).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !7;
-                self.flush_batch_if_io(aligned, bus);
+                self.flush_batch_if_io_with_vu(aligned, bus, vu_runner);
                 let old_mem = bus.read64(aligned);
                 let shift = (7 - (vaddr & 7)) * 8;
                 let mask = if shift == 0 {
@@ -1075,7 +1149,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 120..131).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !7;
-                self.flush_batch_if_io(aligned, bus);
+                self.flush_batch_if_io_with_vu(aligned, bus, vu_runner);
                 let old_mem = bus.read64(aligned);
                 let shift = (vaddr & 7) * 8;
                 let mask = if shift == 0 { 0 } else { (1u64 << shift) - 1 };
@@ -1089,7 +1163,7 @@ impl EeCpuState {
                 // Reference: `ps2autotests` (`tests/cpu/ee/lsu.expected` lines 148..159).
                 let vaddr = self.gpr_u32(rs).wrapping_add(simm16 as u32);
                 let aligned = vaddr & !3;
-                self.flush_batch_if_io(aligned, bus);
+                self.flush_batch_if_io_with_vu(aligned, bus, vu_runner);
                 let old_mem = bus.read32(aligned);
                 let shift = (vaddr & 3) * 8;
                 let mask = if shift == 0 { 0 } else { (1u32 << shift) - 1 };
@@ -1109,10 +1183,10 @@ impl EeCpuState {
             0x33 => StepOutcome::Normal,
 
             // LWC1 (0x31)
-            0x31 => self.execute_lwc1(rs, rt, simm16, bus),
+            0x31 => self.execute_lwc1_with_vu(rs, rt, simm16, bus, vu_runner),
 
             // LQC2 (0x36)
-            0x36 => self.execute_lqc2(rs, rt, simm16, bus),
+            0x36 => self.execute_lqc2_with_vu(rs, rt, simm16, bus, vu_runner),
 
             // LD (0x37)
             0x37 => {
@@ -1121,17 +1195,17 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, false);
                     return StepOutcome::ExceptionOrEret;
                 }
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 let val = bus.read64(vaddr);
                 self.set_gpr_u64(rt, val);
                 StepOutcome::Normal
             }
 
             // SWC1 (0x39)
-            0x39 => self.execute_swc1(rs, rt, simm16, bus),
+            0x39 => self.execute_swc1_with_vu(rs, rt, simm16, bus, vu_runner),
 
             // SQC2 (0x3E)
-            0x3E => self.execute_sqc2(rs, rt, simm16, bus),
+            0x3E => self.execute_sqc2_with_vu(rs, rt, simm16, bus, vu_runner),
 
             // SD (0x3F)
             0x3F => {
@@ -1140,7 +1214,7 @@ impl EeCpuState {
                     self.raise_address_error(vaddr, true);
                     return StepOutcome::ExceptionOrEret;
                 }
-                self.flush_batch_if_io(vaddr, bus);
+                self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
                 bus.write64(vaddr, self.gpr_u64(rt));
                 StepOutcome::Normal
             }
@@ -1796,7 +1870,7 @@ impl EeCpuState {
 
     /// Execute a `COP0` (`opcode == 0x10`) instruction (`ps2tek` `#eecop0instructions`).
     #[allow(clippy::too_many_arguments)]
-    fn execute_cop0(
+    fn execute_cop0_with_vu<R: VuMicroRunner>(
         &mut self,
         instr: u32,
         instr_pc: u32,
@@ -1806,8 +1880,9 @@ impl EeCpuState {
         funct: u32,
         simm16: i32,
         bus: &mut Bus,
+        vu_runner: &mut R,
     ) -> StepOutcome {
-        self.flush_batch_before_io(bus);
+        self.flush_batch_before_io_with_vu(bus, vu_runner);
         // Check COP0 usability (`Status.CU0` bit 28 or Kernel Mode, `ps2tek` `#eecop0`).
         let status = self.cop0_regs[cop0_reg::STATUS];
         if !self.in_kernel_mode() && (status & super::cop0::status_bits::CU0) == 0 {

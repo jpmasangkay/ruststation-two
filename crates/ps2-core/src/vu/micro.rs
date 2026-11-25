@@ -67,7 +67,7 @@ impl VuMicroStepOutcome {
 /// Compute per-lane `MAC` flag bits (`Ox..Zw`) for one active FMAC result lane
 /// (`ps2tek` `#vuregisters` L2776–2790, `H-VU-MAC-01`).
 #[inline(always)]
-const fn lane_mac_flags(lane: usize, res: Ps2FloatResult) -> u16 {
+pub const fn lane_mac_flags(lane: usize, res: Ps2FloatResult) -> u16 {
     let bit = 1u16 << (3 - (lane & 3));
     let mut f = 0u16;
     if (res.bits & 0x7FFF_FFFF) == 0 {
@@ -266,7 +266,7 @@ pub fn step_r_lfsr(vu: &mut VuState) -> u32 {
 
 /// Convert a 32-bit signed integer to PS2 float scaled by $2^{-\text{shift}}$ (`ITOF0/4/12/15`).
 #[inline]
-fn vu_itof(bits: u32, shift: u8) -> u32 {
+pub fn vu_itof(bits: u32, shift: u8) -> u32 {
     let res = ps2float::cvt_s_w(bits as i32);
     if shift == 0 || (res & 0x7FFF_FFFF) == 0 {
         return res;
@@ -283,7 +283,7 @@ fn vu_itof(bits: u32, shift: u8) -> u32 {
 
 /// Convert a PS2 float scaled by $2^{\text{shift}}$ to a 32-bit signed integer (`FTOI0/4/12/15`).
 #[inline]
-fn vu_ftoi(bits: u32, shift: u8) -> u32 {
+pub fn vu_ftoi(bits: u32, shift: u8) -> u32 {
     if (bits & 0x7F80_0000) == 0 {
         return 0;
     }

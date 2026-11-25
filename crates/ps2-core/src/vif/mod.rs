@@ -173,6 +173,8 @@ pub struct VifUnit {
 
     /// Set when a non-`MARK` command raises bit 31 `I`; causes `VIS` stall before the next command.
     vis_armed: bool,
+    /// Set whenever `VifCmdState::Mpg` writes words into VU micro memory (for `ps2-jit` invalidation).
+    micro_mem_written: bool,
 
     // Inline word FIFOs (zero heap allocation)
     dma_fifo: [u32; MAX_FIFO_WORDS],
@@ -221,6 +223,7 @@ impl VifUnit {
             row: [0; 4],
             col: [0; 4],
             vis_armed: false,
+            micro_mem_written: false,
             dma_fifo: [0; MAX_FIFO_WORDS],
             dma_head: 0,
             dma_len: 0,
@@ -235,6 +238,14 @@ impl VifUnit {
     /// Reset all VIF state (`FBRST.RST`). Does not alter attached VU execution state.
     pub fn reset(&mut self) {
         *self = Self::new(self.kind);
+    }
+
+    /// Take and clear the `MPG` micro-memory write flag (used by `Bus` to bump `vu*_code_epoch`).
+    #[inline(always)]
+    pub fn take_micro_mem_written(&mut self) -> bool {
+        let was = self.micro_mem_written;
+        self.micro_mem_written = false;
+        was
     }
 
     /// Return current `FQC` (quadword occupancy of `dma_fifo`: `0..=8` on `VIF0`, `0..=16` on `VIF1`).
@@ -758,6 +769,7 @@ impl VifUnit {
                         let off = (byte_offset as usize) & micro_mask;
                         if off + 4 <= vu_micro_mem.len() {
                             vu_micro_mem[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                            self.micro_mem_written = true;
                         }
                         byte_offset = ((off + 4) & micro_mask) as u16;
                         remaining_words -= 1;

@@ -13,6 +13,84 @@ pub const VU0_TPC_MASK: u16 = 0x01FF;
 /// `VU1` microprogram counter mask in 8-byte LIW units (`16 KB / 8 = 2048` instructions, `0x07FF`).
 pub const VU1_TPC_MASK: u16 = 0x07FF;
 
+/// Identifies which Vector Unit is executing a microprogram.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VuUnit {
+    Vu0 = 0,
+    Vu1 = 1,
+}
+
+impl VuUnit {
+    /// Return the 8-byte LIW instruction counter mask (`0x01FF` for `VU0`, `0x07FF` for `VU1`).
+    #[inline(always)]
+    pub const fn tpc_mask(self) -> u16 {
+        match self {
+            Self::Vu0 => VU0_TPC_MASK,
+            Self::Vu1 => VU1_TPC_MASK,
+        }
+    }
+
+    /// Return the total number of 64-bit LIW slots in micro memory (`512` for `VU0`, `2048` for `VU1`).
+    #[inline(always)]
+    pub const fn max_liws(self) -> usize {
+        match self {
+            Self::Vu0 => 512,
+            Self::Vu1 => 2048,
+        }
+    }
+}
+
+/// Static-dispatch (monomorphized) runner seam for `VU0`/`VU1` microprogram execution.
+///
+/// Implemented by [`VuInterpreterRunner`] (zero-sized default inside `ps2-core`) and by
+/// `ps2_jit::VuJit` without introducing `dyn Trait`, `unsafe` in `ps2-core`, or cyclic crate edges.
+pub trait VuMicroRunner {
+    /// Execute up to `max_cycles` VU cycles on `vu`, stopping early when `vu` halts
+    /// (`!vu.running`), hits `xgkick_stall`, emits `XGKICK`, or hits `VU0`'s `M`-bit.
+    ///
+    /// Returns `(cycles_consumed, outcome)`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_vu_cycles(
+        &mut self,
+        unit: VuUnit,
+        vu: &mut VuState,
+        code_mem: &[u8],
+        data_mem: &mut [u8],
+        code_epoch: u64,
+        io: VuMicroIo,
+        max_cycles: u32,
+    ) -> (u32, VuMicroStepOutcome);
+}
+
+/// Zero-sized reference interpreter implementation of [`VuMicroRunner`].
+#[derive(Copy, Clone, Debug, Default)]
+pub struct VuInterpreterRunner;
+
+impl VuMicroRunner for VuInterpreterRunner {
+    #[inline]
+    fn run_vu_cycles(
+        &mut self,
+        unit: VuUnit,
+        vu: &mut VuState,
+        code_mem: &[u8],
+        data_mem: &mut [u8],
+        _code_epoch: u64,
+        io: VuMicroIo,
+        max_cycles: u32,
+    ) -> (u32, VuMicroStepOutcome) {
+        let tpc_mask = unit.tpc_mask();
+        let mut consumed = 0u32;
+        while consumed < max_cycles && vu.running && !vu.xgkick_stall {
+            let out = micro::step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, io);
+            consumed += 1;
+            if out.xgkick_addr.is_some() || out.m_bit_hit || !vu.running {
+                return (consumed, out);
+            }
+        }
+        (consumed, VuMicroStepOutcome::NONE)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::micro::*;

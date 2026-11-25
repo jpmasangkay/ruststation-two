@@ -61,12 +61,13 @@ impl EeCpuState {
     /// Execute `LWC1 ft, offset(base)` (`opcode == 0x31`).
     ///
     /// Reference: `ps2autotests` (`local/ps2autotests/tests/cpu/ee_fpu/transfer.expected` lines 2..8).
-    pub(super) fn execute_lwc1(
+    pub(super) fn execute_lwc1_with_vu<R: crate::vu::VuMicroRunner>(
         &mut self,
         rs: usize,
         ft: usize,
         simm16: i32,
         bus: &mut Bus,
+        vu_runner: &mut R,
     ) -> StepOutcome {
         if !self.check_cop1_usable() {
             return StepOutcome::ExceptionOrEret;
@@ -76,7 +77,7 @@ impl EeCpuState {
             self.raise_address_error(vaddr, false);
             return StepOutcome::ExceptionOrEret;
         }
-        self.flush_batch_if_io(vaddr, bus);
+        self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
         self.fpr[ft & 31] = bus.read32(vaddr);
         StepOutcome::Normal
     }
@@ -84,12 +85,13 @@ impl EeCpuState {
     /// Execute `SWC1 ft, offset(base)` (`opcode == 0x39`).
     ///
     /// Reference: `ps2autotests` (`local/ps2autotests/tests/cpu/ee_fpu/transfer.expected` lines 10..16).
-    pub(super) fn execute_swc1(
+    pub(super) fn execute_swc1_with_vu<R: crate::vu::VuMicroRunner>(
         &mut self,
         rs: usize,
         ft: usize,
         simm16: i32,
         bus: &mut Bus,
+        vu_runner: &mut R,
     ) -> StepOutcome {
         if !self.check_cop1_usable() {
             return StepOutcome::ExceptionOrEret;
@@ -99,7 +101,7 @@ impl EeCpuState {
             self.raise_address_error(vaddr, true);
             return StepOutcome::ExceptionOrEret;
         }
-        self.flush_batch_if_io(vaddr, bus);
+        self.flush_batch_if_io_with_vu(vaddr, bus, vu_runner);
         bus.write32(vaddr, self.fpr[ft & 31]);
         StepOutcome::Normal
     }

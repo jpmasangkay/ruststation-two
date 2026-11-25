@@ -14,6 +14,8 @@ pub mod cache;
 pub mod cpu_features;
 pub mod decoder;
 pub mod helpers;
+pub mod iop;
+pub mod vu;
 #[cfg(target_arch = "x86_64")]
 pub mod x64;
 
@@ -27,6 +29,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 pub use cache::{CodeCache, CompiledBlock, JitStats};
 pub use cpu_features::HostCpuFeatures;
+pub use iop::{IopJit, IopJitStats};
+pub use vu::{VuJit, VuJitConfig, VuJitStats};
 
 /// Hard upper bound on guest instruction PCs promoted to direct slow-path helpers after repeated
 /// OS VEH fastmem traps (strict W^X alternative to in-place RWX backpatching).
@@ -74,11 +78,13 @@ impl Default for JitConfig {
     }
 }
 
-/// Emotion Engine x86-64 Basic-Block Dynamic Recompiler runtime.
+/// Emotion Engine x86-64 Basic-Block Dynamic Recompiler runtime (owning the coupled `VU0`/`VU1`
+/// micro-JIT so EE batches, MMIO flushes, and `COP2` interlocks dispatch VU microprograms natively).
 pub struct EeJit {
     config: JitConfig,
     features: HostCpuFeatures,
     cache: CodeCache,
+    vu_jit: VuJit,
     #[cfg(target_arch = "x86_64")]
     trampoline: Option<x64::JitTrampoline>,
     #[cfg(target_arch = "x86_64")]
@@ -123,10 +129,16 @@ impl EeJit {
             fpu_mode = ?config.fpu_mode,
             "Initialized ps2-jit"
         );
+        let vu_jit = VuJit::new(VuJitConfig {
+            fpu_mode: config.fpu_mode,
+            feature_clamp: config.feature_clamp,
+            exact_vu1_exit_flags: false,
+        });
         Self {
             config,
             features,
             cache: CodeCache::new(),
+            vu_jit,
             #[cfg(target_arch = "x86_64")]
             trampoline,
             #[cfg(target_arch = "x86_64")]
@@ -147,10 +159,16 @@ impl EeJit {
         self.features
     }
 
-    /// Return current JIT compilation/execution/invalidation statistics.
+    /// Return current EE JIT compilation/execution/invalidation statistics.
     #[inline]
     pub const fn stats(&self) -> JitStats {
         self.cache.stats
+    }
+
+    /// Return current `VU0`/`VU1` Micro-JIT execution, compilation, and flag-elision statistics.
+    #[inline]
+    pub const fn vu_stats(&self) -> VuJitStats {
+        self.vu_jit.stats()
     }
 
     /// Return `true` if native x86-64 code execution is active on this host.
@@ -166,14 +184,21 @@ impl EeJit {
         }
     }
 
-    /// Flush all compiled blocks and reset tracked coherence epochs.
-    pub fn invalidate_all(&mut self) {
+    /// Flush compiled EE blocks and VEH fault trackers without touching `VuJit` (used on EE
+    /// `CACHE` I-cache invalidations and EE TLB remappings, which never alter VU micro memory).
+    fn invalidate_ee_only(&mut self) {
         self.cache.invalidate_all();
         #[cfg(target_arch = "x86_64")]
         {
             self.veh_fault_hits.clear();
             self.known_slow_pcs.clear();
         }
+    }
+
+    /// Flush all compiled EE and VU blocks and reset tracked coherence epochs.
+    pub fn invalidate_all(&mut self) {
+        self.invalidate_ee_only();
+        self.vu_jit.invalidate_all();
     }
 
     /// Fast inline check whether any coherence epoch or SMC dirty bitmap requires draining before
@@ -195,13 +220,13 @@ impl EeJit {
             self.last_hle_mode = hle_mode;
         }
         if bus.icache_invalidate_epoch != self.last_icache_epoch {
-            self.invalidate_all();
+            self.invalidate_ee_only();
             self.cache.stats.icache_invalidations += 1;
             self.last_icache_epoch = bus.icache_invalidate_epoch;
         }
         let tlb_epoch = bus.vtlb.tlb_epoch();
         if tlb_epoch != self.last_tlb_epoch {
-            self.invalidate_all();
+            self.invalidate_ee_only();
             self.cache.stats.tlb_invalidations += 1;
             self.last_tlb_epoch = tlb_epoch;
         }
@@ -259,12 +284,12 @@ impl EeJit {
 
     /// Execute one single-instruction interpreter step inside an active batch window (used for
     /// branch-in-delay-slot edge cases, final `< block.max_insns` cycles before a scheduler event,
-    /// or non-compilable code locations).
+    /// or non-compilable code locations), forwarding VU flushes/interlocks to `vu_jit`.
     #[inline]
-    fn step_one_in_batch(cpu: &mut EeCpuState, bus: &mut Bus) {
+    fn step_one_in_batch(cpu: &mut EeCpuState, bus: &mut Bus, vu_jit: &mut VuJit) {
         let instr_pc = cpu.pc;
         if (instr_pc & 3) != 0 {
-            cpu.flush_batch_before_io(bus);
+            cpu.flush_batch_before_io_with_vu(bus, vu_jit);
             cpu.raise_address_error(instr_pc, false);
             cpu.cycle_countdown -= 1;
             cpu.request_batch_break();
@@ -273,8 +298,14 @@ impl EeJit {
         let default_after = cpu.next_pc;
         let was_in_delay_slot = cpu.in_delay_slot;
         let instr = bus.read32(instr_pc);
-        let _ =
-            cpu.execute_instruction_for_jit(instr, instr_pc, default_after, was_in_delay_slot, bus);
+        let _ = cpu.execute_instruction_for_jit_with_vu(
+            instr,
+            instr_pc,
+            default_after,
+            was_in_delay_slot,
+            bus,
+            vu_jit,
+        );
         cpu.cycle_countdown -= 1;
     }
 
@@ -301,14 +332,14 @@ impl EeJit {
                 }
             }
             if (cur_pc & 3) != 0 {
-                Self::step_one_in_batch(cpu, bus);
+                Self::step_one_in_batch(cpu, bus, &mut self.vu_jit);
                 break;
             }
             if cpu.in_delay_slot {
                 if hle_mode && decoder::is_syscall(bus.read32(cur_pc)) {
                     break;
                 }
-                Self::step_one_in_batch(cpu, bus);
+                Self::step_one_in_batch(cpu, bus, &mut self.vu_jit);
                 continue;
             }
 
@@ -322,7 +353,7 @@ impl EeJit {
                 if hle_mode && decoder::is_syscall(bus.read32(cur_pc)) {
                     break;
                 }
-                Self::step_one_in_batch(cpu, bus);
+                Self::step_one_in_batch(cpu, bus, &mut self.vu_jit);
                 continue;
             };
 
@@ -332,7 +363,7 @@ impl EeJit {
                 if hle_mode && decoder::is_syscall(bus.read32(cur_pc)) {
                     break;
                 }
-                Self::step_one_in_batch(cpu, bus);
+                Self::step_one_in_batch(cpu, bus, &mut self.vu_jit);
                 continue;
             }
 
@@ -349,6 +380,7 @@ impl EeJit {
             };
             let bitmap_ptr = self.cache.code_page_bitmap_ptr();
             let l1_ptr = self.cache.l1_table_ptr();
+            let fpu_mode = self.config.fpu_mode;
             let dispatch_ret = {
                 let _guard = if !fastmem_base.is_null() {
                     Some(
@@ -358,19 +390,16 @@ impl EeJit {
                 } else {
                     None
                 };
+                // SAFETY: `self.vu_jit` is exclusively owned here and is NOT accessed through any
+                // `&self` or `&mut self` reference anywhere inside this block while `_vu_guard`
+                // is live; `VuJit` never calls back into `EeJit` (strictly non-reentrant).
+                let _vu_guard = unsafe { helpers::ActiveVuJitGuard::arm(&mut self.vu_jit) };
 
                 // SAFETY: Every non-empty `L1BlockEntry` and patched direct link points into a
                 // live W^X slab owned by `self.cache`; `cpu` and `bus` are exclusively borrowed;
                 // `_guard` keeps the sorted fault table registered for the entire hot dispatch loop.
                 unsafe {
-                    trampoline.run_l1_loop(
-                        cpu,
-                        bus,
-                        fastmem_base,
-                        bitmap_ptr,
-                        l1_ptr,
-                        self.config.fpu_mode,
-                    )
+                    trampoline.run_l1_loop(cpu, bus, fastmem_base, bitmap_ptr, l1_ptr, fpu_mode)
                 }
             };
 
@@ -423,7 +452,7 @@ impl EeJit {
             while total_ran < max_cycles {
                 if cpu.check_and_service_interrupts(bus) {
                     cpu.advance_cop0_count(1);
-                    bus.step_timers(1);
+                    bus.step_timers_with_vu(1, &mut self.vu_jit);
                     cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
                     total_ran = total_ran.saturating_add(1);
                     if bus.iop_timeslice_due
@@ -443,7 +472,7 @@ impl EeJit {
 
                 self.run_armed_sub_batch(cpu, bus, None);
 
-                let sub_ran = cpu.finish_batch_window(bus, budget);
+                let sub_ran = cpu.finish_batch_window_with_vu(bus, budget, &mut self.vu_jit);
                 total_ran = total_ran.saturating_add(sub_ran);
 
                 if bus.iop_timeslice_due
@@ -506,7 +535,7 @@ impl EeJit {
                         .saturating_sub(bus.scheduler.current_ee_cycle)
                         .clamp(1, 10_000_000);
                     cpu.advance_cop0_count(delta as u32);
-                    bus.step_timers(delta as u32);
+                    bus.step_timers_with_vu(delta as u32, &mut self.vu_jit);
                     let _ = hle.try_dispatch_hle_irq(cpu, bus);
                     total_ran = total_ran.saturating_add(1);
                     continue;
@@ -514,7 +543,7 @@ impl EeJit {
 
                 if cpu.check_and_service_interrupts(bus) {
                     cpu.advance_cop0_count(1);
-                    bus.step_timers(1);
+                    bus.step_timers_with_vu(1, &mut self.vu_jit);
                     cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
                     total_ran = total_ran.saturating_add(1);
                     continue;
@@ -524,7 +553,7 @@ impl EeJit {
                 if (first_pc & 3) != 0 {
                     cpu.raise_address_error(first_pc, false);
                     cpu.advance_cop0_count(1);
-                    bus.step_timers(1);
+                    bus.step_timers_with_vu(1, &mut self.vu_jit);
                     cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
                     total_ran = total_ran.saturating_add(1);
                     continue;
@@ -555,7 +584,7 @@ impl EeJit {
                         }
                     }
                     cpu.advance_cop0_count(1);
-                    bus.step_timers(1);
+                    bus.step_timers_with_vu(1, &mut self.vu_jit);
                     cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
                     total_ran = total_ran.saturating_add(1);
                     if hle.exited {
@@ -574,7 +603,7 @@ impl EeJit {
 
                 self.run_armed_sub_batch(cpu, bus, Some(hle.in_irq()));
 
-                let sub_ran = cpu.finish_batch_window(bus, budget);
+                let sub_ran = cpu.finish_batch_window_with_vu(bus, budget, &mut self.vu_jit);
                 total_ran = total_ran.saturating_add(sub_ran);
 
                 if let Some(info) = bus.dmac.unimplemented_transfer.take() {

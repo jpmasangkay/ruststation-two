@@ -173,7 +173,7 @@ impl IopThreadContext {
             pc: iop.pc,
             next_pc: iop.next_pc,
             in_delay_slot: iop.in_delay_slot,
-            pending_load: iop.pending_load,
+            pending_load: iop.pending_load(),
         }
     }
 
@@ -185,7 +185,7 @@ impl IopThreadContext {
         iop.pc = self.pc;
         iop.next_pc = self.next_pc;
         iop.in_delay_slot = self.in_delay_slot;
-        iop.pending_load = self.pending_load;
+        iop.set_pending_load(self.pending_load);
     }
 
     fn fresh_for_thread(entry: u32, stack_top: u32, gp: u32, arg: u32, ra: u32) -> Self {
@@ -628,7 +628,7 @@ impl IopHleState {
                     iop.pc = handler_pc;
                     iop.next_pc = handler_pc.wrapping_add(4);
                     iop.in_delay_slot = false;
-                    iop.pending_load = None;
+                    iop.set_pending_load(None);
                     return true;
                 }
             }

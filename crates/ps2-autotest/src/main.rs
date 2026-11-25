@@ -22,8 +22,11 @@ use ps2_core::iop::{
     is_irx_binary, load_irx, IopCpuState, IopHleState, IopStepResult, IrxError, LoadedIrx,
     UnimplementedIopImport,
 };
+use ps2_core::vu::VuState;
 use ps2_core::{load_elf32, ElfError, LoadedElf};
-use ps2_jit::{EeJit, HostCpuFeatures, JitConfig, JitFpuMode, JitStats};
+use ps2_jit::{
+    EeJit, HostCpuFeatures, IopJit, IopJitStats, JitConfig, JitFpuMode, JitStats, VuJitStats,
+};
 use similar::TextDiff;
 
 /// Emotion Engine execution backend selected via `--jit`, `--diff-jit`, `--no-fastmem`, and `--jit-fast-fpu`.
@@ -263,12 +266,28 @@ pub struct IrxRunReport {
     pub stdout: String,
 }
 
+/// Full execution snapshot returned by [`run_irx_bytes_detailed`] for differential IOP JIT verification.
+struct DetailedIrxRun {
+    report: IrxRunReport,
+    iop: IopCpuState,
+    iop_jit_stats: Option<IopJitStats>,
+}
+
 /// Load and execute an IOP `.irx` binary image headlessly for up to `max_ee_cycles` EE cycles
-/// (`1` IOP cycle = `8` EE cycles on the central `Scheduler`).
+/// (`1` IOP cycle = `8` EE cycles on the central `Scheduler`) using the reference interpreter.
 pub fn run_irx_bytes(irx_bytes: &[u8], max_ee_cycles: u64) -> Result<IrxRunReport, IrxError> {
+    run_irx_bytes_detailed(irx_bytes, max_ee_cycles, false).map(|d| d.report)
+}
+
+fn run_irx_bytes_detailed(
+    irx_bytes: &[u8],
+    max_ee_cycles: u64,
+    use_jit: bool,
+) -> Result<DetailedIrxRun, IrxError> {
     let mut iop = IopCpuState::new();
     let mut bus = Bus::new();
     let mut hle = IopHleState::new();
+    let mut iop_jit = if use_jit { Some(IopJit::new()) } else { None };
 
     let loaded = load_irx(irx_bytes, &mut iop, &mut bus)?;
     let max_iop_cycles = (max_ee_cycles / 8).max(1);
@@ -277,13 +296,18 @@ pub fn run_irx_bytes(irx_bytes: &[u8], max_ee_cycles: u64) -> Result<IrxRunRepor
         if iop_cycles >= max_iop_cycles {
             break RunStopReason::MaxCyclesReached(bus.scheduler.current_ee_cycle);
         }
-        let step_res = iop.step_hle(&mut bus, &mut hle);
-        if matches!(step_res, IopStepResult::Exited(_)) {
-            if let IopStepResult::Exited(code) = step_res {
-                break RunStopReason::Exited(code);
+        let step_res = if let Some(ref mut jit) = iop_jit {
+            let chunk = (max_iop_cycles - iop_cycles).min(65_536) as u32;
+            let (ran, res) = jit.run_batch_hle(&mut iop, &mut bus, &mut hle, chunk);
+            iop_cycles += u64::from(ran);
+            res
+        } else {
+            let res = iop.step_hle(&mut bus, &mut hle);
+            if !matches!(res, IopStepResult::Exited(_)) {
+                iop_cycles += 1;
             }
-        }
-        iop_cycles += 1;
+            res
+        };
         match step_res {
             IopStepResult::Continue => {}
             IopStepResult::Exited(code) => break RunStopReason::Exited(code),
@@ -305,22 +329,120 @@ pub fn run_irx_bytes(irx_bytes: &[u8], max_ee_cycles: u64) -> Result<IrxRunRepor
 
     let raw_stdout = String::from_utf8_lossy(&bus.stdout_buffer);
     let stdout = normalize_newlines(&raw_stdout);
+    let iop_jit_stats = iop_jit.as_ref().map(IopJit::stats);
 
-    Ok(IrxRunReport {
-        loaded,
-        iop_cycles,
-        ee_cycles: bus.scheduler.current_ee_cycle,
-        stop_reason,
-        stdout,
+    Ok(DetailedIrxRun {
+        report: IrxRunReport {
+            loaded,
+            iop_cycles,
+            ee_cycles: bus.scheduler.current_ee_cycle,
+            stop_reason,
+            stdout,
+        },
+        iop,
+        iop_jit_stats,
     })
+}
+
+/// Compare reference IOP interpreter and `IopJit` final architectural state and scheduler cycles.
+fn compare_iop_run_parity(interp: &DetailedIrxRun, jit: &DetailedIrxRun) -> Option<String> {
+    let mut diffs = Vec::new();
+    if interp.report.stop_reason != jit.report.stop_reason {
+        diffs.push(format!(
+            "stop_reason: interp={} vs jit={}",
+            interp.report.stop_reason, jit.report.stop_reason
+        ));
+    }
+    if interp.report.iop_cycles != jit.report.iop_cycles {
+        diffs.push(format!(
+            "iop_cycles: interp={} vs jit={}",
+            interp.report.iop_cycles, jit.report.iop_cycles
+        ));
+    }
+    if interp.report.ee_cycles != jit.report.ee_cycles {
+        diffs.push(format!(
+            "ee_cycles: interp={} vs jit={}",
+            interp.report.ee_cycles, jit.report.ee_cycles
+        ));
+    }
+    if interp.iop.pc != jit.iop.pc {
+        diffs.push(format!(
+            "pc: interp=0x{:08X} vs jit=0x{:08X}",
+            interp.iop.pc, jit.iop.pc
+        ));
+    }
+    if interp.iop.next_pc != jit.iop.next_pc {
+        diffs.push(format!(
+            "next_pc: interp=0x{:08X} vs jit=0x{:08X}",
+            interp.iop.next_pc, jit.iop.next_pc
+        ));
+    }
+    if interp.iop.in_delay_slot != jit.iop.in_delay_slot {
+        diffs.push(format!(
+            "in_delay_slot: interp={} vs jit={}",
+            interp.iop.in_delay_slot, jit.iop.in_delay_slot
+        ));
+    }
+    if interp.iop.pending_load() != jit.iop.pending_load() {
+        diffs.push(format!(
+            "pending_load: interp={:?} vs jit={:?}",
+            interp.iop.pending_load(),
+            jit.iop.pending_load()
+        ));
+    }
+    if interp.iop.hi != jit.iop.hi || interp.iop.lo != jit.iop.lo {
+        diffs.push(format!(
+            "hi/lo: interp=(0x{:08X},0x{:08X}) vs jit=(0x{:08X},0x{:08X})",
+            interp.iop.hi, interp.iop.lo, jit.iop.hi, jit.iop.lo
+        ));
+    }
+    for i in 0..32usize {
+        if interp.iop.gpr[i] != jit.iop.gpr[i] {
+            diffs.push(format!(
+                "iop.gpr[{i}] ({}): interp=0x{:08X} vs jit=0x{:08X}",
+                MIPS_GPR_NAMES[i], interp.iop.gpr[i], jit.iop.gpr[i]
+            ));
+        }
+    }
+    if interp.iop.cop0 != jit.iop.cop0 {
+        diffs.push(format!(
+            "iop.cop0: interp={:?} vs jit={:?}",
+            interp.iop.cop0, jit.iop.cop0
+        ));
+    }
+    if interp.iop.cycle_count != jit.iop.cycle_count {
+        diffs.push(format!(
+            "iop.cycle_count: interp={} vs jit={}",
+            interp.iop.cycle_count, jit.iop.cycle_count
+        ));
+    }
+    if interp.report.stdout != jit.report.stdout {
+        diffs.push(format!(
+            "stdout mismatch:\n{}",
+            format_expected_diff(&interp.report.stdout, &jit.report.stdout)
+        ));
+    }
+    if diffs.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "DIFF-JIT IOP MISMATCH ({} difference(s)):\n  {}\n",
+            diffs.len(),
+            diffs.join("\n  ")
+        ))
+    }
 }
 
 /// Full execution snapshot returned by [`run_elf_bytes_detailed`] for differential JIT verification.
 struct DetailedElfRun {
     report: ElfRunReport,
     cpu: EeCpuState,
+    vu0: VuState,
+    vu1: VuState,
+    vu1_data: Vec<u8>,
     scheduler_ee_cycle: u64,
     jit_stats: Option<JitStats>,
+    vu_jit_stats: Option<VuJitStats>,
 }
 
 fn run_elf_bytes_detailed(
@@ -389,6 +511,7 @@ fn run_elf_bytes_detailed(
     let stdout = normalize_newlines(&raw_stdout);
     let scheduler_ee_cycle = bus.scheduler.current_ee_cycle;
     let jit_stats = jit.as_ref().map(EeJit::stats);
+    let vu_jit_stats = jit.as_ref().map(EeJit::vu_stats);
 
     Ok(DetailedElfRun {
         report: ElfRunReport {
@@ -398,8 +521,12 @@ fn run_elf_bytes_detailed(
             stdout,
         },
         cpu,
+        vu0: bus.vu0.clone(),
+        vu1: bus.vu1.clone(),
+        vu1_data: bus.vu_mem[0xC000..0x10000].to_vec(),
         scheduler_ee_cycle,
         jit_stats,
+        vu_jit_stats,
     })
 }
 
@@ -507,6 +634,52 @@ fn compare_ee_run_parity(interp: &DetailedElfRun, jit: &DetailedElfRun) -> Optio
         diffs.push(format!(
             "cop0_pcr: interp={:?} vs jit={:?}",
             interp.cpu.cop0_pcr, jit.cpu.cop0_pcr
+        ));
+    }
+    if interp.vu0.vf != jit.vu0.vf
+        || interp.vu0.acc != jit.vu0.acc
+        || interp.vu0.vi != jit.vu0.vi
+        || interp.vu0.status_flag != jit.vu0.status_flag
+        || interp.vu0.mac_flag != jit.vu0.mac_flag
+        || interp.vu0.clip_flag != jit.vu0.clip_flag
+        || interp.vu0.q != jit.vu0.q
+        || interp.vu0.r != jit.vu0.r
+        || interp.vu0.i != jit.vu0.i
+        || interp.vu0.tpc != jit.vu0.tpc
+        || interp.vu0.running != jit.vu0.running
+    {
+        diffs.push(format!(
+            "vu0 architectural mismatch: interp=(tpc=0x{:03X}, run={}, mac=0x{:04X}, stat=0x{:03X}, clip=0x{:06X}) vs jit=(tpc=0x{:03X}, run={}, mac=0x{:04X}, stat=0x{:03X}, clip=0x{:06X})",
+            interp.vu0.tpc,
+            interp.vu0.running,
+            interp.vu0.mac_flag,
+            interp.vu0.status_flag,
+            interp.vu0.clip_flag,
+            jit.vu0.tpc,
+            jit.vu0.running,
+            jit.vu0.mac_flag,
+            jit.vu0.status_flag,
+            jit.vu0.clip_flag
+        ));
+    }
+    if interp.vu1.vf != jit.vu1.vf
+        || interp.vu1.acc != jit.vu1.acc
+        || interp.vu1.vi != jit.vu1.vi
+        || interp.vu1.q != jit.vu1.q
+        || interp.vu1.p != jit.vu1.p
+        || interp.vu1.r != jit.vu1.r
+        || interp.vu1.i != jit.vu1.i
+        || interp.vu1.tpc != jit.vu1.tpc
+        || interp.vu1.running != jit.vu1.running
+        || interp.vu1_data != jit.vu1_data
+    {
+        diffs.push(format!(
+            "vu1 observable mismatch: interp=(tpc=0x{:03X}, run={}, data_eq={}) vs jit=(tpc=0x{:03X}, run={})",
+            interp.vu1.tpc,
+            interp.vu1.running,
+            interp.vu1_data == jit.vu1_data,
+            jit.vu1.tpc,
+            jit.vu1.running
         ));
     }
     if interp.report.stdout != jit.report.stdout {
@@ -620,20 +793,86 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
     let mut diff_failure: Option<String> = None;
     let mut jit_stats_line: Option<String> = None;
     let (stdout, stop_reason, cycles, entry_pc, label) = if is_irx_binary(&elf_bytes) {
-        let report = match run_irx_bytes(&elf_bytes, max_cycles) {
-            Ok(rep) => rep,
-            Err(err) => {
-                eprintln!("ERROR: failed to load IRX {}: {err}", elf_path.display());
-                return ExitCode::FAILURE;
+        match mode {
+            EeExecMode::Interpreter => {
+                let detailed = match run_irx_bytes_detailed(&elf_bytes, max_cycles, false) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load IRX {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                (
+                    detailed.report.stdout,
+                    detailed.report.stop_reason,
+                    detailed.report.iop_cycles,
+                    detailed.report.loaded.entry_pc,
+                    "IOP",
+                )
             }
-        };
-        (
-            report.stdout,
-            report.stop_reason,
-            report.iop_cycles,
-            report.loaded.entry_pc,
-            "IOP",
-        )
+            EeExecMode::Jit { .. } => {
+                let detailed = match run_irx_bytes_detailed(&elf_bytes, max_cycles, true) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load IRX {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Some(st) = detailed.iop_jit_stats {
+                    jit_stats_line = Some(format!(
+                        "=== IOP-JIT: compiled={}, executed={}, links={}/{}, smc_inv={}, bytes={} ===",
+                        st.blocks_compiled,
+                        st.blocks_executed,
+                        st.links_patched,
+                        st.links_unlinked,
+                        st.smc_invalidations,
+                        st.bytes_emitted
+                    ));
+                }
+                (
+                    detailed.report.stdout,
+                    detailed.report.stop_reason,
+                    detailed.report.iop_cycles,
+                    detailed.report.loaded.entry_pc,
+                    "IOP-JIT",
+                )
+            }
+            EeExecMode::DiffJit { .. } => {
+                let interp = match run_irx_bytes_detailed(&elf_bytes, max_cycles, false) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load IRX {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let jit = match run_irx_bytes_detailed(&elf_bytes, max_cycles, true) {
+                    Ok(rep) => rep,
+                    Err(err) => {
+                        eprintln!("ERROR: failed to load IRX {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Some(st) = jit.iop_jit_stats {
+                    jit_stats_line = Some(format!(
+                        "=== IOP-JIT: compiled={}, executed={}, links={}/{}, smc_inv={}, bytes={} ===",
+                        st.blocks_compiled,
+                        st.blocks_executed,
+                        st.links_patched,
+                        st.links_unlinked,
+                        st.smc_invalidations,
+                        st.bytes_emitted
+                    ));
+                }
+                diff_failure = compare_iop_run_parity(&interp, &jit);
+                (
+                    jit.report.stdout,
+                    jit.report.stop_reason,
+                    jit.report.iop_cycles,
+                    jit.report.loaded.entry_pc,
+                    "IOP-DIF",
+                )
+            }
+        }
     } else {
         match mode {
             EeExecMode::Interpreter => {
@@ -668,7 +907,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                         }
                     };
                 if let Some(st) = detailed.jit_stats {
-                    jit_stats_line = Some(format!(
+                    let mut line = format!(
                         "=== JIT ({}): compiled={}, executed={}, links={}/{}, smc_inv={}, icache_inv={}, tlb_inv={}, bytes={} ===",
                         mode.label(),
                         st.blocks_compiled,
@@ -679,7 +918,28 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                         st.icache_invalidations,
                         st.tlb_invalidations,
                         st.bytes_emitted
-                    ));
+                    );
+                    if let Some(vst) = detailed.vu_jit_stats {
+                        if vst.vu0_jit_cycles
+                            + vst.vu0_interp_cycles
+                            + vst.vu1_jit_cycles
+                            + vst.vu1_interp_cycles
+                            > 0
+                        {
+                            line.push_str(&format!(
+                                "\n=== VU-JIT: vu0_progs={} vu1_progs={} | vu0={}/{} vu1={}/{} | flags_elided={}/{} ===",
+                                vst.vu0_programs_compiled,
+                                vst.vu1_programs_compiled,
+                                vst.vu0_jit_cycles,
+                                vst.vu0_interp_cycles,
+                                vst.vu1_jit_cycles,
+                                vst.vu1_interp_cycles,
+                                vst.vu0_flags_elided + vst.vu1_flags_elided,
+                                vst.vu0_flags_kept + vst.vu1_flags_kept
+                            ));
+                        }
+                    }
+                    jit_stats_line = Some(line);
                 }
                 (
                     detailed.report.stdout,
@@ -948,25 +1208,90 @@ fn execute_suite_bytes(
     let mut diff_mismatch: Option<String> = None;
     let (stdout, stop_reason, cycles, ee_cycles, iop_cycles, target_label) =
         if is_irx_binary(bin_bytes) {
-            match run_irx_bytes(bin_bytes, max_cycles) {
-                Ok(rep) => (
-                    rep.stdout,
-                    rep.stop_reason,
-                    rep.iop_cycles,
-                    0,
-                    rep.iop_cycles,
-                    "IOP",
-                ),
-                Err(err) => {
-                    return SuiteExecSummary {
-                        target_label: "IOP",
-                        cycles: 0,
-                        ee_cycles: 0,
-                        iop_cycles: 0,
-                        outcome: GateOutcome::Fail,
-                        stop_display: format!("LoadError({err})"),
-                        failure_diff: Some(format!("IRX load error: {err}\n")),
+            match mode {
+                EeExecMode::Interpreter => {
+                    match run_irx_bytes_detailed(bin_bytes, max_cycles, false) {
+                        Ok(d) => (
+                            d.report.stdout,
+                            d.report.stop_reason,
+                            d.report.iop_cycles,
+                            0,
+                            d.report.iop_cycles,
+                            "IOP",
+                        ),
+                        Err(err) => {
+                            return SuiteExecSummary {
+                                target_label: "IOP",
+                                cycles: 0,
+                                ee_cycles: 0,
+                                iop_cycles: 0,
+                                outcome: GateOutcome::Fail,
+                                stop_display: format!("LoadError({err})"),
+                                failure_diff: Some(format!("IRX load error: {err}\n")),
+                            };
+                        }
+                    }
+                }
+                EeExecMode::Jit { .. } => match run_irx_bytes_detailed(bin_bytes, max_cycles, true)
+                {
+                    Ok(d) => (
+                        d.report.stdout,
+                        d.report.stop_reason,
+                        d.report.iop_cycles,
+                        0,
+                        d.report.iop_cycles,
+                        "IOP-JIT",
+                    ),
+                    Err(err) => {
+                        return SuiteExecSummary {
+                            target_label: "IOP-JIT",
+                            cycles: 0,
+                            ee_cycles: 0,
+                            iop_cycles: 0,
+                            outcome: GateOutcome::Fail,
+                            stop_display: format!("LoadError({err})"),
+                            failure_diff: Some(format!("IRX load error: {err}\n")),
+                        };
+                    }
+                },
+                EeExecMode::DiffJit { .. } => {
+                    let interp = match run_irx_bytes_detailed(bin_bytes, max_cycles, false) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return SuiteExecSummary {
+                                target_label: "IOP-DIF",
+                                cycles: 0,
+                                ee_cycles: 0,
+                                iop_cycles: 0,
+                                outcome: GateOutcome::Fail,
+                                stop_display: format!("LoadError({err})"),
+                                failure_diff: Some(format!("IRX load error: {err}\n")),
+                            };
+                        }
                     };
+                    let jit = match run_irx_bytes_detailed(bin_bytes, max_cycles, true) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return SuiteExecSummary {
+                                target_label: "IOP-DIF",
+                                cycles: 0,
+                                ee_cycles: 0,
+                                iop_cycles: 0,
+                                outcome: GateOutcome::Fail,
+                                stop_display: format!("LoadError({err})"),
+                                failure_diff: Some(format!("IRX load error: {err}\n")),
+                            };
+                        }
+                    };
+                    diff_mismatch = compare_iop_run_parity(&interp, &jit);
+                    (
+                        jit.report.stdout,
+                        jit.report.stop_reason,
+                        jit.report.iop_cycles,
+                        0,
+                        jit.report.iop_cycles,
+                        "IOP-DIF",
+                    )
                 }
             }
         } else {
@@ -1320,7 +1645,7 @@ fn run_loaded_bucket(
             mode,
         );
         let suite_secs = suite_start.elapsed().as_secs_f64();
-        if summary.target_label == "IOP" {
+        if summary.target_label.starts_with("IOP") {
             totals.iop_cycles += summary.iop_cycles;
             totals.iop_secs += suite_secs;
             totals.iop_suites += 1;
@@ -1855,6 +2180,8 @@ struct BiosBootReport {
     iop_pc: u32,
     pcrtc_active_vblanks: u64,
     jit_stats: Option<JitStats>,
+    iop_jit_stats: Option<IopJitStats>,
+    vu_jit_stats: Option<VuJitStats>,
     fastmem_active: bool,
     bus: Bus,
 }
@@ -1890,6 +2217,7 @@ fn run_bios_boot_with_options(
     } else {
         None
     };
+    let mut iop_jit = if use_jit { Some(IopJit::new()) } else { None };
     bus.load_bios(bios_bytes)?;
     if let Some(comp) = companions {
         bus.load_bios_companions(comp);
@@ -1961,7 +2289,11 @@ fn run_bios_boot_with_options(
                 .saturating_sub(last_iop_sync_ee_cycle);
             let due_iop = (elapsed_ee / 8) as u32;
             if due_iop > 0 {
-                let (ran_iop, err_pc, iop_res) = iop.run_batch_coupled(&mut bus, due_iop);
+                let (ran_iop, err_pc, iop_res) = if let Some(ref mut ijit) = iop_jit {
+                    ijit.run_batch_coupled(&mut iop, &mut bus, due_iop)
+                } else {
+                    iop.run_batch_coupled(&mut bus, due_iop)
+                };
                 iop_cycles += u64::from(ran_iop);
                 last_iop_sync_ee_cycle =
                     last_iop_sync_ee_cycle.saturating_add(u64::from(ran_iop) * 8);
@@ -1994,6 +2326,8 @@ fn run_bios_boot_with_options(
     };
 
     let jit_stats = jit.as_ref().map(EeJit::stats);
+    let iop_jit_stats = iop_jit.as_ref().map(IopJit::stats);
+    let vu_jit_stats = jit.as_ref().map(EeJit::vu_stats);
     let fastmem_active = use_jit && fastmem && !bus.fastmem_base_ptr().is_null();
 
     Ok(BiosBootReport {
@@ -2006,6 +2340,8 @@ fn run_bios_boot_with_options(
         iop_pc: iop.pc,
         pcrtc_active_vblanks,
         jit_stats,
+        iop_jit_stats,
+        vu_jit_stats,
         fastmem_active,
         bus,
     })
@@ -2197,6 +2533,34 @@ fn run_bios_boot(
             }
             println!();
         }
+    }
+    if let Some(ist) = report.iop_jit_stats {
+        println!(
+            "IOP-JIT: compiled={} | dispatches={} | links={}/{} | smc_inv={} | resets={}",
+            ist.blocks_compiled,
+            ist.blocks_executed,
+            ist.links_patched,
+            ist.links_unlinked,
+            ist.smc_invalidations,
+            ist.cache_resets
+        );
+    }
+    if let Some(vst) = report.vu_jit_stats {
+        println!(
+            "VU-JIT: vu0_progs={} vu1_progs={} | hash_hits={} recompiles={} | vu0_jit_cyc={} vu0_interp_cyc={} | vu1_jit_cyc={} vu1_interp_cyc={} | vu0_flags={}/{} vu1_flags={}/{}",
+            vst.vu0_programs_compiled,
+            vst.vu1_programs_compiled,
+            vst.epoch_hash_hits,
+            vst.epoch_recompiles,
+            vst.vu0_jit_cycles,
+            vst.vu0_interp_cycles,
+            vst.vu1_jit_cycles,
+            vst.vu1_interp_cycles,
+            vst.vu0_flags_elided,
+            vst.vu0_flags_kept,
+            vst.vu1_flags_elided,
+            vst.vu1_flags_kept
+        );
     }
     println!(
         "SIF: mscom=0x{:08X} smcom=0x{:08X} msflg=0x{:08X} smflg=0x{:08X} ctrl=0x{:08X} sif0={}w sif1={}w",
