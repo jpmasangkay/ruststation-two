@@ -7,7 +7,12 @@
 struct PushConstants {
     rt_size: vec2<f32>,
     half_pixel_offset: f32,
-    _pad: f32,
+    flags: u32,
+    tex_size_log2: vec2<u32>,
+    clamp_min: vec2<u32>,
+    clamp_max: vec2<u32>,
+    lod_k: f32,
+    sprite_q: f32,
 };
 
 var<immediate> pc: PushConstants;

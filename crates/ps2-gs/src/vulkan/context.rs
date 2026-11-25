@@ -84,6 +84,12 @@ impl VulkanContext {
         }
 
         let (physical_device, caps) = best.ok_or(VulkanGsError::NoSuitableDevice)?;
+        if caps.max_push_constants_size < 48
+            || caps.max_bound_descriptor_sets < 1
+            || caps.max_per_stage_descriptor_sampled_images < 7
+        {
+            return Err(VulkanGsError::NoSuitableDevice);
+        }
         let (maj, min, patch) = caps.api_version_tuple();
         tracing::info!(
             device = %caps.device_name,
@@ -95,6 +101,8 @@ impl VulkanContext {
             pixel_interlock = caps.fragment_shader_pixel_interlock,
             roaa = caps.has_rasterization_order_attachment_access_ext,
             push_const_bytes = caps.max_push_constants_size,
+            max_desc_sets = caps.max_bound_descriptor_sets,
+            max_sampled_imgs = caps.max_per_stage_descriptor_sampled_images,
             subpixel_bits = caps.sub_pixel_precision_bits,
             vram_mib = caps.device_local_vram_bytes / (1024 * 1024),
             "Initialized headless Vulkan 1.1 GS physical device"
@@ -172,7 +180,9 @@ impl VulkanContext {
             physical_device,
             debug_settings: AllocatorDebugSettings::default(),
             buffer_device_address: false,
-            allocation_sizes: AllocationSizes::default(),
+            // 16 MiB device/host TLSF slabs keep Tier A 4 GB VRAM footprint tight while keeping
+            // total `vkAllocateMemory` calls well below Vulkan 1.1's 4096 minimum limit.
+            allocation_sizes: AllocationSizes::new(16 * 1024 * 1024, 16 * 1024 * 1024),
         }) {
             Ok(a) => a,
             Err(err) => {

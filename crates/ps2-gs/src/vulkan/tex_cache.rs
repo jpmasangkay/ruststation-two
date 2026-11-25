@@ -1,0 +1,1188 @@
+//! Epoch-tagged `8 KiB` (`512`-page) VRAM coherence tracker and bounded LRU Vulkan 1.1
+//! [`GsTextureCache`] Source Pool (Decision #1 Option A: CPU-side unswizzle + CLUT/`TEXA`
+//! decode to `VK_FORMAT_R8G8B8A8_UNORM`, Decision #2: 7 static `SAMPLED_IMAGE` bindings via
+//! `textureLoad` and per-flush deduplicated `VkDescriptorPool`).
+
+use ash::vk;
+use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+use gpu_allocator::MemoryLocation;
+use rustc_hash::FxHashMap;
+
+use crate::regs::{Tex0Reg, TexAReg, TexClutReg};
+use crate::texture::{expand_rgb24_with_texa, expand_rgb5551_with_texa, ClutCache};
+use crate::vram::{compute_page_mask, GsVram, PageMask, PixelFormat, VRAM_PAGES};
+
+use super::context::VulkanContext;
+use super::pipeline::MIP_DESCRIPTOR_BINDINGS;
+use super::target::{
+    cmd_image_barrier, color_subresource_layers, color_subresource_range, GpuBuffer,
+};
+use super::VulkanGsError;
+
+/// Maximum GS mipmap levels (`0..=6`).
+pub const MAX_MIP_LEVELS: usize = 7;
+/// Default hard cap on cached GPU textures in the Source Pool.
+pub const MAX_CACHED_TEXTURES: usize = 512;
+/// Default hard cap on Source Pool GPU VRAM bytes (`128 MiB`, well below Tier A 4 GB VRAM).
+pub const MAX_TEX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+/// Hard cap on staging upload bytes batched into one command buffer (`16 MiB`).
+pub const MAX_STAGING_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Explicit cap on deduplicated descriptor sets allocated per flush (`== MAX_BATCH_DRAWS`).
+pub const MAX_BATCH_DESCRIPTOR_SETS: u32 = 4_096;
+
+/// Sentinel value indicating no GPU target owns a page.
+pub const NO_OWNER: u16 = u16::MAX;
+
+/// Per-`8 KiB`-page coherence metadata in the 4 MiB eDRAM mirror.
+#[derive(Copy, Clone, Debug)]
+pub struct PageState {
+    /// Monotonic counter incremented whenever this page's contents change (CPU transfer or GPU draw).
+    pub write_epoch: u64,
+    /// True when host `edram` has newer bytes than GPU render targets covering this page.
+    pub cpu_dirty: bool,
+    /// True when a GPU render target has newer pixels than `edram`.
+    pub gpu_dirty: bool,
+    /// Pixel format most recently written into this page.
+    pub active_psm: Option<PixelFormat>,
+    /// Base `FBP` owning GPU-dirty color pixels (`NO_OWNER` when none).
+    pub owner_fbp: u16,
+    /// Base `ZBP` owning GPU-dirty depth values (`NO_OWNER` when none).
+    pub owner_zbp: u16,
+}
+
+impl Default for PageState {
+    fn default() -> Self {
+        Self {
+            write_epoch: 0,
+            cpu_dirty: false,
+            gpu_dirty: false,
+            active_psm: None,
+            owner_fbp: NO_OWNER,
+            owner_zbp: NO_OWNER,
+        }
+    }
+}
+
+/// Flat contiguous 512-entry `8 KiB` page dependency table tracking CPU vs GPU ownership.
+#[derive(Clone, Debug)]
+pub struct VramPageTable {
+    pages: [PageState; VRAM_PAGES],
+    cpu_dirty_mask: PageMask,
+    gpu_dirty_mask: PageMask,
+    epoch_counter: u64,
+}
+
+impl Default for VramPageTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VramPageTable {
+    pub fn new() -> Self {
+        Self {
+            pages: [PageState::default(); VRAM_PAGES],
+            cpu_dirty_mask: PageMask::EMPTY,
+            gpu_dirty_mask: PageMask::EMPTY,
+            epoch_counter: 1,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pages.fill(PageState::default());
+        self.cpu_dirty_mask = PageMask::EMPTY;
+        self.gpu_dirty_mask = PageMask::EMPTY;
+        self.epoch_counter = 1;
+    }
+
+    #[inline]
+    pub const fn cpu_dirty_mask(&self) -> PageMask {
+        self.cpu_dirty_mask
+    }
+
+    #[inline]
+    pub const fn gpu_dirty_mask(&self) -> PageMask {
+        self.gpu_dirty_mask
+    }
+
+    #[inline]
+    pub fn page(&self, idx: usize) -> &PageState {
+        &self.pages[idx & (VRAM_PAGES - 1)]
+    }
+
+    #[inline]
+    fn next_epoch(&mut self) -> u64 {
+        let e = self.epoch_counter;
+        self.epoch_counter = self.epoch_counter.wrapping_add(1).max(1);
+        e
+    }
+
+    /// Record a CPU write (`TRXDIR=0` or `TRXDIR=2`) across `mask`, advancing `write_epoch`.
+    pub fn mark_cpu_written(&mut self, mask: PageMask, psm: PixelFormat) {
+        if mask.is_empty() {
+            return;
+        }
+        let epoch = self.next_epoch();
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            st.write_epoch = epoch;
+            st.cpu_dirty = true;
+            st.gpu_dirty = false;
+            st.owner_fbp = NO_OWNER;
+            st.active_psm = Some(psm);
+        });
+        self.cpu_dirty_mask.union_assign(mask);
+        self.gpu_dirty_mask.subtract_assign(mask);
+    }
+
+    /// Record a GPU color render-target write across `mask`, advancing `write_epoch`.
+    pub fn mark_gpu_color_written(&mut self, mask: PageMask, fbp: u32, psm: PixelFormat) {
+        if mask.is_empty() {
+            return;
+        }
+        let epoch = self.next_epoch();
+        let owner = fbp as u16;
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            st.write_epoch = epoch;
+            st.gpu_dirty = true;
+            st.cpu_dirty = false;
+            st.owner_fbp = owner;
+            st.active_psm = Some(psm);
+        });
+        self.gpu_dirty_mask.union_assign(mask);
+        self.cpu_dirty_mask.subtract_assign(mask);
+    }
+
+    /// Clear `gpu_dirty` on pages owned by `fbp` after resolving `ColorTarget(fbp)` back into `edram`.
+    ///
+    /// Does not bump `write_epoch`: logical pixel contents did not change, only their coherence copy.
+    pub fn mark_gpu_color_resolved_to_cpu(&mut self, mask: PageMask, fbp: u32) {
+        if mask.is_empty() {
+            return;
+        }
+        let owner = fbp as u16;
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            if st.gpu_dirty && st.owner_fbp == owner {
+                st.gpu_dirty = false;
+                st.owner_fbp = NO_OWNER;
+                self.gpu_dirty_mask.clear(p);
+            }
+        });
+    }
+
+    /// Clear `cpu_dirty` on pages in `mask` after uploading `edram` tiles into a GPU render target.
+    pub fn mark_cpu_synced_to_rt(&mut self, mask: PageMask) {
+        if mask.is_empty() {
+            return;
+        }
+        mask.for_each_page(|p| {
+            self.pages[p].cpu_dirty = false;
+        });
+        self.cpu_dirty_mask.subtract_assign(mask);
+    }
+
+    /// Compute a fast FNV-1a-64 digest over `(page_idx, write_epoch)` for every page set in `mask`.
+    pub fn epoch_digest(&self, mask: PageMask) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        mask.for_each_page(|p| {
+            h ^= p as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= self.pages[p].write_epoch;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        });
+        h
+    }
+
+    /// Collect all distinct `owner_fbp` targets holding GPU-dirty pages inside `mask` (zero heap alloc).
+    pub fn gpu_dirty_owners(&self, mask: PageMask) -> ([u16; 64], usize) {
+        let mut out = [NO_OWNER; 64];
+        let mut len = 0usize;
+        if !mask.intersects(self.gpu_dirty_mask) {
+            return (out, 0);
+        }
+        mask.for_each_page(|p| {
+            let st = self.pages[p];
+            if st.gpu_dirty && st.owner_fbp != NO_OWNER {
+                let owner = st.owner_fbp;
+                let mut seen = false;
+                for &existing in &out[..len] {
+                    if existing == owner {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen && len < out.len() {
+                    out[len] = owner;
+                    len += 1;
+                }
+            }
+        });
+        (out, len)
+    }
+
+    /// Return `true` iff every page in `mask` is GPU-dirty and exclusively owned by `fbp`
+    /// with no CPU-dirty pages.
+    pub fn all_pages_gpu_owned_by(&self, mask: PageMask, fbp: u32) -> bool {
+        if mask.is_empty() || mask.intersects(self.cpu_dirty_mask) {
+            return false;
+        }
+        let owner = fbp as u16;
+        let mut ok = true;
+        mask.for_each_page(|p| {
+            let st = self.pages[p];
+            if !st.gpu_dirty || st.owner_fbp != owner {
+                ok = false;
+            }
+        });
+        ok
+    }
+}
+
+/// Compute the conservative `8 KiB` page footprint read when `ClutCache::sync_clut` loads CLUT.
+pub fn compute_clut_page_mask(tex0: Tex0Reg, texclut: TexClutReg) -> PageMask {
+    let Some(tex_fmt) = PixelFormat::from_raw(tex0.psm_raw()) else {
+        return PageMask::EMPTY;
+    };
+    let is_idtex4 = match tex_fmt {
+        PixelFormat::Psmt4 | PixelFormat::Psmt4hl | PixelFormat::Psmt4hh => true,
+        PixelFormat::Psmt8 | PixelFormat::Psmt8h => false,
+        _ => return PageMask::EMPTY,
+    };
+    let cpsm = match tex0.cpsm_raw() & 0xF {
+        0x0 => PixelFormat::Psmct32,
+        0x1 => PixelFormat::Psmct24,
+        0x2 => PixelFormat::Psmct16,
+        0xA => PixelFormat::Psmct16s,
+        _ => return PageMask::EMPTY,
+    };
+    if tex0.csm2() {
+        let fmt16 = match cpsm {
+            PixelFormat::Psmct16s => PixelFormat::Psmct16s,
+            _ => PixelFormat::Psmct16,
+        };
+        let count = if is_idtex4 { 16 } else { 256 };
+        compute_page_mask(
+            tex0.cbp(),
+            texclut.cbw().max(1),
+            fmt16,
+            texclut.cou_pixels(),
+            texclut.cov(),
+            count,
+            1,
+        )
+    } else {
+        let fmt = if matches!(cpsm, PixelFormat::Psmct32 | PixelFormat::Psmct24) {
+            PixelFormat::Psmct32
+        } else {
+            cpsm
+        };
+        let (w, h) = if is_idtex4 { (8, 2) } else { (16, 16) };
+        compute_page_mask(tex0.cbp(), 1, fmt, 0, 0, w, h)
+    }
+}
+
+/// Resolved palette snapshot for a paletted texture draw (`16` entries for 4-bit, `256` for 8-bit).
+pub struct ResolvedPalette {
+    pub entries: [[u8; 4]; 256],
+    pub count: usize,
+    pub hash: u64,
+}
+
+impl ResolvedPalette {
+    /// Snapshot the active CLUT RGBA entries from `clut` and compute a 64-bit FNV-1a content hash.
+    pub fn from_clut(tex0: Tex0Reg, texa: TexAReg, clut: &ClutCache, is_idtex4: bool) -> Self {
+        let count = if is_idtex4 { 16usize } else { 256usize };
+        let mut entries = [[0u8; 4]; 256];
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        h ^= u64::from(is_idtex4);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        for (i, slot) in entries.iter_mut().take(count).enumerate() {
+            let px = clut.lookup(tex0, texa, is_idtex4, i as u8);
+            *slot = px;
+            h ^= u64::from(u32::from_le_bytes(px));
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self {
+            entries,
+            count,
+            hash: h,
+        }
+    }
+}
+
+/// Encode format-relevant `TEXA` bits into a compact key field (`0` when unused).
+#[inline]
+pub const fn encode_texa_key(psm: PixelFormat, texa: TexAReg) -> u32 {
+    match psm {
+        PixelFormat::Psmct24 | PixelFormat::Psmz24 => {
+            (texa.ta0() as u32) | ((texa.aem() as u32) << 8)
+        }
+        PixelFormat::Psmct16
+        | PixelFormat::Psmct16s
+        | PixelFormat::Psmz16
+        | PixelFormat::Psmz16s => {
+            (texa.ta0() as u32) | ((texa.ta1() as u32) << 8) | ((texa.aem() as u32) << 16)
+        }
+        _ => 0,
+    }
+}
+
+/// Unique Source Pool key identifying one decoded RGBA8 mip-level texture.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TexCacheKey {
+    pub tbp: u32,
+    pub tbw: u32,
+    pub psm: PixelFormat,
+    pub width: u32,
+    pub height: u32,
+    pub clut_hash: u64,
+    pub texa_key: u32,
+}
+
+/// GPU-resident `VK_FORMAT_R8G8B8A8_UNORM` sampled texture in the Source Pool.
+pub struct CachedTexture {
+    pub key: TexCacheKey,
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub allocation: Option<Allocation>,
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: u64,
+    pub page_mask: PageMask,
+    pub epoch_digest: u64,
+    pub lru_tick: u64,
+    pub pinned_batch: u64,
+}
+
+impl CachedTexture {
+    fn new(
+        ctx: &mut VulkanContext,
+        key: TexCacheKey,
+        page_mask: PageMask,
+        epoch_digest: u64,
+        lru_tick: u64,
+        pinned_batch: u64,
+    ) -> Result<Self, VulkanGsError> {
+        let width = key.width.max(1);
+        let height = key.height.max(1);
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        // SAFETY: `ctx.device` is valid and `width/height >= 1`.
+        let image = unsafe { ctx.device.create_image(&image_info, None) }
+            .map_err(|err| VulkanGsError::VkCall("vkCreateImage(tex)", err))?;
+
+        // SAFETY: `image` belongs to `ctx.device`.
+        let reqs = unsafe { ctx.device.get_image_memory_requirements(image) };
+        let alloc = ctx
+            .allocator_mut()?
+            .allocate(&AllocationCreateDesc {
+                name: "ps2_gs_cached_tex",
+                requirements: reqs,
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+            .map_err(|err| {
+                // SAFETY: Clean up `image` on allocation failure.
+                unsafe { ctx.device.destroy_image(image, None) };
+                VulkanGsError::Allocation(err.to_string())
+            })?;
+
+        // SAFETY: `alloc` satisfies `reqs` and remains owned by `CachedTexture` until `destroy`.
+        if let Err(err) = unsafe {
+            ctx.device
+                .bind_image_memory(image, alloc.memory(), alloc.offset())
+        } {
+            let _ = ctx.allocator_mut().and_then(|a| {
+                a.free(alloc)
+                    .map_err(|e| VulkanGsError::Allocation(e.to_string()))
+            });
+            // SAFETY: Clean up `image` after bind failure.
+            unsafe { ctx.device.destroy_image(image, None) };
+            return Err(VulkanGsError::VkCall("vkBindImageMemory(tex)", err));
+        }
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(color_subresource_range());
+        // SAFETY: `image` is bound to valid device memory.
+        let view = match unsafe { ctx.device.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = ctx.allocator_mut().and_then(|a| {
+                    a.free(alloc)
+                        .map_err(|e| VulkanGsError::Allocation(e.to_string()))
+                });
+                // SAFETY: Clean up `image` on view creation failure.
+                unsafe { ctx.device.destroy_image(image, None) };
+                return Err(VulkanGsError::VkCall("vkCreateImageView(tex)", err));
+            }
+        };
+
+        Ok(Self {
+            key,
+            image,
+            view,
+            allocation: Some(alloc),
+            width,
+            height,
+            byte_size: u64::from(width) * u64::from(height) * 4,
+            page_mask,
+            epoch_digest,
+            lru_tick,
+            pinned_batch,
+        })
+    }
+
+    fn destroy(&mut self, ctx: &mut VulkanContext) {
+        // SAFETY: Caller guarantees GPU is idle before destroying `view`, `image`, and memory.
+        unsafe {
+            ctx.device.destroy_image_view(self.view, None);
+            ctx.device.destroy_image(self.image, None);
+        }
+        if let Some(alloc) = self.allocation.take() {
+            if let Ok(allocator) = ctx.allocator_mut() {
+                let _ = allocator.free(alloc);
+            }
+        }
+    }
+}
+
+/// Queued CPU->GPU staging upload to execute before render passes in `flush()`.
+#[derive(Copy, Clone, Debug)]
+struct PendingTexUpload {
+    dst_image: vk::Image,
+    width: u32,
+    height: u32,
+    staging_offset: u64,
+}
+
+/// Queued zero-readback `PSMCT32` Tex-in-RT GPU image copy to execute before render passes.
+#[derive(Copy, Clone, Debug)]
+struct PendingRtCopy {
+    src_image: vk::Image,
+    dst_image: vk::Image,
+    width: u32,
+    height: u32,
+}
+
+/// Diagnostic counters for tests and performance telemetry.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TexCacheStats {
+    pub entries: usize,
+    pub bytes_used: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub rt_fast_copies: u64,
+}
+
+/// Bounded LRU Source Pool, reusable staging uploader, `1×1` dummy view, and per-flush
+/// deduplicated `VkDescriptorPool` for 7-level Vulkan 1.1 mipmap texturing.
+pub struct GsTextureCache {
+    entries: FxHashMap<TexCacheKey, CachedTexture>,
+    total_bytes: u64,
+    max_entries: usize,
+    max_bytes: u64,
+    lru_clock: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    rt_fast_copies: u64,
+    dummy_tex: CachedTexture,
+    descriptor_pool: vk::DescriptorPool,
+    upload_staging_buf: Option<GpuBuffer>,
+    pending_upload_bytes: Vec<u8>,
+    pending_tex_uploads: Vec<PendingTexUpload>,
+    pending_rt_copies: Vec<PendingRtCopy>,
+    batch_bindings: Vec<[vk::ImageView; MAX_MIP_LEVELS]>,
+    batch_desc_sets: Vec<vk::DescriptorSet>,
+    batch_desc_dedup: FxHashMap<[u64; MAX_MIP_LEVELS], vk::DescriptorSet>,
+    deferred_destroys: Vec<CachedTexture>,
+}
+
+impl GsTextureCache {
+    pub fn new(ctx: &mut VulkanContext) -> Result<Self, VulkanGsError> {
+        let dummy_key = TexCacheKey {
+            tbp: u32::MAX,
+            tbw: 0,
+            psm: PixelFormat::Psmct32,
+            width: 1,
+            height: 1,
+            clut_hash: 0,
+            texa_key: 0,
+        };
+        let dummy_tex = CachedTexture::new(ctx, dummy_key, PageMask::EMPTY, 0, 0, 0)?;
+
+        // Clear `dummy_tex` to (0,0,0,0) and leave it permanently in `SHADER_READ_ONLY_OPTIMAL`.
+        let range = color_subresource_range();
+        let clear = vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 0.0],
+        };
+        ctx.submit_and_wait(|device, cmd| {
+            cmd_image_barrier(
+                device,
+                cmd,
+                dummy_tex.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            // SAFETY: `dummy_tex.image` is in `TRANSFER_DST_OPTIMAL` with `TRANSFER_DST` usage.
+            unsafe {
+                device.cmd_clear_color_image(
+                    cmd,
+                    dummy_tex.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                dummy_tex.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            );
+            Ok(())
+        })?;
+
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(MAX_BATCH_DESCRIPTOR_SETS * MIP_DESCRIPTOR_BINDINGS)];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(MAX_BATCH_DESCRIPTOR_SETS)
+            .pool_sizes(&pool_sizes);
+        // SAFETY: `ctx.device` is valid and pool limits are positive and bounded.
+        let descriptor_pool = match unsafe { ctx.device.create_descriptor_pool(&pool_info, None) } {
+            Ok(p) => p,
+            Err(err) => {
+                let mut d = dummy_tex;
+                d.destroy(ctx);
+                return Err(VulkanGsError::VkCall("vkCreateDescriptorPool", err));
+            }
+        };
+
+        Ok(Self {
+            entries: FxHashMap::default(),
+            total_bytes: 0,
+            max_entries: MAX_CACHED_TEXTURES,
+            max_bytes: MAX_TEX_CACHE_BYTES,
+            lru_clock: 1,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            rt_fast_copies: 0,
+            dummy_tex,
+            descriptor_pool,
+            upload_staging_buf: None,
+            pending_upload_bytes: Vec::with_capacity(256 * 1024),
+            pending_tex_uploads: Vec::with_capacity(64),
+            pending_rt_copies: Vec::with_capacity(16),
+            batch_bindings: Vec::with_capacity(64),
+            batch_desc_sets: Vec::with_capacity(64),
+            batch_desc_dedup: FxHashMap::default(),
+            deferred_destroys: Vec::new(),
+        })
+    }
+
+    #[inline]
+    pub fn dummy_view(&self) -> vk::ImageView {
+        self.dummy_tex.view
+    }
+
+    #[inline]
+    pub fn stats(&self) -> TexCacheStats {
+        TexCacheStats {
+            entries: self.entries.len(),
+            bytes_used: self.total_bytes,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            rt_fast_copies: self.rt_fast_copies,
+        }
+    }
+
+    /// Override LRU limits (used by deterministic eviction unit tests).
+    #[cfg(test)]
+    pub fn set_limits_for_test(&mut self, max_entries: usize, max_bytes: u64) {
+        self.max_entries = max_entries.max(1);
+        self.max_bytes = max_bytes.max(64);
+    }
+
+    #[inline]
+    pub fn pending_upload_bytes_len(&self) -> usize {
+        self.pending_upload_bytes.len()
+    }
+
+    #[inline]
+    pub fn has_pending_transfers(&self) -> bool {
+        !self.pending_tex_uploads.is_empty() || !self.pending_rt_copies.is_empty()
+    }
+
+    #[inline]
+    pub fn batch_descriptor_set(&self, binding_id: u32) -> Option<vk::DescriptorSet> {
+        self.batch_desc_sets.get(binding_id as usize).copied()
+    }
+
+    /// Register a 7-mip `[vk::ImageView; 7]` binding chain for the current batch and return its ID.
+    pub fn register_batch_binding(&mut self, views: [vk::ImageView; MAX_MIP_LEVELS]) -> u32 {
+        // Deduplicate against the immediately previous binding to encourage draw coalescing.
+        if let Some(last) = self.batch_bindings.last() {
+            if *last == views {
+                return (self.batch_bindings.len() - 1) as u32;
+            }
+        }
+        let id = self.batch_bindings.len() as u32;
+        self.batch_bindings.push(views);
+        id
+    }
+
+    /// Fetch or decode-and-stage one mip level from `edram` into the Source Pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_from_edram(
+        &mut self,
+        ctx: &mut VulkanContext,
+        edram: &GsVram,
+        key: TexCacheKey,
+        level_mask: PageMask,
+        epoch_digest: u64,
+        texa: TexAReg,
+        palette: Option<&ResolvedPalette>,
+        batch_id: u64,
+    ) -> Result<vk::ImageView, VulkanGsError> {
+        self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
+        let tick = self.lru_clock;
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.page_mask == level_mask && entry.epoch_digest == epoch_digest {
+                entry.lru_tick = tick;
+                entry.pinned_batch = batch_id;
+                self.hits += 1;
+                return Ok(entry.view);
+            }
+        }
+
+        self.misses += 1;
+        let (dst_image, view) =
+            self.acquire_or_reuse_slot(ctx, key, level_mask, epoch_digest, tick, batch_id)?;
+
+        // Align staging offset to 4 bytes and decode swizzled eDRAM pixels directly into staging.
+        let staging_offset = self.pending_upload_bytes.len();
+        let pixel_bytes = (key.width as usize) * (key.height as usize) * 4;
+        self.pending_upload_bytes
+            .resize(staging_offset + pixel_bytes, 0);
+        let dst_slice =
+            &mut self.pending_upload_bytes[staging_offset..staging_offset + pixel_bytes];
+        decode_level_to_rgba8(
+            edram, key.psm, key.tbp, key.tbw, key.width, key.height, texa, palette, dst_slice,
+        );
+
+        self.pending_tex_uploads.push(PendingTexUpload {
+            dst_image,
+            width: key.width,
+            height: key.height,
+            staging_offset: staging_offset as u64,
+        });
+        Ok(view)
+    }
+
+    /// Fetch or schedule a zero-readback `vkCmdCopyImage` Tex-in-RT copy (`PSMCT32` ONLY).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_from_rt_copy(
+        &mut self,
+        ctx: &mut VulkanContext,
+        src_rt_image: vk::Image,
+        key: TexCacheKey,
+        level_mask: PageMask,
+        epoch_digest: u64,
+        batch_id: u64,
+    ) -> Result<vk::ImageView, VulkanGsError> {
+        debug_assert_eq!(key.psm, PixelFormat::Psmct32);
+        self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
+        let tick = self.lru_clock;
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.page_mask == level_mask && entry.epoch_digest == epoch_digest {
+                entry.lru_tick = tick;
+                entry.pinned_batch = batch_id;
+                self.hits += 1;
+                return Ok(entry.view);
+            }
+        }
+
+        self.misses += 1;
+        self.rt_fast_copies += 1;
+        let (dst_image, view) =
+            self.acquire_or_reuse_slot(ctx, key, level_mask, epoch_digest, tick, batch_id)?;
+
+        self.pending_rt_copies.push(PendingRtCopy {
+            src_image: src_rt_image,
+            dst_image,
+            width: key.width,
+            height: key.height,
+        });
+        Ok(view)
+    }
+
+    fn acquire_or_reuse_slot(
+        &mut self,
+        ctx: &mut VulkanContext,
+        key: TexCacheKey,
+        level_mask: PageMask,
+        epoch_digest: u64,
+        tick: u64,
+        batch_id: u64,
+    ) -> Result<(vk::Image, vk::ImageView), VulkanGsError> {
+        // Reuse existing stale image in place when not pinned by the active unflushed batch.
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if existing.pinned_batch != batch_id {
+                existing.page_mask = level_mask;
+                existing.epoch_digest = epoch_digest;
+                existing.lru_tick = tick;
+                existing.pinned_batch = batch_id;
+                return Ok((existing.image, existing.view));
+            }
+        }
+        // If replacing a same-key entry pinned in the current batch, retire the old entry safely.
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+            self.deferred_destroys.push(old);
+        }
+
+        let new_bytes = u64::from(key.width.max(1)) * u64::from(key.height.max(1)) * 4;
+        self.evict_lru_if_needed(new_bytes, batch_id);
+
+        let tex = CachedTexture::new(ctx, key, level_mask, epoch_digest, tick, batch_id)?;
+        let image = tex.image;
+        let view = tex.view;
+        self.total_bytes = self.total_bytes.saturating_add(tex.byte_size);
+        self.entries.insert(key, tex);
+        Ok((image, view))
+    }
+
+    fn evict_lru_if_needed(&mut self, incoming_bytes: u64, current_batch: u64) {
+        while self.entries.len() >= self.max_entries
+            || (self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes
+                && !self.entries.is_empty())
+        {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.pinned_batch != current_batch)
+                .min_by_key(|(_, e)| e.lru_tick)
+                .map(|(&k, _)| k);
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+                self.evictions += 1;
+                self.deferred_destroys.push(old);
+            }
+        }
+    }
+
+    /// Upload all pending CPU staging bytes into the reusable `CpuToGpu` staging buffer.
+    pub fn upload_staging_buffer(&mut self, ctx: &mut VulkanContext) -> Result<(), VulkanGsError> {
+        if self.pending_upload_bytes.is_empty() {
+            return Ok(());
+        }
+        let required = self.pending_upload_bytes.len() as u64;
+        let needs_alloc = match &self.upload_staging_buf {
+            Some(buf) => buf.size_bytes < required,
+            None => true,
+        };
+        if needs_alloc {
+            if let Some(mut old) = self.upload_staging_buf.take() {
+                old.destroy(ctx);
+            }
+            let alloc_size = required.max(256 * 1024).next_power_of_two();
+            self.upload_staging_buf = Some(GpuBuffer::new(
+                ctx,
+                "ps2_gs_tex_staging_buf",
+                alloc_size,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                MemoryLocation::CpuToGpu,
+            )?);
+        }
+        if let Some(ref mut buf) = self.upload_staging_buf {
+            buf.write_bytes(&self.pending_upload_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Reset the per-flush descriptor pool and allocate deduplicated descriptor sets for all
+    /// `[vk::ImageView; 7]` binding chains queued in this batch.
+    ///
+    /// Caller ensures the GPU is idle (`submit_and_wait` completed on the prior flush).
+    pub fn build_batch_descriptor_sets(
+        &mut self,
+        device: &ash::Device,
+        desc_set_layout: vk::DescriptorSetLayout,
+    ) -> Result<(), VulkanGsError> {
+        // SAFETY: Prior `submit_and_wait` guaranteed GPU idle before resetting the pool.
+        unsafe {
+            device
+                .reset_descriptor_pool(self.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
+                .map_err(|err| VulkanGsError::VkCall("vkResetDescriptorPool", err))?;
+        }
+        self.batch_desc_sets.clear();
+        self.batch_desc_dedup.clear();
+
+        if self.batch_bindings.is_empty() {
+            return Ok(());
+        }
+
+        for views in &self.batch_bindings {
+            let raw_key: [u64; MAX_MIP_LEVELS] =
+                core::array::from_fn(|i| vk::Handle::as_raw(views[i]));
+            if let Some(&existing) = self.batch_desc_dedup.get(&raw_key) {
+                self.batch_desc_sets.push(existing);
+                continue;
+            }
+
+            let layouts = [desc_set_layout];
+            let alloc_info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(self.descriptor_pool)
+                .set_layouts(&layouts);
+            // SAFETY: `descriptor_pool` has capacity `MAX_BATCH_DESCRIPTOR_SETS` >= batch draws.
+            let sets = unsafe { device.allocate_descriptor_sets(&alloc_info) }
+                .map_err(|err| VulkanGsError::VkCall("vkAllocateDescriptorSets", err))?;
+            let set = sets[0];
+
+            let image_infos: [vk::DescriptorImageInfo; MAX_MIP_LEVELS] =
+                core::array::from_fn(|i| {
+                    vk::DescriptorImageInfo::default()
+                        .sampler(vk::Sampler::null())
+                        .image_view(views[i])
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                });
+            let writes: [vk::WriteDescriptorSet<'_>; MAX_MIP_LEVELS] = core::array::from_fn(|i| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(core::slice::from_ref(&image_infos[i]))
+            });
+            // SAFETY: Every `views[i]` is a live `R8G8B8A8_UNORM` sampled image view (cached or dummy).
+            unsafe {
+                device.update_descriptor_sets(&writes, &[]);
+            }
+            self.batch_desc_dedup.insert(raw_key, set);
+            self.batch_desc_sets.push(set);
+        }
+
+        Ok(())
+    }
+
+    /// Record all queued CPU->GPU staging texture uploads and `PSMCT32` Tex-in-RT GPU copies
+    /// prior to beginning render passes in the active command buffer.
+    pub fn record_pending_transfers(&self, device: &ash::Device, cmd: vk::CommandBuffer) {
+        if let Some(ref staging) = self.upload_staging_buf {
+            for up in &self.pending_tex_uploads {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    up.dst_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(up.staging_offset)
+                    .buffer_row_length(up.width)
+                    .buffer_image_height(up.height)
+                    .image_subresource(color_subresource_layers())
+                    .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .image_extent(vk::Extent3D {
+                        width: up.width,
+                        height: up.height,
+                        depth: 1,
+                    });
+                // SAFETY: `up.dst_image` is in `TRANSFER_DST_OPTIMAL` and `staging.buffer` holds
+                // `width * height * 4` RGBA8 bytes at `up.staging_offset`.
+                unsafe {
+                    device.cmd_copy_buffer_to_image(
+                        cmd,
+                        staging.buffer,
+                        up.dst_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                    );
+                }
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    up.dst_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                );
+            }
+        }
+
+        for copy in &self.pending_rt_copies {
+            cmd_image_barrier(
+                device,
+                cmd,
+                copy.src_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            cmd_image_barrier(
+                device,
+                cmd,
+                copy.dst_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::ImageCopy::default()
+                .src_subresource(color_subresource_layers())
+                .dst_subresource(color_subresource_layers())
+                .extent(vk::Extent3D {
+                    width: copy.width,
+                    height: copy.height,
+                    depth: 1,
+                });
+            // SAFETY: `src_image` is a distinct `ColorTarget` in `TRANSFER_SRC_OPTIMAL` and
+            // `dst_image` is a distinct Source Pool image in `TRANSFER_DST_OPTIMAL` of at least `width x height`.
+            unsafe {
+                device.cmd_copy_image(
+                    cmd,
+                    copy.src_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    copy.dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                copy.src_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            );
+            cmd_image_barrier(
+                device,
+                cmd,
+                copy.dst_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            );
+        }
+    }
+
+    /// Clear per-batch transfer and binding queues after `submit_and_wait` completes.
+    pub fn finish_batch(&mut self, ctx: &mut VulkanContext) {
+        self.pending_upload_bytes.clear();
+        self.pending_tex_uploads.clear();
+        self.pending_rt_copies.clear();
+        self.batch_bindings.clear();
+        self.batch_desc_sets.clear();
+        self.batch_desc_dedup.clear();
+        for mut old in self.deferred_destroys.drain(..) {
+            old.destroy(ctx);
+        }
+    }
+
+    /// Clear all cached textures (on `GsBackend::reset`), preserving `dummy_tex` and descriptor pool.
+    pub fn reset(&mut self, ctx: &mut VulkanContext) {
+        // SAFETY: Ensure GPU is idle before destroying cached textures.
+        unsafe {
+            let _ = ctx.device.device_wait_idle();
+        }
+        self.finish_batch(ctx);
+        let keys: Vec<TexCacheKey> = self.entries.keys().copied().collect();
+        for k in keys {
+            if let Some(mut tex) = self.entries.remove(&k) {
+                tex.destroy(ctx);
+            }
+        }
+        self.total_bytes = 0;
+        self.lru_clock = 1;
+        self.hits = 0;
+        self.misses = 0;
+        self.evictions = 0;
+        self.rt_fast_copies = 0;
+    }
+
+    /// Destroy all Vulkan resources owned by `GsTextureCache` before `VulkanContext::drop`.
+    pub fn destroy(&mut self, ctx: &mut VulkanContext) {
+        self.reset(ctx);
+        if let Some(mut sb) = self.upload_staging_buf.take() {
+            sb.destroy(ctx);
+        }
+        self.dummy_tex.destroy(ctx);
+        // SAFETY: GPU is idle and no descriptor sets outlive the pool.
+        unsafe {
+            ctx.device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
+        }
+    }
+}
+
+/// Decode one swizzled GS eDRAM mip level into linear `R8G8B8A8_UNORM` bytes matching `texture.rs`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_level_to_rgba8(
+    edram: &GsVram,
+    psm: PixelFormat,
+    tbp: u32,
+    tbw: u32,
+    width: u32,
+    height: u32,
+    texa: TexAReg,
+    palette: Option<&ResolvedPalette>,
+    dst_rgba: &mut [u8],
+) {
+    debug_assert_eq!(dst_rgba.len(), (width as usize) * (height as usize) * 4);
+    let mut out_idx = 0usize;
+    match psm {
+        PixelFormat::Psmct32 | PixelFormat::Psmz32 => {
+            for y in 0..height {
+                for x in 0..width {
+                    let word = edram.read_pixel_raw(psm, tbp, tbw, x, y);
+                    dst_rgba[out_idx..out_idx + 4].copy_from_slice(&word.to_le_bytes());
+                    out_idx += 4;
+                }
+            }
+        }
+        PixelFormat::Psmct24 | PixelFormat::Psmz24 => {
+            for y in 0..height {
+                for x in 0..width {
+                    let word = edram.read_pixel_raw(psm, tbp, tbw, x, y);
+                    let px = expand_rgb24_with_texa(word, texa);
+                    dst_rgba[out_idx..out_idx + 4].copy_from_slice(&px);
+                    out_idx += 4;
+                }
+            }
+        }
+        PixelFormat::Psmct16
+        | PixelFormat::Psmct16s
+        | PixelFormat::Psmz16
+        | PixelFormat::Psmz16s => {
+            for y in 0..height {
+                for x in 0..width {
+                    let raw = edram.read_pixel_raw(psm, tbp, tbw, x, y) as u16;
+                    let px = expand_rgb5551_with_texa(raw, texa);
+                    dst_rgba[out_idx..out_idx + 4].copy_from_slice(&px);
+                    out_idx += 4;
+                }
+            }
+        }
+        PixelFormat::Psmt8 | PixelFormat::Psmt8h => {
+            let entries = palette.map(|p| &p.entries);
+            for y in 0..height {
+                for x in 0..width {
+                    let idx = (edram.read_pixel_raw(psm, tbp, tbw, x, y) as usize) & 0xFF;
+                    let px = entries.map_or([0, 0, 0, 0x80], |tbl| tbl[idx]);
+                    dst_rgba[out_idx..out_idx + 4].copy_from_slice(&px);
+                    out_idx += 4;
+                }
+            }
+        }
+        PixelFormat::Psmt4 | PixelFormat::Psmt4hl | PixelFormat::Psmt4hh => {
+            let entries = palette.map(|p| &p.entries);
+            for y in 0..height {
+                for x in 0..width {
+                    let idx = (edram.read_pixel_raw(psm, tbp, tbw, x, y) as usize) & 0x0F;
+                    let px = entries.map_or([0, 0, 0, 0x80], |tbl| tbl[idx]);
+                    dst_rgba[out_idx..out_idx + 4].copy_from_slice(&px);
+                    out_idx += 4;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_page_table_tracks_epochs_cpu_gpu_dirty_and_owners() {
+        let mut tbl = VramPageTable::new();
+        let m0 = compute_page_mask(0, 1, PixelFormat::Psmct32, 0, 0, 64, 32); // page 0
+        let m1 = compute_page_mask(32, 1, PixelFormat::Psmct32, 0, 0, 64, 32); // page 1
+
+        let d_init = tbl.epoch_digest(m0);
+        tbl.mark_cpu_written(m0, PixelFormat::Psmct32);
+        assert!(tbl.cpu_dirty_mask().contains(0));
+        assert!(!tbl.gpu_dirty_mask().contains(0));
+        let d_cpu = tbl.epoch_digest(m0);
+        assert_ne!(d_init, d_cpu);
+
+        tbl.mark_gpu_color_written(m0.union(m1), 0, PixelFormat::Psmct32);
+        assert!(!tbl.cpu_dirty_mask().contains(0));
+        assert!(tbl.gpu_dirty_mask().contains(0) && tbl.gpu_dirty_mask().contains(1));
+        assert!(tbl.all_pages_gpu_owned_by(m0.union(m1), 0));
+        let (owners, len) = tbl.gpu_dirty_owners(m0.union(m1));
+        assert_eq!(len, 1);
+        assert_eq!(owners[0], 0);
+        let d_gpu = tbl.epoch_digest(m0);
+        assert_ne!(d_cpu, d_gpu);
+
+        // Resolving page 1 to CPU clears gpu_dirty without bumping write_epoch.
+        tbl.mark_gpu_color_resolved_to_cpu(m1, 0);
+        assert!(tbl.gpu_dirty_mask().contains(0));
+        assert!(!tbl.gpu_dirty_mask().contains(1));
+        assert_eq!(tbl.epoch_digest(m0), d_gpu);
+    }
+}

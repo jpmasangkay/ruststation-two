@@ -27,6 +27,8 @@ pub struct VulkanCaps {
     pub fragment_shader_pixel_interlock: bool,
     pub has_rasterization_order_attachment_access_ext: bool,
     pub max_push_constants_size: u32,
+    pub max_bound_descriptor_sets: u32,
+    pub max_per_stage_descriptor_sampled_images: u32,
     pub sub_pixel_precision_bits: u32,
     pub max_memory_allocation_count: u32,
     pub device_local_vram_bytes: u64,
@@ -139,6 +141,10 @@ pub fn probe_physical_device(
             && interlock_features.fragment_shader_pixel_interlock == vk::TRUE,
         has_rasterization_order_attachment_access_ext: has_roaa_ext,
         max_push_constants_size: props.limits.max_push_constants_size,
+        max_bound_descriptor_sets: props.limits.max_bound_descriptor_sets,
+        max_per_stage_descriptor_sampled_images: props
+            .limits
+            .max_per_stage_descriptor_sampled_images,
         sub_pixel_precision_bits: props.limits.sub_pixel_precision_bits,
         max_memory_allocation_count: props.limits.max_memory_allocation_count,
         device_local_vram_bytes,

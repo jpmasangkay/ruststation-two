@@ -9,11 +9,195 @@
 /// Total size of GS local memory in bytes (`4 MiB`).
 pub const VRAM_SIZE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Size of one GS eDRAM page in bytes (`8 KiB` = `2,048` 32-bit words = `32` blocks).
+pub const PAGE_BYTES: usize = 8 * 1024;
+
+/// Total number of `8 KiB` pages in 4 MiB GS local memory (`512`).
+pub const VRAM_PAGES: usize = VRAM_SIZE_BYTES / PAGE_BYTES;
+
+/// Number of `256`-byte blocks per `8 KiB` eDRAM page (`32`).
+pub const BLOCKS_PER_PAGE: u32 = 32;
+
 /// Total size of GS local memory in 32-bit words (`1,048,576` words).
 pub const VRAM_WORDS: usize = VRAM_SIZE_BYTES / 4;
 
 /// Bit mask wrapping a 32-bit word index into 4 MB VRAM (`0x000F_FFFF`).
 pub const VRAM_WORD_MASK: u32 = (VRAM_WORDS as u32) - 1;
+
+/// Compact 512-bit (`8 KiB` page-granular) bitset spanning all `512` pages of GS eDRAM.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PageMask(pub [u64; 8]);
+
+impl PageMask {
+    pub const EMPTY: Self = Self([0; 8]);
+    pub const ALL: Self = Self([u64::MAX; 8]);
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        (self.0[0]
+            | self.0[1]
+            | self.0[2]
+            | self.0[3]
+            | self.0[4]
+            | self.0[5]
+            | self.0[6]
+            | self.0[7])
+            == 0
+    }
+
+    #[inline]
+    pub fn set(&mut self, page: usize) {
+        let p = page & (VRAM_PAGES - 1);
+        self.0[p >> 6] |= 1u64 << (p & 63);
+    }
+
+    #[inline]
+    pub fn clear(&mut self, page: usize) {
+        let p = page & (VRAM_PAGES - 1);
+        self.0[p >> 6] &= !(1u64 << (p & 63));
+    }
+
+    #[inline]
+    pub const fn contains(self, page: usize) -> bool {
+        let p = page & (VRAM_PAGES - 1);
+        (self.0[p >> 6] & (1u64 << (p & 63))) != 0
+    }
+
+    #[inline]
+    pub fn union_assign(&mut self, other: Self) {
+        let mut i = 0usize;
+        while i < 8 {
+            self.0[i] |= other.0[i];
+            i += 1;
+        }
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+            self.0[4] | other.0[4],
+            self.0[5] | other.0[5],
+            self.0[6] | other.0[6],
+            self.0[7] | other.0[7],
+        ])
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        ((self.0[0] & other.0[0])
+            | (self.0[1] & other.0[1])
+            | (self.0[2] & other.0[2])
+            | (self.0[3] & other.0[3])
+            | (self.0[4] & other.0[4])
+            | (self.0[5] & other.0[5])
+            | (self.0[6] & other.0[6])
+            | (self.0[7] & other.0[7]))
+            != 0
+    }
+
+    #[inline]
+    pub fn subtract_assign(&mut self, other: Self) {
+        let mut i = 0usize;
+        while i < 8 {
+            self.0[i] &= !other.0[i];
+            i += 1;
+        }
+    }
+
+    #[inline]
+    pub fn count_ones(self) -> u32 {
+        self.0.iter().map(|w| w.count_ones()).sum()
+    }
+
+    /// Invoke `f(page_idx)` for every set bit in ascending page order (`0..512`).
+    #[inline]
+    pub fn for_each_page<F: FnMut(usize)>(self, mut f: F) {
+        for (word_idx, &word) in self.0.iter().enumerate() {
+            let mut bits = word;
+            let base = word_idx * 64;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                f(base + tz);
+                bits &= bits - 1;
+            }
+        }
+    }
+}
+
+/// Compute the conservative `8 KiB` page footprint touched by a `[x0..x0+width, y0..y0+height)`
+/// pixel rectangle at `bp_blocks` (`256`-byte blocks) with stride `bw` (`64`-pixel units).
+///
+/// Handles all 13 GS [`PixelFormat`] page geometries, sub-page `bp_blocks` offsets
+/// (`(bp_blocks & 31) != 0`), and `% 2048` coordinate wraparound matching [`GsVram::pixel_location`].
+pub fn compute_page_mask(
+    bp_blocks: u32,
+    bw: u32,
+    format: PixelFormat,
+    x0: u32,
+    y0: u32,
+    width: u32,
+    height: u32,
+) -> PageMask {
+    if width == 0 || height == 0 {
+        return PageMask::EMPTY;
+    }
+
+    let (page_w, page_h) = format.page_size();
+    let bw_pixels = bw.max(1) * 64;
+    let pages_per_row = (bw_pixels / page_w).max(1);
+    let bp_mod = bp_blocks & 0x3FFF;
+    let sub_page_spill = (bp_mod & (BLOCKS_PER_PAGE - 1)) != 0;
+
+    let x_start = x0 & 0x7FF;
+    let y_start = y0 & 0x7FF;
+    let w_eff = width.min(2048);
+    let h_eff = height.min(2048);
+
+    let x_ranges: [(u32, u32); 2] = if x_start + w_eff <= 2048 {
+        [(x_start, x_start + w_eff - 1), (1, 0)]
+    } else {
+        [(x_start, 2047), (0, x_start + w_eff - 2049)]
+    };
+    let y_ranges: [(u32, u32); 2] = if y_start + h_eff <= 2048 {
+        [(y_start, y_start + h_eff - 1), (1, 0)]
+    } else {
+        [(y_start, 2047), (0, y_start + h_eff - 2049)]
+    };
+
+    let mut mask = PageMask::EMPTY;
+    for &(y_lo, y_hi) in &y_ranges {
+        if y_lo > y_hi {
+            continue;
+        }
+        let py_lo = y_lo / page_h;
+        let py_hi = y_hi / page_h;
+        for &(x_lo, x_hi) in &x_ranges {
+            if x_lo > x_hi {
+                continue;
+            }
+            let px_lo = x_lo / page_w;
+            let px_hi = x_hi / page_w;
+            for py in py_lo..=py_hi {
+                let row_page = py * pages_per_row;
+                for px in px_lo..=px_hi {
+                    let page_num = px + row_page;
+                    let start_block = bp_mod.wrapping_add(page_num.wrapping_mul(BLOCKS_PER_PAGE));
+                    let page_a = ((start_block / BLOCKS_PER_PAGE) as usize) & (VRAM_PAGES - 1);
+                    mask.set(page_a);
+                    if sub_page_spill {
+                        mask.set((page_a + 1) & (VRAM_PAGES - 1));
+                    }
+                }
+            }
+        }
+    }
+
+    mask
+}
 
 /// GS pixel storage format (`PSM` field in `FRAME`, `BITBLTBUF`, `TEX0`, `DISPFB`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -646,5 +830,60 @@ mod tests {
         // Block-aligned base pointer (bp = 1 => +64 words) isolates sub-page CLUTs cleanly.
         vram.write_pixel_raw(PixelFormat::Psmct32, 1, 1, 0, 0, 0x1122_3344);
         assert_eq!(vram.words[64], 0x1122_3344);
+    }
+
+    #[test]
+    fn page_mask_covers_exact_pixel_locations_across_formats_subpage_and_wrap() {
+        // 1. Page-aligned 320x240 PSMCT32 at FBP=0, FBW=5 (5 pages wide x 8 pages tall = 40 pages).
+        let fb_mask = compute_page_mask(0, 5, PixelFormat::Psmct32, 0, 0, 320, 240);
+        assert_eq!(fb_mask.count_ones(), 40);
+        for p in 0..40 {
+            assert!(fb_mask.contains(p), "missing page {p}");
+        }
+        assert!(!fb_mask.contains(40));
+
+        // 2. Non-page-aligned bp_blocks = 31 (block 31 of page 0) must mark both page 0 and page 1,
+        //    and wrap cleanly from page 511 -> page 0 when bp_blocks = 16383.
+        let spill = compute_page_mask(31, 1, PixelFormat::Psmct32, 0, 0, 16, 16);
+        assert!(spill.contains(0) && spill.contains(1));
+        assert_eq!(spill.count_ones(), 2);
+
+        let wrap_end = compute_page_mask(16_383, 1, PixelFormat::Psmct32, 0, 0, 8, 8);
+        assert!(wrap_end.contains(511) && wrap_end.contains(0));
+        assert_eq!(wrap_end.count_ones(), 2);
+
+        // 3. Exhaustive check across all 13 formats with % 2048 coordinate wraparound (2046, 2047) 4x4:
+        let all_formats = [
+            PixelFormat::Psmct32,
+            PixelFormat::Psmct24,
+            PixelFormat::Psmct16,
+            PixelFormat::Psmct16s,
+            PixelFormat::Psmt8,
+            PixelFormat::Psmt4,
+            PixelFormat::Psmt8h,
+            PixelFormat::Psmt4hl,
+            PixelFormat::Psmt4hh,
+            PixelFormat::Psmz32,
+            PixelFormat::Psmz24,
+            PixelFormat::Psmz16,
+            PixelFormat::Psmz16s,
+        ];
+        for fmt in all_formats {
+            let bp = 17u32; // unaligned block base
+            let bw = 2u32;
+            let mask = compute_page_mask(bp, bw, fmt, 2046, 2047, 4, 4);
+            for dy in 0..4u32 {
+                for dx in 0..4u32 {
+                    let x = (2046 + dx) & 0x7FF;
+                    let y = (2047 + dy) & 0x7FF;
+                    let loc = GsVram::pixel_location(fmt, bp, bw, x, y);
+                    let page = loc.word_index / 2048;
+                    assert!(
+                        mask.contains(page),
+                        "{fmt:?} missed wrapped pixel ({x},{y}) -> page {page}"
+                    );
+                }
+            }
+        }
     }
 }

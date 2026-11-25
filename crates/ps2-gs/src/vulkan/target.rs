@@ -8,6 +8,8 @@ use ash::vk;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 use gpu_allocator::MemoryLocation;
 
+use crate::vram::{PageMask, PixelFormat};
+
 use super::context::VulkanContext;
 use super::VulkanGsError;
 
@@ -18,10 +20,24 @@ pub struct ColorTarget {
     pub allocation: Option<Allocation>,
     pub width: u32,
     pub height: u32,
+    /// Last `FRAME.FBW` (in 64-px units) used when rendering into this target.
+    pub fbw: u32,
+    /// Active pixel format of this target (`PSMCT32`, `PSMCT24`, `PSMCT16`, `PSMCT16S`, ...).
+    pub fb_psm: PixelFormat,
+    /// True if any 32-bit write populated this target's alpha channel since its last eDRAM resolve.
+    pub has_32bit_alpha: bool,
+    /// Page footprint currently GPU-dirty on this target.
+    pub dirty_pages: PageMask,
 }
 
 impl ColorTarget {
-    pub fn new(ctx: &mut VulkanContext, width: u32, height: u32) -> Result<Self, VulkanGsError> {
+    pub fn new(
+        ctx: &mut VulkanContext,
+        width: u32,
+        height: u32,
+        fbw: u32,
+        fb_psm: PixelFormat,
+    ) -> Result<Self, VulkanGsError> {
         debug_assert!(width > 0 && height > 0);
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -103,12 +119,87 @@ impl ColorTarget {
             allocation: Some(alloc),
             width,
             height,
+            fbw,
+            fb_psm,
+            has_32bit_alpha: false,
+            dirty_pages: PageMask::EMPTY,
         };
         if let Err(err) = target.clear_to_zero(ctx) {
             target.destroy(ctx);
             return Err(err);
         }
         Ok(target)
+    }
+
+    /// Record a copy from a `CpuToGpu` staging buffer into `[dst_x..dst_x+copy_w, dst_y..dst_y+copy_h)`
+    /// of this color target, transitioning `COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_DST_OPTIMAL -> COLOR_ATTACHMENT_OPTIMAL`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd_upload_rect_from_buffer(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        src_buf: vk::Buffer,
+        buf_offset: u64,
+        dst_x: u32,
+        dst_y: u32,
+        copy_w: u32,
+        copy_h: u32,
+    ) {
+        if copy_w == 0 || copy_h == 0 || dst_x >= self.width || dst_y >= self.height {
+            return;
+        }
+        let w = copy_w.min(self.width - dst_x);
+        let h = copy_h.min(self.height - dst_y);
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(buf_offset)
+            .buffer_row_length(copy_w)
+            .buffer_image_height(copy_h)
+            .image_subresource(color_subresource_layers())
+            .image_offset(vk::Offset3D {
+                x: dst_x as i32,
+                y: dst_y as i32,
+                z: 0,
+            })
+            .image_extent(vk::Extent3D {
+                width: w,
+                height: h,
+                depth: 1,
+            });
+        // SAFETY: `self.image` is in `TRANSFER_DST_OPTIMAL` and caller verified `src_buf` holds
+        // `copy_w * copy_h * 4` bytes starting at `buf_offset`.
+        unsafe {
+            device.cmd_copy_buffer_to_image(
+                cmd,
+                src_buf,
+                self.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.image,
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        );
     }
 
     /// Clear target pixels to `(0, 0, 0, 0)` and leave layout in `COLOR_ATTACHMENT_OPTIMAL`.

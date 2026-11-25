@@ -227,13 +227,25 @@ pub fn readout_sw_surface_rgba8(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, GsBackendError> {
+    readout_vram_surface_rgba8(&gs.vram, bp_blocks, bw, format, width, height)
+}
+
+/// Read an RGBA8 (`width * height * 4` bytes) rectangle directly from swizzled [`crate::GsVram`].
+pub fn readout_vram_surface_rgba8(
+    vram: &crate::GsVram,
+    bp_blocks: u32,
+    bw: u32,
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, GsBackendError> {
     let total = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
     let mut out = Vec::with_capacity(total);
     for y in 0..height {
         for x in 0..width {
-            let raw = gs.vram.read_pixel_raw(format, bp_blocks, bw, x, y);
+            let raw = vram.read_pixel_raw(format, bp_blocks, bw, x, y);
             let px = match format {
                 PixelFormat::Psmct32 | PixelFormat::Psmz32 => [
                     raw as u8,

@@ -9,6 +9,9 @@ use super::VulkanGsError;
 /// Core non-textured Phase 4 Step 1 GS geometry shader (`vs_main` + `fs_main`).
 pub const GS_GEOM_WGSL: &str = include_str!("gs_geom.wgsl");
 
+/// Phase 4 Step 2 textured GS shader (`vs_main` + `fs_main`, 7 mip bindings + exact PS2 filtering).
+pub const GS_TEX_WGSL: &str = include_str!("gs_tex.wgsl");
+
 /// Compile a WGSL source string containing vertex/fragment entry points into Vulkan 1.1 SPIR-V 1.3.
 ///
 /// Explicitly disables `ADJUST_COORDINATE_SPACE` so Vulkan clip-space `+Y` points downward
@@ -40,6 +43,16 @@ mod tests {
     fn gs_geom_wgsl_compiles_to_valid_spirv_magic() {
         let words = compile_wgsl_to_spirv(GS_GEOM_WGSL).expect("WGSL compiles to SPIR-V");
         assert!(words.len() > 16, "SPIR-V output should be non-trivial");
+        assert_eq!(words[0], 0x0723_0203, "expected SPIR-V magic number");
+    }
+
+    #[test]
+    fn gs_tex_wgsl_compiles_to_valid_spirv_magic() {
+        let words = compile_wgsl_to_spirv(GS_TEX_WGSL).expect("gs_tex.wgsl compiles to SPIR-V");
+        assert!(
+            words.len() > 64,
+            "textured SPIR-V output should be non-trivial"
+        );
         assert_eq!(words[0], 0x0723_0203, "expected SPIR-V magic number");
     }
 }

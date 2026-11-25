@@ -40,6 +40,33 @@ impl ClutCache {
         self.cbp1 = 0;
     }
 
+    /// Return `true` if writing `tex0` (`CLD 0..=5`) will read CLUT data from VRAM.
+    #[inline]
+    pub const fn will_reload(&self, tex0: Tex0Reg) -> bool {
+        let Some(tex_fmt) = PixelFormat::from_raw(tex0.psm_raw()) else {
+            return false;
+        };
+        if !matches!(
+            tex_fmt,
+            PixelFormat::Psmt4
+                | PixelFormat::Psmt4hl
+                | PixelFormat::Psmt4hh
+                | PixelFormat::Psmt8
+                | PixelFormat::Psmt8h
+        ) {
+            return false;
+        }
+        if decode_clut_psm(tex0.cpsm_raw()).is_none() {
+            return false;
+        }
+        match tex0.cld() {
+            1..=3 => true,
+            4 => self.cbp0 != tex0.cbp(),
+            5 => self.cbp1 != tex0.cbp(),
+            _ => false,
+        }
+    }
+
     /// Synchronize the internal 1 KiB CLUT cache on a `TEX0` or `TEX2` write (`CLD 0..=5`, `G-021`).
     pub fn sync_clut(&mut self, tex0: Tex0Reg, texclut: TexClutReg, vram: &GsVram) {
         if !self.process_cld(tex0) {

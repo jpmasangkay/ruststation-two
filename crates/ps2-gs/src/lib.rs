@@ -40,7 +40,7 @@ pub use coverage::{
 };
 pub use geometry::{
     DepthCompareOp, GeomPipelineKey, GeomTopology, GsDrawCmd, GsGeometryAssembler, GsGpuVertex,
-    RenderTargetDesc, ScissorRect,
+    RenderTargetDesc, ScissorRect, TexDrawState,
 };
 pub use packet::{
     decode_packed_qwc, execute_gsp_script, execute_gsp_script_backend, parse_gsp_script,
@@ -52,7 +52,10 @@ pub use raster::{GsVertex, RasterizerState};
 pub use regs::{gs_reg, GsRegs, PRIVILEGED_REGS_SNAPSHOT_BYTES};
 pub use texture::ClutCache;
 pub use transfer::{TransferMode, TransferState};
-pub use vram::{GsVram, PixelFormat, PixelLocation};
+pub use vram::{
+    compute_page_mask, GsVram, PageMask, PixelFormat, PixelLocation, BLOCKS_PER_PAGE, PAGE_BYTES,
+    VRAM_PAGES,
+};
 
 pub use ps2_common::Reg128;
 
