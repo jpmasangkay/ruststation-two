@@ -30,7 +30,7 @@
 - **Retired in Phase 3a Step 5c:** Synchronous `finish_vu0_micro` replaced with proportional `wait_vu0_interlock` (`COP0.Count` + `Bus::step_timers(1)` + `UPPER_BIT_M` write release); instantaneous multi-cycle stall drain replaced with per-cycle `try_advance_stall_cycle`; per-instruction `EeTimers` replaced with lazy `EeTimer(0..=3)` scheduler events + `cycle_countdown` batching.
 - **Retired in Phase 3b Step 3b:** Opt-in lock-free `#[repr(align(64))]` SPSC `MTVU` worker thread (`Thread 2`, `--mtvu` / `--diff-mtvu` / `--bench-mtvu`) decoupling `VIF1` + `VU1` (`VuJit`) from `EE` (`Thread 1`) with Packet-Boundary Barrier `PATH1`/`PATH2`/`MSKPATH3` ordering and incremental BUSCLK `MtvuPath1Reader` concurrency.
 - **Retired in Phase 4 Steps 1–4a:** Lock-free `#[repr(align(64))]` SPSC `MTGS` worker thread (`Thread 3`, `--mtgs` / `--diff-mtgs` / `--bench-mtgs`), full Vulkan 1.1 (`ash`) primary HW GS renderer (`--vulkan`, `DualSrcFast` + bbox-tracked destination feedback + zero-readback GPU Channel Shuffles + Vulkan PCRTC scanout), clean-room `.gs[.zst]` dump recording (`--record-gs`) & Vulkan `--replay-gs --diff-sw`, per-frame `P50`/`P99`/`P99.9` percentiles, header-validated atomic `VkPipelineCache` disk persistence, and exhaustive CPU + real-GPU blend verification.
-- **Remaining (Phase 4 Steps 4b–4c & Phase 5):** Phase 4 Step 4b (`--boot-disc` LLE homebrew ISO, `GameDb`/TOML, EE cycle-rate scaler), Step 4c (Bidirectional Depth Emulation + `G-038` `D32_SFLOAT` `> 2^24` lossy readback logging), manual Tier A (`GTX 1050 Ti`) Vulkan verification; Phase 5 desktop UI / live Vulkan swapchain, `1x–4x` resolution scaling, and live audio/input devices.
+- **Remaining (Phase 4 Steps 4b–4d & Phase 5):** Phase 4 Step 4b (`--boot-disc` LLE homebrew ISO), Step 4c (external runtime `GameDb`/TOML + EE cycle-rate scaler), Step 4d (Bidirectional Depth Emulation + `G-038` `D32_SFLOAT` `> 2^24` lossy readback logging), manual Tier A (`GTX 1050 Ti`) Vulkan verification; Phase 5 desktop UI / live Vulkan swapchain, `1x–4x` resolution scaling, and live audio/input devices.
 
 ## Phase 2b Status: COMPLETE (`tag: phase2b-done`)
 
@@ -119,14 +119,15 @@
     - **4-BIOS Retail `OSDSYS` `--diff-mtvu` (`30` PCRTC VBlanks)**: `scph10000.bin` (`55,199` px, `368,698` writes, `116` syncs / `1.671 ms`), `SCPH-39001` (`54,993` px, `381,612` writes, `113` syncs / `1.560 ms`), `SCPH-70004` PAL (`63,402` px, `351,634` writes, `114` syncs / `1.435 ms`), `SCPH-70012` (`54,918` px, `381,612` writes, `113` syncs / `2.118 ms`) — **`parity=EXACT` (0 differing pixels, exact `gs_writes`, `path1_qwc=94`, `vu1_jit_cyc=1,158/1,163` [99.6% native], `vu1_flags=63/8`)** across all 4 BIOS families!
 - **Next (`Phase 4`)**: Multi-Threaded GS (`MTGS`) over `ps2-common::spsc` + Vulkan 1.1 (`ash`) primary HW GS with SW GS fallback.
 
-## Phase 4 Status: IN PROGRESS (`Steps 1–4a COMPLETE; Steps 4b–4c remaining before tag: phase4-done`)
+## Phase 4 Status: IN PROGRESS (`Steps 1–4a COMPLETE; Steps 4b–4d remaining before tag: phase4-done`)
 
 - **Phase 4 Scope Amendment**:
   - `1x–4x` internal resolution upscaling is deferred to **Phase 5** alongside the live Vulkan swapchain.
   - Inline EE `COP2` (VU0 Macro) JIT lowering is deferred until real-game profiling identifies it as a bottleneck.
   - Remaining Phase 4 steps before `phase4-done`:
-    - **Step 4b**: `--boot-disc` LLE homebrew ISO end-to-end validation, external runtime `GameDb`/TOML loader, and EE cycle-rate scaler.
-    - **Step 4c**: Bidirectional Depth Emulation validated on recorded `.gs` dumps (logging `D32_SFLOAT` `> 2^24` lossy readback under `G-038`).
+    - **Step 4b**: `--boot-disc` LLE homebrew ISO end-to-end validation.
+    - **Step 4c**: External runtime `GameDb`/TOML loader + EE cycle-rate scaler.
+    - **Step 4d**: Bidirectional Depth Emulation validated on recorded `.gs` dumps (logging `D32_SFLOAT` `> 2^24` lossy readback under `G-038`).
     - **Manual Tier A (`GTX 1050 Ti`) Vulkan verification** before tagging `phase4-done`.
 
 - **Safety, Licensing & Tests**:
@@ -162,4 +163,4 @@
     - `SCPH-39001` (`640×224`, `54,993` px): **`2.740 s`** warm (`2.63x` vs `7.324 s` SW sync in `--diff-mtgs`), **`99.98%` exact** (`143,329/143,360`, `pm1=21`, `gt1=10`, `MAE=0.001195`, `RMSE=0.2182`); **`ExactFeedback` check is 100% pixel-identical to `DualSrcFast`** (`0` Dual-Source Blend errors; all `>2` diffs are 7 diagonal `LINE_LIST` diamond-exit tie pixels on the 4 orb trails, `G-040`); offline `.gs.zst` frame 72 replay matches live boot 100% identically (`dual_src=30`, `exact_feedback=3,262`, `avg=44.68/frame`, `max=118/frame`, `disk_cache_hit=true`).
     - `SCPH-70004` PAL (`640×256`, `63,402` px): **`2.755 s`** (`2.89x` vs `7.961 s` SW sync), **`99.98%` exact** (`163,801/163,840`, `pm1=18`, `gt1=21`, `MAE=0.001227`, `RMSE=0.2174`)
     - `SCPH-70012` (`640×224`, `54,918` px): **`2.288 s`** (`2.54x–3.19x` vs `7.295 s` SW sync), **`99.97%` exact** (`143,312/143,360`, `pm1=25`, `gt1=23`, `MAE=0.000758`, `RMSE=0.1118`)
-- **Next (`Phase 4 Step 4b`)**: `--boot-disc` LLE homebrew ISO validation, external runtime `GameDb`/TOML loader, and EE cycle-rate scaler.
+- **Next (`Phase 4 Step 4b`)**: `--boot-disc` LLE homebrew ISO validation (followed by Step 4c `GameDb`/TOML + EE cycle-rate scaler, Step 4d Bidirectional Depth Emulation, and manual Tier A `GTX 1050 Ti` Vulkan verification).

@@ -8,6 +8,7 @@ use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 use gpu_allocator::MemoryLocation;
 use rustc_hash::FxHashMap;
 
+use crate::backend::{CpuReadbackBreakdown, ExactFeedbackBreakdown};
 use crate::regs::{Tex0Reg, TexAReg, TexClutReg};
 use crate::texture::{expand_rgb24_with_texa, expand_rgb5551_with_texa, ClutCache};
 use crate::vram::{compute_page_mask, GsVram, PageMask, PixelFormat, VRAM_PAGES};
@@ -524,8 +525,11 @@ pub struct GsTextureCache {
     pub channel_shuffles_folded: u64,
     pub channel_shuffle_strips: u64,
     pub cpu_rt_readbacks: u64,
+    pub cpu_rb_reasons: CpuReadbackBreakdown,
     pub dual_src_draws: u64,
+    pub one_one_blend_draws: u64,
     pub feedback_draws: u64,
+    pub feedback_reasons: ExactFeedbackBreakdown,
     dummy_tex: CachedTexture,
     descriptor_pool: vk::DescriptorPool,
     upload_staging_buf: Option<GpuBuffer>,
@@ -622,8 +626,11 @@ impl GsTextureCache {
             channel_shuffles_folded: 0,
             channel_shuffle_strips: 0,
             cpu_rt_readbacks: 0,
+            cpu_rb_reasons: CpuReadbackBreakdown::default(),
             dual_src_draws: 0,
+            one_one_blend_draws: 0,
             feedback_draws: 0,
+            feedback_reasons: ExactFeedbackBreakdown::default(),
             dummy_tex,
             descriptor_pool,
             upload_staging_buf: None,
@@ -1092,8 +1099,11 @@ impl GsTextureCache {
         self.channel_shuffles_folded = 0;
         self.channel_shuffle_strips = 0;
         self.cpu_rt_readbacks = 0;
+        self.cpu_rb_reasons = CpuReadbackBreakdown::default();
         self.dual_src_draws = 0;
+        self.one_one_blend_draws = 0;
         self.feedback_draws = 0;
+        self.feedback_reasons = ExactFeedbackBreakdown::default();
     }
 
     /// Destroy all Vulkan resources owned by `GsTextureCache` before `VulkanContext::drop`.

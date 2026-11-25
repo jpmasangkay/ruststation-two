@@ -1074,15 +1074,35 @@ fn format_mtgs_stats_line(st: &MtgsStats) -> String {
     } else {
         0.0
     };
+    let fb = t.exact_feedback_reasons;
+    let rb = t.cpu_rb_reasons;
     format!(
-        "{base}\nVK-GS: dual_src={} | exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}, frames={}) | shuffles={} | cpu_rb={} | pipelines={} | disk_cache_hit={} (loaded={}B)",
+        "{base}\nVK-GS: dual_src={} | one_one={} | exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}, frames={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}] | shuffles={} | cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}] | pipelines={} | disk_cache_hit={} (loaded={}B)",
         t.dual_src_draws_total,
+        t.one_one_blend_draws_total,
         t.exact_feedback_draws_total,
         t.exact_feedback_draws_max_frame,
         t.exact_feedback_draws_last_frame,
         t.frames_counted,
+        fb.blend_eq,
+        fb.c_gt_80,
+        fb.c_ad,
+        fb.pabe,
+        fb.date,
+        fb.colclamp0,
+        fb.dthe_16bit,
+        fb.bitwise_fbmsk,
+        fb.afail_rgb_only,
+        fb.forced_exact,
         t.channel_shuffles_folded,
         t.cpu_rt_readbacks,
+        rb.tex_in_rt,
+        rb.clut_from_rt,
+        rb.trxdir_0,
+        rb.trxdir_1_2,
+        rb.format_switch,
+        rb.pcrtc_fallback,
+        rb.surface_readout,
         t.pipelines_compiled,
         t.pipeline_cache_loaded_from_disk,
         t.pipeline_cache_loaded_bytes,
@@ -4467,14 +4487,33 @@ fn run_mtvu_bench(bench_runs: usize, fastmem: bool, fpu_mode: JitFpuMode) -> Exi
 }
 
 /// Nearest-rank per-frame latency percentiles (ms) matching `docs/PERFORMANCE_TARGETS.md`.
+///
+/// `p99_ms` is `None` (`n/a`) when `count < 100`, and `p99_9_ms` is `None` (`n/a`) when `count < 1000`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 struct FramePercentiles {
     count: usize,
     min_ms: f64,
     p50_ms: f64,
-    p99_ms: f64,
-    p99_9_ms: f64,
+    p99_ms: Option<f64>,
+    p99_9_ms: Option<f64>,
     max_ms: f64,
+}
+
+impl FramePercentiles {
+    fn format_line(&self, label: &str) -> String {
+        let p99 = match self.p99_ms {
+            Some(v) => format!("{v:.3} ms"),
+            None => "n/a".to_owned(),
+        };
+        let p99_9 = match self.p99_9_ms {
+            Some(v) => format!("{v:.3} ms"),
+            None => "n/a".to_owned(),
+        };
+        format!(
+            "{label}: N={} | P50={:.3} ms | P99={p99} | P99.9={p99_9} (min={:.3}, max={:.3} ms)",
+            self.count, self.p50_ms, self.min_ms, self.max_ms
+        )
+    }
 }
 
 fn compute_frame_percentiles_ms(samples_ms: &[f64]) -> Option<FramePercentiles> {
@@ -4494,8 +4533,8 @@ fn compute_frame_percentiles_ms(samples_ms: &[f64]) -> Option<FramePercentiles> 
         count: n,
         min_ms: sorted[0],
         p50_ms: pick(0.50),
-        p99_ms: pick(0.99),
-        p99_9_ms: pick(0.999),
+        p99_ms: (n >= 100).then(|| pick(0.99)),
+        p99_9_ms: (n >= 1000).then(|| pick(0.999)),
         max_ms: sorted[n - 1],
     })
 }
@@ -4972,14 +5011,8 @@ fn run_mtgs_bench(
         compute_frame_percentiles_ms(&sync_frame_times_ms),
         compute_frame_percentiles_ms(&mtgs_frame_times_ms),
     ) {
-        println!(
-            "Frame Sync  : N={} | P50={:.3} ms | P99={:.3} ms | P99.9={:.3} ms (min={:.3}, max={:.3} ms)",
-            sp.count, sp.p50_ms, sp.p99_ms, sp.p99_9_ms, sp.min_ms, sp.max_ms
-        );
-        println!(
-            "Frame MTGS  : N={} | P50={:.3} ms | P99={:.3} ms | P99.9={:.3} ms (min={:.3}, max={:.3} ms)",
-            mp.count, mp.p50_ms, mp.p99_ms, mp.p99_9_ms, mp.min_ms, mp.max_ms
-        );
+        println!("{}", sp.format_line("Frame Sync  "));
+        println!("{}", mp.format_line("Frame MTGS  "));
     }
     println!("Speedup     : {speedup_med:.2}x median ({speedup_best:.2}x best)");
     if let (Some(sr), Some(mr)) = (last_sync, last_mtgs) {
@@ -5779,8 +5812,16 @@ mod tests {
         let single = compute_frame_percentiles_ms(&[12.5]).expect("single");
         assert_eq!(single.count, 1);
         assert_eq!(single.p50_ms, 12.5);
-        assert_eq!(single.p99_ms, 12.5);
-        assert_eq!(single.p99_9_ms, 12.5);
+        assert_eq!(single.p99_ms, None);
+        assert_eq!(single.p99_9_ms, None);
+        let s_line = single.format_line("Frame MTGS  ");
+        assert!(s_line.contains("P99=n/a"), "got {s_line}");
+        assert!(s_line.contains("P99.9=n/a"), "got {s_line}");
+
+        let n99: Vec<f64> = (1..=99).map(f64::from).collect();
+        let p99 = compute_frame_percentiles_ms(&n99).expect("99");
+        assert_eq!(p99.p99_ms, None);
+        assert_eq!(p99.p99_9_ms, None);
 
         let mut hundred: Vec<f64> = (1..=100).map(f64::from).collect();
         hundred.reverse();
@@ -5788,15 +5829,21 @@ mod tests {
         assert_eq!(p100.count, 100);
         assert_eq!(p100.min_ms, 1.0);
         assert_eq!(p100.p50_ms, 50.0);
-        assert_eq!(p100.p99_ms, 99.0);
-        assert_eq!(p100.p99_9_ms, 100.0);
+        assert_eq!(p100.p99_ms, Some(99.0));
+        assert_eq!(p100.p99_9_ms, None);
         assert_eq!(p100.max_ms, 100.0);
+        let h_line = p100.format_line("Frame MTGS  ");
+        assert!(h_line.contains("P99=99.000 ms"), "got {h_line}");
+        assert!(h_line.contains("P99.9=n/a"), "got {h_line}");
 
         let thousand: Vec<f64> = (1..=1000).map(f64::from).collect();
         let p1000 = compute_frame_percentiles_ms(&thousand).expect("1000");
         assert_eq!(p1000.p50_ms, 500.0);
-        assert_eq!(p1000.p99_ms, 990.0);
-        assert_eq!(p1000.p99_9_ms, 999.0);
+        assert_eq!(p1000.p99_ms, Some(990.0));
+        assert_eq!(p1000.p99_9_ms, Some(999.0));
+        let t_line = p1000.format_line("Frame MTGS  ");
+        assert!(t_line.contains("P99=990.000 ms"), "got {t_line}");
+        assert!(t_line.contains("P99.9=999.000 ms"), "got {t_line}");
     }
 
     #[test]

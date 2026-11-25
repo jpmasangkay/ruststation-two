@@ -129,6 +129,40 @@ impl HwBlendMode {
             Self::AddOneSrc1A | Self::AddOneInvSrc1A | Self::SubOneSrc1A | Self::RevSubOneSrc1A
         )
     }
+
+    #[inline]
+    pub const fn uses_one_one(self) -> bool {
+        matches!(self, Self::AddOneOne | Self::RevSubOneOne)
+    }
+}
+
+/// Primary reason a draw routed to the exact Destination-Feedback shader path (`needs_dst_feedback`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FeedbackReason {
+    /// Draw does not use Destination-Feedback.
+    #[default]
+    None = 0,
+    /// Blend equation with `> 1.0` coefficients (`(1,2,1)`, `(0,1,0)`, `(1,0,1)`) or no `dualSrcBlend` cap.
+    BlendEqOrNoCap = 1,
+    /// Blend weight `C > 0x80` (statically `FIX > 0x80` or conservative `max_src_alpha > 0x80`).
+    CGt80 = 2,
+    /// `ALPHA.C == 1` (`C = Ad`, reads destination alpha).
+    CIsAd = 3,
+    /// `PABE == 1` with destination-dependent blend.
+    Pabe = 4,
+    /// `TEST.DATE == 1` (destination alpha test).
+    Date = 5,
+    /// `COLCLAMP == 0` (wrapping 8-bit arithmetic instead of UNORM clamp).
+    ColclampZero = 6,
+    /// `DTHE == 1` (16-bit dither) or `PSMCT16`/`16S` target blending.
+    DtheOr16Bit = 7,
+    /// Non-byte-aligned bitwise `FRAME.FBMSK`.
+    BitwiseFbmsk = 8,
+    /// `TEST.AFAIL == RGB_ONLY` requiring destination preservation via feedback.
+    AfailRgbOnly = 9,
+    /// Explicitly forced via `BlendAccuracy::ExactFeedback` (`--vulkan-exact-blend`).
+    ForcedExact = 10,
 }
 
 /// Shader-side blend source preparation mode packed into `GsPushConstants::frag_flags[21..=23]`.
@@ -318,6 +352,8 @@ pub struct FragDrawState {
     pub dual_src_submode: DualSrcSubmode,
     /// True if the fragment shader samples `@binding(7) dst_snap`.
     pub needs_dst_feedback: bool,
+    /// Primary reason `needs_dst_feedback` was enabled (`FeedbackReason::None` when false).
+    pub feedback_reason: FeedbackReason,
     /// True on 32-bit `AFAIL=RGB_ONLY` Pass 2 so destination alpha is preserved even when `FBA=1`.
     pub force_rgb_only: bool,
 }
@@ -440,6 +476,7 @@ pub struct BlendClassification {
     pub hw_blend: HwBlendMode,
     pub submode: DualSrcSubmode,
     pub needs_dst_feedback: bool,
+    pub feedback_reason: FeedbackReason,
     /// True when `A == B` and `D == Cd` (RGB preserved untouched; mask off RGB write lanes).
     pub mask_rgb_writes: bool,
 }
@@ -471,6 +508,7 @@ pub const fn classify_alpha_blend(
                 hw_blend: HwBlendMode::Disabled,
                 submode: DualSrcSubmode::ShaderOnly,
                 needs_dst_feedback: false,
+                feedback_reason: FeedbackReason::None,
                 mask_rgb_writes: false,
             };
         }
@@ -478,6 +516,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::Disabled,
             submode: DualSrcSubmode::None,
             needs_dst_feedback: true,
+            feedback_reason: FeedbackReason::Pabe,
             mask_rgb_writes: false,
         };
     }
@@ -491,6 +530,7 @@ pub const fn classify_alpha_blend(
                 hw_blend: HwBlendMode::Disabled,
                 submode: DualSrcSubmode::None,
                 needs_dst_feedback: false,
+                feedback_reason: FeedbackReason::None,
                 mask_rgb_writes: false,
             },
             2 => BlendClassification {
@@ -498,6 +538,7 @@ pub const fn classify_alpha_blend(
                 hw_blend: HwBlendMode::Disabled,
                 submode: DualSrcSubmode::ForceZeroRgb,
                 needs_dst_feedback: false,
+                feedback_reason: FeedbackReason::None,
                 mask_rgb_writes: false,
             },
             _ => {
@@ -507,6 +548,7 @@ pub const fn classify_alpha_blend(
                         hw_blend: HwBlendMode::Disabled,
                         submode: DualSrcSubmode::None,
                         needs_dst_feedback: true,
+                        feedback_reason: FeedbackReason::DtheOr16Bit,
                         mask_rgb_writes: false,
                     }
                 } else {
@@ -514,6 +556,7 @@ pub const fn classify_alpha_blend(
                         hw_blend: HwBlendMode::Disabled,
                         submode: DualSrcSubmode::None,
                         needs_dst_feedback: false,
+                        feedback_reason: FeedbackReason::None,
                         mask_rgb_writes: true,
                     }
                 }
@@ -527,6 +570,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::Disabled,
             submode: DualSrcSubmode::None,
             needs_dst_feedback: true,
+            feedback_reason: FeedbackReason::CIsAd,
             mask_rgb_writes: false,
         };
     }
@@ -538,6 +582,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::Disabled,
             submode: DualSrcSubmode::ShaderOnly,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         };
     }
@@ -548,6 +593,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::Disabled,
             submode: DualSrcSubmode::ForceZeroRgb,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         };
     }
@@ -555,11 +601,30 @@ pub const fn classify_alpha_blend(
     // Remaining equations read `Cd` with `c ∈ {0=As, 2=FIX}`.
     // Hardware fixed-function blending requires: `COLCLAMP=1`, `!dthe_eff`, non-16-bit target (`H5`),
     // and `BlendAccuracy::DualSrcFast`.
-    if !colclamp || dthe_eff || fb_kind == 2 || matches!(accuracy, BlendAccuracy::ExactFeedback) {
+    if !colclamp {
         return BlendClassification {
             hw_blend: HwBlendMode::Disabled,
             submode: DualSrcSubmode::None,
             needs_dst_feedback: true,
+            feedback_reason: FeedbackReason::ColclampZero,
+            mask_rgb_writes: false,
+        };
+    }
+    if dthe_eff || fb_kind == 2 {
+        return BlendClassification {
+            hw_blend: HwBlendMode::Disabled,
+            submode: DualSrcSubmode::None,
+            needs_dst_feedback: true,
+            feedback_reason: FeedbackReason::DtheOr16Bit,
+            mask_rgb_writes: false,
+        };
+    }
+    if matches!(accuracy, BlendAccuracy::ExactFeedback) {
+        return BlendClassification {
+            hw_blend: HwBlendMode::Disabled,
+            submode: DualSrcSubmode::None,
+            needs_dst_feedback: true,
+            feedback_reason: FeedbackReason::ForcedExact,
             mask_rgb_writes: false,
         };
     }
@@ -571,6 +636,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::AddOneOne,
             submode: DualSrcSubmode::CsIntScaled,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         };
     }
@@ -580,21 +646,35 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::RevSubOneOne,
             submode: DualSrcSubmode::CsIntScaled,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         };
     }
 
-    // Remaining single-`Cd` equations require `dualSrcBlend` AND statically proven `C <= 0x80` (`H1`).
+    // `(1, 2, 1)` = `Cd*(1+w)`, `(0, 1, 0)` = `Cs*(1+w)-Cd*w`, `(1, 0, 1)` = `Cd*(1+w)-Cs*w`:
+    // Coefficients can exceed 1.0 on UNORM -> always route to Accurate Feedback Path!
+    if matches!((a, b, d), (1, 2, 1) | (0, 1, 0) | (1, 0, 1)) || !dual_src_blend_cap {
+        return BlendClassification {
+            hw_blend: HwBlendMode::Disabled,
+            submode: DualSrcSubmode::None,
+            needs_dst_feedback: true,
+            feedback_reason: FeedbackReason::BlendEqOrNoCap,
+            mask_rgb_writes: false,
+        };
+    }
+
+    // Remaining 8 single-`Cd` equations require statically proven `C <= 0x80` (`H1`).
     let c_le_80 = if c == 2 {
         alpha.fix() <= 0x80
     } else {
         max_src_alpha <= 0x80
     };
-    if !dual_src_blend_cap || !c_le_80 {
+    if !c_le_80 {
         return BlendClassification {
             hw_blend: HwBlendMode::Disabled,
             submode: DualSrcSubmode::None,
             needs_dst_feedback: true,
+            feedback_reason: FeedbackReason::CGt80,
             mask_rgb_writes: false,
         };
     }
@@ -605,6 +685,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::AddOneInvSrc1A,
             submode: DualSrcSubmode::CsFloatScaled,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         },
         // `(Cd - Cs) * w + Cs = Cs*(1-w) + Cd*w`
@@ -612,6 +693,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::AddOneSrc1A,
             submode: DualSrcSubmode::CsInvScaled,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         },
         // `Cd * w + Cs`
@@ -619,6 +701,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::AddOneSrc1A,
             submode: DualSrcSubmode::CsUnscaled,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         },
         // `Cd * w`
@@ -626,6 +709,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::AddOneSrc1A,
             submode: DualSrcSubmode::ZeroSrc,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         },
         // `Cs - Cd * w`
@@ -633,6 +717,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::SubOneSrc1A,
             submode: DualSrcSubmode::CsUnscaled,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         },
         // `Cd * (1 - w)`
@@ -640,6 +725,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::AddOneInvSrc1A,
             submode: DualSrcSubmode::ZeroSrc,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         },
         // `(Cs - Cd) * w = Cs*w - Cd*w`
@@ -647,6 +733,7 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::SubOneSrc1A,
             submode: DualSrcSubmode::CsFloatScaled,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         },
         // `(Cd - Cs) * w = Cd*w - Cs*w`
@@ -654,14 +741,14 @@ pub const fn classify_alpha_blend(
             hw_blend: HwBlendMode::RevSubOneSrc1A,
             submode: DualSrcSubmode::CsFloatScaled,
             needs_dst_feedback: false,
+            feedback_reason: FeedbackReason::None,
             mask_rgb_writes: false,
         },
-        // `(1, 2, 1)` = `Cd*(1+w)`, `(0, 1, 0)` = `Cs*(1+w)-Cd*w`, `(1, 0, 1)` = `Cd*(1+w)-Cs*w`:
-        // Coefficients can exceed 1.0 on UNORM -> always route to Accurate Feedback Path!
         _ => BlendClassification {
             hw_blend: HwBlendMode::Disabled,
             submode: DualSrcSubmode::None,
             needs_dst_feedback: true,
+            feedback_reason: FeedbackReason::BlendEqOrNoCap,
             mask_rgb_writes: false,
         },
     }
@@ -1468,12 +1555,18 @@ impl GsGeometryAssembler {
 
         for spec in passes.into_iter().flatten() {
             let abe_active = eff_prim.abe() && !spec.suppress_color;
-            let (hw_blend, dual_src_submode, needs_dst_feedback, eff_color_mask) =
+            let (hw_blend, dual_src_submode, needs_dst_feedback, feedback_reason, eff_color_mask) =
                 if spec.suppress_color {
+                    let reason = if date_active {
+                        FeedbackReason::Date
+                    } else {
+                        FeedbackReason::None
+                    };
                     (
                         HwBlendMode::Disabled,
                         DualSrcSubmode::None,
                         date_active,
+                        reason,
                         0u8,
                     )
                 } else {
@@ -1493,15 +1586,23 @@ impl GsGeometryAssembler {
                             hw_blend: HwBlendMode::Disabled,
                             submode: DualSrcSubmode::None,
                             needs_dst_feedback: false,
+                            feedback_reason: FeedbackReason::None,
                             mask_rgb_writes: false,
                         }
                     };
 
                     // `DATE`, non-byte bitwise `FBMSK` (`09` FBP=2 `0x8000_00FF`), or 16-bit `ABE`
                     // force the exact Destination-Feedback shader (`H3`, `H5`).
-                    let force_feedback = date_active || non_byte_fbmsk;
-                    if force_feedback {
+                    let force_reason = if date_active {
+                        Some(FeedbackReason::Date)
+                    } else if non_byte_fbmsk {
+                        Some(FeedbackReason::BitwiseFbmsk)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = force_reason {
                         blend_cls.needs_dst_feedback = true;
+                        blend_cls.feedback_reason = reason;
                         blend_cls.hw_blend = HwBlendMode::Disabled;
                         blend_cls.submode = DualSrcSubmode::None;
                         blend_cls.mask_rgb_writes = false;
@@ -1525,9 +1626,11 @@ impl GsGeometryAssembler {
                         blend_cls.hw_blend,
                         blend_cls.submode,
                         blend_cls.needs_dst_feedback,
+                        blend_cls.feedback_reason,
                         mask,
                     )
                 };
+            debug_assert_eq!(needs_dst_feedback, feedback_reason != FeedbackReason::None);
 
             let needs_discard = scanmsk_active
                 || matches!(
@@ -1568,6 +1671,7 @@ impl GsGeometryAssembler {
                 pass_mode: spec.pass_mode,
                 dual_src_submode,
                 needs_dst_feedback,
+                feedback_reason,
                 force_rgb_only: spec.force_rgb_only,
             };
 

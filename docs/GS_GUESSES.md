@@ -402,4 +402,21 @@ Written and committed **alone** before creating `tests/gs_probes/20..24_*.gsp`, 
   - Phase 4 Step 3 retired the Steps 1–2 scope boundary: arbitrary bitwise `FRAME.FBMSK` (including `0x8000_00FF` on `09_fbmsk_psm16_24_adc.gsp` `FBP=2`), `PSMCT16` 5551 quantization + `DTHE`/`DIMX` + `FBA` + `DATE`, `ATE`/`AFAIL` 0/1/2-pass splitting, `FOG`/`FGE`/`FOGCOL`, `SCANMSK`, and full `ABE`/`PABE`/`ALPHA_1/2`/`COLCLAMP` are now implemented on Vulkan 1.1 with literal **`0` diff pixels** on `17`–`20` and all 3 secondary `PSMCT16` surfaces (`09` `FBP=2`, `18` `FBP=16`, `19` `FBP=16`).
 - **`G-040` (Vulkan 1.1 Hardware `LINE_LIST` Diamond-Exit Ties & `DualSrcFast` UNORM Rounding)**:
   - **Diagonal `LINE_LIST` diamond-exit ties:** Axis-aligned `Line`/`LineStrip` primitives (`ix0 == ix1` or `iy0 == iy1`) expand into exact 1-pixel quads, while diagonal lines submit as `VK_PRIMITIVE_TOPOLOGY_LINE_LIST` through pixel centers (`+0.5`). On exact half-pixel tie steps (`2 * t * dy == dx`), GPU diamond-exit tie-breaking can shift 1 pixel relative to SW `coverage.rs` `(2 * t * dy + dx) / (2 * dx)`. On retail `SCPH-39001` `OSDSYS` (`143,360` px), this accounts for all `7` pixels with delta `> 2` (on the 4 glowing orb trails), while `99.98%` (`143,329/143,360`, `MAE = 0.001195`) match SW bit-exact.
-  - **`DualSrcFast` vs `ExactFeedback`:** For statically proven safe `C <= 0x80` single-`Cd` blends, `DualSrcFast` routes through Vulkan `dualSrcBlend` (`R8G8B8A8_UNORM` hardware round-to-nearest vs SW `>> 7` floor, theoretical `<= ±1` LSB on fractional `C`, with exact integer shader pre-computation for `AddOneOne`/`RevSubOneOne`). On all 22 `tests/gs_render/*.gsp` fixtures and on retail `SCPH-39001` `OSDSYS`, `DualSrcFast` produces **0** extra pixel differences vs `ExactFeedback`.
+  - **`DualSrcFast` vs `ExactFeedback` (27 canonical `(A, B, D) ∈ {Cs(0), Cd(1), 0(2)}^3` equations with `C ∈ {As(0), FIX(2)}`, `COLCLAMP = 1`, `PABE = 0`, `DTHE = 0`, 32/24-bit target):**
+    Verified against the SW GS integer `>> 7` oracle (`fragment::apply_alpha_blend` + `apply_dither_and_colclamp`) by both the 67.6M-case CPU 8-bit UNORM ROP sweep (`geometry.rs`) and the real-GPU 256×256 RTX 5070 Vulkan sweep (`vulkan/mod.rs`), with integer-quantized `col0` in `DUAL_SRC_FOOTER_TEMPLATE` eliminating 8-bit UNORM ROP double-rounding `2`-LSB drift:
+    - **8 `DualSrcFast` equations (`<= 1 LSB` for `0 < C < 0x80`, `0 LSB` for `C ∈ {0x00, 0x80}`; requires `C <= 0x80`):**
+      - `(0, 1, 1)` `((Cs - Cd) * C >> 7) + Cd` (`AddOneInvSrc1A`, `CsFloatScaled` — standard `SrcOver`)
+      - `(1, 0, 0)` `((Cd - Cs) * C >> 7) + Cs` (`AddOneSrc1A`, `CsInvScaled`)
+      - `(1, 2, 0)` `(Cd * C >> 7) + Cs` (`AddOneSrc1A`, `CsUnscaled`)
+      - `(1, 2, 2)` `Cd * C >> 7` (`AddOneSrc1A`, `ZeroSrc`)
+      - `(2, 1, 0)` `Cs - (Cd * C >> 7)` (`SubOneSrc1A`, `CsUnscaled`)
+      - `(2, 1, 1)` `Cd - (Cd * C >> 7)` (`AddOneInvSrc1A`, `ZeroSrc`)
+      - `(0, 1, 2)` `(Cs - Cd) * C >> 7` (`SubOneSrc1A`, `CsFloatScaled`)
+      - `(1, 0, 2)` `(Cd - Cs) * C >> 7` (`RevSubOneSrc1A`, `CsFloatScaled`)
+    - **16 exact `0 LSB` hardware-path equations (exact for ALL `C ∈ 0x00..=0xFF`, including `C ∈ {0xC0, 0xFF}`):**
+      - 9 degenerate `A == B` (`result = D`): `(0,0,0)`, `(0,0,1)`, `(0,0,2)`, `(1,1,0)`, `(1,1,1)`, `(1,1,2)`, `(2,2,0)`, `(2,2,1)`, `(2,2,2)` (`None` / `ForceZeroRgb` / `mask_rgb_writes`)
+      - 4 zero-`Cd` `ShaderOnly` (exact signed `i32` in shader): `(0,2,0)`, `(0,2,2)`, `(2,0,0)`, `(2,0,2)`
+      - 1 clamped-to-zero `ForceZeroRgb`: `(2,1,2)` (`(-Cd * C >> 7) -> 0` under `COLCLAMP = 1`)
+      - 2 integer-precomputed Vulkan 1.0 `ONE, ONE` (`CsIntScaled`): `(0,2,1)` `(Cs * C >> 7) + Cd` (`AddOneOne`) and `(2,0,1)` `Cd - ((Cs * C + 127) >> 7)` (`RevSubOneOne`)
+    - **3 always-`ExactFeedback` equations (`> 1.0` UNORM coefficients even when `C <= 0x80`):** `(1, 2, 1)`, `(0, 1, 0)`, `(1, 0, 1)`.
+    - On all 22 `tests/gs_render/*.gsp` fixtures and on retail `SCPH-39001` `OSDSYS`, `DualSrcFast` produces **0** extra pixel differences vs `ExactFeedback`.

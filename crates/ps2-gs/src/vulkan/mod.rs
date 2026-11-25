@@ -22,7 +22,7 @@ use ps2_common::Reg128;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
-use crate::backend::{readout_vram_surface_rgba8, GsBackendTelemetry};
+use crate::backend::{readout_vram_surface_rgba8, CpuReadbackReason, GsBackendTelemetry};
 use crate::geometry::{
     bbox_union, bboxes_overlap, BlendAccuracy, ChannelShuffleMode, GsGeometryAssembler,
     KickOptions, ShuffleDrawState, MAX_RENDER_TARGET_DIM,
@@ -232,14 +232,25 @@ impl VulkanGsBackend {
     /// Snapshot live Vulkan GS telemetry counters.
     #[inline]
     pub fn telemetry(&self) -> GsBackendTelemetry {
+        debug_assert_eq!(
+            self.tex_cache.feedback_draws,
+            self.tex_cache.feedback_reasons.total()
+        );
+        debug_assert_eq!(
+            self.tex_cache.cpu_rt_readbacks,
+            self.tex_cache.cpu_rb_reasons.total()
+        );
         GsBackendTelemetry {
             dual_src_draws_total: self.tex_cache.dual_src_draws,
+            one_one_blend_draws_total: self.tex_cache.one_one_blend_draws,
             exact_feedback_draws_total: self.tex_cache.feedback_draws,
             exact_feedback_draws_cur_frame: self.exact_feedback_draws_cur_frame,
             exact_feedback_draws_last_frame: self.exact_feedback_draws_last_frame,
             exact_feedback_draws_max_frame: self.exact_feedback_draws_max_frame,
+            exact_feedback_reasons: self.tex_cache.feedback_reasons,
             channel_shuffles_folded: self.tex_cache.channel_shuffles_folded,
             cpu_rt_readbacks: self.tex_cache.cpu_rt_readbacks,
+            cpu_rb_reasons: self.tex_cache.cpu_rb_reasons,
             pipelines_compiled: self.pipelines.pipelines_compiled,
             pipeline_cache_loaded_from_disk: self.pipelines.loaded_from_disk,
             pipeline_cache_loaded_bytes: self.pipelines.loaded_bytes,
@@ -473,7 +484,10 @@ impl VulkanGsBackend {
 
         if needs_edram_fallback || !any_direct {
             if !union_resolve_mask.is_empty() {
-                let _ = self.resolve_gpu_dirty_pages_to_edram(union_resolve_mask);
+                let _ = self.resolve_gpu_dirty_pages_to_edram(
+                    union_resolve_mask,
+                    CpuReadbackReason::PcrtcFallback,
+                );
             }
             return pcrtc::readout_frame(&self.regs.priv_display, &self.edram, field);
         }
@@ -682,7 +696,8 @@ impl VulkanGsBackend {
                 let _ = self.flush();
             }
             if clut_mask.intersects(self.page_table.gpu_dirty_mask()) {
-                let _ = self.resolve_gpu_dirty_pages_to_edram(clut_mask);
+                let _ =
+                    self.resolve_gpu_dirty_pages_to_edram(clut_mask, CpuReadbackReason::ClutFromRt);
             }
         }
         self.clut.sync_clut(tex0, self.regs.texclut, &self.edram);
@@ -726,7 +741,8 @@ impl VulkanGsBackend {
                     let _ = self.flush();
                 }
                 if dst_mask.intersects(self.page_table.gpu_dirty_mask()) {
-                    let _ = self.resolve_gpu_dirty_pages_to_edram(dst_mask);
+                    let _ =
+                        self.resolve_gpu_dirty_pages_to_edram(dst_mask, CpuReadbackReason::TrxDir0);
                 }
                 self.transfer
                     .start_trxdir(&self.regs, &mut self.edram, trxdir);
@@ -750,7 +766,10 @@ impl VulkanGsBackend {
                         let _ = self.flush();
                     }
                     if src_mask.intersects(self.page_table.gpu_dirty_mask()) {
-                        let _ = self.resolve_gpu_dirty_pages_to_edram(src_mask);
+                        let _ = self.resolve_gpu_dirty_pages_to_edram(
+                            src_mask,
+                            CpuReadbackReason::TrxDir12,
+                        );
                     }
                 }
                 self.transfer
@@ -788,7 +807,10 @@ impl VulkanGsBackend {
                             let _ = self.flush();
                         }
                         if both.intersects(self.page_table.gpu_dirty_mask()) {
-                            let _ = self.resolve_gpu_dirty_pages_to_edram(both);
+                            let _ = self.resolve_gpu_dirty_pages_to_edram(
+                                both,
+                                CpuReadbackReason::TrxDir12,
+                            );
                         }
                         self.transfer
                             .start_trxdir(&self.regs, &mut self.edram, trxdir);
@@ -930,7 +952,7 @@ impl VulkanGsBackend {
             if let Some(t) = self.color_targets.get(&fbp) {
                 if !t.dirty_pages.is_empty() {
                     let old_dirty = t.dirty_pages;
-                    self.resolve_color_target_to_edram(fbp)?;
+                    self.resolve_color_target_to_edram(fbp, CpuReadbackReason::FormatSwitch)?;
                     // Re-upload old_dirty pages in the new format below.
                     self.page_table.mark_cpu_written(old_dirty, fb_psm);
                 }
@@ -1217,7 +1239,10 @@ impl VulkanGsBackend {
                     max_tex_alpha = max_tex_alpha.max(ma);
                     used_fast_rt_copy = true;
                 } else {
-                    self.resolve_gpu_dirty_pages_to_edram(level_mask)?;
+                    self.resolve_gpu_dirty_pages_to_edram(
+                        level_mask,
+                        CpuReadbackReason::TexInRtCrossFmt,
+                    )?;
                 }
             }
 
@@ -1247,17 +1272,25 @@ impl VulkanGsBackend {
     }
 
     /// Resolve every GPU-dirty `ColorTarget` owning pages inside `mask` back into `self.edram`.
-    fn resolve_gpu_dirty_pages_to_edram(&mut self, mask: PageMask) -> Result<(), VulkanGsError> {
+    fn resolve_gpu_dirty_pages_to_edram(
+        &mut self,
+        mask: PageMask,
+        reason: CpuReadbackReason,
+    ) -> Result<(), VulkanGsError> {
         let (owners, len) = self.page_table.gpu_dirty_owners(mask);
         for &owner in &owners[..len] {
-            self.resolve_color_target_to_edram(u32::from(owner))?;
+            self.resolve_color_target_to_edram(u32::from(owner), reason)?;
         }
         Ok(())
     }
 
     /// Read back a GPU-dirty `ColorTarget(fbp)` and swizzle ONLY its `dirty_pages` tiles back
     /// into `self.edram`, preserving untouched sibling pages (e.g. textures sharing page 1 in `14`).
-    fn resolve_color_target_to_edram(&mut self, fbp: u32) -> Result<(), VulkanGsError> {
+    fn resolve_color_target_to_edram(
+        &mut self,
+        fbp: u32,
+        reason: CpuReadbackReason,
+    ) -> Result<(), VulkanGsError> {
         let Some((src_image, width, height, fbw, fb_psm, has_32bit_alpha, dirty_pages)) =
             self.color_targets.get(&fbp).map(|t| {
                 (
@@ -1278,6 +1311,7 @@ impl VulkanGsBackend {
         }
 
         self.tex_cache.cpu_rt_readbacks += 1;
+        self.tex_cache.cpu_rb_reasons.record(reason);
         let staging_bytes = u64::from(width) * u64::from(height) * 4;
         self.ensure_readback_buffer(staging_bytes)?;
         let dst_buf = self
@@ -1820,9 +1854,14 @@ impl VulkanGsBackend {
         for draw in self.assembler.draws() {
             if draw.pipeline.hw_blend.uses_dual_src() {
                 self.tex_cache.dual_src_draws += 1;
+            } else if draw.pipeline.hw_blend.uses_one_one() {
+                self.tex_cache.one_one_blend_draws += 1;
             }
             if draw.frag_state.needs_dst_feedback {
                 self.tex_cache.feedback_draws += 1;
+                self.tex_cache
+                    .feedback_reasons
+                    .record(draw.frag_state.feedback_reason);
                 self.exact_feedback_draws_cur_frame =
                     self.exact_feedback_draws_cur_frame.saturating_add(1);
             }
@@ -1939,7 +1978,7 @@ impl VulkanGsBackend {
         // Case 3: Mixed GPU-dirty + CPU-dirty sibling pages (e.g. `14_tex_texa_aem_csm2_cld` page 1),
         // `PSMCT16`/`PSMCT16S`, sub-page offset, or multi-target overlap: resolve GPU-dirty pages
         // selectively into `edram` and read through the exact reference swizzle decoder.
-        self.resolve_gpu_dirty_pages_to_edram(surf_mask)?;
+        self.resolve_gpu_dirty_pages_to_edram(surf_mask, CpuReadbackReason::SurfaceReadout)?;
         readout_vram_surface_rgba8(&self.edram, bp_blocks, bw, format, width, height)
             .map_err(|_| VulkanGsError::UnsupportedFormat(format))
     }

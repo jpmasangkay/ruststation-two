@@ -5,7 +5,7 @@
 use ps2_common::Reg128;
 use thiserror::Error;
 
-use crate::geometry::BlendAccuracy;
+use crate::geometry::{BlendAccuracy, FeedbackReason};
 use crate::pcrtc::{PcrtFrame, VsyncField};
 use crate::regs::GsRegs;
 use crate::vram::PixelFormat;
@@ -18,16 +18,138 @@ pub enum GsBackendKind {
     Vulkan,
 }
 
+/// Primary reason a GPU-dirty `ColorTarget` had to be resolved back to CPU `edram`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CpuReadbackReason {
+    /// Cross-format or non-fast-copy Tex-in-RT sampling.
+    TexInRtCrossFmt,
+    /// `TEX0`/`TEX2` CLUT reload from GPU-dirty pages.
+    ClutFromRt,
+    /// `TRXDIR=0` (`HOST_TO_LOCAL`) overlapping GPU-dirty destination pages.
+    TrxDir0,
+    /// `TRXDIR=1` (`LOCAL_TO_HOST`) or `TRXDIR=2` (`LOCAL_TO_LOCAL`) transfer.
+    TrxDir12,
+    /// Target bit-depth switch (e.g. 32-bit <-> 16-bit) on the same `FBP`.
+    FormatSwitch,
+    /// PCRTC scanout eDRAM fallback (mixed CPU+GPU pages, 16-bit, or non-aligned target).
+    PcrtcFallback,
+    /// Direct surface readout (`readout_surface_rgba8`) eDRAM fallback.
+    SurfaceReadout,
+}
+
+/// Per-reason mutually-exclusive counts summing to `GsBackendTelemetry::exact_feedback_draws_total`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExactFeedbackBreakdown {
+    pub blend_eq: u64,
+    pub c_gt_80: u64,
+    pub c_ad: u64,
+    pub pabe: u64,
+    pub date: u64,
+    pub colclamp0: u64,
+    pub dthe_16bit: u64,
+    pub bitwise_fbmsk: u64,
+    pub afail_rgb_only: u64,
+    pub forced_exact: u64,
+}
+
+impl ExactFeedbackBreakdown {
+    #[inline]
+    pub fn record(&mut self, reason: FeedbackReason) {
+        match reason {
+            FeedbackReason::None => {}
+            FeedbackReason::BlendEqOrNoCap => self.blend_eq = self.blend_eq.saturating_add(1),
+            FeedbackReason::CGt80 => self.c_gt_80 = self.c_gt_80.saturating_add(1),
+            FeedbackReason::CIsAd => self.c_ad = self.c_ad.saturating_add(1),
+            FeedbackReason::Pabe => self.pabe = self.pabe.saturating_add(1),
+            FeedbackReason::Date => self.date = self.date.saturating_add(1),
+            FeedbackReason::ColclampZero => self.colclamp0 = self.colclamp0.saturating_add(1),
+            FeedbackReason::DtheOr16Bit => self.dthe_16bit = self.dthe_16bit.saturating_add(1),
+            FeedbackReason::BitwiseFbmsk => {
+                self.bitwise_fbmsk = self.bitwise_fbmsk.saturating_add(1)
+            }
+            FeedbackReason::AfailRgbOnly => {
+                self.afail_rgb_only = self.afail_rgb_only.saturating_add(1)
+            }
+            FeedbackReason::ForcedExact => self.forced_exact = self.forced_exact.saturating_add(1),
+        }
+    }
+
+    #[inline]
+    pub const fn total(self) -> u64 {
+        self.blend_eq
+            + self.c_gt_80
+            + self.c_ad
+            + self.pabe
+            + self.date
+            + self.colclamp0
+            + self.dthe_16bit
+            + self.bitwise_fbmsk
+            + self.afail_rgb_only
+            + self.forced_exact
+    }
+}
+
+/// Per-reason mutually-exclusive counts summing to `GsBackendTelemetry::cpu_rt_readbacks`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CpuReadbackBreakdown {
+    pub tex_in_rt: u64,
+    pub clut_from_rt: u64,
+    pub trxdir_0: u64,
+    pub trxdir_1_2: u64,
+    pub format_switch: u64,
+    pub pcrtc_fallback: u64,
+    pub surface_readout: u64,
+}
+
+impl CpuReadbackBreakdown {
+    #[inline]
+    pub fn record(&mut self, reason: CpuReadbackReason) {
+        match reason {
+            CpuReadbackReason::TexInRtCrossFmt => self.tex_in_rt = self.tex_in_rt.saturating_add(1),
+            CpuReadbackReason::ClutFromRt => {
+                self.clut_from_rt = self.clut_from_rt.saturating_add(1)
+            }
+            CpuReadbackReason::TrxDir0 => self.trxdir_0 = self.trxdir_0.saturating_add(1),
+            CpuReadbackReason::TrxDir12 => self.trxdir_1_2 = self.trxdir_1_2.saturating_add(1),
+            CpuReadbackReason::FormatSwitch => {
+                self.format_switch = self.format_switch.saturating_add(1)
+            }
+            CpuReadbackReason::PcrtcFallback => {
+                self.pcrtc_fallback = self.pcrtc_fallback.saturating_add(1)
+            }
+            CpuReadbackReason::SurfaceReadout => {
+                self.surface_readout = self.surface_readout.saturating_add(1)
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn total(self) -> u64 {
+        self.tex_in_rt
+            + self.clut_from_rt
+            + self.trxdir_0
+            + self.trxdir_1_2
+            + self.format_switch
+            + self.pcrtc_fallback
+            + self.surface_readout
+    }
+}
+
 /// Live hardware/software GS telemetry counters exposed across `MTGS` and CLI benchmarks.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GsBackendTelemetry {
+    /// Coalesced GPU draws using Vulkan `dualSrcBlend` (`AddOneSrc1A`, `AddOneInvSrc1A`, `SubOneSrc1A`, `RevSubOneSrc1A`).
     pub dual_src_draws_total: u64,
+    /// Coalesced GPU draws using exact integer-precomputed Vulkan 1.0 `ONE, ONE` blends (`AddOneOne`, `RevSubOneOne`).
+    pub one_one_blend_draws_total: u64,
     pub exact_feedback_draws_total: u64,
     pub exact_feedback_draws_cur_frame: u64,
     pub exact_feedback_draws_last_frame: u64,
     pub exact_feedback_draws_max_frame: u64,
+    pub exact_feedback_reasons: ExactFeedbackBreakdown,
     pub channel_shuffles_folded: u64,
     pub cpu_rt_readbacks: u64,
+    pub cpu_rb_reasons: CpuReadbackBreakdown,
     pub pipelines_compiled: u64,
     pub pipeline_cache_loaded_from_disk: bool,
     pub pipeline_cache_loaded_bytes: usize,

@@ -1078,14 +1078,34 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
             } else {
                 0.0
             };
+            let fb = telem.exact_feedback_reasons;
+            let rb = telem.cpu_rb_reasons;
             println!(
-                "vk-telemetry: dual_src={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}), shuffles={}, cpu_rb={}, pipelines={}, disk_cache_hit={} ({}B)",
+                "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], pipelines={}, disk_cache_hit={} ({}B)",
                 telem.dual_src_draws_total,
+                telem.one_one_blend_draws_total,
                 telem.exact_feedback_draws_total,
                 telem.exact_feedback_draws_max_frame,
                 telem.exact_feedback_draws_last_frame,
+                fb.blend_eq,
+                fb.c_gt_80,
+                fb.c_ad,
+                fb.pabe,
+                fb.date,
+                fb.colclamp0,
+                fb.dthe_16bit,
+                fb.bitwise_fbmsk,
+                fb.afail_rgb_only,
+                fb.forced_exact,
                 telem.channel_shuffles_folded,
                 telem.cpu_rt_readbacks,
+                rb.tex_in_rt,
+                rb.clut_from_rt,
+                rb.trxdir_0,
+                rb.trxdir_1_2,
+                rb.format_switch,
+                rb.pcrtc_fallback,
+                rb.surface_readout,
                 telem.pipelines_compiled,
                 telem.pipeline_cache_loaded_from_disk,
                 telem.pipeline_cache_loaded_bytes,
@@ -1150,14 +1170,34 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
         } else {
             0.0
         };
+        let fb = telem.exact_feedback_reasons;
+        let rb = telem.cpu_rb_reasons;
         println!(
-            "vk-telemetry: dual_src={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}), shuffles={}, cpu_rb={}, pipelines={}, disk_cache_hit={} ({}B)",
+            "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], pipelines={}, disk_cache_hit={} ({}B)",
             telem.dual_src_draws_total,
+            telem.one_one_blend_draws_total,
             telem.exact_feedback_draws_total,
             telem.exact_feedback_draws_max_frame,
             telem.exact_feedback_draws_last_frame,
+            fb.blend_eq,
+            fb.c_gt_80,
+            fb.c_ad,
+            fb.pabe,
+            fb.date,
+            fb.colclamp0,
+            fb.dthe_16bit,
+            fb.bitwise_fbmsk,
+            fb.afail_rgb_only,
+            fb.forced_exact,
             telem.channel_shuffles_folded,
             telem.cpu_rt_readbacks,
+            rb.tex_in_rt,
+            rb.clut_from_rt,
+            rb.trxdir_0,
+            rb.trxdir_1_2,
+            rb.format_switch,
+            rb.pcrtc_fallback,
+            rb.surface_readout,
             telem.pipelines_compiled,
             telem.pipeline_cache_loaded_from_disk,
             telem.pipeline_cache_loaded_bytes,

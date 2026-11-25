@@ -34,16 +34,18 @@ pub mod vram;
 pub mod vulkan;
 
 pub use backend::{
-    readout_sw_surface_rgba8, GsBackend, GsBackendError, GsBackendKind, GsBackendTelemetry,
+    readout_sw_surface_rgba8, CpuReadbackBreakdown, CpuReadbackReason, ExactFeedbackBreakdown,
+    GsBackend, GsBackendError, GsBackendKind, GsBackendTelemetry,
 };
 pub use coverage::{
     is_pixel_covered, is_pixel_covered_active, CoverageConvention, CoveragePrimitive,
     ACTIVE_COVERAGE,
 };
 pub use geometry::{
-    BlendAccuracy, ChannelShuffleMode, DepthCompareOp, DualSrcSubmode, FragDrawState, FragPassMode,
-    FragShaderVariant, GeomPipelineKey, GeomTopology, GsDrawCmd, GsGeometryAssembler, GsGpuVertex,
-    HwBlendMode, KickOptions, RenderTargetDesc, ScissorRect, ShuffleDrawState, TexDrawState,
+    BlendAccuracy, ChannelShuffleMode, DepthCompareOp, DualSrcSubmode, FeedbackReason,
+    FragDrawState, FragPassMode, FragShaderVariant, GeomPipelineKey, GeomTopology, GsDrawCmd,
+    GsGeometryAssembler, GsGpuVertex, HwBlendMode, KickOptions, RenderTargetDesc, ScissorRect,
+    ShuffleDrawState, TexDrawState,
 };
 pub use packet::{
     decode_packed_qwc, execute_gsp_script, execute_gsp_script_backend, parse_gsp_script,
