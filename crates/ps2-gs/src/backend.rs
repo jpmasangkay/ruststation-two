@@ -18,6 +18,23 @@ pub enum GsBackendKind {
     Vulkan,
 }
 
+/// Live hardware/software GS telemetry counters exposed across `MTGS` and CLI benchmarks.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GsBackendTelemetry {
+    pub dual_src_draws_total: u64,
+    pub exact_feedback_draws_total: u64,
+    pub exact_feedback_draws_cur_frame: u64,
+    pub exact_feedback_draws_last_frame: u64,
+    pub exact_feedback_draws_max_frame: u64,
+    pub channel_shuffles_folded: u64,
+    pub cpu_rt_readbacks: u64,
+    pub pipelines_compiled: u64,
+    pub pipeline_cache_loaded_from_disk: bool,
+    pub pipeline_cache_loaded_bytes: usize,
+    pub pipeline_cache_saved_bytes: usize,
+    pub frames_counted: u64,
+}
+
 /// Errors produced when creating or reading back from a hardware [`GsBackend`].
 #[derive(Debug, Error)]
 pub enum GsBackendError {
@@ -134,6 +151,61 @@ impl GsBackend {
                     tracing::error!(error = %err, "Vulkan GS flush failed");
                 }
             }
+        }
+    }
+
+    /// Latch per-frame telemetry counters at an explicit frame boundary (PCRTC VBlank or harness).
+    pub fn on_frame_end(&mut self) {
+        match self {
+            Self::Sw(_) => {}
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.on_frame_end(),
+        }
+    }
+
+    /// Snapshot current backend telemetry counters (`Default` for SW GS).
+    #[inline]
+    pub fn telemetry(&self) -> GsBackendTelemetry {
+        match self {
+            Self::Sw(_) => GsBackendTelemetry::default(),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.telemetry(),
+        }
+    }
+
+    /// Explicitly persist the Vulkan `VkPipelineCache` to disk (no-op on SW GS).
+    pub fn save_pipeline_cache(&mut self) -> std::io::Result<usize> {
+        match self {
+            Self::Sw(_) => Ok(0),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.save_pipeline_cache(),
+        }
+    }
+
+    /// Load a full 4 MiB swizzled eDRAM snapshot into the active GS backend.
+    pub fn load_vram_bytes(&mut self, src: &[u8]) -> bool {
+        match self {
+            Self::Sw(sw) => sw.vram.load_bytes(src),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.load_vram_bytes(src),
+        }
+    }
+
+    /// Hydrate internal GS registers from a 128-entry raw register snapshot without side-effect kicks.
+    pub fn hydrate_internal_regs_from_raw(&mut self, raw: &[u64; 128]) {
+        match self {
+            Self::Sw(sw) => sw.hydrate_internal_regs_from_raw(raw),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.hydrate_internal_regs_from_raw(raw),
+        }
+    }
+
+    /// Load an 8,192-byte privileged GS register MMIO snapshot (`0x1200_0000..=0x1200_1FFF`).
+    pub fn load_privileged_snapshot(&mut self, regs_8k: &[u8]) -> bool {
+        match self {
+            Self::Sw(sw) => sw.load_privileged_snapshot(regs_8k),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.load_privileged_snapshot(regs_8k),
         }
     }
 

@@ -8,10 +8,13 @@
 pub mod caps;
 mod context;
 mod pipeline;
+pub mod pipeline_cache_disk;
 pub mod shaders;
 pub mod shuffle;
 mod target;
 pub mod tex_cache;
+
+use std::path::PathBuf;
 
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -19,7 +22,7 @@ use ps2_common::Reg128;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
-use crate::backend::readout_vram_surface_rgba8;
+use crate::backend::{readout_vram_surface_rgba8, GsBackendTelemetry};
 use crate::geometry::{
     bbox_union, bboxes_overlap, BlendAccuracy, ChannelShuffleMode, GsGeometryAssembler,
     KickOptions, ShuffleDrawState, MAX_RENDER_TARGET_DIM,
@@ -29,7 +32,10 @@ use crate::raster::{expand_rgb5551_to_rgba32, pack_rgba32_to_rgb5551};
 use crate::regs::{gs_reg, DispFbReg, GsRegs};
 use crate::texture::{mip_level_info, ClutCache};
 use crate::transfer::{TransferMode, TransferState};
-use crate::vram::{compute_page_mask, GsVram, PageMask, PixelFormat, BLOCKS_PER_PAGE, VRAM_PAGES};
+use crate::vram::{
+    compute_page_mask, GsVram, PageMask, PixelFormat, BLOCKS_PER_PAGE, PAGE_BYTES, VRAM_PAGES,
+    VRAM_SIZE_BYTES,
+};
 
 pub use caps::VulkanCaps;
 use context::VulkanContext;
@@ -92,6 +98,11 @@ pub struct VulkanGsBackend {
     batch_write_pages: PageMask,
     batch_id: u64,
     texflush_count: u64,
+    pipeline_cache_path: Option<PathBuf>,
+    exact_feedback_draws_cur_frame: u64,
+    exact_feedback_draws_last_frame: u64,
+    exact_feedback_draws_max_frame: u64,
+    frames_counted: u64,
 }
 
 // Compile-time guarantee that `VulkanGsBackend` can move into Thread 3 (`MTGS`).
@@ -106,10 +117,23 @@ impl VulkanGsBackend {
         Self::new_with_accuracy(BlendAccuracy::DualSrcFast)
     }
 
-    /// Initialize a headless Vulkan 1.1 context with an explicit [`BlendAccuracy`] mode.
+    /// Initialize a headless Vulkan 1.1 context with an explicit [`BlendAccuracy`] mode and
+    /// default OS `VkPipelineCache` disk persistence path.
     pub fn new_with_accuracy(blend_accuracy: BlendAccuracy) -> Result<Self, VulkanGsError> {
+        Self::new_with_cache_path(
+            blend_accuracy,
+            pipeline_cache_disk::default_pipeline_cache_path(),
+        )
+    }
+
+    /// Initialize a headless Vulkan 1.1 context with an explicit [`BlendAccuracy`] mode and
+    /// optional on-disk `VkPipelineCache` path (`None` disables disk persistence).
+    pub fn new_with_cache_path(
+        blend_accuracy: BlendAccuracy,
+        pipeline_cache_path: Option<PathBuf>,
+    ) -> Result<Self, VulkanGsError> {
         let mut ctx = VulkanContext::new()?;
-        let pipelines = PipelineCache::new(&ctx.device, ctx.caps.dual_src_blend)?;
+        let pipelines = PipelineCache::new(&ctx.device, &ctx.caps, pipeline_cache_path.as_deref())?;
         let tex_cache = match GsTextureCache::new(&mut ctx) {
             Ok(tc) => tc,
             Err(err) => {
@@ -143,6 +167,11 @@ impl VulkanGsBackend {
             batch_write_pages: PageMask::EMPTY,
             batch_id: 1,
             texflush_count: 0,
+            pipeline_cache_path,
+            exact_feedback_draws_cur_frame: 0,
+            exact_feedback_draws_last_frame: 0,
+            exact_feedback_draws_max_frame: 0,
+            frames_counted: 0,
         })
     }
 
@@ -176,6 +205,98 @@ impl VulkanGsBackend {
         self.texflush_count
     }
 
+    #[inline]
+    pub fn pipeline_cache_discarded_reason(&self) -> Option<&'static str> {
+        self.pipelines.discarded_reason
+    }
+
+    /// Explicitly persist the active `VkPipelineCache` blob atomically to disk when dirty.
+    ///
+    /// Never called inside hot [`Self::flush`]; invoked explicitly on shutdown/tests and in [`Drop`].
+    pub fn save_pipeline_cache(&mut self) -> std::io::Result<usize> {
+        let Some(ref path) = self.pipeline_cache_path else {
+            return Ok(0);
+        };
+        self.pipelines.save_to_disk(&self.ctx.device, path, false)
+    }
+
+    /// Latch per-frame `ExactFeedback` draw counters at an explicit frame boundary.
+    pub fn on_frame_end(&mut self) {
+        let cur = self.exact_feedback_draws_cur_frame;
+        self.exact_feedback_draws_last_frame = cur;
+        self.exact_feedback_draws_max_frame = self.exact_feedback_draws_max_frame.max(cur);
+        self.exact_feedback_draws_cur_frame = 0;
+        self.frames_counted = self.frames_counted.saturating_add(1);
+    }
+
+    /// Snapshot live Vulkan GS telemetry counters.
+    #[inline]
+    pub fn telemetry(&self) -> GsBackendTelemetry {
+        GsBackendTelemetry {
+            dual_src_draws_total: self.tex_cache.dual_src_draws,
+            exact_feedback_draws_total: self.tex_cache.feedback_draws,
+            exact_feedback_draws_cur_frame: self.exact_feedback_draws_cur_frame,
+            exact_feedback_draws_last_frame: self.exact_feedback_draws_last_frame,
+            exact_feedback_draws_max_frame: self.exact_feedback_draws_max_frame,
+            channel_shuffles_folded: self.tex_cache.channel_shuffles_folded,
+            cpu_rt_readbacks: self.tex_cache.cpu_rt_readbacks,
+            pipelines_compiled: self.pipelines.pipelines_compiled,
+            pipeline_cache_loaded_from_disk: self.pipelines.loaded_from_disk,
+            pipeline_cache_loaded_bytes: self.pipelines.loaded_bytes,
+            pipeline_cache_saved_bytes: self.pipelines.saved_bytes,
+            frames_counted: self.frames_counted,
+        }
+    }
+
+    /// Load a 4 MiB swizzled eDRAM snapshot into the Vulkan backend, marking only non-zero
+    /// `8 KiB` pages `cpu_dirty` so zero-initialized snapshots avoid redundant uploads.
+    pub fn load_vram_bytes(&mut self, src: &[u8]) -> bool {
+        if src.len() != VRAM_SIZE_BYTES {
+            return false;
+        }
+        self.pending_host_to_local = None;
+        self.assembler.reset();
+        self.assembler.on_prim_write(self.regs.prim);
+        self.batch_read_pages = PageMask::EMPTY;
+        self.batch_write_pages = PageMask::EMPTY;
+        self.destroy_all_targets();
+        self.page_table.reset();
+        self.tex_cache.reset(&mut self.ctx);
+        self.clut_pool.reset(&mut self.ctx);
+        self.cached_palette = None;
+
+        if !self.edram.load_bytes(src) {
+            return false;
+        }
+        let mut non_zero_pages = PageMask::EMPTY;
+        for page in 0..VRAM_PAGES {
+            let start = page * PAGE_BYTES;
+            let slice = &src[start..start + PAGE_BYTES];
+            if slice.iter().any(|&b| b != 0) {
+                non_zero_pages.set(page);
+            }
+        }
+        if !non_zero_pages.is_empty() {
+            self.page_table
+                .mark_cpu_written(non_zero_pages, PixelFormat::Psmct32);
+        }
+        true
+    }
+
+    /// Hydrate internal registers from a 128-entry raw register snapshot without triggering kicks.
+    pub fn hydrate_internal_regs_from_raw(&mut self, raw: &[u64; 128]) {
+        self.regs.hydrate_from_raw(raw);
+        self.assembler.on_prim_write(self.regs.prim);
+        self.clut.reset();
+        self.clut_epoch = self.clut_epoch.wrapping_add(1).max(1);
+        self.cached_palette = None;
+    }
+
+    /// Load an 8,192-byte privileged GS register MMIO snapshot (`0x1200_0000..=0x1200_1FFF`).
+    pub fn load_privileged_snapshot(&mut self, regs_8k: &[u8]) -> bool {
+        self.regs.load_privileged_snapshot(regs_8k)
+    }
+
     #[cfg(test)]
     pub fn set_tex_cache_limits_for_test(&mut self, max_entries: usize, max_bytes: u64) {
         self.tex_cache.set_limits_for_test(max_entries, max_bytes);
@@ -201,6 +322,10 @@ impl VulkanGsBackend {
         self.batch_write_pages = PageMask::EMPTY;
         self.batch_id = 1;
         self.texflush_count = 0;
+        self.exact_feedback_draws_cur_frame = 0;
+        self.exact_feedback_draws_last_frame = 0;
+        self.exact_feedback_draws_max_frame = 0;
+        self.frames_counted = 0;
         self.tex_cache.reset(&mut self.ctx);
         self.clut_pool.reset(&mut self.ctx);
         self.destroy_all_targets();
@@ -1698,6 +1823,8 @@ impl VulkanGsBackend {
             }
             if draw.frag_state.needs_dst_feedback {
                 self.tex_cache.feedback_draws += 1;
+                self.exact_feedback_draws_cur_frame =
+                    self.exact_feedback_draws_cur_frame.saturating_add(1);
             }
             if draw.pipeline.color_write_mask != 0 {
                 let bbox = draw.bbox;
@@ -2139,6 +2266,15 @@ impl Drop for VulkanGsBackend {
         // `VulkanContext::drop` destroys `gpu-allocator` and `vk::Device`.
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
+        }
+        if let Some(ref path) = self.pipeline_cache_path {
+            if let Err(err) = self.pipelines.save_to_disk(&self.ctx.device, path, false) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to persist Vulkan VkPipelineCache on drop"
+                );
+            }
         }
         self.destroy_all_targets();
         self.tex_cache.destroy(&mut self.ctx);
@@ -3183,6 +3319,319 @@ mod tests {
             let f_sw = sw.readout_pcrtc_frame(field);
             let f_vk = vk.readout_pcrtc_frame(field);
             assert_eq!(f_sw, f_vk, "PCRTC mismatch on case: {label}");
+        }
+    }
+
+    #[test]
+    fn vk_pipeline_cache_disk_cold_warm_and_tampered_recovery() {
+        use super::VulkanGsBackend;
+        use crate::geometry::BlendAccuracy;
+
+        let dir =
+            std::env::temp_dir().join(format!("ps2_gs_vk_pcache_gpu_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cache_path = dir.join("vk_pipeline_cache.bin");
+        let _ = std::fs::remove_file(&cache_path);
+
+        let draw_and_verify = |vk: &mut VulkanGsBackend| {
+            vk.write_internal_reg(gs_reg::PRMODECONT, 1);
+            vk.write_internal_reg(gs_reg::FRAME_1, 0x0000_0000_0001_0000);
+            vk.write_internal_reg(gs_reg::ZBUF_1, 0x0000_0001_0000_0020);
+            vk.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            vk.write_internal_reg(gs_reg::SCISSOR_1, 0x001F_0000_003F_0000);
+            vk.write_internal_reg(gs_reg::TEST_1, 0x0003_0000);
+            vk.write_internal_reg(gs_reg::COLCLAMP, 1);
+            vk.write_internal_reg(gs_reg::PRIM, 6);
+            vk.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8011_22EE);
+            vk.write_internal_reg(gs_reg::XYZ2, 0x0000_0000);
+            vk.write_internal_reg(gs_reg::XYZ2, 0x0080_0080);
+            vk.flush().expect("flush");
+            let px = vk
+                .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 8, 8)
+                .expect("readout");
+            assert_eq!(&px[0..4], &[0xEE, 0x22, 0x11, 0x80]);
+        };
+
+        // 1. Cold run: missing cache -> compile -> explicit save_pipeline_cache() -> verify file.
+        {
+            let mut vk = match VulkanGsBackend::new_with_cache_path(
+                BlendAccuracy::DualSrcFast,
+                Some(cache_path.clone()),
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("skipping Vulkan GPU cache test (no Vulkan 1.1 device): {err}");
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+            };
+            let t0 = vk.telemetry();
+            assert!(!t0.pipeline_cache_loaded_from_disk);
+            assert_eq!(t0.pipeline_cache_loaded_bytes, 0);
+            draw_and_verify(&mut vk);
+            assert!(vk.telemetry().pipelines_compiled >= 1);
+            let saved = vk.save_pipeline_cache().expect("save_pipeline_cache");
+            assert!(
+                saved > 0,
+                "expected non-empty VkPipelineCache saved to disk"
+            );
+            assert!(cache_path.exists());
+        }
+
+        // 2. Warm run: reload from disk -> verify loaded_from_disk == true & bytes > 0.
+        {
+            let mut vk = VulkanGsBackend::new_with_cache_path(
+                BlendAccuracy::DualSrcFast,
+                Some(cache_path.clone()),
+            )
+            .expect("warm vk init");
+            let t = vk.telemetry();
+            assert!(
+                t.pipeline_cache_loaded_from_disk,
+                "expected warm reload from persisted VkPipelineCache"
+            );
+            assert!(t.pipeline_cache_loaded_bytes > 0);
+            assert!(vk.pipeline_cache_discarded_reason().is_none());
+            draw_and_verify(&mut vk);
+        }
+
+        // 3. Tampered run: corrupt outer pipeline_cache_uuid byte -> must discard cleanly & succeed!
+        {
+            let mut bytes = std::fs::read(&cache_path).expect("read cache");
+            assert!(bytes.len() > 32);
+            bytes[24] ^= 0xFF;
+            std::fs::write(&cache_path, &bytes).expect("write tampered cache");
+
+            let mut vk = VulkanGsBackend::new_with_cache_path(
+                BlendAccuracy::DualSrcFast,
+                Some(cache_path.clone()),
+            )
+            .expect("tampered cache must not fail init");
+            let t = vk.telemetry();
+            assert!(!t.pipeline_cache_loaded_from_disk);
+            assert!(vk.pipeline_cache_discarded_reason().is_some());
+            draw_and_verify(&mut vk);
+        }
+
+        // Verify no leftover `.tmp.*` files remain in `dir`.
+        for entry in std::fs::read_dir(&dir).expect("read_dir").flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp."), "leftover temp file found: {name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_dualsrc_and_one_one_blend_sweep_all_safe_equations_match_sw_within_bound() {
+        use super::VulkanGsBackend;
+        use crate::fragment::{apply_alpha_blend, apply_dither_and_colclamp};
+        use crate::geometry::{classify_alpha_blend, BlendAccuracy};
+        use crate::regs::{AlphaReg, DimxReg};
+
+        let mut vk = match VulkanGsBackend::new_with_cache_path(BlendAccuracy::DualSrcFast, None) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("skipping Vulkan GPU blend sweep (no Vulkan 1.1 device): {err}");
+                return;
+            }
+        };
+
+        // Upload two 256x256 PSMCT32 textures ONCE:
+        // - bg_tex (TBP=0x800, TBW=4): pixel (x, y) = RGBA(x, x, x, 0x40) -> sets Cd = x
+        // - fg_tex (TBP=0xC00, TBW=4): pixel (x, y) = RGBA(y, y, y, 0x40) -> sets Cs = y
+        let upload_ramp = |vk: &mut VulkanGsBackend, dbp: u32, horizontal: bool| {
+            vk.write_internal_reg(gs_reg::BITBLTBUF, (u64::from(dbp) << 32) | (4u64 << 48));
+            vk.write_internal_reg(gs_reg::TRXPOS, 0);
+            vk.write_internal_reg(gs_reg::TRXREG, (256u64 << 32) | 256u64);
+            vk.write_internal_reg(gs_reg::TRXDIR, 0);
+            for y in 0..256u32 {
+                for x in (0..256u32).step_by(2) {
+                    let v0 = if horizontal { x } else { y };
+                    let v1 = if horizontal { x + 1 } else { y };
+                    let p0 = 0x4000_0000 | (v0 << 16) | (v0 << 8) | v0;
+                    let p1 = 0x4000_0000 | (v1 << 16) | (v1 << 8) | v1;
+                    vk.write_internal_reg(gs_reg::HWREG, (u64::from(p1) << 32) | u64::from(p0));
+                }
+            }
+        };
+        upload_ramp(&mut vk, 0x800, true);
+        upload_ramp(&mut vk, 0xC00, false);
+
+        vk.write_internal_reg(gs_reg::PRMODECONT, 1);
+        vk.write_internal_reg(gs_reg::FRAME_1, 0x0000_0000_0004_0000); // FBP=0, FBW=4, PSMCT32
+        vk.write_internal_reg(gs_reg::ZBUF_1, 0x0000_0001_0000_0020); // ZBP=32, ZMSK=1
+        vk.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+        vk.write_internal_reg(gs_reg::SCISSOR_1, 0x00FF_0000_00FF_0000); // 256x256
+        vk.write_internal_reg(gs_reg::TEST_1, 0x0003_0000); // ZTE=1, ZTST=ALWAYS
+        vk.write_internal_reg(gs_reg::COLCLAMP, 1);
+        vk.write_internal_reg(gs_reg::TEX1_1, 0); // Nearest
+        vk.write_internal_reg(gs_reg::CLAMP_1, 0x5); // Clamp S & T
+
+        // TEX0_1: TBP0, TBW=4, PSMCT32(0), TW=8(256), TH=8(256), TCC=0(RGB -> alpha from RGBAQ.A), TFX=1(Decal)
+        let tex0_bg: u64 = 0x800 | (4u64 << 14) | (8u64 << 26) | (8u64 << 30) | (1u64 << 35);
+        let tex0_fg: u64 = 0xC00 | (4u64 << 14) | (8u64 << 26) | (8u64 << 30) | (1u64 << 35);
+
+        let pack_alpha = |a: u8, b: u8, c: u8, d: u8, fix: u8| -> AlphaReg {
+            AlphaReg(
+                u64::from(a & 3)
+                    | (u64::from(b & 3) << 2)
+                    | (u64::from(c & 3) << 4)
+                    | (u64::from(d & 3) << 6)
+                    | (u64::from(fix) << 32),
+            )
+        };
+
+        let mut cases_tested = 0usize;
+        let dual_src_cap = vk.caps().dual_src_blend;
+
+        for a in 0u8..3 {
+            for b in 0u8..3 {
+                for d in 0u8..3 {
+                    let probe_alpha = pack_alpha(a, b, 2, d, 0x40);
+                    let probe_cls = classify_alpha_blend(
+                        probe_alpha,
+                        true,
+                        false,
+                        false,
+                        0,
+                        0x80,
+                        dual_src_cap,
+                        BlendAccuracy::DualSrcFast,
+                    );
+                    if probe_cls.needs_dst_feedback {
+                        continue;
+                    }
+
+                    // Test weights:
+                    // - Dual-Source modes: `0x00, 0x01, 0x3F, 0x40, 0x7F, 0x80` (FIX & As)
+                    // - Exact modes (`AddOneOne`, `RevSubOneOne`, `ShaderOnly`, `ForceZeroRgb`, `a==b`):
+                    //   include `0xC0` and `0xFF` (`> 0x80`) in addition to `0x00..=0x80`!
+                    let test_points: &[(u8, u8)] = if probe_cls.hw_blend.uses_dual_src() {
+                        &[
+                            (2, 0x00),
+                            (2, 0x01),
+                            (2, 0x3F),
+                            (2, 0x40),
+                            (2, 0x41),
+                            (2, 0x7F),
+                            (2, 0x80),
+                            (0, 0x00),
+                            (0, 0x3F),
+                            (0, 0x41),
+                            (0, 0x80),
+                        ]
+                    } else {
+                        &[
+                            (2, 0x00),
+                            (2, 0x01),
+                            (2, 0x3F),
+                            (2, 0x40),
+                            (2, 0x7F),
+                            (2, 0x80),
+                            (2, 0xC0),
+                            (2, 0xFF),
+                            (0, 0x40),
+                            (0, 0xC0),
+                            (0, 0xFF),
+                        ]
+                    };
+
+                    for &(c_sel, c_val) in test_points {
+                        let fix = if c_sel == 2 { c_val } else { 0 };
+                        let alpha = pack_alpha(a, b, c_sel, d, fix);
+                        let max_allowed =
+                            if probe_cls.hw_blend.uses_dual_src() && c_val != 0x00 && c_val != 0x80
+                            {
+                                1u8
+                            } else {
+                                0u8
+                            };
+
+                        // Draw unblended background `Cd = x` across 256x256.
+                        vk.write_internal_reg(gs_reg::TEX0_1, tex0_bg);
+                        vk.write_internal_reg(gs_reg::PRIM, 0x0116); // Sprite, TME=1, FST=1, ABE=0
+                        vk.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+                        vk.write_internal_reg(gs_reg::UV, 0);
+                        vk.write_internal_reg(gs_reg::XYZ2, 0);
+                        vk.write_internal_reg(gs_reg::UV, 0x1000_1000);
+                        vk.write_internal_reg(gs_reg::XYZ2, 0x1000_1000);
+
+                        // Draw blended foreground `Cs = y` with `ALPHA_1` and `As = c_val`.
+                        vk.write_internal_reg(gs_reg::ALPHA_1, alpha.0);
+                        vk.write_internal_reg(gs_reg::TEX0_1, tex0_fg);
+                        vk.write_internal_reg(gs_reg::PRIM, 0x0156); // Sprite, TME=1, FST=1, ABE=1
+                        let rgbaq = 0x3F80_0000_0080_8080u64 | (u64::from(c_val) << 24);
+                        vk.write_internal_reg(gs_reg::RGBAQ, rgbaq);
+                        vk.write_internal_reg(gs_reg::UV, 0);
+                        vk.write_internal_reg(gs_reg::XYZ2, 0);
+                        vk.write_internal_reg(gs_reg::UV, 0x1000_1000);
+                        vk.write_internal_reg(gs_reg::XYZ2, 0x1000_1000);
+
+                        let px = vk
+                            .readout_surface_rgba8(0, 4, PixelFormat::Psmct32, 256, 256)
+                            .expect("readout 256x256");
+
+                        let mut max_delta = 0u8;
+                        let mut gt1 = 0u64;
+                        for y in 0..256usize {
+                            let cs = y as u8;
+                            let row_off = y * 256 * 4;
+                            for x in 0..256usize {
+                                let cd = x as u8;
+                                let sw_i = apply_alpha_blend(
+                                    alpha,
+                                    [cs, cs, cs],
+                                    c_val,
+                                    [cd, cd, cd],
+                                    0x40,
+                                );
+                                let sw = apply_dither_and_colclamp(
+                                    sw_i,
+                                    false,
+                                    DimxReg(0),
+                                    true,
+                                    false,
+                                    x as u32,
+                                    y as u32,
+                                )[0];
+                                let hw = px[row_off + x * 4];
+                                let dlt = sw.abs_diff(hw);
+                                if dlt > max_delta {
+                                    max_delta = dlt;
+                                }
+                                if dlt > 1 {
+                                    gt1 += 1;
+                                }
+                            }
+                        }
+                        assert!(
+                            max_delta <= max_allowed && gt1 == 0,
+                            "GPU blend ({a},{b},c_sel={c_sel},c={c_val:#04X},{d}) hw_blend={:?}: max_delta={max_delta} (allowed {max_allowed}), gt1={gt1}",
+                            probe_cls.hw_blend
+                        );
+                        cases_tested += 1;
+                    }
+                }
+            }
+        }
+
+        vk.on_frame_end();
+        let telem = vk.telemetry();
+        assert_eq!(
+            telem.exact_feedback_draws_total, 0,
+            "statically safe GPU blend sweep must trigger 0 ExactFeedback draws"
+        );
+        assert_eq!(telem.frames_counted, 1);
+        assert_eq!(telem.exact_feedback_draws_last_frame, 0);
+        assert!(
+            cases_tested >= 170,
+            "expected >= 170 GPU blend sweep cases, got {cases_tested}"
+        );
+        if dual_src_cap {
+            assert!(
+                telem.dual_src_draws_total > 0,
+                "expected hardware dual-source draws to execute on dualSrcBlend-capable GPU"
+            );
         }
     }
 }

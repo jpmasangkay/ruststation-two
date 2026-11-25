@@ -29,6 +29,7 @@
 //!     - bits 24..31: `gs_id` (`ID`, `0x55`, `SEARCH-ONLY`/`GUESS`)
 
 use crate::bus::intc::{EeIntc, IntcFlags};
+use crate::gs_dump::{GsDumpRecordStats, GsDumpRecorder};
 use crate::mtgs::{MtgsHandle, MtgsStats, MtgsSyncReason};
 use ps2_common::Reg128;
 pub use ps2_gs::gs_reg;
@@ -74,6 +75,8 @@ pub struct GsPrivilegedStub {
     pub core: ps2_gs::GsState,
     /// Optional asynchronous Thread-3 `MTGS` worker (`None` = synchronous single-threaded GS).
     mtgs: Option<MtgsHandle>,
+    /// Optional streaming `.gs` dump recorder (`None` = zero recording overhead).
+    recorder: Option<Box<GsDumpRecorder>>,
     /// Shadow of internal GS register writes (`0x00..=0x7F`) kept on Thread 1 for O(1) inspection.
     shadow_raw: [u64; 128],
     /// Buffered `TRXDIR=1` (`Local -> Host`) quadwords pulled synchronously from Thread 3 so
@@ -118,6 +121,7 @@ impl GsPrivilegedStub {
             siglblid: 0,
             core: ps2_gs::GsState::new(),
             mtgs: None,
+            recorder: None,
             shadow_raw: [0; 128],
             mtgs_readback_qwcs: Vec::new(),
             mtgs_readback_cursor: 0,
@@ -188,6 +192,44 @@ impl GsPrivilegedStub {
     pub fn flush_mtgs_batch(&mut self) {
         if let Some(ref mut mtgs) = self.mtgs {
             mtgs.flush_and_wake();
+        }
+    }
+
+    /// Notify the active GS backend of an explicit frame boundary (separate from `GS_CSR.FLUSH`).
+    #[inline]
+    pub fn notify_frame_boundary(&mut self) {
+        if let Some(ref mut mtgs) = self.mtgs {
+            mtgs.notify_frame_boundary();
+        }
+    }
+
+    /// Attach a streaming Blueprint §7 `.gs` recorder writing to `writer`.
+    pub fn attach_gs_recorder(
+        &mut self,
+        writer: Box<dyn std::io::Write + Send>,
+        crc: u32,
+    ) -> std::io::Result<()> {
+        let initial_raw = if self.mtgs.is_some() {
+            &self.shadow_raw
+        } else {
+            &self.core.regs.raw
+        };
+        let rec = GsDumpRecorder::new(writer, crc, initial_raw, &self.core.vram, &self.core.regs)?;
+        self.recorder = Some(Box::new(rec));
+        Ok(())
+    }
+
+    /// Flush and detach the active `.gs` recorder, returning cumulative record stats if attached.
+    pub fn finish_gs_recorder(&mut self) -> Option<std::io::Result<GsDumpRecordStats>> {
+        let rec = self.recorder.take()?;
+        Some(rec.finish(&self.core.regs))
+    }
+
+    /// Record one committed 128-bit GIF quadword on `path` (`0=PATH1`, `1=PATH2`, `2=PATH3`).
+    #[inline(always)]
+    pub fn record_gif_qwc(&mut self, path: u8, qwc: Reg128) {
+        if let Some(ref mut rec) = self.recorder {
+            rec.record_gif_qwc(path, qwc, &self.core.regs);
         }
     }
 
@@ -274,19 +316,25 @@ impl GsPrivilegedStub {
     /// Read one 128-bit quadword from an active `Local -> Host` (`TRXDIR == 1`) VRAM transfer.
     #[inline]
     pub fn read_local_to_host_qwc(&mut self) -> Option<Reg128> {
-        if self.mtgs_readback_cursor < self.mtgs_readback_qwcs.len() {
+        let out = if self.mtgs_readback_cursor < self.mtgs_readback_qwcs.len() {
             let qwc = self.mtgs_readback_qwcs[self.mtgs_readback_cursor];
             self.mtgs_readback_cursor += 1;
             if self.mtgs_readback_cursor >= self.mtgs_readback_qwcs.len() {
                 self.mtgs_readback_qwcs.clear();
                 self.mtgs_readback_cursor = 0;
             }
-            return Some(qwc);
+            Some(qwc)
+        } else if self.mtgs.is_some() {
+            None
+        } else {
+            self.core.read_local_to_host_qwc()
+        };
+        if out.is_some() {
+            if let Some(ref mut rec) = self.recorder {
+                rec.record_readfifo2_qwc(&self.core.regs);
+            }
         }
-        if self.mtgs.is_some() {
-            return None;
-        }
-        self.core.read_local_to_host_qwc()
+        out
     }
 
     /// Return `true` when `GS_CSR.SIGNAL` (bit 0) is set (`SIGNAL` stall active until cleared).
@@ -384,8 +432,16 @@ impl GsPrivilegedStub {
         self.csr ^= 1 << 13;
         self.csr |= 1 << 3;
         self.vblank_count = self.vblank_count.wrapping_add(1);
+        if let Some(ref mut rec) = self.recorder {
+            let field = if (self.csr & (1 << 13)) != 0 {
+                VsyncField::Odd
+            } else {
+                VsyncField::Even
+            };
+            rec.record_vsync(field, &self.core.regs);
+        }
         if let Some(ref mut mtgs) = self.mtgs {
-            mtgs.flush_and_wake();
+            mtgs.notify_frame_boundary();
         }
     }
 
@@ -467,6 +523,9 @@ impl GsPrivilegedStub {
         }
         if off <= 0x00E0 {
             self.core.write_privileged_display(off, val);
+            if let Some(ref mut rec) = self.recorder {
+                rec.mark_priv_dirty();
+            }
             if let Some(ref mut mtgs) = self.mtgs {
                 mtgs.push_privileged_display(off as u16, val);
             }

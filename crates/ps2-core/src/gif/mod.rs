@@ -898,6 +898,7 @@ impl GifUnit {
     ) -> GifStepOutcome {
         let tag = GifTag::from_qwc(qwc);
         self.consume_path_qwc(path);
+        gs.record_gif_qwc(path.cursor_index() as u8, qwc);
         self.last_tag_words = tag.raw_words;
 
         let idx = path.cursor_index();
@@ -955,6 +956,7 @@ impl GifUnit {
         self.internal_q = outcome.next_internal_q;
 
         self.consume_path_qwc(path);
+        gs.record_gif_qwc(path.cursor_index() as u8, qwc);
         let path1_stall_released = self.advance_reg_loop(path);
         GifStepOutcome {
             progressed: true,
@@ -994,6 +996,7 @@ impl GifUnit {
         // `XGKICK` never increments the queued transfer's starting VU1 address by `+1`.
         self.cursors[idx].sub_qwc_half = 0;
         self.consume_path_qwc(path);
+        gs.record_gif_qwc(path.cursor_index() as u8, qwc);
         let path1_stall_released = if packet_finished {
             self.finish_path_packet(path)
         } else {
@@ -1016,6 +1019,7 @@ impl GifUnit {
         let _ = gs.write_internal_reg(gs_reg::HWREG, qwc.lo_u64(), intc);
         let _ = gs.write_internal_reg(gs_reg::HWREG, qwc.hi_u64(), intc);
         self.consume_path_qwc(path);
+        gs.record_gif_qwc(path.cursor_index() as u8, qwc);
 
         let mut path1_stall_released = false;
         self.cursors[idx].remaining_loops -= 1;

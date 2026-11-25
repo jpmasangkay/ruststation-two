@@ -21,7 +21,7 @@ use ps2_gs::{
 use thiserror::Error;
 
 use crate::elf_emit::{build_elf_from_gsp, disassemble_stub, ElfEmitError};
-use crate::gs_dump::{replay_gs_reader, FrameRange, GsDumpError};
+use crate::gs_dump::{replay_gs_reader_with_backend, FrameRange, GsDumpError};
 use crate::png_diff::{
     compare_rgb_images_with_limit, decode_png_rgb, write_rgb_png, PngDiffError, RgbImage,
     DEFAULT_MAX_MISMATCHES,
@@ -950,13 +950,158 @@ fn gs_dump_stem(path: &std::path::Path) -> String {
     }
 }
 
+fn pcrtc_frame_to_rgb_image(frame: &PcrtFrame) -> RgbImage {
+    let total = (frame.width as usize).saturating_mul(frame.height as usize);
+    let mut pixels = Vec::with_capacity(total);
+    for px in frame.rgb.as_chunks::<3>().0.iter().take(total) {
+        pixels.push(*px);
+    }
+    RgbImage {
+        width: frame.width,
+        height: frame.height,
+        pixels,
+    }
+}
+
 fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError> {
     let path_str = gs_path.display().to_string();
+    let backend_label = match cli.backend {
+        BackendArg::Sw => "sw",
+        BackendArg::Vulkan => "vulkan",
+    };
+    let mut target_backend = create_backend(cli.backend)?;
     let file = File::open(gs_path).map_err(|source| RunnerError::ReadFile {
-        path: path_str,
+        path: path_str.clone(),
         source,
     })?;
-    let summary = replay_gs_reader(BufReader::new(file), cli.frame_range)?;
+    let summary =
+        replay_gs_reader_with_backend(BufReader::new(file), &mut target_backend, cli.frame_range)?;
+    let telem = target_backend.telemetry();
+
+    if cli.diff_sw {
+        let sw_file = File::open(gs_path).map_err(|source| RunnerError::ReadFile {
+            path: path_str,
+            source,
+        })?;
+        let mut sw_backend = GsBackend::new_sw();
+        let sw_summary = replay_gs_reader_with_backend(
+            BufReader::new(sw_file),
+            &mut sw_backend,
+            cli.frame_range,
+        )?;
+        if cli.diff_out.is_some() && summary.frames.len() > 1 {
+            return Err(RunnerError::OutWithMultipleFrames(summary.frames.len()));
+        }
+        if summary.frames.len() != sw_summary.frames.len() {
+            return Err(RunnerError::ToleranceExceeded {
+                tolerance: cli.tolerance,
+                max_delta: u8::MAX,
+                mismatch_pixels: summary.frames.len().abs_diff(sw_summary.frames.len()),
+            });
+        }
+
+        let mut worst_max_delta = 0u8;
+        let mut total_exceeding = 0usize;
+        for (actual_entry, sw_entry) in summary.frames.iter().zip(sw_summary.frames.iter()) {
+            let actual_rgb = pcrtc_frame_to_rgb_image(&actual_entry.frame);
+            let sw_rgb = pcrtc_frame_to_rgb_image(&sw_entry.frame);
+            let report = compare_rgb_images_with_limit(&actual_rgb, &sw_rgb, cli.max_mismatches)?;
+
+            let total_px = actual_rgb.pixels.len();
+            let mut exact = 0usize;
+            let mut pm1 = 0usize;
+            let mut gt1 = 0usize;
+            let mut sum_abs = 0u64;
+            let mut sum_sq = 0u64;
+            for (&a, &b) in actual_rgb.pixels.iter().zip(sw_rgb.pixels.iter()) {
+                let dr = u64::from(a[0].abs_diff(b[0]));
+                let dg = u64::from(a[1].abs_diff(b[1]));
+                let db = u64::from(a[2].abs_diff(b[2]));
+                let m = dr.max(dg).max(db);
+                if m == 0 {
+                    exact += 1;
+                } else if m == 1 {
+                    pm1 += 1;
+                } else {
+                    gt1 += 1;
+                }
+                sum_abs += dr + dg + db;
+                sum_sq += dr * dr + dg * dg + db * db;
+            }
+            let exact_pct = if total_px > 0 {
+                (exact as f64) * 100.0 / (total_px as f64)
+            } else {
+                100.0
+            };
+            let denom = (total_px.saturating_mul(3)).max(1) as f64;
+            let mae = (sum_abs as f64) / denom;
+            let rmse = ((sum_sq as f64) / denom).sqrt();
+            let max_delta = report.max_channel_delta();
+
+            println!(
+                "[{backend_label} vs sw] {} frame {} ({}x{}, field {:?}): exact={exact}/{total_px} ({exact_pct:.4}%), pm1={pm1}, gt1={gt1}, max_channel_delta={max_delta}, MAE={mae:.4}, RMSE={rmse:.4}",
+                gs_path.display(),
+                actual_entry.frame_index,
+                actual_entry.frame.width,
+                actual_entry.frame.height,
+                actual_entry.field,
+            );
+
+            if let Some(diff_path) = &cli.diff_out {
+                ensure_parent_dir(diff_path)?;
+                write_rgb_png(&report.diff_image, &diff_path.display().to_string())?;
+                println!("wrote diff {}", diff_path.display());
+            }
+
+            if max_delta > cli.tolerance {
+                worst_max_delta = worst_max_delta.max(max_delta);
+                total_exceeding += report.pixels_exceeding(cli.tolerance);
+            }
+        }
+
+        println!(
+            "replayed {} [backend={backend_label}, diff-sw] (crc=0x{:08X}, v{}, zstd={}, transfers={}, vsyncs={}, readfifo2={} [{} QWC], regs={}, compared={})",
+            gs_path.display(),
+            summary.crc,
+            summary.state_version,
+            summary.compressed_zstd,
+            summary.transfer_count,
+            summary.vsync_count,
+            summary.read_fifo2_count,
+            summary.read_fifo2_qwc_drained,
+            summary.registers_count,
+            summary.frames.len()
+        );
+        if matches!(cli.backend, BackendArg::Vulkan) {
+            let avg_fb = if telem.frames_counted > 0 {
+                (telem.exact_feedback_draws_total as f64) / (telem.frames_counted as f64)
+            } else {
+                0.0
+            };
+            println!(
+                "vk-telemetry: dual_src={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}), shuffles={}, cpu_rb={}, pipelines={}, disk_cache_hit={} ({}B)",
+                telem.dual_src_draws_total,
+                telem.exact_feedback_draws_total,
+                telem.exact_feedback_draws_max_frame,
+                telem.exact_feedback_draws_last_frame,
+                telem.channel_shuffles_folded,
+                telem.cpu_rt_readbacks,
+                telem.pipelines_compiled,
+                telem.pipeline_cache_loaded_from_disk,
+                telem.pipeline_cache_loaded_bytes,
+            );
+        }
+
+        if worst_max_delta > cli.tolerance {
+            return Err(RunnerError::ToleranceExceeded {
+                tolerance: cli.tolerance,
+                max_delta: worst_max_delta,
+                mismatch_pixels: total_exceeding,
+            });
+        }
+        return Ok(());
+    }
+
     if cli.out.is_some() && summary.frames.len() > 1 {
         return Err(RunnerError::OutWithMultipleFrames(summary.frames.len()));
     }
@@ -987,7 +1132,7 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
     }
 
     println!(
-        "replayed {} (crc=0x{:08X}, v{}, zstd={}, transfers={}, vsyncs={}, readfifo2={} [{} QWC], regs={}, exported={})",
+        "replayed {} [backend={backend_label}] (crc=0x{:08X}, v{}, zstd={}, transfers={}, vsyncs={}, readfifo2={} [{} QWC], regs={}, exported={})",
         gs_path.display(),
         summary.crc,
         summary.state_version,
@@ -999,16 +1144,35 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
         summary.registers_count,
         summary.frames.len()
     );
+    if matches!(cli.backend, BackendArg::Vulkan) {
+        let avg_fb = if telem.frames_counted > 0 {
+            (telem.exact_feedback_draws_total as f64) / (telem.frames_counted as f64)
+        } else {
+            0.0
+        };
+        println!(
+            "vk-telemetry: dual_src={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}), shuffles={}, cpu_rb={}, pipelines={}, disk_cache_hit={} ({}B)",
+            telem.dual_src_draws_total,
+            telem.exact_feedback_draws_total,
+            telem.exact_feedback_draws_max_frame,
+            telem.exact_feedback_draws_last_frame,
+            telem.channel_shuffles_folded,
+            telem.cpu_rt_readbacks,
+            telem.pipelines_compiled,
+            telem.pipeline_cache_loaded_from_disk,
+            telem.pipeline_cache_loaded_bytes,
+        );
+    }
     Ok(())
 }
 
 /// Dispatch CLI execution in render, `--diff-sw`, `--emit-elf`, `--compare-png`, or `--replay-gs` mode.
 pub fn run_cli(cli: Cli) -> Result<(), RunnerError> {
-    let mode_count = usize::from(cli.emit_elf)
+    let primary_modes = usize::from(cli.emit_elf)
         + usize::from(cli.compare_png.is_some())
-        + usize::from(cli.replay_gs.is_some())
-        + usize::from(cli.diff_sw);
-    if mode_count > 1 || (cli.replay_gs.is_some() && !cli.inputs.is_empty()) {
+        + usize::from(cli.replay_gs.is_some());
+    let diff_conflict = cli.diff_sw && (cli.emit_elf || cli.compare_png.is_some());
+    if primary_modes > 1 || diff_conflict || (cli.replay_gs.is_some() && !cli.inputs.is_empty()) {
         return Err(RunnerError::ConflictingModes);
     }
     if let Some(gs_path) = &cli.replay_gs {

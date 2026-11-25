@@ -144,10 +144,14 @@ fn frag_finish_single(src_rgb: vec3<u32>, src_a: u32, px: u32, py: u32) -> vec4<
 
     if (submode == 1u) {
         // Exact integer pre-scaled source term for Vulkan 1.0 `AddOneOne` / `RevSubOneOne`.
+        // - `AddOneOne` (`A=0(Cs), B=2(0), D=1(Cd)`): `((Cs * C) >> 7) + Cd`
+        // - `RevSubOneOne` (`A=2(0), B=0(Cs), D=1(Cd)`): `((-Cs * C) >> 7) + Cd == Cd - ((Cs * C + 127) >> 7)`
+        let a_sel = pc.alpha_spec & 3u;
         let c_sel = (pc.alpha_spec >> 4u) & 3u;
         let fix_val = (pc.alpha_spec >> 8u) & 0xFFu;
         let c_val = select(fix_val, src_a, c_sel == 0u);
-        let scaled = min((src_rgb * c_val) >> vec3<u32>(7u), vec3<u32>(255u));
+        let bias = select(0u, 127u, a_sel != 0u);
+        let scaled = min((src_rgb * c_val + vec3<u32>(bias)) >> vec3<u32>(7u), vec3<u32>(255u));
         return vec4<f32>(vec4<u32>(scaled, out_a)) * (1.0 / 255.0);
     }
 

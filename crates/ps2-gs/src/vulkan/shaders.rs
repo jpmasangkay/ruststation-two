@@ -32,31 +32,33 @@ struct DualSrcOutput {
 };
 
 fn frag_finish_dualsrc(src_rgb: vec3<u32>, src_a: u32) -> DualSrcOutput {
+    let a_sel = pc.alpha_spec & 3u;
     let c_sel = (pc.alpha_spec >> 4u) & 3u;
     let fix_val = (pc.alpha_spec >> 8u) & 0xFFu;
     let c_val = select(fix_val, src_a, c_sel == 0u);
     let w = f32(c_val) * (1.0 / 128.0);
-    let cs_f = vec3<f32>(src_rgb) * (1.0 / 255.0);
     let submode = (pc.frag_flags >> 21u) & 7u;
 
-    var col0_rgb: vec3<f32>;
+    // Integer-quantize `col0` toward the PS2 `>> 7` floor direction so 8-bit UNORM ROP
+    // quantization of both `col0` and `src1.a` never stacks into a ±2 LSB error:
+    // - `CsFloatScaled` (`a_sel == 0` -> `+Cs*w`): floor `(Cs * C) >> 7`
+    // - `CsFloatScaled` (`a_sel == 1` -> `Cd*w - Cs*w`): ceil `(Cs * C + 127) >> 7`
+    // - `CsInvScaled` (`Cs*(1-w) + Cd*w`): floor `(Cs * (128 - C)) >> 7`
+    var col0_u32: vec3<u32>;
     if (submode == 2u) {
-        // `CsFloatScaled`: multiplied ONCE by `w` (e.g. SrcOver `Cs*w + Cd*(1-w)`).
-        col0_rgb = cs_f * w;
+        let bias = select(0u, 127u, a_sel == 1u);
+        col0_u32 = (src_rgb * c_val + vec3<u32>(bias)) >> vec3<u32>(7u);
     } else if (submode == 3u) {
-        // `CsInvScaled`: `Cs*(1-w) + Cd*w`.
-        col0_rgb = cs_f * (1.0 - w);
+        col0_u32 = (src_rgb * (128u - c_val)) >> vec3<u32>(7u);
     } else if (submode == 4u) {
-        // `CsUnscaled`: `Cs + Cd*w` or `Cs - Cd*w`.
-        col0_rgb = cs_f;
+        col0_u32 = src_rgb;
     } else {
-        // `ZeroSrc`: `Cd*w` or `Cd*(1-w)`.
-        col0_rgb = vec3<f32>(0.0);
+        col0_u32 = vec3<u32>(0u);
     }
 
     let out_a = f32(frag_apply_fba(src_a)) * (1.0 / 255.0);
     var out: DualSrcOutput;
-    out.col0 = vec4<f32>(col0_rgb, out_a);
+    out.col0 = vec4<f32>(vec3<f32>(col0_u32) * (1.0 / 255.0), out_a);
     out.col1 = vec4<f32>(0.0, 0.0, 0.0, w);
     return out;
 }
@@ -100,6 +102,34 @@ pub fn compose_shuffle_wgsl() -> String {
 pub fn compose_dualsrc_wgsl(body: &str, shade_fn: &str) -> String {
     let footer = DUAL_SRC_FOOTER_TEMPLATE.replace("__SHADE_FN__", shade_fn);
     format!("{DUAL_SRC_HEADER_WGSL}\n{GS_FRAG_COMMON_WGSL}\n{body}\n{footer}")
+}
+
+/// Compute a deterministic 64-bit FNV-1a digest over every WGSL shader source and ABI parameter
+/// used to compile Vulkan graphics pipelines, invalidating stale on-disk `VkPipelineCache` blobs
+/// automatically whenever any shader source or push-constant layout changes.
+pub fn compute_shader_bundle_hash(dual_src_blend: bool, push_const_size: usize) -> u64 {
+    const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+    let mut h = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        // Domain separator between slices.
+        h ^= 0xFF;
+        h = h.wrapping_mul(FNV_PRIME);
+    };
+    feed(b"ps2-gs-shaders-v1");
+    feed(GS_FRAG_COMMON_WGSL.as_bytes());
+    feed(GS_GEOM_BODY_WGSL.as_bytes());
+    feed(GS_TEX_BODY_WGSL.as_bytes());
+    feed(GS_SHUFFLE_BODY_WGSL.as_bytes());
+    feed(DUAL_SRC_HEADER_WGSL.as_bytes());
+    feed(DUAL_SRC_FOOTER_TEMPLATE.as_bytes());
+    feed(&[u8::from(dual_src_blend)]);
+    feed(&(push_const_size as u64).to_le_bytes());
+    h
 }
 
 /// Compile a WGSL source string into Vulkan 1.1 SPIR-V 1.3.

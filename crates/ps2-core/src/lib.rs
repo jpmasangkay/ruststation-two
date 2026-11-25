@@ -8,6 +8,7 @@ pub mod bus;
 pub mod ee;
 pub mod elf;
 pub mod gif;
+pub mod gs_dump;
 pub mod iop;
 pub mod mmu;
 pub mod mtgs;

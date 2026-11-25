@@ -23,7 +23,9 @@ use ps2_common::{
     spsc_channel_with_wakes, CachePadded, PushError, Reg128, SpscConsumer, SpscProducer,
     ThreadWakeSignal,
 };
-use ps2_gs::{BlendAccuracy, GsBackend, GsBackendKind, PcrtFrame, PixelFormat, VsyncField};
+use ps2_gs::{
+    BlendAccuracy, GsBackend, GsBackendKind, GsBackendTelemetry, PcrtFrame, PixelFormat, VsyncField,
+};
 
 /// Power-of-two capacity of `Thread 1 -> Thread 3` command ring (`65,536` slots).
 pub const MTGS_CMD_RING_CAP: usize = 65_536;
@@ -63,6 +65,7 @@ pub struct MtgsStats {
     pub sync_wait_ns: u64,
     pub readback_qwcs_pulled: u64,
     pub frames_presented: u64,
+    pub gs_telemetry: GsBackendTelemetry,
 }
 
 /// Recycled heap container carrying `TRXDIR=1` (`Local -> Host`) readback quadwords back to Thread 1.
@@ -81,6 +84,10 @@ enum MtgsCmd {
     WritePrivilegedDisplay {
         offset: u16,
         val: u64,
+        work_seq: u64,
+    },
+    /// Explicit frame boundary (PCRTC VBlank start or benchmark frame end; distinct from `GS_CSR.FLUSH`).
+    FrameBoundary {
         work_seq: u64,
     },
     SyncBarrier {
@@ -110,6 +117,7 @@ enum MtgsCmd {
 
 enum MtgsAck {
     BarrierDone {
+        telemetry: GsBackendTelemetry,
         work_seq: u64,
     },
     LocalToHostDone {
@@ -118,6 +126,7 @@ enum MtgsAck {
     },
     PresentDone {
         frame: Option<PcrtFrame>,
+        telemetry: GsBackendTelemetry,
         work_seq: u64,
     },
     SurfaceDone {
@@ -126,6 +135,7 @@ enum MtgsAck {
     },
     Detached {
         backend: Box<GsBackend>,
+        telemetry: GsBackendTelemetry,
         work_seq: u64,
     },
 }
@@ -289,6 +299,20 @@ impl MtgsHandle {
         self.cmd_wake.wake_if_parked();
     }
 
+    /// Notify Thread 3 of an explicit frame boundary (PCRTC VBlank or harness frame end) without blocking.
+    ///
+    /// Kept separate from `GS_CSR.FLUSH` so mid-frame flushes never inflate `frames_counted`.
+    pub fn notify_frame_boundary(&mut self) {
+        self.flush_batch();
+        if self.disconnected.load(Ordering::Acquire) {
+            return;
+        }
+        self.submitted_seq = self.submitted_seq.wrapping_add(1);
+        let work_seq = self.submitted_seq;
+        self.push_cmd(MtgsCmd::FrameBoundary { work_seq });
+        self.cmd_wake.wake_if_parked();
+    }
+
     /// Queue a PCRTC privileged display register write (`0x0000..=0x00E0`) in exact causal order.
     pub fn push_privileged_display(&mut self, offset: u16, val: u64) {
         self.flush_batch();
@@ -316,8 +340,13 @@ impl MtgsHandle {
         self.cmd_wake.wake_if_parked();
 
         while let Some(ack) = self.wait_ack() {
-            if let MtgsAck::BarrierDone { work_seq } = ack {
+            if let MtgsAck::BarrierDone {
+                telemetry,
+                work_seq,
+            } = ack
+            {
                 if work_seq == target {
+                    self.stats.gs_telemetry = telemetry;
                     break;
                 }
             }
@@ -397,8 +426,14 @@ impl MtgsHandle {
 
         let mut frame_out = None;
         while let Some(ack) = self.wait_ack() {
-            if let MtgsAck::PresentDone { frame, work_seq } = ack {
+            if let MtgsAck::PresentDone {
+                frame,
+                telemetry,
+                work_seq,
+            } = ack
+            {
                 if work_seq == target {
+                    self.stats.gs_telemetry = telemetry;
                     frame_out = frame;
                     break;
                 }
@@ -470,8 +505,14 @@ impl MtgsHandle {
             self.cmd_wake.wake_unconditional();
 
             while let Some(ack) = self.wait_ack() {
-                if let MtgsAck::Detached { backend, work_seq } = ack {
+                if let MtgsAck::Detached {
+                    backend,
+                    telemetry,
+                    work_seq,
+                } = ack
+                {
                     if work_seq == target {
+                        self.stats.gs_telemetry = telemetry;
                         backend_out = Some(*backend);
                         break;
                     }
@@ -649,10 +690,23 @@ fn mtgs_worker_loop(
                 backend.write_privileged_display(u32::from(offset), val);
                 completed_seq.store(work_seq, Ordering::Release);
             }
+            MtgsCmd::FrameBoundary { work_seq } => {
+                backend.flush();
+                backend.on_frame_end();
+                completed_seq.store(work_seq, Ordering::Release);
+            }
             MtgsCmd::SyncBarrier { work_seq } => {
                 backend.flush();
+                let telemetry = backend.telemetry();
                 completed_seq.store(work_seq, Ordering::Release);
-                push_ack_blocking(&mut ack_tx, MtgsAck::BarrierDone { work_seq }, &ack_wake);
+                push_ack_blocking(
+                    &mut ack_tx,
+                    MtgsAck::BarrierDone {
+                        telemetry,
+                        work_seq,
+                    },
+                    &ack_wake,
+                );
             }
             MtgsCmd::SyncLocalToHost {
                 mut reply,
@@ -683,10 +737,15 @@ fn mtgs_worker_loop(
             MtgsCmd::PresentFrame { field, work_seq } => {
                 backend.flush();
                 let frame = backend.readout_pcrtc_frame(field);
+                let telemetry = backend.telemetry();
                 completed_seq.store(work_seq, Ordering::Release);
                 push_ack_blocking(
                     &mut ack_tx,
-                    MtgsAck::PresentDone { frame, work_seq },
+                    MtgsAck::PresentDone {
+                        frame,
+                        telemetry,
+                        work_seq,
+                    },
                     &ack_wake,
                 );
             }
@@ -711,11 +770,13 @@ fn mtgs_worker_loop(
             }
             MtgsCmd::Detach { work_seq } => {
                 backend.flush();
+                let telemetry = backend.telemetry();
                 completed_seq.store(work_seq, Ordering::Release);
                 push_ack_blocking(
                     &mut ack_tx,
                     MtgsAck::Detached {
                         backend: Box::new(backend),
+                        telemetry,
                         work_seq,
                     },
                     &ack_wake,

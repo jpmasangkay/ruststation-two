@@ -33,7 +33,9 @@ pub mod vram;
 #[allow(unsafe_code)]
 pub mod vulkan;
 
-pub use backend::{readout_sw_surface_rgba8, GsBackend, GsBackendError, GsBackendKind};
+pub use backend::{
+    readout_sw_surface_rgba8, GsBackend, GsBackendError, GsBackendKind, GsBackendTelemetry,
+};
 pub use coverage::{
     is_pixel_covered, is_pixel_covered_active, CoverageConvention, CoveragePrimitive,
     ACTIVE_COVERAGE,

@@ -472,6 +472,10 @@ struct Args {
     #[arg(long, value_name = "PNG_PATH")]
     dump_frame: Option<PathBuf>,
 
+    /// Record a clean-room Blueprint §7 binary `.gs` or Zstd-compressed `.gs.zst` GS stream during `--boot-bios` or single-ELF execution (keep under gitignored `local/`).
+    #[arg(long, value_name = "GS_PATH")]
+    record_gs: Option<PathBuf>,
+
     /// Stop `--boot-bios` deterministically once PCRTC display scanout (`EN1`/`EN2`) has been active for `N` VBlanks.
     #[arg(long, value_name = "N")]
     stop_after_pcrtc_vblanks: Option<u64>,
@@ -772,6 +776,7 @@ struct DetailedElfRun {
     vu_jit_stats: Option<VuJitStats>,
     mtvu_stats: Option<MtvuStats>,
     mtgs_stats: Option<MtgsStats>,
+    gs_record_stats: Option<ps2_core::gs_dump::GsDumpRecordStats>,
 }
 
 fn fnv1a_u32_slice(words: &[u32]) -> u64 {
@@ -779,6 +784,15 @@ fn fnv1a_u32_slice(words: &[u32]) -> u64 {
     for &w in words {
         h ^= u64::from(w);
         h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn fnv1a_bytes_u32(bytes: &[u8]) -> u32 {
+    let mut h = 0x811C_9DC5u32;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
     }
     h
 }
@@ -828,6 +842,42 @@ fn run_elf_bytes_detailed(
     use_vulkan: bool,
     vulkan_exact_blend: bool,
 ) -> Result<DetailedElfRun, ElfError> {
+    run_elf_bytes_detailed_with_record(
+        elf_bytes,
+        max_cycles,
+        use_jit,
+        fastmem,
+        fpu_mode,
+        use_mtvu,
+        use_mtgs,
+        use_vulkan,
+        vulkan_exact_blend,
+        None,
+    )
+    .map_err(|err| match err {
+        ElfOrRecordError::Elf(e) => e,
+        ElfOrRecordError::Record(_) => unreachable!("record_gs was None"),
+    })
+}
+
+enum ElfOrRecordError {
+    Elf(ElfError),
+    Record(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_elf_bytes_detailed_with_record(
+    elf_bytes: &[u8],
+    max_cycles: u64,
+    use_jit: bool,
+    fastmem: bool,
+    fpu_mode: JitFpuMode,
+    use_mtvu: bool,
+    use_mtgs: bool,
+    use_vulkan: bool,
+    vulkan_exact_blend: bool,
+    record_gs: Option<&Path>,
+) -> Result<DetailedElfRun, ElfOrRecordError> {
     let mut cpu = EeCpuState::new();
     let mut bus = if use_jit && fastmem {
         Bus::new_with_vmem(VmemConfig {
@@ -847,7 +897,7 @@ fn run_elf_bytes_detailed(
         None
     };
 
-    let loaded = load_elf32(elf_bytes, &mut cpu, &mut bus)?;
+    let loaded = load_elf32(elf_bytes, &mut cpu, &mut bus).map_err(ElfOrRecordError::Elf)?;
     if use_mtvu {
         attach_mtvu_worker(&mut bus, use_jit, fpu_mode);
     }
@@ -855,6 +905,21 @@ fn run_elf_bytes_detailed(
         if let Err(err) = attach_mtgs_worker(&mut bus, use_vulkan, vulkan_exact_blend) {
             tracing::error!(error = %err, "Failed to spawn MTGS worker thread; continuing synchronously");
         }
+    }
+    if let Some(rec_path) = record_gs {
+        let writer = ps2_gs_runner::gs_dump::create_gs_dump_file_writer(rec_path).map_err(|e| {
+            ElfOrRecordError::Record(format!(
+                "failed to create GS dump {}: {e}",
+                rec_path.display()
+            ))
+        })?;
+        let crc = fnv1a_bytes_u32(elf_bytes);
+        bus.attach_gs_recorder(writer, crc).map_err(|e| {
+            ElfOrRecordError::Record(format!(
+                "failed to write GS dump header {}: {e}",
+                rec_path.display()
+            ))
+        })?;
     }
     let mut cycles = 0u64;
     let stop_reason = loop {
@@ -892,6 +957,15 @@ fn run_elf_bytes_detailed(
     };
 
     let mtvu_stats = bus.detach_mtvu();
+    let gs_record_stats = match bus.finish_gs_recorder() {
+        Some(Ok(st)) => Some(st),
+        Some(Err(err)) => {
+            return Err(ElfOrRecordError::Record(format!(
+                "failed to finalize GS dump: {err}"
+            )));
+        }
+        None => None,
+    };
     let mtgs_stats = bus.detach_mtgs();
     let raw_stdout = String::from_utf8_lossy(&bus.stdout_buffer);
     let stdout = normalize_newlines(&raw_stdout);
@@ -919,6 +993,7 @@ fn run_elf_bytes_detailed(
         vu_jit_stats,
         mtvu_stats,
         mtgs_stats,
+        gs_record_stats,
     })
 }
 
@@ -976,7 +1051,7 @@ fn format_mtgs_stats_line(st: &MtgsStats) -> String {
     } else {
         "SW"
     };
-    format!(
+    let base = format!(
         "MTGS ({backend}): batches={} | reg_writes={} | priv_writes={} | syncs={} (wait={wait_ms:.3} ms) [l2h={}, csr={}, busdir={}, vblank={}, explicit={}] | l2h_qwc={} | presents={}",
         st.batches_pushed,
         st.reg_writes_sent,
@@ -989,6 +1064,28 @@ fn format_mtgs_stats_line(st: &MtgsStats) -> String {
         st.sync_explicit,
         st.readback_qwcs_pulled,
         st.frames_presented
+    );
+    if !st.backend_kind_is_vulkan {
+        return base;
+    }
+    let t = st.gs_telemetry;
+    let avg_fb = if t.frames_counted > 0 {
+        (t.exact_feedback_draws_total as f64) / (t.frames_counted as f64)
+    } else {
+        0.0
+    };
+    format!(
+        "{base}\nVK-GS: dual_src={} | exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}, frames={}) | shuffles={} | cpu_rb={} | pipelines={} | disk_cache_hit={} (loaded={}B)",
+        t.dual_src_draws_total,
+        t.exact_feedback_draws_total,
+        t.exact_feedback_draws_max_frame,
+        t.exact_feedback_draws_last_frame,
+        t.frames_counted,
+        t.channel_shuffles_folded,
+        t.cpu_rt_readbacks,
+        t.pipelines_compiled,
+        t.pipeline_cache_loaded_from_disk,
+        t.pipeline_cache_loaded_bytes,
     )
 }
 
@@ -1323,7 +1420,12 @@ pub fn format_expected_diff(expected: &str, actual: &str) -> String {
         .to_string()
 }
 
-fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> ExitCode {
+fn run_single_elf_file(
+    elf_path: &Path,
+    max_cycles: u64,
+    mode: EeExecMode,
+    record_gs: Option<&Path>,
+) -> ExitCode {
     let elf_bytes = match fs::read(elf_path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -1423,7 +1525,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                 vulkan,
                 vulkan_exact_blend,
             } => {
-                let detailed = match run_elf_bytes_detailed(
+                let detailed = match run_elf_bytes_detailed_with_record(
                     &elf_bytes,
                     max_cycles,
                     false,
@@ -1433,10 +1535,15 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     mtgs,
                     vulkan,
                     vulkan_exact_blend,
+                    record_gs,
                 ) {
                     Ok(rep) => rep,
-                    Err(err) => {
+                    Err(ElfOrRecordError::Elf(err)) => {
                         eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                    Err(ElfOrRecordError::Record(err)) => {
+                        eprintln!("ERROR: {err}");
                         return ExitCode::FAILURE;
                     }
                 };
@@ -1446,6 +1553,20 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                 }
                 if let Some(ref gst) = detailed.mtgs_stats {
                     lines.push(format_mtgs_stats_line(gst));
+                }
+                if let (Some(rec_path), Some(rst)) = (record_gs, detailed.gs_record_stats) {
+                    lines.push(format!(
+                        "Recorded GS dump {}: raw_bytes={}, transfers={} ({} QWC), vsyncs={}, readfifo2={} ({} QWC), regs={}, truncated={}",
+                        rec_path.display(),
+                        rst.bytes_written,
+                        rst.transfer_opcodes,
+                        rst.qwcs_recorded,
+                        rst.vsync_opcodes,
+                        rst.read_fifo2_opcodes,
+                        rst.read_fifo2_qwcs,
+                        rst.registers_opcodes,
+                        rst.truncated_by_limit
+                    ));
                 }
                 if !lines.is_empty() {
                     jit_stats_line = Some(lines.join("\n"));
@@ -1471,7 +1592,7 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                 vulkan,
                 vulkan_exact_blend,
             } => {
-                let detailed = match run_elf_bytes_detailed(
+                let detailed = match run_elf_bytes_detailed_with_record(
                     &elf_bytes,
                     max_cycles,
                     true,
@@ -1481,10 +1602,15 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     mtgs,
                     vulkan,
                     vulkan_exact_blend,
+                    record_gs,
                 ) {
                     Ok(rep) => rep,
-                    Err(err) => {
+                    Err(ElfOrRecordError::Elf(err)) => {
                         eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                    Err(ElfOrRecordError::Record(err)) => {
+                        eprintln!("ERROR: {err}");
                         return ExitCode::FAILURE;
                     }
                 };
@@ -1528,6 +1654,20 @@ fn run_single_elf_file(elf_path: &Path, max_cycles: u64, mode: EeExecMode) -> Ex
                     if let Some(ref gst) = detailed.mtgs_stats {
                         line.push('\n');
                         line.push_str(&format_mtgs_stats_line(gst));
+                    }
+                    if let (Some(rec_path), Some(rst)) = (record_gs, detailed.gs_record_stats) {
+                        line.push_str(&format!(
+                            "\nRecorded GS dump {}: raw_bytes={}, transfers={} ({} QWC), vsyncs={}, readfifo2={} ({} QWC), regs={}, truncated={}",
+                            rec_path.display(),
+                            rst.bytes_written,
+                            rst.transfer_opcodes,
+                            rst.qwcs_recorded,
+                            rst.vsync_opcodes,
+                            rst.read_fifo2_opcodes,
+                            rst.read_fifo2_qwcs,
+                            rst.registers_opcodes,
+                            rst.truncated_by_limit
+                        ));
                     }
                     jit_stats_line = Some(line);
                 }
@@ -3029,6 +3169,7 @@ struct BiosBootReport {
     vu_jit_stats: Option<VuJitStats>,
     mtvu_stats: Option<MtvuStats>,
     mtgs_stats: Option<MtgsStats>,
+    gs_record_stats: Option<ps2_core::gs_dump::GsDumpRecordStats>,
     fastmem_active: bool,
     bus: Bus,
 }
@@ -3040,6 +3181,7 @@ fn run_bios_boot_with_options(
     stop_after_pcrtc_vblanks: Option<u64>,
     max_ee_cycles: u64,
     mode: EeExecMode,
+    record_gs: Option<&Path>,
 ) -> Result<BiosBootReport, String> {
     let mut ee = EeCpuState::new();
     let mut iop = IopCpuState::new();
@@ -3128,6 +3270,13 @@ fn run_bios_boot_with_options(
     }
     if use_mtgs {
         attach_mtgs_worker(&mut bus, use_vulkan, vulkan_exact_blend)?;
+    }
+    if let Some(rec_path) = record_gs {
+        let writer = ps2_gs_runner::gs_dump::create_gs_dump_file_writer(rec_path)
+            .map_err(|e| format!("failed to create GS dump {}: {e}", rec_path.display()))?;
+        let crc = fnv1a_bytes_u32(bios_bytes);
+        bus.attach_gs_recorder(writer, crc)
+            .map_err(|e| format!("failed to write GS dump header {}: {e}", rec_path.display()))?;
     }
 
     let mut ee_cycles = 0u64;
@@ -3231,6 +3380,11 @@ fn run_bios_boot_with_options(
     // H6: Capture the final PCRTC frame BEFORE `bus.detach_mtgs()` drops a Vulkan backend!
     let final_field = ps2_gs::VsyncField::from_raw(((bus.gs.csr >> 13) & 1) as u8);
     let final_pcrtc_frame = bus.gs.readout_pcrtc_frame(final_field);
+    let gs_record_stats = match bus.finish_gs_recorder() {
+        Some(Ok(st)) => Some(st),
+        Some(Err(err)) => return Err(format!("failed to finalize GS dump: {err}")),
+        None => None,
+    };
     let mtgs_stats = bus.detach_mtgs();
     let jit_stats = jit.as_ref().map(EeJit::stats);
     let iop_jit_stats = iop_jit.as_ref().map(IopJit::stats);
@@ -3252,6 +3406,7 @@ fn run_bios_boot_with_options(
         vu_jit_stats,
         mtvu_stats,
         mtgs_stats,
+        gs_record_stats,
         fastmem_active,
         bus,
     })
@@ -3278,11 +3433,13 @@ fn write_rgb_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(),
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_bios_boot(
     bios_path: &Path,
     disc_path: Option<&Path>,
     no_companions: bool,
     dump_frame: Option<&Path>,
+    record_gs: Option<&Path>,
     stop_after_pcrtc_vblanks: Option<u64>,
     max_ee_cycles: u64,
     mode: EeExecMode,
@@ -3402,6 +3559,7 @@ fn run_bios_boot(
             stop_after_pcrtc_vblanks,
             max_ee_cycles,
             sync_mode,
+            None,
         ) {
             Ok(r) => r,
             Err(err) => {
@@ -3420,6 +3578,7 @@ fn run_bios_boot(
         stop_after_pcrtc_vblanks,
         max_ee_cycles,
         mode,
+        record_gs,
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -3545,6 +3704,20 @@ fn run_bios_boot(
     }
     if let Some(ref gst) = report.mtgs_stats {
         println!("{}", format_mtgs_stats_line(gst));
+    }
+    if let (Some(rec_path), Some(rst)) = (record_gs, report.gs_record_stats) {
+        println!(
+            "Recorded GS dump {}: raw_bytes={}, transfers={} ({} QWC), vsyncs={}, readfifo2={} ({} QWC), regs={}, truncated={}",
+            rec_path.display(),
+            rst.bytes_written,
+            rst.transfer_opcodes,
+            rst.qwcs_recorded,
+            rst.vsync_opcodes,
+            rst.read_fifo2_opcodes,
+            rst.read_fifo2_qwcs,
+            rst.registers_opcodes,
+            rst.truncated_by_limit
+        );
     }
     println!(
         "SIF: mscom=0x{:08X} smcom=0x{:08X} msflg=0x{:08X} smflg=0x{:08X} ctrl=0x{:08X} sif0={}w sif1={}w",
@@ -4293,9 +4466,44 @@ fn run_mtvu_bench(bench_runs: usize, fastmem: bool, fpu_mode: JitFpuMode) -> Exi
     ExitCode::SUCCESS
 }
 
+/// Nearest-rank per-frame latency percentiles (ms) matching `docs/PERFORMANCE_TARGETS.md`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct FramePercentiles {
+    count: usize,
+    min_ms: f64,
+    p50_ms: f64,
+    p99_ms: f64,
+    p99_9_ms: f64,
+    max_ms: f64,
+}
+
+fn compute_frame_percentiles_ms(samples_ms: &[f64]) -> Option<FramePercentiles> {
+    if samples_ms.is_empty() {
+        return None;
+    }
+    let mut sorted = samples_ms.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    let pick = |p: f64| -> f64 {
+        let rank = ((p * (n as f64)).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1);
+        sorted[rank]
+    };
+    Some(FramePercentiles {
+        count: n,
+        min_ms: sorted[0],
+        p50_ms: pick(0.50),
+        p99_ms: pick(0.99),
+        p99_9_ms: pick(0.999),
+        max_ms: sorted[n - 1],
+    })
+}
+
 /// Synthetic heavy EE+GS (`DMAC D2` GIF `PATH3`) concurrency benchmark result (`--bench-mtgs`).
 struct MtgsBenchRunResult {
     wall_secs: f64,
+    frame_times_ms: Vec<f64>,
     ee_cycles: u64,
     ee_checksum: u32,
     gs_writes: u64,
@@ -4465,6 +4673,24 @@ fn build_synthetic_mtgs_bench_elf(
     code.push(bne(18, 0, (draw_loop_pc as i16) - (code.len() as i16) - 1));
     code.push(0);
 
+    // End-of-frame fence: wait for D2 completion, flush GS (`GS_CSR.FLUSH` bit 8) so Thread 3
+    // finishes this frame's GPU work, then increment EE RAM frame counter at `0x0018_0004`.
+    let wait_d2_frame_pc = code.len();
+    code.push(lw(8, 0x00, 16));
+    code.push(andi(8, 8, 0x0100));
+    code.push(bne(
+        8,
+        0,
+        (wait_d2_frame_pc as i16) - (code.len() as i16) - 1,
+    ));
+    code.push(0);
+    code.push(lui(8, 0x1200));
+    code.push(ori(9, 0, 0x0100)); // GS_CSR.FLUSH (bit 8)
+    code.push(sw(9, 0x1000, 8)); // 0x1200_1000 = GS_CSR
+    code.push(lw(8, 4, 21)); // 0x0018_0004 = completed frame count
+    code.push(addiu(8, 8, 1));
+    code.push(sw(8, 4, 21));
+
     // Next frame:
     code.push(addiu(17, 17, -1));
     code.push(bne(17, 0, (frame_loop_pc as i16) - (code.len() as i16) - 1));
@@ -4557,14 +4783,31 @@ fn execute_mtgs_bench_once(
     }
 
     let t0 = Instant::now();
+    let mut frame_t0 = t0;
+    let mut observed_frames = 0u32;
+    let mut frame_times_ms = Vec::with_capacity(32);
     let mut ee_cycles = 0u64;
     let max_cycles = 500_000_000u64;
     loop {
         if ee_cycles >= max_cycles {
             return Err("synthetic MTGS benchmark hit max cycle cap".to_owned());
         }
-        let (ran, res) = jit.run_batch_hle(&mut cpu, &mut bus, &mut hle, 65_536);
+        let (ran, res) = jit.run_batch_hle(&mut cpu, &mut bus, &mut hle, 16_384);
         ee_cycles += u64::from(ran);
+        let cur_frames = bus.read32(0x0018_0004);
+        if cur_frames > observed_frames {
+            let now = Instant::now();
+            let delta = cur_frames - observed_frames;
+            let per_frame_ms =
+                (now.duration_since(frame_t0).as_secs_f64() * 1_000.0) / f64::from(delta);
+            for _ in 0..delta {
+                frame_times_ms.push(per_frame_ms);
+                // Explicit frame boundary kept separate from `GS_CSR.FLUSH` (Adjustment #3).
+                bus.gs.notify_frame_boundary();
+            }
+            observed_frames = cur_frames;
+            frame_t0 = now;
+        }
         match res {
             HleStepResult::Continue => {}
             HleStepResult::Exited(0) => break,
@@ -4591,6 +4834,7 @@ fn execute_mtgs_bench_once(
 
     Ok(MtgsBenchRunResult {
         wall_secs,
+        frame_times_ms,
         ee_cycles,
         ee_checksum,
         gs_writes: bus.gs.internal_write_count,
@@ -4608,8 +4852,8 @@ fn run_mtgs_bench(
     use_vulkan: bool,
     vulkan_exact_blend: bool,
 ) -> ExitCode {
-    const FRAMES: u32 = 8;
-    const DRAWS_PER_FRAME: u32 = 32;
+    const FRAMES: u32 = 16;
+    const DRAWS_PER_FRAME: u32 = 16;
     const EE_ITERS_PER_DRAW: u32 = 80_000;
 
     let runs = bench_runs.max(1);
@@ -4617,6 +4861,8 @@ fn run_mtgs_bench(
 
     let mut sync_times = Vec::with_capacity(runs);
     let mut mtgs_times = Vec::with_capacity(runs);
+    let mut sync_frame_times_ms = Vec::with_capacity(runs * (FRAMES as usize));
+    let mut mtgs_frame_times_ms = Vec::with_capacity(runs * (FRAMES as usize));
     let mut last_sync: Option<MtgsBenchRunResult> = None;
     let mut last_mtgs: Option<MtgsBenchRunResult> = None;
 
@@ -4666,6 +4912,8 @@ fn run_mtgs_bench(
         }
         sync_times.push(sync_res.wall_secs);
         mtgs_times.push(mtgs_res.wall_secs);
+        sync_frame_times_ms.extend_from_slice(&sync_res.frame_times_ms);
+        mtgs_frame_times_ms.extend_from_slice(&mtgs_res.frame_times_ms);
         last_sync = Some(sync_res);
         last_mtgs = Some(mtgs_res);
     }
@@ -4720,6 +4968,19 @@ fn run_mtgs_bench(
         mtgs_best * 1_000.0,
         mtgs_worst * 1_000.0
     );
+    if let (Some(sp), Some(mp)) = (
+        compute_frame_percentiles_ms(&sync_frame_times_ms),
+        compute_frame_percentiles_ms(&mtgs_frame_times_ms),
+    ) {
+        println!(
+            "Frame Sync  : N={} | P50={:.3} ms | P99={:.3} ms | P99.9={:.3} ms (min={:.3}, max={:.3} ms)",
+            sp.count, sp.p50_ms, sp.p99_ms, sp.p99_9_ms, sp.min_ms, sp.max_ms
+        );
+        println!(
+            "Frame MTGS  : N={} | P50={:.3} ms | P99={:.3} ms | P99.9={:.3} ms (min={:.3}, max={:.3} ms)",
+            mp.count, mp.p50_ms, mp.p99_ms, mp.p99_9_ms, mp.min_ms, mp.max_ms
+        );
+    }
     println!("Speedup     : {speedup_med:.2}x median ({speedup_best:.2}x best)");
     if let (Some(sr), Some(mr)) = (last_sync, last_mtgs) {
         println!(
@@ -4767,6 +5028,20 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.record_gs.is_some()
+        && (args.gate
+            || args.bench
+            || args.bench_mtvu
+            || args.bench_mtgs
+            || args.diff_jit
+            || args.diff_mtvu
+            || args.diff_mtgs)
+    {
+        eprintln!(
+            "ERROR: --record-gs is only supported with --boot-bios or single-ELF execution (not --gate/--bench/--diff-*)"
+        );
+        return ExitCode::FAILURE;
+    }
     if args.bench_mtvu {
         let fpu_mode = if args.jit_fast_fpu {
             JitFpuMode::FastHostClamp
@@ -4796,6 +5071,7 @@ fn main() -> ExitCode {
             args.disc.as_deref(),
             args.no_companions,
             args.dump_frame.as_deref(),
+            args.record_gs.as_deref(),
             args.stop_after_pcrtc_vblanks,
             args.max_cycles,
             mode,
@@ -4803,7 +5079,7 @@ fn main() -> ExitCode {
     }
 
     if let Some(elf_path) = args.elf.as_ref().or(args.test.as_ref()) {
-        return run_single_elf_file(elf_path, args.max_cycles, mode);
+        return run_single_elf_file(elf_path, args.max_cycles, mode, args.record_gs.as_deref());
     }
 
     let resolved_tests_dir = resolve_tests_dir(&args.tests_dir);
@@ -5040,6 +5316,7 @@ mod tests {
                 vulkan: false,
                 vulkan_exact_blend: false,
             },
+            None,
         )
         .expect("4 MB BIOS image should load cleanly");
         assert!(
@@ -5375,6 +5652,18 @@ mod tests {
                 .expect("--bench-mtgs should parse");
         assert!(bench_mtgs_parsed.bench_mtgs);
         assert_eq!(bench_mtgs_parsed.bench_runs, 2);
+        let rec_parsed = Args::try_parse_from([
+            "ps2-autotest",
+            "--boot-bios",
+            "local/bios/SCPH-39001.BIN",
+            "--record-gs",
+            "local/osdsys.gs.zst",
+        ])
+        .expect("--record-gs should parse");
+        assert_eq!(
+            rec_parsed.record_gs,
+            Some(PathBuf::from("local/osdsys.gs.zst"))
+        );
     }
 
     #[test]
@@ -5465,7 +5754,7 @@ mod tests {
 
     #[test]
     fn synthetic_mtgs_bench_has_bit_exact_vram_parity() {
-        let (elf, blobs) = build_synthetic_mtgs_bench_elf(1, 4, 256);
+        let (elf, blobs) = build_synthetic_mtgs_bench_elf(2, 4, 256);
         let sync_res =
             execute_mtgs_bench_once(&elf, &blobs, true, JitFpuMode::Exact, false, false, false)
                 .expect("sync mtgs bench run");
@@ -5479,6 +5768,35 @@ mod tests {
         assert_eq!(sync_res.surface_hash, mtgs_res.surface_hash);
         assert_eq!(sync_res.non_black_pixels, mtgs_res.non_black_pixels);
         assert!(mtgs_res.non_black_pixels > 10_000);
+        assert_eq!(sync_res.frame_times_ms.len(), 2);
+        assert_eq!(mtgs_res.frame_times_ms.len(), 2);
+    }
+
+    #[test]
+    fn frame_percentiles_computes_exact_nearest_rank_p50_p99_p99_9() {
+        assert_eq!(compute_frame_percentiles_ms(&[]), None);
+
+        let single = compute_frame_percentiles_ms(&[12.5]).expect("single");
+        assert_eq!(single.count, 1);
+        assert_eq!(single.p50_ms, 12.5);
+        assert_eq!(single.p99_ms, 12.5);
+        assert_eq!(single.p99_9_ms, 12.5);
+
+        let mut hundred: Vec<f64> = (1..=100).map(f64::from).collect();
+        hundred.reverse();
+        let p100 = compute_frame_percentiles_ms(&hundred).expect("100");
+        assert_eq!(p100.count, 100);
+        assert_eq!(p100.min_ms, 1.0);
+        assert_eq!(p100.p50_ms, 50.0);
+        assert_eq!(p100.p99_ms, 99.0);
+        assert_eq!(p100.p99_9_ms, 100.0);
+        assert_eq!(p100.max_ms, 100.0);
+
+        let thousand: Vec<f64> = (1..=1000).map(f64::from).collect();
+        let p1000 = compute_frame_percentiles_ms(&thousand).expect("1000");
+        assert_eq!(p1000.p50_ms, 500.0);
+        assert_eq!(p1000.p99_ms, 990.0);
+        assert_eq!(p1000.p99_9_ms, 999.0);
     }
 
     #[test]

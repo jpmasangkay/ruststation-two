@@ -979,6 +979,25 @@ impl Bus {
         self.gs.detach_mtgs()
     }
 
+    /// Attach a streaming Blueprint §7 `.gs` dump recorder to the GS.
+    pub fn attach_gs_recorder(
+        &mut self,
+        writer: Box<dyn std::io::Write + Send>,
+        crc: u32,
+    ) -> std::io::Result<()> {
+        self.gs.attach_gs_recorder(writer, crc)
+    }
+
+    /// Sync `MTVU` (if active), flush buffered GIF/display records, and detach the active `.gs` recorder.
+    pub fn finish_gs_recorder(
+        &mut self,
+    ) -> Option<std::io::Result<crate::gs_dump::GsDumpRecordStats>> {
+        if self.mtvu.is_some() {
+            self.sync_mtvu_reason(MtvuSyncReason::Explicit);
+        }
+        self.gs.finish_gs_recorder()
+    }
+
     #[inline(always)]
     fn encode_mtvu_gif_flags(gif: &GifUnit, dmac: &EeDmac) -> u8 {
         let mut flags = 0u8;

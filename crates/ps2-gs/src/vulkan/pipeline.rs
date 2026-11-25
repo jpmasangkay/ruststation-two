@@ -12,9 +12,15 @@ use crate::geometry::{
     HwBlendMode, ShuffleDrawState, TexDrawState,
 };
 
+use super::caps::VulkanCaps;
+use super::pipeline_cache_disk::{
+    load_validated_pipeline_cache, save_pipeline_cache_atomic, PipelineCacheIdentity,
+    PipelineCacheLoadOutcome, MAX_PIPELINE_CACHE_BYTES,
+};
 use super::shaders::{
     compile_wgsl_to_spirv, compose_dualsrc_wgsl, compose_geom_wgsl, compose_shuffle_wgsl,
-    compose_tex_wgsl, GS_GEOM_BODY_WGSL, GS_SHUFFLE_BODY_WGSL, GS_TEX_BODY_WGSL,
+    compose_tex_wgsl, compute_shader_bundle_hash, GS_GEOM_BODY_WGSL, GS_SHUFFLE_BODY_WGSL,
+    GS_TEX_BODY_WGSL,
 };
 use super::VulkanGsError;
 
@@ -187,11 +193,19 @@ impl GsPushConstants {
 }
 
 /// Owns the shared GS offscreen render pass, 8-binding descriptor set layout, pipeline layout,
-/// SPIR-V shader modules, and lazily specialized graphics pipelines.
+/// SPIR-V shader modules, Vulkan `VkPipelineCache`, and lazily specialized graphics pipelines.
 pub struct PipelineCache {
     pub render_pass: vk::RenderPass,
     pub tex_desc_set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
+    vk_pipeline_cache: vk::PipelineCache,
+    cache_identity: PipelineCacheIdentity,
+    pub cache_dirty: bool,
+    pub loaded_from_disk: bool,
+    pub loaded_bytes: usize,
+    pub saved_bytes: usize,
+    pub discarded_reason: Option<&'static str>,
+    pub pipelines_compiled: u64,
     geom_shader_module: vk::ShaderModule,
     tex_shader_module: vk::ShaderModule,
     shuffle_shader_module: vk::ShaderModule,
@@ -215,7 +229,41 @@ fn create_module(
 }
 
 impl PipelineCache {
-    pub fn new(device: &ash::Device, dual_src_blend: bool) -> Result<Self, VulkanGsError> {
+    pub fn new(
+        device: &ash::Device,
+        caps: &VulkanCaps,
+        disk_cache_path: Option<&std::path::Path>,
+    ) -> Result<Self, VulkanGsError> {
+        let dual_src_blend = caps.dual_src_blend;
+        let shader_hash =
+            compute_shader_bundle_hash(dual_src_blend, core::mem::size_of::<GsPushConstants>());
+        let cache_identity = PipelineCacheIdentity::from_caps(caps, shader_hash);
+
+        let (initial_data, mut loaded_from_disk, mut loaded_bytes, mut discarded_reason) =
+            match disk_cache_path {
+                Some(path) => match load_validated_pipeline_cache(path, cache_identity) {
+                    PipelineCacheLoadOutcome::Loaded(bytes) => {
+                        let len = bytes.len();
+                        tracing::info!(
+                            path = %path.display(),
+                            bytes = len,
+                            "Loaded validated Vulkan VkPipelineCache from disk"
+                        );
+                        (bytes, true, len, None)
+                    }
+                    PipelineCacheLoadOutcome::Missing => (Vec::new(), false, 0, None),
+                    PipelineCacheLoadOutcome::Discarded(reason) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            reason,
+                            "Discarded stale/invalid Vulkan VkPipelineCache; starting cold"
+                        );
+                        (Vec::new(), false, 0, Some(reason))
+                    }
+                },
+                None => (Vec::new(), false, 0, None),
+            };
+
         let mut created_modules: Vec<vk::ShaderModule> = Vec::with_capacity(6);
         let cleanup_modules = |mods: &[vk::ShaderModule]| {
             // SAFETY: Cleaning up shader modules created locally before returning an error.
@@ -434,10 +482,62 @@ impl PipelineCache {
             }
         };
 
+        // Create `VkPipelineCache` seeded with validated disk data; if the driver rejects the
+        // initial blob, discard cleanly and fall back to an empty cache without failing init.
+        let vk_pipeline_cache = {
+            let seeded_info = vk::PipelineCacheCreateInfo::default().initial_data(&initial_data);
+            // SAFETY: `device` is valid and `initial_data` remains alive during the call.
+            match unsafe { device.create_pipeline_cache(&seeded_info, None) } {
+                Ok(c) => c,
+                Err(err) if !initial_data.is_empty() => {
+                    tracing::warn!(
+                        error = ?err,
+                        "Vulkan driver rejected seeded VkPipelineCache blob; retrying empty"
+                    );
+                    loaded_from_disk = false;
+                    loaded_bytes = 0;
+                    discarded_reason = Some("driver rejected seeded cache blob");
+                    let empty_info = vk::PipelineCacheCreateInfo::default();
+                    // SAFETY: `device` is valid.
+                    match unsafe { device.create_pipeline_cache(&empty_info, None) } {
+                        Ok(c) => c,
+                        Err(err2) => {
+                            // SAFETY: Clean up already-created objects on failure.
+                            unsafe {
+                                device.destroy_pipeline_layout(pipeline_layout, None);
+                                device.destroy_descriptor_set_layout(tex_desc_set_layout, None);
+                                device.destroy_render_pass(render_pass, None);
+                            }
+                            cleanup_modules(&created_modules);
+                            return Err(VulkanGsError::VkCall("vkCreatePipelineCache", err2));
+                        }
+                    }
+                }
+                Err(err) => {
+                    // SAFETY: Clean up already-created objects on failure.
+                    unsafe {
+                        device.destroy_pipeline_layout(pipeline_layout, None);
+                        device.destroy_descriptor_set_layout(tex_desc_set_layout, None);
+                        device.destroy_render_pass(render_pass, None);
+                    }
+                    cleanup_modules(&created_modules);
+                    return Err(VulkanGsError::VkCall("vkCreatePipelineCache", err));
+                }
+            }
+        };
+
         Ok(Self {
             render_pass,
             tex_desc_set_layout,
             pipeline_layout,
+            vk_pipeline_cache,
+            cache_identity,
+            cache_dirty: false,
+            loaded_from_disk,
+            loaded_bytes,
+            saved_bytes: 0,
+            discarded_reason,
+            pipelines_compiled: 0,
             geom_shader_module,
             tex_shader_module,
             shuffle_shader_module,
@@ -701,24 +801,50 @@ impl PipelineCache {
             .render_pass(self.render_pass)
             .subpass(0)];
 
-        // SAFETY: All referenced descriptors, shader modules, `pipeline_layout`, and `render_pass`
-        // are valid and owned by `self`.
-        let pipes = unsafe {
-            device.create_graphics_pipelines(vk::PipelineCache::null(), &create_info, None)
-        }
-        .map_err(|(_, err)| VulkanGsError::VkCall("vkCreateGraphicsPipelines", err))?;
+        // SAFETY: All referenced descriptors, shader modules, `vk_pipeline_cache`,
+        // `pipeline_layout`, and `render_pass` are valid and owned by `self`.
+        let pipes =
+            unsafe { device.create_graphics_pipelines(self.vk_pipeline_cache, &create_info, None) }
+                .map_err(|(_, err)| VulkanGsError::VkCall("vkCreateGraphicsPipelines", err))?;
 
         let pipe = pipes[0];
         self.pipelines.insert(key, pipe);
+        self.pipelines_compiled = self.pipelines_compiled.saturating_add(1);
+        self.cache_dirty = true;
         Ok(pipe)
     }
 
+    /// Persist the driver's `VkPipelineCache` blob atomically to `path` when dirty (or `force`).
+    ///
+    /// Called only on explicit `save_pipeline_cache()` or `Drop` (never inside hot `flush()`).
+    pub fn save_to_disk(
+        &mut self,
+        device: &ash::Device,
+        path: &std::path::Path,
+        force: bool,
+    ) -> std::io::Result<usize> {
+        if !force && !self.cache_dirty {
+            return Ok(0);
+        }
+        // SAFETY: `device` and `vk_pipeline_cache` are valid and single-thread owned.
+        let data = unsafe { device.get_pipeline_cache_data(self.vk_pipeline_cache) }
+            .map_err(|err| std::io::Error::other(format!("vkGetPipelineCacheData: {err:?}")))?;
+        if data.is_empty() || data.len() > MAX_PIPELINE_CACHE_BYTES {
+            return Ok(0);
+        }
+        let written = save_pipeline_cache_atomic(path, self.cache_identity, &data)?;
+        self.saved_bytes = written;
+        self.cache_dirty = false;
+        Ok(written)
+    }
+
     pub fn destroy(&mut self, device: &ash::Device) {
-        // SAFETY: Caller ensures GPU is idle before destroying pipelines, layouts, render pass, modules.
+        // SAFETY: Caller ensures GPU is idle before destroying pipelines, cache, layouts, render pass, modules.
         unsafe {
             for (_, pipe) in self.pipelines.drain() {
                 device.destroy_pipeline(pipe, None);
             }
+            device.destroy_pipeline_cache(self.vk_pipeline_cache, None);
             device.destroy_pipeline_layout(self.pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.tex_desc_set_layout, None);
             device.destroy_render_pass(self.render_pass, None);

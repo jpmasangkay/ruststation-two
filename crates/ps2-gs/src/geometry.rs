@@ -2305,4 +2305,204 @@ mod tests {
         assert_eq!(asm.draws()[1].pipeline.color_write_mask, 0xF);
         assert!(!asm.draws()[1].frag_state.force_rgb_only);
     }
+
+    #[test]
+    fn exhaustive_cpu_blend_model_sweep_all_safe_equations_and_full_range_one_one() {
+        use crate::fragment::{apply_alpha_blend, apply_dither_and_colclamp};
+
+        // Mirrors `gs_frag_common.wgsl` + `DUAL_SRC_FOOTER_TEMPLATE` + Vulkan `R8G8B8A8_UNORM` blend.
+        #[inline]
+        fn eval_hw_blend_model(
+            cls: BlendClassification,
+            alpha: AlphaReg,
+            cs: u8,
+            cd: u8,
+            c_val: u8,
+        ) -> u8 {
+            if cls.mask_rgb_writes {
+                return cd;
+            }
+            match cls.submode {
+                DualSrcSubmode::None => cs,
+                DualSrcSubmode::ForceZeroRgb => 0,
+                DualSrcSubmode::ShaderOnly => {
+                    let out = apply_alpha_blend(alpha, [cs, 0, 0], c_val, [0, 0, 0], 0);
+                    out[0].clamp(0, 255) as u8
+                }
+                DualSrcSubmode::CsIntScaled => {
+                    let a_sel = alpha.a();
+                    let bias = if a_sel != 0 { 127u32 } else { 0u32 };
+                    let scaled = ((u32::from(cs) * u32::from(c_val) + bias) >> 7).min(255) as i32;
+                    match cls.hw_blend {
+                        HwBlendMode::AddOneOne => (scaled + i32::from(cd)).clamp(0, 255) as u8,
+                        HwBlendMode::RevSubOneOne => (i32::from(cd) - scaled).clamp(0, 255) as u8,
+                        other => panic!("unexpected hw_blend {other:?} for CsIntScaled"),
+                    }
+                }
+                DualSrcSubmode::CsFloatScaled
+                | DualSrcSubmode::CsInvScaled
+                | DualSrcSubmode::CsUnscaled
+                | DualSrcSubmode::ZeroSrc => {
+                    // Model real 8-bit UNORM ROP quantization of both `col0` and `src1.a`!
+                    let w_q = ((f32::from(c_val) * (1.0 / 128.0)).clamp(0.0, 1.0) * 255.0).round()
+                        * (1.0 / 255.0);
+                    let col0_u32 = match cls.submode {
+                        DualSrcSubmode::CsFloatScaled => {
+                            let bias = if alpha.a() == 1 { 127u32 } else { 0u32 };
+                            (u32::from(cs) * u32::from(c_val) + bias) >> 7
+                        }
+                        DualSrcSubmode::CsInvScaled => {
+                            (u32::from(cs) * u32::from(128 - c_val)) >> 7
+                        }
+                        DualSrcSubmode::CsUnscaled => u32::from(cs),
+                        DualSrcSubmode::ZeroSrc => 0,
+                        _ => unreachable!(),
+                    };
+                    let col0 = (col0_u32 as f32) * (1.0 / 255.0);
+                    let cd_f = f32::from(cd) * (1.0 / 255.0);
+                    let res = match cls.hw_blend {
+                        HwBlendMode::AddOneSrc1A => col0 + cd_f * w_q,
+                        HwBlendMode::AddOneInvSrc1A => col0 + cd_f * (1.0 - w_q),
+                        HwBlendMode::SubOneSrc1A => col0 - cd_f * w_q,
+                        HwBlendMode::RevSubOneSrc1A => cd_f * w_q - col0,
+                        other => panic!("unexpected hw_blend {other:?} for dual-src"),
+                    };
+                    (res.clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+            }
+        }
+
+        let mut exact_equations_checked = 0usize;
+        let mut dual_src_equations_checked = 0usize;
+
+        // Sweep all canonical `(a, b, d) ∈ {0,1,2}^3` with `c_sel = 2 (FIX)`.
+        for a in 0u8..3 {
+            for b in 0u8..3 {
+                for d in 0u8..3 {
+                    let sample_alpha = pack_alpha(a, b, 2, d, 0x40);
+                    let cls = classify_alpha_blend(
+                        sample_alpha,
+                        true,
+                        false,
+                        false,
+                        0,
+                        0x80,
+                        true,
+                        BlendAccuracy::DualSrcFast,
+                    );
+                    if cls.needs_dst_feedback {
+                        continue;
+                    }
+
+                    if cls.hw_blend.uses_dual_src() {
+                        dual_src_equations_checked += 1;
+                        // Exhaustive sweep over ALL `129` weights `0..=0x80` x `256x256` `(Cs, Cd)`!
+                        for c_val in 0u8..=0x80 {
+                            let alpha = pack_alpha(a, b, 2, d, c_val);
+                            let cls_c = classify_alpha_blend(
+                                alpha,
+                                true,
+                                false,
+                                false,
+                                0,
+                                0x80,
+                                true,
+                                BlendAccuracy::DualSrcFast,
+                            );
+                            assert!(!cls_c.needs_dst_feedback);
+                            let max_allowed = if c_val == 0 || c_val == 0x80 {
+                                0u8
+                            } else {
+                                1u8
+                            };
+                            for cs in 0u16..256 {
+                                let cs_u8 = cs as u8;
+                                for cd in 0u16..256 {
+                                    let cd_u8 = cd as u8;
+                                    let sw_i = apply_alpha_blend(
+                                        alpha,
+                                        [cs_u8, 0, 0],
+                                        c_val,
+                                        [cd_u8, 0, 0],
+                                        0,
+                                    );
+                                    let sw = apply_dither_and_colclamp(
+                                        sw_i,
+                                        false,
+                                        DimxReg(0),
+                                        true,
+                                        false,
+                                        0,
+                                        0,
+                                    )[0];
+                                    let hw = eval_hw_blend_model(cls_c, alpha, cs_u8, cd_u8, c_val);
+                                    let diff = sw.abs_diff(hw);
+                                    assert!(
+                                        diff <= max_allowed,
+                                        "DualSrc blend ({a},{b},FIX={c_val:#04X},{d}) Cs={cs_u8} Cd={cd_u8}: sw={sw} hw={hw} diff={diff} > {max_allowed}"
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        exact_equations_checked += 1;
+                        // Exact modes (`None`, `ForceZeroRgb`, `ShaderOnly`, `AddOneOne`, `RevSubOneOne`):
+                        // sweep `0..=0x80` PLUS `C ∈ {0xC0, 0xFF}` on full `256x256` `(Cs, Cd)` with 0 LSB tolerance!
+                        let mut c_values: Vec<u8> = (0u8..=0x80).collect();
+                        c_values.push(0xC0);
+                        c_values.push(0xFF);
+                        for c_val in c_values {
+                            let alpha = pack_alpha(a, b, 2, d, c_val);
+                            let cls_c = classify_alpha_blend(
+                                alpha,
+                                true,
+                                false,
+                                false,
+                                0,
+                                0xFF,
+                                true,
+                                BlendAccuracy::DualSrcFast,
+                            );
+                            assert!(
+                                !cls_c.needs_dst_feedback,
+                                "exact mode ({a},{b},FIX={c_val:#04X},{d}) unexpectedly fell back"
+                            );
+                            for cs in 0u16..256 {
+                                let cs_u8 = cs as u8;
+                                for cd in 0u16..256 {
+                                    let cd_u8 = cd as u8;
+                                    let sw_i = apply_alpha_blend(
+                                        alpha,
+                                        [cs_u8, 0, 0],
+                                        c_val,
+                                        [cd_u8, 0, 0],
+                                        0,
+                                    );
+                                    let sw = apply_dither_and_colclamp(
+                                        sw_i,
+                                        false,
+                                        DimxReg(0),
+                                        true,
+                                        false,
+                                        0,
+                                        0,
+                                    )[0];
+                                    let hw = eval_hw_blend_model(cls_c, alpha, cs_u8, cd_u8, c_val);
+                                    assert_eq!(
+                                        sw, hw,
+                                        "Exact blend ({a},{b},FIX={c_val:#04X},{d}) Cs={cs_u8} Cd={cd_u8}: sw={sw} hw={hw}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 27 total canonical `(a,b,d)` triples: 3 require feedback (`(1,2,1)`, `(0,1,0)`, `(1,0,1)`),
+        // 8 use Dual-Source Blending, and 16 are exact 0-LSB modes (9 `a==b`, 4 `ShaderOnly`, 1 `ForceZeroRgb`, 2 `OneOne`).
+        assert_eq!(dual_src_equations_checked, 8);
+        assert_eq!(exact_equations_checked, 16);
+    }
 }

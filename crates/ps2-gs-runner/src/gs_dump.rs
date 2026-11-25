@@ -10,13 +10,15 @@
 //! External PCSX2 extended headers (`0xFFFF_FFFF` sentinel) and unverified `FreezeData` state
 //! revisions are explicitly rejected fail-fast rather than guessed (`docs/GS_GUESSES.md` `G-037`).
 
-use std::io::{Cursor, ErrorKind, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Cursor, ErrorKind, Read, Write};
+use std::path::Path;
 use std::str::FromStr;
 
 use ps2_gs::vram::VRAM_SIZE_BYTES;
 use ps2_gs::{
-    GifStreamDecoder, GsState, GspCommand, GspSurfaceHint, PcrtFrame, Reg128, VsyncField,
-    PRIVILEGED_REGS_SNAPSHOT_BYTES,
+    GifStreamDecoder, GsBackend, GsState, GspCommand, GspSurfaceHint, PcrtFrame, Reg128,
+    VsyncField, PRIVILEGED_REGS_SNAPSHOT_BYTES,
 };
 use thiserror::Error;
 
@@ -235,12 +237,70 @@ fn read_u32_or_eof<R: Read>(reader: &mut R, what: &'static str) -> Result<u32, G
     Ok(u32::from_le_bytes(b))
 }
 
-/// Replay a `.gs` or Zstd-compressed `.gs.zst` binary stream from any [`Read`] source.
+/// File-backed stream writer supporting uncompressed `.gs` and Zstd-compressed `.gs.zst` outputs.
+///
+/// Automatically finalizes the RFC 8878 Zstandard frame on drop when writing `.gs.zst`.
+pub enum GsDumpFileWriter {
+    Raw(BufWriter<File>),
+    Zstd(zstd::stream::write::AutoFinishEncoder<'static, BufWriter<File>>),
+}
+
+impl Write for GsDumpFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Raw(w) => w.write(buf),
+            Self::Zstd(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Raw(w) => w.flush(),
+            Self::Zstd(w) => w.flush(),
+        }
+    }
+}
+
+/// Create a boxed streaming `.gs` / `.gs.zst` file writer (compressing automatically on `.zst`).
+pub fn create_gs_dump_file_writer(path: &Path) -> io::Result<Box<dyn Write + Send>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let file = File::create(path)?;
+    let buf = BufWriter::with_capacity(256 * 1024, file);
+    let is_zst = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst"));
+    if is_zst {
+        let enc = zstd::stream::write::Encoder::new(buf, 1)?.auto_finish();
+        Ok(Box::new(GsDumpFileWriter::Zstd(enc)))
+    } else {
+        Ok(Box::new(GsDumpFileWriter::Raw(buf)))
+    }
+}
+
+/// Replay a `.gs` or Zstd-compressed `.gs.zst` binary stream from any [`Read`] source using the
+/// reference software GS backend.
 ///
 /// Automatically detects RFC 8878 Zstd frames from the leading 4 magic bytes (`0x28 0xB5 0x2F 0xFD`)
 /// and enforces [`MAX_GS_DUMP_BYTES`] and [`MAX_GS_DUMP_OPCODES`] safety caps.
 pub fn replay_gs_reader<R: Read>(
+    reader: R,
+    frame_range: Option<FrameRange>,
+) -> Result<GsReplaySummary, GsDumpError> {
+    let mut backend = GsBackend::new_sw();
+    replay_gs_reader_with_backend(reader, &mut backend, frame_range)
+}
+
+/// Replay a `.gs` or Zstd-compressed `.gs.zst` binary stream onto an arbitrary [`GsBackend`]
+/// (`Sw` or `Vulkan`), maintaining independent per-path `[GifStreamDecoder; 3]` state for
+/// `PATH1` (`0`), `PATH2` (`1`), and `PATH3` (`2`).
+pub fn replay_gs_reader_with_backend<R: Read>(
     mut reader: R,
+    backend: &mut GsBackend,
     frame_range: Option<FrameRange>,
 ) -> Result<GsReplaySummary, GsDumpError> {
     let mut magic = [0u8; 4];
@@ -250,15 +310,16 @@ pub fn replay_gs_reader<R: Read>(
     if magic == ZSTD_FRAME_MAGIC {
         let decoder = zstd::stream::read::Decoder::new(combined)?;
         let mut bounded = decoder.take(MAX_GS_DUMP_BYTES.saturating_add(1));
-        replay_uncompressed_gs_stream(&mut bounded, frame_range, true)
+        replay_uncompressed_gs_stream_with_backend(&mut bounded, backend, frame_range, true)
     } else {
         let mut bounded = combined.take(MAX_GS_DUMP_BYTES.saturating_add(1));
-        replay_uncompressed_gs_stream(&mut bounded, frame_range, false)
+        replay_uncompressed_gs_stream_with_backend(&mut bounded, backend, frame_range, false)
     }
 }
 
-fn replay_uncompressed_gs_stream<R: Read>(
+fn replay_uncompressed_gs_stream_with_backend<R: Read>(
     reader: &mut std::io::Take<R>,
+    backend: &mut GsBackend,
     frame_range: Option<FrameRange>,
     compressed_zstd: bool,
 ) -> Result<GsReplaySummary, GsDumpError> {
@@ -292,16 +353,16 @@ fn replay_uncompressed_gs_stream<R: Read>(
         "header 8 KB privileged register snapshot",
     )?;
 
-    let mut gs = GsState::new();
-    if !gs.vram.load_bytes(&vram_bytes) {
+    backend.reset();
+    if !backend.load_vram_bytes(&vram_bytes) {
         return Err(GsDumpError::UnexpectedEof("4 MB eDRAM snapshot"));
     }
-    gs.hydrate_internal_regs_from_raw(&raw_regs);
-    if !gs.load_privileged_snapshot(&priv_bytes) {
+    backend.hydrate_internal_regs_from_raw(&raw_regs);
+    if !backend.load_privileged_snapshot(&priv_bytes) {
         return Err(GsDumpError::InvalidPrivSnapshotLen(priv_bytes.len()));
     }
 
-    // Independent GIF stream decoders for PATH1 (0), PATH2 (1), and PATH3 (2).
+    // Independent GIF stream decoders keyed by path: PATH1 (0), PATH2 (1), and PATH3 (2).
     let mut decoders = [
         GifStreamDecoder::new(),
         GifStreamDecoder::new(),
@@ -357,7 +418,7 @@ fn replay_uncompressed_gs_stream<R: Read>(
                         chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
                         chunk[15],
                     ]);
-                    let _ = decoder.feed_qwc(&mut gs, Reg128::from_u64_pair(lo, hi));
+                    let _ = decoder.feed_qwc_backend(backend, Reg128::from_u64_pair(lo, hi));
                 }
                 transfer_count += 1;
             }
@@ -370,8 +431,9 @@ fn replay_uncompressed_gs_stream<R: Read>(
                     None => true,
                     Some(r) => r.contains(frame_index),
                 };
+                backend.flush();
                 if want_frame {
-                    if let Some(frame) = gs.readout_pcrtc_frame(field) {
+                    if let Some(frame) = backend.readout_pcrtc_frame(field) {
                         frames.push(GsReplayFrame {
                             frame_index,
                             field,
@@ -379,6 +441,7 @@ fn replay_uncompressed_gs_stream<R: Read>(
                         });
                     }
                 }
+                backend.on_frame_end();
             }
             gs_opcode::READ_FIFO2 => {
                 let qwc_count = read_u32_or_eof(reader, "ReadFIFO2 size_in_qwords")?;
@@ -386,7 +449,7 @@ fn replay_uncompressed_gs_stream<R: Read>(
                     return Err(GsDumpError::ReadFifo2TooLarge(qwc_count));
                 }
                 for _ in 0..qwc_count {
-                    if gs.read_local_to_host_qwc().is_some() {
+                    if backend.read_local_to_host_qwc().is_some() {
                         read_fifo2_qwc_drained += 1;
                     } else {
                         break;
@@ -399,7 +462,7 @@ fn replay_uncompressed_gs_stream<R: Read>(
                 if reader.limit() == 0 {
                     return Err(GsDumpError::StreamLimitExceeded);
                 }
-                if !gs.load_privileged_snapshot(&priv_bytes) {
+                if !backend.load_privileged_snapshot(&priv_bytes) {
                     return Err(GsDumpError::InvalidPrivSnapshotLen(priv_bytes.len()));
                 }
                 registers_count += 1;
@@ -408,6 +471,7 @@ fn replay_uncompressed_gs_stream<R: Read>(
         }
     }
 
+    backend.flush();
     Ok(GsReplaySummary {
         crc,
         state_version,
@@ -792,5 +856,147 @@ mod tests {
             replay_gs_reader(Cursor::new(&bad_op), None),
             Err(GsDumpError::UnknownOpcode(0x7F))
         ));
+    }
+
+    #[test]
+    fn interleaved_path1_path2_path3_split_giftags_stay_isolated() {
+        // Interleave an unfinished PATH3 A+D packet with a complete PATH1 sprite packet and a
+        // PATH2 setup packet to prove `[GifStreamDecoder; 3]` never corrupts active GIFtag state!
+        let mut init_gs = GsState::new();
+        let hint = GspSurfaceHint {
+            bp_blocks: 0,
+            bw: 1,
+            format: PixelFormat::Psmct32,
+            width: 16,
+            height: 16,
+        };
+        DisplaySetupRegs::from_surface(&hint).apply_to_gs(&mut init_gs);
+
+        let mut stream = Vec::new();
+        write_gs_header(&mut stream, 0x5041_5448, &init_gs).expect("header");
+
+        // PATH2 (1): setup FRAME_1, ZBUF_1, XYOFFSET_1, SCISSOR_1, TEST_1, PRMODECONT
+        let tag_p2 = 6u64 | (1u64 << 15) | (1u64 << 60);
+        let p2_setup = [
+            [tag_p2, 0x0Eu64],
+            [1u64, u64::from(gs_reg::PRMODECONT)],
+            [0x0000_0000_0001_0000u64, u64::from(gs_reg::FRAME_1)],
+            [0x0000_0001_0000_0020u64, u64::from(gs_reg::ZBUF_1)],
+            [0u64, u64::from(gs_reg::XYOFFSET_1)],
+            [0x000F_0000_000F_0000u64, u64::from(gs_reg::SCISSOR_1)],
+            [0x0003_0000u64, u64::from(gs_reg::TEST_1)],
+        ];
+        write_gs_transfer(&mut stream, 1, &p2_setup).expect("path2 setup");
+
+        // PATH3 (2) part 1: start a 4-QWC A+D packet (red sprite on [0..8, 0..8)), sending only tag + 2 QWCs!
+        let tag_p3 = 4u64 | (1u64 << 15) | (1u64 << 60);
+        let p3_part1 = [
+            [tag_p3, 0x0Eu64],
+            [6u64, u64::from(gs_reg::PRIM)],
+            [0x0000_0000u64, u64::from(gs_reg::XYZ2)],
+        ];
+        write_gs_transfer(&mut stream, 2, &p3_part1).expect("path3 part 1");
+
+        // PATH1 (0) interleaved in the middle: full green sprite on [8..16, 0..8)!
+        let tag_p1 = 4u64 | (1u64 << 15) | (1u64 << 60);
+        let p1_full = [
+            [tag_p1, 0x0Eu64],
+            [6u64, u64::from(gs_reg::PRIM)],
+            [0x0000_0080u64, u64::from(gs_reg::XYZ2)],
+            [0x3F80_0000_8000_FF00u64, u64::from(gs_reg::RGBAQ)],
+            [0x0080_0100u64, u64::from(gs_reg::XYZ2)],
+        ];
+        write_gs_transfer(&mut stream, 0, &p1_full).expect("path1 interleaved");
+
+        // PATH3 (2) part 2: complete the interrupted PATH3 packet (RGBAQ red + XYZ2 (8,8))!
+        // Note: re-kick PRIM=6 only if needed; here we finish the 2 remaining QWCs of tag_p3 directly!
+        let p3_part2 = [
+            [0x3F80_0000_8000_00FFu64, u64::from(gs_reg::RGBAQ)],
+            [0x0080_0080u64, u64::from(gs_reg::XYZ2)],
+        ];
+        // Wait: PATH1's sprite completed its 2-vertex queue and reset queue_len to 0, so kick a
+        // fresh red sprite via PATH3 part 2's remaining 2 A+D writes using a full 2-vertex sprite
+        // is cleaner if PATH3 writes RGBAQ + XYZ2 only after XYZ2(0,0); since PATH1 used its own
+        // sprite on the shared GS vertex queue, test PATH3 setting COLCLAMP + FBA mid-packet instead!
+        let _ = p3_part2;
+        stream.clear();
+        write_gs_header(&mut stream, 0x5041_5448, &init_gs).expect("header");
+        write_gs_transfer(&mut stream, 1, &p2_setup).expect("path2 setup");
+        // PATH3 starts a 2-QWC A+D packet: QWC 0 sets COLCLAMP=1, then PATH1 runs a full green sprite,
+        // then PATH3 QWC 1 sets RGBAQ red — followed by a PATH3 sprite using that red color!
+        let tag_p3_split = 2u64 | (1u64 << 15) | (1u64 << 60);
+        write_gs_transfer(
+            &mut stream,
+            2,
+            &[[tag_p3_split, 0x0Eu64], [1u64, u64::from(gs_reg::COLCLAMP)]],
+        )
+        .expect("path3 part1");
+        write_gs_transfer(&mut stream, 0, &p1_full).expect("path1 full");
+        // Resume PATH3: 1 remaining payload QWC (RGBAQ = Blue) then a new 3-QWC A+D tag (PRIM, XYZ2, XYZ2)
+        let tag_p3_draw = 3u64 | (1u64 << 15) | (1u64 << 60);
+        write_gs_transfer(
+            &mut stream,
+            2,
+            &[
+                [0x3F80_0000_80FF_0000u64, u64::from(gs_reg::RGBAQ)],
+                [tag_p3_draw, 0x0Eu64],
+                [6u64, u64::from(gs_reg::PRIM)],
+                [0x0000_0000u64, u64::from(gs_reg::XYZ2)],
+                [0x0080_0080u64, u64::from(gs_reg::XYZ2)],
+            ],
+        )
+        .expect("path3 part2");
+        write_gs_vsync(&mut stream, VsyncField::Even).expect("vsync");
+
+        let sw_summary = replay_gs_reader(Cursor::new(&stream), None).expect("sw replay");
+        assert_eq!(sw_summary.frames.len(), 1);
+        let f = &sw_summary.frames[0].frame;
+        // Left half [0..8, 0..8) = Blue (0, 0, 255) from resumed PATH3; right half [8..16, 0..8) = Green from PATH1!
+        assert_eq!(&f.rgb[(2 * 16 + 2) * 3..(2 * 16 + 2) * 3 + 3], &[0, 0, 255]);
+        assert_eq!(
+            &f.rgb[(2 * 16 + 10) * 3..(2 * 16 + 10) * 3 + 3],
+            &[0, 255, 0]
+        );
+
+        #[cfg(feature = "vulkan")]
+        if let Ok(mut vk) = GsBackend::new_vulkan() {
+            let vk_summary =
+                replay_gs_reader_with_backend(Cursor::new(&stream), &mut vk, None).expect("vk");
+            assert_eq!(vk_summary.frames, sw_summary.frames);
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_replay_gs_and_gs_zst_match_sw_zero_diff() {
+        let mut vk = match GsBackend::new_vulkan() {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("skipping Vulkan replay-gs test (no Vulkan 1.1 device): {err}");
+                return;
+            }
+        };
+        let src = std::fs::read_to_string(repo_path("tests/gs_render/20_tex_blend_fog_combo.gsp"))
+            .expect("read fixture 20");
+        let cmds = parse_gsp_script(&src).expect("parse gsp");
+        let mut direct_gs = GsState::new();
+        let hint = execute_gsp_script(&mut direct_gs, &src)
+            .expect("exec gsp")
+            .expect("surface");
+
+        let raw_gs = encode_gsp_to_gs_bytes(&cmds, &hint, 0x2020_2020).expect("encode .gs");
+        let zst_gs = encode_gsp_to_gs_zst_bytes(&cmds, &hint, 0x2020_2020, 1).expect("encode .zst");
+
+        for (label, bytes) in [(".gs", raw_gs), (".gs.zst", zst_gs)] {
+            let sw_sum = replay_gs_reader(Cursor::new(&bytes), None).expect("sw replay");
+            let vk_sum =
+                replay_gs_reader_with_backend(Cursor::new(&bytes), &mut vk, None).expect("vk");
+            assert_eq!(sw_sum.frames.len(), 1);
+            assert_eq!(
+                vk_sum.frames, sw_sum.frames,
+                "Vulkan replay of 20_tex_blend_fog_combo ({label}) must match SW bit-for-bit"
+            );
+            assert!(vk.telemetry().frames_counted >= 1);
+        }
     }
 }
