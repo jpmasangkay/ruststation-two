@@ -390,3 +390,13 @@ Written and committed **alone** before creating `tests/gs_probes/20..24_*.gsp`, 
   | `(64, 184)` | 4B `LCM=0, Q=0.75` (`LOD=0.415037`), `MMIN=3` (`G-032` 4-bit `lf`) | `#9E6711` (4-bit floor `lf=6/16`) | 4-bit round `lf=7/16`: `#907511`; 8-bit `106/256` or float floor: `#957011`; float round: `#967011` |
   | `(192, 192)` | 4E `Sprite` `ST/Q` `LCM=0` (`Q0=1.0, Q1=0.5`, `G-031`) | `#12F412` (L1 from `v1.q=0.5`) | `v0.q=1.0` or fixed `Q=1.0`: `#F31311`; interpolated `Q=0.75`: `#9E6711`/`#957011` |
   | `(72, 96)` / `(152, 96)` | 2B `K=1.0` / 2D `K=2.0`, `MMIN=2` (exact integer anchors) | `#12F412` / `#1113F3` | If mipmapping disabled or `MIPTBP1` misread: `#F31311` |
+
+---
+
+## Phase 4 Step 1 Vulkan 1.1 Hardware GS Notes (`G-038`, `G-039`)
+
+- **`G-038` (`D32_SFLOAT` vs 32-Bit Integer `PSMZ32` Precision & Exact-Tie Seams — Phase 4 Step 1 Known Limitation)**:
+  - Vulkan 1.1 mandates `VK_FORMAT_D32_SFLOAT` (24-bit mantissa) rather than 32-bit unsigned integer depth (`PSMZ32`). Dividing masked GS integer Z by `2^32` shifts the IEEE-754 exponent cleanly with zero rounding error across all 24-bit Z values (`0..=16_777_215`) and strict monotonicity across `u32`, preserving hardware early-Z culling.
+  - Known edge effects vs SW GS integer Z: (1) `PSMZ32` values `> 2^24` share adjacent 24-bit mantissa buckets, and (2) exact mathematical non-integer crossing ties between sloping triangles (such as `x = 160` in `tests/gs_render/07_ztest_overlap.gsp`, where `Z_A = Z_B = 517 + 6/7`) can break opposite ways by 1 ULP under hardware float barycentric interpolation vs SW integer truncation (`517 >= 517`).
+- **`G-039` (Phase 4 Step 1 Scope Boundary on Sub-Byte `FBMSK` & `PSMCT16` Targets)**:
+  - Phase 4 Step 1 maps byte-granular `FRAME.FBMSK` (`0x00`/`0xFF` per RGBA channel) and `PSMCT24` upper-8H alpha preservation directly onto Vulkan 1.1 `VkColorComponentFlags` (passing `09_fbmsk_psm16_24_adc.gsp` `surface 0` with `0` diff pixels across both RGB and alpha). Bit-granular sub-byte `FBMSK` (e.g. `0x8000_00FF`) and native `PSMCT16` RGBA5551 targets (`09` off-surface `FBP=2`) are cleanly deferred to Phase 4 Steps 2–3 (`GsTextureCache` + fragment interlock / bitwise blend).

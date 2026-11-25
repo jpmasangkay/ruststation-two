@@ -1,0 +1,269 @@
+//! Headless Vulkan 1.1 instance, device, graphics queue, command pool, fence, and TLSF allocator.
+
+use ash::vk;
+use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
+use gpu_allocator::{AllocationSizes, AllocatorDebugSettings};
+
+use super::caps::{probe_physical_device, VulkanCaps, MIN_VULKAN_API_VERSION};
+use super::VulkanGsError;
+
+/// Headless Vulkan 1.1 execution context (no `VK_KHR_surface` / windowing extensions required).
+pub struct VulkanContext {
+    _entry: ash::Entry,
+    pub instance: ash::Instance,
+    _physical_device: vk::PhysicalDevice,
+    pub caps: VulkanCaps,
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub command_pool: vk::CommandPool,
+    pub command_buffer: vk::CommandBuffer,
+    pub fence: vk::Fence,
+    /// Dropped strictly before `device` in [`Drop::drop`].
+    allocator: Option<Allocator>,
+}
+
+impl VulkanContext {
+    /// Dynamically load Vulkan 1.1, select the best compatible GPU, and initialize a headless
+    /// device, graphics queue, command buffer, fence, and `gpu-allocator` TLSF sub-allocator.
+    pub fn new() -> Result<Self, VulkanGsError> {
+        // SAFETY: Dynamically loading the platform Vulkan ICD loader (`vulkan-1.dll`,
+        // `libvulkan.so.1`, `libMoltenVK.dylib`) via `ash::Entry::load` is safe when checked.
+        let entry =
+            unsafe { ash::Entry::load() }.map_err(|err| VulkanGsError::Loader(err.to_string()))?;
+
+        // Check loader instance version >= 1.1 before creating a 1.1 instance.
+        // SAFETY: `entry` was loaded cleanly above.
+        let loader_ver = unsafe { entry.try_enumerate_instance_version() }
+            .map_err(|err| VulkanGsError::VkCall("vkEnumerateInstanceVersion", err))?
+            .unwrap_or(vk::API_VERSION_1_0);
+        if loader_ver < MIN_VULKAN_API_VERSION {
+            return Err(VulkanGsError::UnsupportedVulkanVersion(loader_ver));
+        }
+
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"ps2-gs-vulkan")
+            .application_version(vk::make_api_version(0, 0, 1, 0))
+            .engine_name(c"ps2-emu")
+            .engine_version(vk::make_api_version(0, 0, 1, 0))
+            .api_version(MIN_VULKAN_API_VERSION);
+
+        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        // SAFETY: `create_info` and `app_info` remain live for the duration of `create_instance`.
+        let instance = unsafe { entry.create_instance(&create_info, None) }
+            .map_err(|err| VulkanGsError::VkCall("vkCreateInstance", err))?;
+
+        let result = Self::init_with_instance(entry, instance.clone());
+        if result.is_err() {
+            // SAFETY: Initialization failed before `VulkanContext` took ownership of `instance`.
+            unsafe {
+                instance.destroy_instance(None);
+            }
+        }
+        result
+    }
+
+    fn init_with_instance(
+        entry: ash::Entry,
+        instance: ash::Instance,
+    ) -> Result<Self, VulkanGsError> {
+        // SAFETY: `instance` is a valid Vulkan 1.1 instance.
+        let pdevs = unsafe { instance.enumerate_physical_devices() }
+            .map_err(|err| VulkanGsError::VkCall("vkEnumeratePhysicalDevices", err))?;
+
+        let mut best: Option<(vk::PhysicalDevice, VulkanCaps)> = None;
+        for pdev in pdevs {
+            if let Some(caps) = probe_physical_device(&instance, pdev) {
+                let replace = match &best {
+                    None => true,
+                    Some((_, cur)) => caps.selection_score() > cur.selection_score(),
+                };
+                if replace {
+                    best = Some((pdev, caps));
+                }
+            }
+        }
+
+        let (physical_device, caps) = best.ok_or(VulkanGsError::NoSuitableDevice)?;
+        let (maj, min, patch) = caps.api_version_tuple();
+        tracing::info!(
+            device = %caps.device_name,
+            vendor_id = format_args!("0x{:04X}", caps.vendor_id),
+            device_id = format_args!("0x{:04X}", caps.device_id),
+            vulkan_api = format_args!("{maj}.{min}.{patch}"),
+            dual_src_blend = caps.dual_src_blend,
+            independent_blend = caps.independent_blend,
+            pixel_interlock = caps.fragment_shader_pixel_interlock,
+            roaa = caps.has_rasterization_order_attachment_access_ext,
+            push_const_bytes = caps.max_push_constants_size,
+            subpixel_bits = caps.sub_pixel_precision_bits,
+            vram_mib = caps.device_local_vram_bytes / (1024 * 1024),
+            "Initialized headless Vulkan 1.1 GS physical device"
+        );
+
+        let queue_priorities = [1.0f32];
+        let queue_infos = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(caps.graphics_queue_family)
+            .queue_priorities(&queue_priorities)];
+
+        let enabled_features = vk::PhysicalDeviceFeatures::default()
+            .dual_src_blend(caps.dual_src_blend)
+            .independent_blend(caps.independent_blend);
+
+        let device_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_infos)
+            .enabled_features(&enabled_features);
+
+        // SAFETY: `physical_device` supports `graphics_queue_family` and every enabled feature
+        // was verified true in `probe_physical_device`.
+        let device = unsafe { instance.create_device(physical_device, &device_info, None) }
+            .map_err(|err| VulkanGsError::VkCall("vkCreateDevice", err))?;
+
+        // SAFETY: Queue index 0 was requested in `queue_infos` for `caps.graphics_queue_family`.
+        let queue = unsafe { device.get_device_queue(caps.graphics_queue_family, 0) };
+
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(caps.graphics_queue_family)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: `device` and `caps.graphics_queue_family` are valid.
+        let command_pool = match unsafe { device.create_command_pool(&pool_info, None) } {
+            Ok(pool) => pool,
+            Err(err) => {
+                // SAFETY: Clean up `device` on partial init failure.
+                unsafe { device.destroy_device(None) };
+                return Err(VulkanGsError::VkCall("vkCreateCommandPool", err));
+            }
+        };
+
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: `command_pool` was created from `device`.
+        let cmd_bufs = match unsafe { device.allocate_command_buffers(&alloc_info) } {
+            Ok(bufs) => bufs,
+            Err(err) => {
+                // SAFETY: Clean up `command_pool` and `device` on partial init failure.
+                unsafe {
+                    device.destroy_command_pool(command_pool, None);
+                    device.destroy_device(None);
+                }
+                return Err(VulkanGsError::VkCall("vkAllocateCommandBuffers", err));
+            }
+        };
+        let command_buffer = cmd_bufs[0];
+
+        let fence_info = vk::FenceCreateInfo::default();
+        // SAFETY: `device` is valid.
+        let fence = match unsafe { device.create_fence(&fence_info, None) } {
+            Ok(f) => f,
+            Err(err) => {
+                // SAFETY: Clean up `command_pool` and `device` on partial init failure.
+                unsafe {
+                    device.destroy_command_pool(command_pool, None);
+                    device.destroy_device(None);
+                }
+                return Err(VulkanGsError::VkCall("vkCreateFence", err));
+            }
+        };
+
+        let allocator = match Allocator::new(&AllocatorCreateDesc {
+            instance: instance.clone(),
+            device: device.clone(),
+            physical_device,
+            debug_settings: AllocatorDebugSettings::default(),
+            buffer_device_address: false,
+            allocation_sizes: AllocationSizes::default(),
+        }) {
+            Ok(a) => a,
+            Err(err) => {
+                // SAFETY: Clean up created Vulkan handles on allocator failure.
+                unsafe {
+                    device.destroy_fence(fence, None);
+                    device.destroy_command_pool(command_pool, None);
+                    device.destroy_device(None);
+                }
+                return Err(VulkanGsError::Allocation(err.to_string()));
+            }
+        };
+
+        Ok(Self {
+            _entry: entry,
+            instance,
+            _physical_device: physical_device,
+            caps,
+            device,
+            queue,
+            command_pool,
+            command_buffer,
+            fence,
+            allocator: Some(allocator),
+        })
+    }
+
+    #[inline]
+    pub fn allocator_mut(&mut self) -> Result<&mut Allocator, VulkanGsError> {
+        self.allocator
+            .as_mut()
+            .ok_or_else(|| VulkanGsError::Allocation("allocator already destroyed".to_owned()))
+    }
+
+    /// Record commands into the primary command buffer, submit to the graphics queue, and wait
+    /// synchronously for completion via the context fence.
+    pub fn submit_and_wait<F>(&self, record: F) -> Result<(), VulkanGsError>
+    where
+        F: FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), VulkanGsError>,
+    {
+        // SAFETY: Single-threaded ownership of `VulkanContext` ensures `command_buffer` and `fence`
+        // are not in use by the GPU when `submit_and_wait` starts (every call waits before returning).
+        unsafe {
+            self.device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+                .map_err(|err| VulkanGsError::VkCall("vkResetCommandBuffer", err))?;
+            self.device
+                .reset_fences(&[self.fence])
+                .map_err(|err| VulkanGsError::VkCall("vkResetFences", err))?;
+
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .begin_command_buffer(self.command_buffer, &begin)
+                .map_err(|err| VulkanGsError::VkCall("vkBeginCommandBuffer", err))?;
+        }
+
+        record(&self.device, self.command_buffer)?;
+
+        // SAFETY: `command_buffer` is in the recording state and `fence` was reset above.
+        unsafe {
+            self.device
+                .end_command_buffer(self.command_buffer)
+                .map_err(|err| VulkanGsError::VkCall("vkEndCommandBuffer", err))?;
+
+            let cmd_bufs = [self.command_buffer];
+            let submits = [vk::SubmitInfo::default().command_buffers(&cmd_bufs)];
+            self.device
+                .queue_submit(self.queue, &submits, self.fence)
+                .map_err(|err| VulkanGsError::VkCall("vkQueueSubmit", err))?;
+
+            self.device
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .map_err(|err| VulkanGsError::VkCall("vkWaitForFences", err))?;
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for VulkanContext {
+    fn drop(&mut self) {
+        // SAFETY: Wait for all GPU work to idle, drop `gpu-allocator` first (freeing device memory
+        // blocks while `device` is still alive), then destroy fence, command pool, device, instance.
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            drop(self.allocator.take());
+            self.device.destroy_fence(self.fence, None);
+            self.device.destroy_command_pool(self.command_pool, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

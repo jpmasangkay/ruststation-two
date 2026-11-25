@@ -28,7 +28,7 @@
 
 - Target Tier A (`i7-8750H`, `GTX 1050 Ti 4 GB`, `8 GB` RAM) for `1x` full speed (`P99 < 16.67 ms` NTSC / `20.00 ms` PAL) and modern desktops for `3x+` locked `60 FPS` without stalling on CPU/GPU sync.
 - Avoid `dyn Trait`, heap allocations, and `println!` in hot paths (CPU loop, VU, VIF, GIF, DMA, GS raster). Prefer generics, monomorphization, and `tracing`.
-- `unsafe` only in `ps2-common` (`vmem*` virtual memory/fastmem and `spsc` lock-free SPSC rings), `ps2-jit`, and explicit SIMD/fastmem paths. Every `unsafe` block requires a `// SAFETY:` comment.
+- `unsafe` only in `ps2-common` (`vmem*` virtual memory/fastmem and `spsc` lock-free SPSC rings), `ps2-jit`, `ps2-gs/src/vulkan/` (behind the opt-in `vulkan` Cargo feature; SW GS modules remain `#[forbid(unsafe_code)]`), and explicit SIMD/fastmem paths. Every `unsafe` block requires a `// SAFETY:` comment.
 - Keep hot CPU/VU state `#[repr(C, align(64))]` so JIT offsets stay within compact 8/12-bit displacements.
 - **Phase 3–4 JIT & Concurrency Invariants:**
   - Use event-driven downcounting cycle batches (`cycle_countdown`) in `ps2-jit`—never tick timers per instruction in compiled code.

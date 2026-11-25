@@ -3,6 +3,7 @@
 use ps2_common::Reg128;
 use thiserror::Error;
 
+use crate::backend::GsBackend;
 use crate::regs::gs_reg;
 use crate::vram::PixelFormat;
 use crate::GsState;
@@ -169,6 +170,15 @@ impl GifStreamDecoder {
 
     /// Feed one 128-bit quadword into the GS. Returns `true` if a `GIFtag` with `EOP=1` just completed.
     pub fn feed_qwc(&mut self, gs: &mut GsState, qwc: Reg128) -> bool {
+        self.feed_qwc_sink(qwc, |addr, data| gs.write_internal_reg(addr, data))
+    }
+
+    /// Feed one 128-bit quadword into a [`GsBackend`]. Returns `true` if a `GIFtag` with `EOP=1` completed.
+    pub fn feed_qwc_backend(&mut self, gs: &mut GsBackend, qwc: Reg128) -> bool {
+        self.feed_qwc_sink(qwc, |addr, data| gs.write_internal_reg(addr, data))
+    }
+
+    fn feed_qwc_sink<F: FnMut(u8, u64)>(&mut self, qwc: Reg128, mut write_reg: F) -> bool {
         if !self.in_packet {
             let tag = GifTag::from_qwc(qwc);
             if tag.nloop == 0 {
@@ -177,7 +187,7 @@ impl GifStreamDecoder {
             // Per `ps2tek` `#giftags`, every new GIFtag with `NLOOP > 0` resets internal `Q` to `1.0f`.
             self.internal_q = 0x3F80_0000;
             if tag.pre && matches!(tag.format, GifDataFormat::Packed | GifDataFormat::Reglist) {
-                gs.write_internal_reg(gs_reg::PRIM, u64::from(tag.prim));
+                write_reg(gs_reg::PRIM, u64::from(tag.prim));
             }
             self.tag = tag;
             self.remaining_loops = tag.nloop;
@@ -191,7 +201,7 @@ impl GifStreamDecoder {
                 let reg_desc = ((self.tag.regs >> (u32::from(self.cur_reg_idx) * 4)) & 0xF) as u8;
                 let outcome = decode_packed_qwc(reg_desc, qwc, self.internal_q);
                 if let Some((addr, data)) = outcome.reg_write {
-                    gs.write_internal_reg(addr, data);
+                    write_reg(addr, data);
                 }
                 self.internal_q = outcome.next_internal_q;
                 self.advance_reg_loop()
@@ -204,7 +214,7 @@ impl GifStreamDecoder {
                     let reg_desc =
                         ((self.tag.regs >> (u32::from(self.cur_reg_idx) * 4)) & 0xF) as u8;
                     if reg_desc != 0xF {
-                        gs.write_internal_reg(reg_desc, half);
+                        write_reg(reg_desc, half);
                     }
                     if self.advance_reg_loop() {
                         return true;
@@ -213,8 +223,8 @@ impl GifStreamDecoder {
                 false
             }
             GifDataFormat::Image => {
-                gs.write_internal_reg(gs_reg::HWREG, qwc.lo_u64());
-                gs.write_internal_reg(gs_reg::HWREG, qwc.hi_u64());
+                write_reg(gs_reg::HWREG, qwc.lo_u64());
+                write_reg(gs_reg::HWREG, qwc.hi_u64());
                 self.remaining_loops = self.remaining_loops.saturating_sub(1);
                 if self.remaining_loops == 0 {
                     self.in_packet = false;
@@ -557,6 +567,37 @@ pub fn execute_gsp_script(
         }
     }
 
+    Ok(surface)
+}
+
+/// Parse and replay an ASCII `.gsp` script against a [`GsBackend`] (`Sw` or `Vulkan`),
+/// flushing batched draws before returning the optional `surface` hint.
+pub fn execute_gsp_script_backend(
+    gs: &mut GsBackend,
+    source: &str,
+) -> Result<Option<GspSurfaceHint>, GspParseError> {
+    let cmds = parse_gsp_script(source)?;
+    let mut decoder = GifStreamDecoder::new();
+    let mut surface = None;
+
+    for cmd in cmds {
+        match cmd {
+            GspCommand::InternalReg { addr, data } => {
+                gs.write_internal_reg(addr, data);
+            }
+            GspCommand::PrivilegedReg { offset, data } => {
+                gs.write_privileged_display(offset, data);
+            }
+            GspCommand::Qwc(qwc) => {
+                decoder.feed_qwc_backend(gs, qwc);
+            }
+            GspCommand::Surface(hint) => {
+                surface = Some(hint);
+            }
+        }
+    }
+
+    gs.flush();
     Ok(surface)
 }
 

@@ -1,0 +1,268 @@
+//! Static zero-overhead GS backend dispatch enum (`Sw` reference oracle vs `Vulkan` 1.1 HW GS).
+//!
+//! Zero `dyn Trait`, zero `unsafe`, and zero heap allocations per register write.
+
+use ps2_common::Reg128;
+use thiserror::Error;
+
+use crate::pcrtc::{PcrtFrame, VsyncField};
+use crate::regs::GsRegs;
+use crate::vram::PixelFormat;
+use crate::GsState;
+
+/// Selects which GS rendering implementation backs [`GsBackend`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GsBackendKind {
+    Sw,
+    Vulkan,
+}
+
+/// Errors produced when creating or reading back from a hardware [`GsBackend`].
+#[derive(Debug, Error)]
+pub enum GsBackendError {
+    #[error(
+        "Vulkan GS backend was requested, but ps2-gs was compiled without the `vulkan` feature"
+    )]
+    VulkanFeatureDisabled,
+    #[error("unsupported surface readout pixel format {0:?}")]
+    UnsupportedSurfaceFormat(PixelFormat),
+    #[cfg(feature = "vulkan")]
+    #[error("Vulkan GS backend error: {0}")]
+    Vulkan(#[from] crate::vulkan::VulkanGsError),
+}
+
+/// Static dispatch enum wrapping either the reference SW GS (`GsState`) or the headless
+/// Vulkan 1.1 hardware GS (`VulkanGsBackend`).
+pub enum GsBackend {
+    Sw(Box<GsState>),
+    #[cfg(feature = "vulkan")]
+    Vulkan(Box<crate::vulkan::VulkanGsBackend>),
+}
+
+impl Default for GsBackend {
+    fn default() -> Self {
+        Self::new_sw()
+    }
+}
+
+impl GsBackend {
+    /// Construct a reference software GS backend.
+    pub fn new_sw() -> Self {
+        Self::Sw(Box::default())
+    }
+
+    /// Wrap an existing software [`GsState`].
+    pub fn from_sw(state: Box<GsState>) -> Self {
+        Self::Sw(state)
+    }
+
+    /// Construct a headless Vulkan 1.1 hardware GS backend, failing fast if unavailable.
+    pub fn new_vulkan() -> Result<Self, GsBackendError> {
+        #[cfg(feature = "vulkan")]
+        {
+            Ok(Self::Vulkan(Box::new(
+                crate::vulkan::VulkanGsBackend::new()?
+            )))
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            Err(GsBackendError::VulkanFeatureDisabled)
+        }
+    }
+
+    /// Construct a Vulkan 1.1 hardware GS backend if available, otherwise log a warning and
+    /// fall back cleanly to the reference SW GS.
+    pub fn new_vulkan_or_sw() -> Self {
+        match Self::new_vulkan() {
+            Ok(vk) => vk,
+            Err(err) => {
+                tracing::warn!(error = %err, "Vulkan 1.1 GS unavailable; falling back to SW GS");
+                Self::new_sw()
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn kind(&self) -> GsBackendKind {
+        match self {
+            Self::Sw(_) => GsBackendKind::Sw,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(_) => GsBackendKind::Vulkan,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        match self {
+            Self::Sw(sw) => sw.reset(),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.reset(),
+        }
+    }
+
+    #[inline]
+    pub fn write_internal_reg(&mut self, reg: u8, data: u64) {
+        match self {
+            Self::Sw(sw) => sw.write_internal_reg(reg, data),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.write_internal_reg(reg, data),
+        }
+    }
+
+    #[inline]
+    pub fn write_privileged_display(&mut self, offset: u32, data: u64) {
+        match self {
+            Self::Sw(sw) => sw.write_privileged_display(offset, data),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.write_privileged_display(offset, data),
+        }
+    }
+
+    /// Flush any batched GPU geometry draws (no-op on SW GS).
+    pub fn flush(&mut self) {
+        match self {
+            Self::Sw(_) => {}
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => {
+                if let Err(err) = vk.flush() {
+                    tracing::error!(error = %err, "Vulkan GS flush failed");
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn regs(&self) -> &GsRegs {
+        match self {
+            Self::Sw(sw) => &sw.regs,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.regs(),
+        }
+    }
+
+    #[inline]
+    pub fn is_pcrtc_active(&self) -> bool {
+        match self {
+            Self::Sw(sw) => sw.is_pcrtc_active(),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.is_pcrtc_active(),
+        }
+    }
+
+    pub fn readout_pcrtc_frame(&mut self, field: VsyncField) -> Option<PcrtFrame> {
+        match self {
+            Self::Sw(sw) => sw.readout_pcrtc_frame(field),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.readout_pcrtc_frame(field),
+        }
+    }
+
+    #[inline]
+    pub fn is_local_to_host_active(&self) -> bool {
+        match self {
+            Self::Sw(sw) => sw.is_local_to_host_active(),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.is_local_to_host_active(),
+        }
+    }
+
+    #[inline]
+    pub fn read_local_to_host_qwc(&mut self) -> Option<Reg128> {
+        match self {
+            Self::Sw(sw) => sw.read_local_to_host_qwc(),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.read_local_to_host_qwc(),
+        }
+    }
+
+    /// Read back an RGBA8 (`width * height * 4` bytes) rectangle from the active GS surface.
+    pub fn readout_surface_rgba8(
+        &mut self,
+        bp_blocks: u32,
+        bw: u32,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, GsBackendError> {
+        match self {
+            Self::Sw(sw) => readout_sw_surface_rgba8(sw, bp_blocks, bw, format, width, height),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => Ok(vk.readout_surface_rgba8(bp_blocks, bw, format, width, height)?),
+        }
+    }
+
+    #[inline]
+    pub fn as_sw(&self) -> Option<&GsState> {
+        match self {
+            Self::Sw(sw) => Some(sw),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_sw_mut(&mut self) -> Option<&mut GsState> {
+        match self {
+            Self::Sw(sw) => Some(sw),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn into_sw(self) -> Option<Box<GsState>> {
+        match self {
+            Self::Sw(sw) => Some(sw),
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(_) => None,
+        }
+    }
+}
+
+/// Read an RGBA8 (`width * height * 4` bytes) rectangle from SW [`GsState::vram`].
+pub fn readout_sw_surface_rgba8(
+    gs: &GsState,
+    bp_blocks: u32,
+    bw: u32,
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, GsBackendError> {
+    let total = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    let mut out = Vec::with_capacity(total);
+    for y in 0..height {
+        for x in 0..width {
+            let raw = gs.vram.read_pixel_raw(format, bp_blocks, bw, x, y);
+            let px = match format {
+                PixelFormat::Psmct32 | PixelFormat::Psmz32 => [
+                    raw as u8,
+                    (raw >> 8) as u8,
+                    (raw >> 16) as u8,
+                    (raw >> 24) as u8,
+                ],
+                PixelFormat::Psmct24 | PixelFormat::Psmz24 => {
+                    [raw as u8, (raw >> 8) as u8, (raw >> 16) as u8, 0xFF]
+                }
+                PixelFormat::Psmct16
+                | PixelFormat::Psmct16s
+                | PixelFormat::Psmz16
+                | PixelFormat::Psmz16s => {
+                    let r5 = (raw & 0x1F) as u8;
+                    let g5 = ((raw >> 5) & 0x1F) as u8;
+                    let b5 = ((raw >> 10) & 0x1F) as u8;
+                    let a1 = ((raw >> 15) & 1) as u8;
+                    [
+                        (r5 << 3) | (r5 >> 2),
+                        (g5 << 3) | (g5 >> 2),
+                        (b5 << 3) | (b5 >> 2),
+                        if a1 != 0 { 0xFF } else { 0x00 },
+                    ]
+                }
+                other => return Err(GsBackendError::UnsupportedSurfaceFormat(other)),
+            };
+            out.extend_from_slice(&px);
+        }
+    }
+    Ok(out)
+}

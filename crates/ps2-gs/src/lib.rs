@@ -1,26 +1,51 @@
 //! Platform-independent PlayStation 2 Graphics Synthesizer (`ps2-gs`) reference state & renderer.
 //!
-//! Zero `unsafe` code, zero dependencies on `ps2-core`, and deterministic fixed-point/integer rules.
+//! All software GS modules forbid `unsafe` code (`#[forbid(unsafe_code)]`), have zero dependencies
+//! on `ps2-core`, and implement deterministic fixed-point/integer rules. When the opt-in `vulkan`
+//! Cargo feature is enabled, raw Vulkan 1.1 FFI calls are strictly isolated inside [`vulkan`].
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+#[forbid(unsafe_code)]
+pub mod backend;
+#[forbid(unsafe_code)]
 pub mod coverage;
+#[forbid(unsafe_code)]
 pub mod fragment;
+#[forbid(unsafe_code)]
+pub mod geometry;
+#[forbid(unsafe_code)]
 pub mod packet;
+#[forbid(unsafe_code)]
 pub mod pcrtc;
+#[forbid(unsafe_code)]
 pub mod raster;
+#[forbid(unsafe_code)]
 pub mod regs;
+#[forbid(unsafe_code)]
 pub mod texture;
+#[forbid(unsafe_code)]
 pub mod transfer;
+#[forbid(unsafe_code)]
 pub mod vram;
 
+#[cfg(feature = "vulkan")]
+#[allow(unsafe_code)]
+pub mod vulkan;
+
+pub use backend::{readout_sw_surface_rgba8, GsBackend, GsBackendError, GsBackendKind};
 pub use coverage::{
     is_pixel_covered, is_pixel_covered_active, CoverageConvention, CoveragePrimitive,
     ACTIVE_COVERAGE,
 };
+pub use geometry::{
+    DepthCompareOp, GeomPipelineKey, GeomTopology, GsDrawCmd, GsGeometryAssembler, GsGpuVertex,
+    RenderTargetDesc, ScissorRect,
+};
 pub use packet::{
-    decode_packed_qwc, execute_gsp_script, parse_gsp_script, GifDataFormat, GifStreamDecoder,
-    GifTag, GspCommand, GspParseError, GspSurfaceHint, PackedDecodeOutcome,
+    decode_packed_qwc, execute_gsp_script, execute_gsp_script_backend, parse_gsp_script,
+    GifDataFormat, GifStreamDecoder, GifTag, GspCommand, GspParseError, GspSurfaceHint,
+    PackedDecodeOutcome,
 };
 pub use pcrtc::{PcrtCircuitRect, PcrtFrame, VsyncField, MAX_PCRTC_HEIGHT, MAX_PCRTC_WIDTH};
 pub use raster::{GsVertex, RasterizerState};

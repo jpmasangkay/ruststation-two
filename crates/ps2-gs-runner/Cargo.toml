@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+vulkan = ["ps2-gs/vulkan"]
+
 [dependencies]
 clap.workspace = true
 png.workspace = true

@@ -33,6 +33,7 @@ use ps2_spu2::Spu2;
 
 use crate::gif::GifUnit;
 use crate::mmu::{Tlb, TlbEntry, TranslatedAddr, Vtlb, VtlbTarget};
+use crate::mtgs::{MtgsStats, MtgsSyncReason};
 use crate::mtvu::{
     MtvuDmaSink, MtvuHandle, MtvuInitState, MtvuQuerySink, MtvuStats, MtvuSyncReason, GIF_FLAG_IMT,
     GIF_FLAG_PATH3_BUSY, GIF_FLAG_PATH3_IMAGE, GIF_FLAG_PAUSED,
@@ -912,6 +913,49 @@ impl Bus {
         if (reg & 0x1F) == 29 && self.mtvu.is_some() {
             self.sync_mtvu_reason(MtvuSyncReason::Cfc2VpuStat);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Lock-free MTGS (Thread 3) lifecycle & hard sync
+    // -------------------------------------------------------------------------
+
+    /// Spawn and attach Thread 3 (`MTGS`) executing `ps2-gs` asynchronously over lock-free SPSC rings.
+    pub fn attach_mtgs(&mut self) -> std::io::Result<()> {
+        self.gs.attach_mtgs()
+    }
+
+    /// Spawn and attach Thread 3 (`MTGS`) owning an explicit [`ps2_gs::GsBackend`] (`Sw` or `Vulkan`).
+    pub fn attach_mtgs_with_backend(&mut self, backend: ps2_gs::GsBackend) -> std::io::Result<()> {
+        self.gs.attach_mtgs_with_backend(backend)
+    }
+
+    /// Return `true` when asynchronous `MTGS` (Thread 3) is currently attached.
+    #[inline(always)]
+    pub const fn is_mtgs_active(&self) -> bool {
+        self.gs.is_mtgs_active()
+    }
+
+    /// Return cumulative `MTGS` statistics (if attached).
+    #[inline]
+    pub fn mtgs_stats(&self) -> Option<MtgsStats> {
+        self.gs.mtgs_stats()
+    }
+
+    /// Synchronize `MTVU` (if attached) followed by `MTGS` (if attached) so all queued `VU1 -> GIF -> GS`
+    /// work has completed cleanly.
+    pub fn sync_mtgs(&mut self) {
+        if self.mtvu.is_some() {
+            self.sync_mtvu_reason(MtvuSyncReason::Explicit);
+        }
+        self.gs.sync_mtgs(MtgsSyncReason::Explicit);
+    }
+
+    /// Drain all queued `MTGS` work, move SW `GsState` back to Thread 1, join Thread 3, and return stats.
+    pub fn detach_mtgs(&mut self) -> Option<MtgsStats> {
+        if self.mtvu.is_some() {
+            self.sync_mtvu_reason(MtvuSyncReason::Explicit);
+        }
+        self.gs.detach_mtgs()
     }
 
     #[inline(always)]
@@ -1915,7 +1959,11 @@ impl Bus {
                             self.gif_tick_scheduled = true;
                             self.scheduler
                                 .schedule_at(next_cycle, HardwareEventKind::GifTick);
+                        } else if !self.gif_tick_scheduled && self.gs.is_mtgs_active() {
+                            self.gs.flush_mtgs_batch();
                         }
+                    } else if self.gs.is_mtgs_active() {
+                        self.gs.flush_mtgs_batch();
                     }
                 }
                 HardwareEventKind::CdvdNcmdComplete if self.cdvd.complete_pending_ncmd() => {
@@ -3291,15 +3339,20 @@ impl Bus {
                 self.schedule_dmac_tick_if_needed();
             }
             0x1000_8000..=0x1000_E060 | 0x1000_F500 | 0x1000_F510 | 0x1000_F520 | 0x1000_F590 => {
-                if self.mtvu.is_some() {
-                    if paddr == 0x1000_9000
-                        && (val & dmac::chcr_bits::STR) != 0
-                        && (val & dmac::chcr_bits::DIR) == 0
-                    {
+                if paddr == 0x1000_9000
+                    && (val & dmac::chcr_bits::STR) != 0
+                    && (val & dmac::chcr_bits::DIR) == 0
+                {
+                    if self.mtvu.is_some() {
                         self.sync_mtvu_reason(MtvuSyncReason::D1Readback);
-                    } else if paddr == 0x1000_A000 && (val & dmac::chcr_bits::STR) != 0 {
-                        self.sync_mtvu_if_inflight(MtvuSyncReason::GifPath3OrReg);
                     }
+                    self.gs
+                        .sync_mtgs_if_inflight(MtgsSyncReason::LocalToHostReadback);
+                } else if self.mtvu.is_some()
+                    && paddr == 0x1000_A000
+                    && (val & dmac::chcr_bits::STR) != 0
+                {
+                    self.sync_mtvu_if_inflight(MtvuSyncReason::GifPath3OrReg);
                 }
                 self.dmac.write32(
                     paddr,

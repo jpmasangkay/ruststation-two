@@ -16,7 +16,7 @@ pub const VRAM_WORDS: usize = VRAM_SIZE_BYTES / 4;
 pub const VRAM_WORD_MASK: u32 = (VRAM_WORDS as u32) - 1;
 
 /// GS pixel storage format (`PSM` field in `FRAME`, `BITBLTBUF`, `TEX0`, `DISPFB`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PixelFormat {
     Psmct32 = 0x00,

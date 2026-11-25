@@ -29,19 +29,22 @@
 //!     - bits 24..31: `gs_id` (`ID`, `0x55`, `SEARCH-ONLY`/`GUESS`)
 
 use crate::bus::intc::{EeIntc, IntcFlags};
+use crate::mtgs::{MtgsHandle, MtgsStats, MtgsSyncReason};
 use ps2_common::Reg128;
 pub use ps2_gs::gs_reg;
+use ps2_gs::{GsBackend, PcrtFrame, VsyncField};
 
 /// Default read-only `REV` (`0x1B`) and `ID` (`0x55`) plus `FIFO = Empty` (`1 << 14`) in `GS_CSR`
 /// (`ps2sdk` `ee/libgs/include/libgs.h`, `SEARCH-ONLY`/`GUESS`).
 const GS_CSR_FIXED_BITS: u64 = (0x55u64 << 24) | (0x1Bu64 << 16) | (1u64 << 14);
 
-/// GS Privileged Registers (`0x1200_0000..=0x1200_1FFF`) + forwarding into [`ps2_gs::GsState`].
+/// GS Privileged Registers (`0x1200_0000..=0x1200_1FFF`) + forwarding into [`ps2_gs::GsState`]
+/// (or asynchronously into Thread 3 [`MtgsHandle`] when `MTGS` is attached).
 ///
-/// `SIGNAL`/`FINISH`/`LABEL`/`CSR`/`IMR`/`SIGLBLID` interrupt & stall behavior stay here so EE
-/// timing and Phase 2a hardware gates remain exact (`gs/label`, `gs/signal`), while internal GS
-/// registers (`0x00..=0x62`) and PCRTC display writes forward to `core`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `SIGNAL`/`FINISH`/`LABEL`/`CSR`/`IMR`/`SIGLBLID` interrupt & stall behavior stay authoritative
+/// on Thread 1 so EE timing and Phase 2a hardware gates remain cycle-exact (`gs/label`, `gs/signal`),
+/// while internal GS registers (`0x00..=0x62`) and PCRTC display writes forward to `core` or `mtgs`.
+#[derive(Debug)]
 pub struct GsPrivilegedStub {
     pub pmode: u64,
     pub smode1: u64,
@@ -63,7 +66,18 @@ pub struct GsPrivilegedStub {
     pub busdir: u64,
     pub siglblid: u64,
     /// Shared GS core state (decoded internal/display registers + VRAM + transfers).
+    /// When `MTGS` is attached, ownership of the active `GsState` moves into Thread 3 and returns
+    /// cleanly on [`Self::detach_mtgs`], while `core.regs.priv_display` stays mirrored for O(1)
+    /// `is_pcrtc_active()` checks.
     pub core: ps2_gs::GsState,
+    /// Optional asynchronous Thread-3 `MTGS` worker (`None` = synchronous single-threaded GS).
+    mtgs: Option<MtgsHandle>,
+    /// Shadow of internal GS register writes (`0x00..=0x7F`) kept on Thread 1 for O(1) inspection.
+    shadow_raw: [u64; 128],
+    /// Buffered `TRXDIR=1` (`Local -> Host`) quadwords pulled synchronously from Thread 3 so
+    /// `DMAC D1 DIR == 0` stays bit-exact and coherent across partial reads or aborts.
+    mtgs_readback_qwcs: Vec<Reg128>,
+    mtgs_readback_cursor: usize,
     /// Total internal GS register writes accepted from GIF paths.
     pub internal_write_count: u64,
     /// Total `HWREG` (`0x54`) writes accepted (`IMAGE` mode).
@@ -101,9 +115,115 @@ impl GsPrivilegedStub {
             busdir: 0,
             siglblid: 0,
             core: ps2_gs::GsState::new(),
+            mtgs: None,
+            shadow_raw: [0; 128],
+            mtgs_readback_qwcs: Vec::new(),
+            mtgs_readback_cursor: 0,
             internal_write_count: 0,
             hwreg_write_count: 0,
             vblank_count: 0,
+        }
+    }
+
+    /// Spawn and attach Thread 3 (`MTGS`) moving the existing [`ps2_gs::GsState`] into the worker
+    /// (zero 4 MiB VRAM copy).
+    pub fn attach_mtgs(&mut self) -> std::io::Result<()> {
+        if self.mtgs.is_some() {
+            let _ = self.detach_mtgs();
+        }
+        let mut state = core::mem::replace(&mut self.core, ps2_gs::GsState::new());
+        self.core.regs.priv_display = state.regs.priv_display;
+        self.shadow_raw = state.regs.raw;
+        let had_l2h = state.is_local_to_host_active();
+        if had_l2h {
+            self.mtgs_readback_qwcs.clear();
+            self.mtgs_readback_cursor = 0;
+            while let Some(qwc) = state.read_local_to_host_qwc() {
+                self.mtgs_readback_qwcs.push(qwc);
+            }
+        }
+        let handle = MtgsHandle::spawn(GsBackend::from_sw(Box::new(state)))?;
+        self.mtgs = Some(handle);
+        Ok(())
+    }
+
+    /// Spawn and attach Thread 3 (`MTGS`) owning a caller-provided [`GsBackend`] (e.g. Vulkan).
+    pub fn attach_mtgs_with_backend(&mut self, mut backend: GsBackend) -> std::io::Result<()> {
+        if self.mtgs.is_some() {
+            let _ = self.detach_mtgs();
+        }
+        for off in (0x0000u32..=0x00E0).step_by(0x10) {
+            backend.write_privileged_display(off, self.read64(0x1200_0000 + off));
+        }
+        self.mtgs_readback_qwcs.clear();
+        self.mtgs_readback_cursor = 0;
+        let handle = MtgsHandle::spawn(backend)?;
+        self.mtgs = Some(handle);
+        Ok(())
+    }
+
+    /// Return `true` when Thread 3 (`MTGS`) is currently attached.
+    #[inline(always)]
+    pub const fn is_mtgs_active(&self) -> bool {
+        self.mtgs.is_some()
+    }
+
+    /// Return cumulative `MTGS` telemetry if Thread 3 is attached.
+    #[inline]
+    pub fn mtgs_stats(&self) -> Option<MtgsStats> {
+        self.mtgs.as_ref().map(|m| m.stats)
+    }
+
+    /// Flush buffered `MTGS` internal register writes without blocking Thread 1.
+    #[inline]
+    pub fn flush_mtgs_batch(&mut self) {
+        if let Some(ref mut mtgs) = self.mtgs {
+            mtgs.flush_and_wake();
+        }
+    }
+
+    /// Unconditionally wait for Thread 3 (`MTGS`) to retire all previously submitted commands.
+    pub fn sync_mtgs(&mut self, reason: MtgsSyncReason) {
+        if let Some(ref mut mtgs) = self.mtgs {
+            mtgs.sync_barrier(reason);
+        }
+    }
+
+    /// Synchronize Thread 3 (`MTGS`) only if buffered or unretired commands exist.
+    pub fn sync_mtgs_if_inflight(&mut self, reason: MtgsSyncReason) {
+        if let Some(ref mut mtgs) = self.mtgs {
+            if mtgs.has_inflight_work() {
+                mtgs.sync_barrier(reason);
+            }
+        }
+    }
+
+    /// Drain all queued commands, move the owned [`ps2_gs::GsState`] (if SW) back to Thread 1,
+    /// join Thread 3, and return cumulative [`MtgsStats`].
+    pub fn detach_mtgs(&mut self) -> Option<MtgsStats> {
+        let handle = self.mtgs.take()?;
+        let (backend_opt, stats) = handle.detach();
+        if let Some(backend) = backend_opt {
+            if let Some(sw) = backend.into_sw() {
+                self.core = *sw;
+            }
+        }
+        Some(stats)
+    }
+
+    /// Return `true` if PCRTC display scanout (`EN1` or `EN2`) is active with non-zero dimensions
+    /// (O(1) on Thread 1 even while `MTGS` is attached).
+    #[inline]
+    pub const fn is_pcrtc_active(&self) -> bool {
+        self.core.is_pcrtc_active()
+    }
+
+    /// Resolve the displayed RGB888 PCRTC frame (synchronously via `MTGS` if attached).
+    pub fn readout_pcrtc_frame(&mut self, field: VsyncField) -> Option<PcrtFrame> {
+        if let Some(ref mut mtgs) = self.mtgs {
+            mtgs.present_frame(field)
+        } else {
+            self.core.readout_pcrtc_frame(field)
         }
     }
 
@@ -115,13 +235,31 @@ impl GsPrivilegedStub {
 
     /// Return `true` when `TRXDIR == 1` (`Local -> Host`) has unread VRAM data ready.
     #[inline(always)]
-    pub const fn is_local_to_host_active(&self) -> bool {
+    pub fn is_local_to_host_active(&self) -> bool {
+        if self.mtgs_readback_cursor < self.mtgs_readback_qwcs.len() {
+            return true;
+        }
+        if self.mtgs.is_some() {
+            return false;
+        }
         self.core.is_local_to_host_active()
     }
 
     /// Read one 128-bit quadword from an active `Local -> Host` (`TRXDIR == 1`) VRAM transfer.
     #[inline]
     pub fn read_local_to_host_qwc(&mut self) -> Option<Reg128> {
+        if self.mtgs_readback_cursor < self.mtgs_readback_qwcs.len() {
+            let qwc = self.mtgs_readback_qwcs[self.mtgs_readback_cursor];
+            self.mtgs_readback_cursor += 1;
+            if self.mtgs_readback_cursor >= self.mtgs_readback_qwcs.len() {
+                self.mtgs_readback_qwcs.clear();
+                self.mtgs_readback_cursor = 0;
+            }
+            return Some(qwc);
+        }
+        if self.mtgs.is_some() {
+            return None;
+        }
         self.core.read_local_to_host_qwc()
     }
 
@@ -142,7 +280,11 @@ impl GsPrivilegedStub {
     /// Read the most recent 64-bit value written to internal GS register `reg` (`0x00..=0x7F`).
     #[inline(always)]
     pub fn internal_reg(&self, reg: u8) -> u64 {
-        self.core.internal_reg(reg)
+        if self.mtgs.is_some() {
+            self.shadow_raw[usize::from(reg & 0x7F)]
+        } else {
+            self.core.internal_reg(reg)
+        }
     }
 
     /// Write a 64-bit internal GS register (`0x00..=0x7F`) delivered via GIF.
@@ -156,7 +298,25 @@ impl GsPrivilegedStub {
             return false;
         }
         self.internal_write_count += 1;
-        self.core.write_internal_reg(reg, data);
+        self.shadow_raw[usize::from(reg & 0x7F)] = data;
+        if let Some(ref mut mtgs) = self.mtgs {
+            mtgs.push_internal_reg(reg, data);
+            if reg == gs_reg::TRXDIR {
+                self.mtgs_readback_qwcs.clear();
+                self.mtgs_readback_cursor = 0;
+                if (data & 0x3) == 1 {
+                    let _ = mtgs.sync_local_to_host(&mut self.mtgs_readback_qwcs);
+                } else {
+                    mtgs.flush_batch();
+                }
+            }
+        } else {
+            if reg == gs_reg::TRXDIR {
+                self.mtgs_readback_qwcs.clear();
+                self.mtgs_readback_cursor = 0;
+            }
+            self.core.write_internal_reg(reg, data);
+        }
         match reg {
             gs_reg::HWREG => {
                 self.hwreg_write_count += 1;
@@ -198,6 +358,9 @@ impl GsPrivilegedStub {
         self.csr ^= 1 << 13;
         self.csr |= 1 << 3;
         self.vblank_count = self.vblank_count.wrapping_add(1);
+        if let Some(ref mut mtgs) = self.mtgs {
+            mtgs.flush_and_wake();
+        }
     }
 
     /// Set `GS_CSR.HSINT` (bit 2) on HBlank (`ps2sdk` `ee/libgs/include/libgs.h`, `FETCHED`).
@@ -235,6 +398,7 @@ impl GsPrivilegedStub {
     /// Write a 64-bit GS privileged register at `paddr` (`0x1200_0000..=0x1200_1FFF`).
     pub fn write64(&mut self, paddr: u32, val: u64) {
         let off = paddr & 0x1FFF;
+        let old_busdir = self.busdir;
         match off {
             0x0000 => self.pmode = val,
             0x0010 => self.smode1 = val,
@@ -256,14 +420,30 @@ impl GsPrivilegedStub {
                 // (`ps2autotests` `tests/gs/signal.cpp` & `ps2sdk` `ee/libgs/include/libgs.h`, `FETCHED`).
                 let clear_mask = val & 0x1F;
                 self.csr = (self.csr & !clear_mask) | GS_CSR_FIXED_BITS;
+                // Bits 8 (FLUSH) or 9 (RESET) act as a hard MTGS synchronization barrier.
+                if (val & ((1 << 8) | (1 << 9))) != 0 {
+                    if let Some(ref mut mtgs) = self.mtgs {
+                        mtgs.sync_barrier(MtgsSyncReason::GsCsrFlushOrReset);
+                    }
+                }
             }
             0x1010 => self.imr = val,
-            0x1040 => self.busdir = val,
+            0x1040 => {
+                self.busdir = val;
+                if (old_busdir & 1) == 0 && (val & 1) != 0 {
+                    if let Some(ref mut mtgs) = self.mtgs {
+                        mtgs.sync_barrier(MtgsSyncReason::GsBusdirToggle);
+                    }
+                }
+            }
             0x1080 => self.siglblid = val,
             _ => {}
         }
         if off <= 0x00E0 {
             self.core.write_privileged_display(off, val);
+            if let Some(ref mut mtgs) = self.mtgs {
+                mtgs.push_privileged_display(off as u16, val);
+            }
         }
     }
 
@@ -359,5 +539,70 @@ mod tests {
         assert!(gs.write_internal_reg(gs_reg::FINISH, 0, &mut intc));
         assert_eq!(gs.csr & (1 << 1), 1 << 1);
         assert_ne!(intc.stat & IntcFlags::GS.bits(), 0);
+    }
+
+    #[test]
+    fn mtgs_preserves_signal_stall_local_to_host_coherence_and_detach_vram() {
+        let mut gs = GsPrivilegedStub::new();
+        let mut intc = EeIntc::new();
+        gs.attach_mtgs().expect("attach mtgs");
+        assert!(gs.is_mtgs_active());
+
+        // 1. SIGNAL stall stays cycle-exact on Thread 1 while MTGS is attached.
+        gs.write64(0x1200_1080, 0x1122_3344_0000_0000);
+        assert!(gs.write_internal_reg(gs_reg::SIGNAL, (0xFF << 32) | 0x5A, &mut intc));
+        assert!(gs.signal_stalled());
+        assert_eq!(gs.siglblid, 0x1122_3344_0000_005A);
+        assert!(!gs.write_internal_reg(gs_reg::SIGNAL, (0xFF << 32) | 0xA5, &mut intc));
+        assert_eq!(gs.siglblid, 0x1122_3344_0000_005A);
+        gs.write64(0x1200_1000, 1); // clear SIGNAL
+        assert!(!gs.signal_stalled());
+
+        // 2. Render an 8x8 sprite asynchronously, then read back via TRXDIR=1 + BUSDIR=1.
+        let writes: &[(u8, u64)] = &[
+            (gs_reg::PRMODECONT, 1),
+            (gs_reg::FRAME_1, 0x0000_0000_0001_0000),
+            (gs_reg::ZBUF_1, 0x0000_0001_0000_0030),
+            (gs_reg::XYOFFSET_1, 0),
+            (gs_reg::SCISSOR_1, 0x001F_0000_003F_0000),
+            (gs_reg::TEST_1, 0x0003_0000),
+            (gs_reg::PRIM, 6),
+            (gs_reg::XYZ2, 0x0000_0000),
+            (gs_reg::RGBAQ, 0x3F80_0000_80DE_ADBE),
+            (gs_reg::XYZ2, 0x0080_0080),
+            (gs_reg::BITBLTBUF, 0x0000_0000_0001_0000),
+            (gs_reg::TRXPOS, 0),
+            (gs_reg::TRXREG, (2u64 << 32) | 4u64), // 4x2 PSMCT32 = 2 QWCs
+            (gs_reg::TRXDIR, 1),
+        ];
+        for &(reg, data) in writes {
+            assert!(gs.write_internal_reg(reg, data, &mut intc));
+        }
+
+        gs.write64(0x1200_1040, 1); // GS_BUSDIR 0 -> 1 sync barrier
+        assert!(gs.is_local_to_host_active());
+        let q0 = gs.read_local_to_host_qwc().expect("first qwc");
+        assert_eq!(
+            *q0.u32_lanes(),
+            [0x80DE_ADBE, 0x80DE_ADBE, 0x80DE_ADBE, 0x80DE_ADBE]
+        );
+        // Abort remaining readback mid-transfer with TRXDIR=3 and verify coherence.
+        assert!(gs.write_internal_reg(gs_reg::TRXDIR, 3, &mut intc));
+        assert!(!gs.is_local_to_host_active());
+        assert_eq!(gs.read_local_to_host_qwc(), None);
+
+        // GS_CSR.FLUSH barrier + detach moves VRAM back to Thread 1.
+        gs.write64(0x1200_1000, 1 << 8);
+        let stats = gs.detach_mtgs().expect("mtgs stats");
+        assert!(!gs.is_mtgs_active());
+        assert!(stats.sync_local_to_host >= 1);
+        assert!(stats.sync_busdir_toggle >= 1);
+        assert!(stats.sync_csr_flush_or_reset >= 1);
+        assert_eq!(
+            gs.core
+                .vram
+                .read_pixel_raw(ps2_gs::PixelFormat::Psmct32, 0, 1, 3, 3),
+            0x80DE_ADBE
+        );
     }
 }

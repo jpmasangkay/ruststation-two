@@ -13,10 +13,10 @@ use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use ps2_gs::{
-    execute_gsp_script, parse_gsp_script, GsState, GspParseError, GspSurfaceHint, PcrtFrame,
-    PixelFormat,
+    execute_gsp_script, execute_gsp_script_backend, parse_gsp_script, GsBackend, GsBackendError,
+    GsState, GspParseError, GspSurfaceHint, PcrtFrame, PixelFormat,
 };
 use thiserror::Error;
 
@@ -27,6 +27,14 @@ use crate::png_diff::{
     DEFAULT_MAX_MISMATCHES,
 };
 
+/// GS rendering backend selectable via `--backend`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum BackendArg {
+    #[default]
+    Sw,
+    Vulkan,
+}
+
 /// CLI arguments for `ps2-gs-runner`.
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -34,6 +42,14 @@ use crate::png_diff::{
     about = "Replay GS .gsp packet scripts, dump PNGs, emit test ELFs, or diff PCSX2 PNGs"
 )]
 pub struct Cli {
+    /// GS rendering backend (`sw` reference rasterizer or `vulkan` 1.1 headless HW GS).
+    #[arg(long, value_enum, default_value_t = BackendArg::Sw)]
+    pub backend: BackendArg,
+
+    /// Compare `--backend` output against the reference `sw` GS oracle on every `.gsp` input.
+    #[arg(long)]
+    pub diff_sw: bool,
+
     /// Target framebuffer region `FBP,FBW,PSM,W,H` (`FBP` in pages, `FBW` in 64-px units).
     #[arg(long, value_name = "FBP,FBW,PSM,W,H")]
     pub rect: Option<DumpRect>,
@@ -198,6 +214,8 @@ pub enum RunnerError {
     ElfEmit(#[from] ElfEmitError),
     #[error("GS dump replay error: {0}")]
     GsDump(#[from] GsDumpError),
+    #[error("GS backend error: {0}")]
+    Backend(#[from] GsBackendError),
     #[error("PNG comparison error: {0}")]
     PngCompare(#[from] PngDiffError),
     #[error(
@@ -532,10 +550,178 @@ fn run_compare_png(cli: &Cli, ref_path: &std::path::Path) -> Result<(), RunnerEr
     Ok(())
 }
 
-fn run_render_pngs(cli: &Cli) -> Result<(), RunnerError> {
-    if cli.out.is_some() && cli.inputs.len() > 1 {
-        return Err(RunnerError::OutWithMultipleInputs);
+/// Encode a raw RGBA8 buffer (`width * height * 4`) as an RGB or RGBA PNG with nearest-neighbor `scale`.
+pub fn encode_rgba8_png<W: Write>(
+    rgba_buf: &[u8],
+    width: u32,
+    height: u32,
+    rgba: bool,
+    scale: u32,
+    writer: W,
+    label: &str,
+) -> Result<(), RunnerError> {
+    if scale == 0 {
+        return Err(RunnerError::InvalidScale(scale));
     }
+    let out_w = width
+        .checked_mul(scale)
+        .ok_or(RunnerError::InvalidScale(scale))?;
+    let out_h = height
+        .checked_mul(scale)
+        .ok_or(RunnerError::InvalidScale(scale))?;
+
+    let channels = if rgba { 4 } else { 3 };
+    let total = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .and_then(|px| px.checked_mul(channels))
+        .ok_or(RunnerError::InvalidScale(scale))?;
+    let mut pixels = Vec::with_capacity(total);
+    let mut scaled_row = Vec::with_capacity((out_w as usize) * channels);
+
+    for y in 0..(height as usize) {
+        scaled_row.clear();
+        let row_start = y * (width as usize) * 4;
+        for x in 0..(width as usize) {
+            let idx = row_start + x * 4;
+            let r = rgba_buf[idx];
+            let g = rgba_buf[idx + 1];
+            let b = rgba_buf[idx + 2];
+            let a = rgba_buf[idx + 3];
+            for _ in 0..scale {
+                scaled_row.push(r);
+                scaled_row.push(g);
+                scaled_row.push(b);
+                if rgba {
+                    scaled_row.push(a);
+                }
+            }
+        }
+        for _ in 0..scale {
+            pixels.extend_from_slice(&scaled_row);
+        }
+    }
+
+    let mut encoder = png::Encoder::new(writer, out_w, out_h);
+    encoder.set_color(if rgba {
+        png::ColorType::Rgba
+    } else {
+        png::ColorType::Rgb
+    });
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut png_writer = encoder
+        .write_header()
+        .map_err(|source| RunnerError::PngEncode {
+            path: label.to_string(),
+            source,
+        })?;
+    png_writer
+        .write_image_data(&pixels)
+        .map_err(|source| RunnerError::PngEncode {
+            path: label.to_string(),
+            source,
+        })?;
+    Ok(())
+}
+
+/// Convert a flat RGBA8 buffer into an opaque [`RgbImage`].
+pub fn rgba8_to_rgb_image(rgba_buf: &[u8], width: u32, height: u32) -> RgbImage {
+    let total = (width as usize).saturating_mul(height as usize);
+    let mut pixels = Vec::with_capacity(total);
+    for px in rgba_buf.as_chunks::<4>().0.iter().take(total) {
+        pixels.push([px[0], px[1], px[2]]);
+    }
+    RgbImage {
+        width,
+        height,
+        pixels,
+    }
+}
+
+fn create_backend(kind: BackendArg) -> Result<GsBackend, RunnerError> {
+    match kind {
+        BackendArg::Sw => Ok(GsBackend::new_sw()),
+        BackendArg::Vulkan => Ok(GsBackend::new_vulkan()?),
+    }
+}
+
+/// Result of comparing a backend's RGBA8 output against the reference SW GS oracle.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BackendDiffSummary {
+    pub width: u32,
+    pub height: u32,
+    pub total_pixels: usize,
+    pub diff_pixels: usize,
+    pub rgb_diff_pixels: usize,
+    pub alpha_diff_pixels: usize,
+    pub max_channel_delta: u8,
+    pub max_rgb_delta: u8,
+    pub max_alpha_delta: u8,
+}
+
+/// Compare two flat RGBA8 images of identical dimensions (`width * height * 4` bytes).
+pub fn compare_rgba8_buffers(
+    actual: &[u8],
+    expected: &[u8],
+    width: u32,
+    height: u32,
+) -> BackendDiffSummary {
+    let total_pixels = (width as usize).saturating_mul(height as usize);
+    let mut diff_pixels = 0usize;
+    let mut rgb_diff_pixels = 0usize;
+    let mut alpha_diff_pixels = 0usize;
+    let mut max_rgb_delta = 0u8;
+    let mut max_alpha_delta = 0u8;
+
+    for (a, e) in actual
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0.iter())
+        .take(total_pixels)
+    {
+        let dr = a[0].abs_diff(e[0]);
+        let dg = a[1].abs_diff(e[1]);
+        let db = a[2].abs_diff(e[2]);
+        let da = a[3].abs_diff(e[3]);
+        let rgb_d = dr.max(dg).max(db);
+        if rgb_d > 0 {
+            rgb_diff_pixels += 1;
+            max_rgb_delta = max_rgb_delta.max(rgb_d);
+        }
+        if da > 0 {
+            alpha_diff_pixels += 1;
+            max_alpha_delta = max_alpha_delta.max(da);
+        }
+        if rgb_d > 0 || da > 0 {
+            diff_pixels += 1;
+        }
+    }
+
+    BackendDiffSummary {
+        width,
+        height,
+        total_pixels,
+        diff_pixels,
+        rgb_diff_pixels,
+        alpha_diff_pixels,
+        max_channel_delta: max_rgb_delta.max(max_alpha_delta),
+        max_rgb_delta,
+        max_alpha_delta,
+    }
+}
+
+fn run_diff_sw(cli: &Cli) -> Result<(), RunnerError> {
+    if cli.diff_out.is_some() && cli.inputs.len() > 1 {
+        return Err(RunnerError::CompareWithMultipleInputs);
+    }
+    let mut target_backend = create_backend(cli.backend)?;
+    let backend_label = match cli.backend {
+        BackendArg::Sw => "sw",
+        BackendArg::Vulkan => "vulkan",
+    };
+
+    let mut worst_max_delta = 0u8;
+    let mut total_exceeding = 0usize;
 
     for input_path in &cli.inputs {
         let input_str = input_path.display().to_string();
@@ -544,14 +730,116 @@ fn run_render_pngs(cli: &Cli) -> Result<(), RunnerError> {
             source,
         })?;
 
-        let mut gs = GsState::new();
+        let mut sw_gs = GsState::new();
         let surface_hint =
-            execute_gsp_script(&mut gs, &src).map_err(|source| RunnerError::ParseGsp {
+            execute_gsp_script(&mut sw_gs, &src).map_err(|source| RunnerError::ParseGsp {
                 path: input_str.clone(),
                 source,
             })?;
+        let rect = resolve_dump_rect(cli.rect, surface_hint, &sw_gs, &input_str)?;
 
-        let rect = resolve_dump_rect(cli.rect, surface_hint, &gs, &input_str)?;
+        target_backend.reset();
+        let _ = execute_gsp_script_backend(&mut target_backend, &src).map_err(|source| {
+            RunnerError::ParseGsp {
+                path: input_str.clone(),
+                source,
+            }
+        })?;
+
+        let sw_rgba = ps2_gs::readout_sw_surface_rgba8(
+            &sw_gs,
+            rect.bp_blocks,
+            rect.bw,
+            rect.format,
+            rect.width,
+            rect.height,
+        )?;
+        let actual_rgba = target_backend.readout_surface_rgba8(
+            rect.bp_blocks,
+            rect.bw,
+            rect.format,
+            rect.width,
+            rect.height,
+        )?;
+
+        let summary = compare_rgba8_buffers(&actual_rgba, &sw_rgba, rect.width, rect.height);
+        println!(
+            "[{backend_label} vs sw] {input_str} ({}x{}): diff_pixels={}/{} (rgb_diff={}, alpha_diff={}), max_channel_delta={} (rgb={}, alpha={})",
+            summary.width,
+            summary.height,
+            summary.diff_pixels,
+            summary.total_pixels,
+            summary.rgb_diff_pixels,
+            summary.alpha_diff_pixels,
+            summary.max_channel_delta,
+            summary.max_rgb_delta,
+            summary.max_alpha_delta,
+        );
+
+        let actual_rgb = rgba8_to_rgb_image(&actual_rgba, rect.width, rect.height);
+        let sw_rgb = rgba8_to_rgb_image(&sw_rgba, rect.width, rect.height);
+        let rgb_report = compare_rgb_images_with_limit(&actual_rgb, &sw_rgb, cli.max_mismatches)?;
+        if summary.diff_pixels > 0 && rgb_report.pixels_exceeding(0) > 0 {
+            println!("{}", rgb_report.format_summary());
+        }
+        if let Some(diff_path) = &cli.diff_out {
+            ensure_parent_dir(diff_path)?;
+            write_rgb_png(&rgb_report.diff_image, &diff_path.display().to_string())?;
+            println!("wrote diff {}", diff_path.display());
+        }
+
+        if summary.max_channel_delta > cli.tolerance {
+            worst_max_delta = worst_max_delta.max(summary.max_channel_delta);
+            total_exceeding += summary.diff_pixels;
+        }
+    }
+
+    if worst_max_delta > cli.tolerance {
+        return Err(RunnerError::ToleranceExceeded {
+            tolerance: cli.tolerance,
+            max_delta: worst_max_delta,
+            mismatch_pixels: total_exceeding,
+        });
+    }
+    Ok(())
+}
+
+fn run_render_pngs(cli: &Cli) -> Result<(), RunnerError> {
+    if cli.out.is_some() && cli.inputs.len() > 1 {
+        return Err(RunnerError::OutWithMultipleInputs);
+    }
+
+    let mut backend = create_backend(cli.backend)?;
+
+    for input_path in &cli.inputs {
+        let input_str = input_path.display().to_string();
+        let src = fs::read_to_string(input_path).map_err(|source| RunnerError::ReadFile {
+            path: input_str.clone(),
+            source,
+        })?;
+
+        backend.reset();
+        let surface_hint = execute_gsp_script_backend(&mut backend, &src).map_err(|source| {
+            RunnerError::ParseGsp {
+                path: input_str.clone(),
+                source,
+            }
+        })?;
+
+        let rect = if let Some(rect) = cli.rect {
+            rect
+        } else if let Some(hint) = surface_hint {
+            hint.into()
+        } else if let Some(sw) = backend.as_sw() {
+            infer_rect_from_state(sw)
+                .ok_or_else(|| RunnerError::MissingSurface(input_str.clone()))?
+        } else {
+            let mut tmp = GsState::new();
+            let _ = execute_gsp_script(&mut tmp, &src);
+            infer_rect_from_state(&tmp)
+                .ok_or_else(|| RunnerError::MissingSurface(input_str.clone()))?
+        };
+
         let out_path = resolve_output_path(cli, input_path, "png");
         ensure_parent_dir(&out_path)?;
 
@@ -560,9 +848,17 @@ fn run_render_pngs(cli: &Cli) -> Result<(), RunnerError> {
             path: out_str.clone(),
             source,
         })?;
-        encode_framebuffer_png(
-            &gs,
-            rect,
+        let rgba_buf = backend.readout_surface_rgba8(
+            rect.bp_blocks,
+            rect.bw,
+            rect.format,
+            rect.width,
+            rect.height,
+        )?;
+        encode_rgba8_png(
+            &rgba_buf,
+            rect.width,
+            rect.height,
             cli.rgba,
             cli.scale,
             BufWriter::new(file),
@@ -706,11 +1002,12 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
     Ok(())
 }
 
-/// Dispatch CLI execution in render, `--emit-elf`, `--compare-png`, or `--replay-gs` mode.
+/// Dispatch CLI execution in render, `--diff-sw`, `--emit-elf`, `--compare-png`, or `--replay-gs` mode.
 pub fn run_cli(cli: Cli) -> Result<(), RunnerError> {
     let mode_count = usize::from(cli.emit_elf)
         + usize::from(cli.compare_png.is_some())
-        + usize::from(cli.replay_gs.is_some());
+        + usize::from(cli.replay_gs.is_some())
+        + usize::from(cli.diff_sw);
     if mode_count > 1 || (cli.replay_gs.is_some() && !cli.inputs.is_empty()) {
         return Err(RunnerError::ConflictingModes);
     }
@@ -720,6 +1017,8 @@ pub fn run_cli(cli: Cli) -> Result<(), RunnerError> {
         run_emit_elf(&cli)
     } else if let Some(ref_path) = &cli.compare_png {
         run_compare_png(&cli, ref_path)
+    } else if cli.diff_sw {
+        run_diff_sw(&cli)
     } else {
         run_render_pngs(&cli)
     }

@@ -1,0 +1,657 @@
+//! Offscreen Vulkan 1.1 color/depth render targets and host-visible vertex/readback buffers.
+//!
+//! Every newly allocated color target is explicitly zero-cleared to `(0, 0, 0, 0)` and every newly
+//! allocated `D32_SFLOAT` depth target is explicitly cleared to `0.0`, matching zero-initialized
+//! PS2 GS VRAM.
+
+use ash::vk;
+use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+use gpu_allocator::MemoryLocation;
+
+use super::context::VulkanContext;
+use super::VulkanGsError;
+
+/// Offscreen `VK_FORMAT_R8G8B8A8_UNORM` color target corresponding to a PS2 GS `FBP`.
+pub struct ColorTarget {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub allocation: Option<Allocation>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ColorTarget {
+    pub fn new(ctx: &mut VulkanContext, width: u32, height: u32) -> Result<Self, VulkanGsError> {
+        debug_assert!(width > 0 && height > 0);
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        // SAFETY: `ctx.device` is valid and `image_info` specifies valid 2D RGBA8 parameters.
+        let image = unsafe { ctx.device.create_image(&image_info, None) }
+            .map_err(|err| VulkanGsError::VkCall("vkCreateImage(color)", err))?;
+
+        // SAFETY: `image` was just created from `ctx.device`.
+        let reqs = unsafe { ctx.device.get_image_memory_requirements(image) };
+        let alloc = ctx
+            .allocator_mut()?
+            .allocate(&AllocationCreateDesc {
+                name: "ps2_gs_color_target",
+                requirements: reqs,
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+            .map_err(|err| {
+                // SAFETY: Clean up `image` if memory allocation failed.
+                unsafe { ctx.device.destroy_image(image, None) };
+                VulkanGsError::Allocation(err.to_string())
+            })?;
+
+        // SAFETY: `alloc` satisfies `reqs` and remains owned by `ColorTarget` until `destroy()`.
+        if let Err(err) = unsafe {
+            ctx.device
+                .bind_image_memory(image, alloc.memory(), alloc.offset())
+        } {
+            let _ = ctx.allocator_mut().and_then(|a| {
+                a.free(alloc)
+                    .map_err(|e| VulkanGsError::Allocation(e.to_string()))
+            });
+            // SAFETY: Clean up `image` after bind failure.
+            unsafe { ctx.device.destroy_image(image, None) };
+            return Err(VulkanGsError::VkCall("vkBindImageMemory(color)", err));
+        }
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(color_subresource_range());
+        // SAFETY: `image` is bound to valid device memory.
+        let view = match unsafe { ctx.device.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = ctx.allocator_mut().and_then(|a| {
+                    a.free(alloc)
+                        .map_err(|e| VulkanGsError::Allocation(e.to_string()))
+                });
+                // SAFETY: Clean up `image` after view creation failure.
+                unsafe { ctx.device.destroy_image(image, None) };
+                return Err(VulkanGsError::VkCall("vkCreateImageView(color)", err));
+            }
+        };
+
+        let mut target = Self {
+            image,
+            view,
+            allocation: Some(alloc),
+            width,
+            height,
+        };
+        if let Err(err) = target.clear_to_zero(ctx) {
+            target.destroy(ctx);
+            return Err(err);
+        }
+        Ok(target)
+    }
+
+    /// Clear target pixels to `(0, 0, 0, 0)` and leave layout in `COLOR_ATTACHMENT_OPTIMAL`.
+    pub fn clear_to_zero(&self, ctx: &VulkanContext) -> Result<(), VulkanGsError> {
+        let range = color_subresource_range();
+        let clear = vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 0.0],
+        };
+        ctx.submit_and_wait(|device, cmd| {
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            // SAFETY: `self.image` is in `TRANSFER_DST_OPTIMAL` with `TRANSFER_DST` usage.
+            unsafe {
+                device.cmd_clear_color_image(
+                    cmd,
+                    self.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            );
+            Ok(())
+        })
+    }
+
+    /// Preserve existing pixels when growing the target to `(new_w, new_h)`.
+    pub fn copy_into(&self, ctx: &VulkanContext, dst: &ColorTarget) -> Result<(), VulkanGsError> {
+        let copy_w = self.width.min(dst.width);
+        let copy_h = self.height.min(dst.height);
+        ctx.submit_and_wait(|device, cmd| {
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            cmd_image_barrier(
+                device,
+                cmd,
+                dst.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::ImageCopy::default()
+                .src_subresource(color_subresource_layers())
+                .dst_subresource(color_subresource_layers())
+                .extent(vk::Extent3D {
+                    width: copy_w,
+                    height: copy_h,
+                    depth: 1,
+                });
+            // SAFETY: Both images are in matching transfer layouts and `copy_w`/`copy_h` are in bounds.
+            unsafe {
+                device.cmd_copy_image(
+                    cmd,
+                    self.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                dst.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            );
+            Ok(())
+        })
+    }
+
+    pub fn destroy(&mut self, ctx: &mut VulkanContext) {
+        // SAFETY: Caller ensures GPU is idle (`submit_and_wait` or `device_wait_idle`) before
+        // destroying views, images, and freeing backing memory.
+        unsafe {
+            ctx.device.destroy_image_view(self.view, None);
+            ctx.device.destroy_image(self.image, None);
+        }
+        if let Some(alloc) = self.allocation.take() {
+            if let Ok(allocator) = ctx.allocator_mut() {
+                let _ = allocator.free(alloc);
+            }
+        }
+    }
+}
+
+/// Offscreen `VK_FORMAT_D32_SFLOAT` depth target corresponding to a PS2 GS `ZBP`.
+pub struct DepthTarget {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub allocation: Option<Allocation>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DepthTarget {
+    pub fn new(ctx: &mut VulkanContext, width: u32, height: u32) -> Result<Self, VulkanGsError> {
+        debug_assert!(width > 0 && height > 0);
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::D32_SFLOAT)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        // SAFETY: `ctx.device` is valid and `D32_SFLOAT` is mandated by Vulkan 1.1 for depth targets.
+        let image = unsafe { ctx.device.create_image(&image_info, None) }
+            .map_err(|err| VulkanGsError::VkCall("vkCreateImage(depth)", err))?;
+
+        // SAFETY: `image` was created from `ctx.device`.
+        let reqs = unsafe { ctx.device.get_image_memory_requirements(image) };
+        let alloc = ctx
+            .allocator_mut()?
+            .allocate(&AllocationCreateDesc {
+                name: "ps2_gs_depth_target",
+                requirements: reqs,
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+            .map_err(|err| {
+                // SAFETY: Clean up `image` on allocation failure.
+                unsafe { ctx.device.destroy_image(image, None) };
+                VulkanGsError::Allocation(err.to_string())
+            })?;
+
+        // SAFETY: `alloc` satisfies `reqs` and remains alive until `destroy()`.
+        if let Err(err) = unsafe {
+            ctx.device
+                .bind_image_memory(image, alloc.memory(), alloc.offset())
+        } {
+            let _ = ctx.allocator_mut().and_then(|a| {
+                a.free(alloc)
+                    .map_err(|e| VulkanGsError::Allocation(e.to_string()))
+            });
+            // SAFETY: Clean up `image` after bind failure.
+            unsafe { ctx.device.destroy_image(image, None) };
+            return Err(VulkanGsError::VkCall("vkBindImageMemory(depth)", err));
+        }
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::D32_SFLOAT)
+            .subresource_range(depth_subresource_range());
+        // SAFETY: `image` is bound to valid device memory.
+        let view = match unsafe { ctx.device.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = ctx.allocator_mut().and_then(|a| {
+                    a.free(alloc)
+                        .map_err(|e| VulkanGsError::Allocation(e.to_string()))
+                });
+                // SAFETY: Clean up `image` after view creation failure.
+                unsafe { ctx.device.destroy_image(image, None) };
+                return Err(VulkanGsError::VkCall("vkCreateImageView(depth)", err));
+            }
+        };
+
+        let mut target = Self {
+            image,
+            view,
+            allocation: Some(alloc),
+            width,
+            height,
+        };
+        if let Err(err) = target.clear_to_zero(ctx) {
+            target.destroy(ctx);
+            return Err(err);
+        }
+        Ok(target)
+    }
+
+    /// Clear `D32_SFLOAT` depth buffer to `0.0` (PS2 reversed-Z far value) and transition to
+    /// `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
+    pub fn clear_to_zero(&self, ctx: &VulkanContext) -> Result<(), VulkanGsError> {
+        let range = depth_subresource_range();
+        let clear = vk::ClearDepthStencilValue {
+            depth: 0.0,
+            stencil: 0,
+        };
+        ctx.submit_and_wait(|device, cmd| {
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            // SAFETY: `self.image` is in `TRANSFER_DST_OPTIMAL` with `TRANSFER_DST` usage.
+            unsafe {
+                device.cmd_clear_depth_stencil_image(
+                    cmd,
+                    self.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            );
+            Ok(())
+        })
+    }
+
+    /// Preserve existing depth values when growing the target to `(new_w, new_h)`.
+    pub fn copy_into(&self, ctx: &VulkanContext, dst: &DepthTarget) -> Result<(), VulkanGsError> {
+        let copy_w = self.width.min(dst.width);
+        let copy_h = self.height.min(dst.height);
+        ctx.submit_and_wait(|device, cmd| {
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            cmd_image_barrier(
+                device,
+                cmd,
+                dst.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::ImageCopy::default()
+                .src_subresource(depth_subresource_layers())
+                .dst_subresource(depth_subresource_layers())
+                .extent(vk::Extent3D {
+                    width: copy_w,
+                    height: copy_h,
+                    depth: 1,
+                });
+            // SAFETY: Both depth images are in transfer layouts and `copy_w`/`copy_h` are in bounds.
+            unsafe {
+                device.cmd_copy_image(
+                    cmd,
+                    self.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                dst.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            );
+            Ok(())
+        })
+    }
+
+    pub fn destroy(&mut self, ctx: &mut VulkanContext) {
+        // SAFETY: GPU is idle before destroying depth view/image and freeing backing allocation.
+        unsafe {
+            ctx.device.destroy_image_view(self.view, None);
+            ctx.device.destroy_image(self.image, None);
+        }
+        if let Some(alloc) = self.allocation.take() {
+            if let Ok(allocator) = ctx.allocator_mut() {
+                let _ = allocator.free(alloc);
+            }
+        }
+    }
+}
+
+/// Host-visible Vulkan buffer for vertex upload (`CpuToGpu`) or RGBA8 readback (`GpuToCpu`).
+pub struct GpuBuffer {
+    pub buffer: vk::Buffer,
+    pub allocation: Option<Allocation>,
+    pub size_bytes: u64,
+}
+
+impl GpuBuffer {
+    pub fn new(
+        ctx: &mut VulkanContext,
+        name: &'static str,
+        size_bytes: u64,
+        usage: vk::BufferUsageFlags,
+        location: MemoryLocation,
+    ) -> Result<Self, VulkanGsError> {
+        let size = size_bytes.max(256);
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: `ctx.device` is valid and `size > 0`.
+        let buffer = unsafe { ctx.device.create_buffer(&info, None) }
+            .map_err(|err| VulkanGsError::VkCall("vkCreateBuffer", err))?;
+
+        // SAFETY: `buffer` was created from `ctx.device`.
+        let reqs = unsafe { ctx.device.get_buffer_memory_requirements(buffer) };
+        let alloc = ctx
+            .allocator_mut()?
+            .allocate(&AllocationCreateDesc {
+                name,
+                requirements: reqs,
+                location,
+                linear: true,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+            .map_err(|err| {
+                // SAFETY: Clean up `buffer` on allocation failure.
+                unsafe { ctx.device.destroy_buffer(buffer, None) };
+                VulkanGsError::Allocation(err.to_string())
+            })?;
+
+        // SAFETY: `alloc` satisfies `reqs` and remains alive until `destroy()`.
+        if let Err(err) = unsafe {
+            ctx.device
+                .bind_buffer_memory(buffer, alloc.memory(), alloc.offset())
+        } {
+            let _ = ctx.allocator_mut().and_then(|a| {
+                a.free(alloc)
+                    .map_err(|e| VulkanGsError::Allocation(e.to_string()))
+            });
+            // SAFETY: Clean up `buffer` after bind failure.
+            unsafe { ctx.device.destroy_buffer(buffer, None) };
+            return Err(VulkanGsError::VkCall("vkBindBufferMemory", err));
+        }
+
+        Ok(Self {
+            buffer,
+            allocation: Some(alloc),
+            size_bytes: size,
+        })
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), VulkanGsError> {
+        let alloc = self
+            .allocation
+            .as_mut()
+            .ok_or_else(|| VulkanGsError::Allocation("buffer allocation missing".to_owned()))?;
+        let slice = alloc
+            .mapped_slice_mut()
+            .ok_or_else(|| VulkanGsError::Allocation("buffer is not host-mapped".to_owned()))?;
+        if bytes.len() > slice.len() {
+            return Err(VulkanGsError::Allocation(format!(
+                "buffer write overflow ({} > {})",
+                bytes.len(),
+                slice.len()
+            )));
+        }
+        slice[..bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn read_bytes(&self, len: usize) -> Result<&[u8], VulkanGsError> {
+        let alloc = self
+            .allocation
+            .as_ref()
+            .ok_or_else(|| VulkanGsError::Allocation("buffer allocation missing".to_owned()))?;
+        let slice = alloc
+            .mapped_slice()
+            .ok_or_else(|| VulkanGsError::Allocation("buffer is not host-mapped".to_owned()))?;
+        if len > slice.len() {
+            return Err(VulkanGsError::Allocation(format!(
+                "buffer read overflow ({len} > {})",
+                slice.len()
+            )));
+        }
+        Ok(&slice[..len])
+    }
+
+    pub fn destroy(&mut self, ctx: &mut VulkanContext) {
+        // SAFETY: GPU is idle before destroying `buffer` and freeing its allocation.
+        unsafe {
+            ctx.device.destroy_buffer(self.buffer, None);
+        }
+        if let Some(alloc) = self.allocation.take() {
+            if let Ok(allocator) = ctx.allocator_mut() {
+                let _ = allocator.free(alloc);
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn color_subresource_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .base_mip_level(0)
+        .level_count(1)
+        .base_array_layer(0)
+        .layer_count(1)
+}
+
+#[inline]
+pub fn depth_subresource_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::DEPTH)
+        .base_mip_level(0)
+        .level_count(1)
+        .base_array_layer(0)
+        .layer_count(1)
+}
+
+#[inline]
+pub fn color_subresource_layers() -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .mip_level(0)
+        .base_array_layer(0)
+        .layer_count(1)
+}
+
+#[inline]
+pub fn depth_subresource_layers() -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::DEPTH)
+        .mip_level(0)
+        .base_array_layer(0)
+        .layer_count(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_image_barrier(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    src_access: vk::AccessFlags,
+    dst_access: vk::AccessFlags,
+    src_stage: vk::PipelineStageFlags,
+    dst_stage: vk::PipelineStageFlags,
+) {
+    let barrier = vk::ImageMemoryBarrier::default()
+        .src_access_mask(src_access)
+        .dst_access_mask(dst_access)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect)
+                .base_mip_level(0)
+                .level_count(1)
+                .base_array_layer(0)
+                .layer_count(1),
+        );
+    // SAFETY: `cmd` is in recording state and `image` belongs to `device`.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            src_stage,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
+    }
+}

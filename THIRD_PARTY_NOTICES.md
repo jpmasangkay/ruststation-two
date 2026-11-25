@@ -297,3 +297,16 @@ the express written permission of its copyright owner.
   - `dynasm` / `dynasmrt` (`5.1.0`): **Mozilla Public License 2.0 (`MPL-2.0`)** — weak file-level copyleft, non-GPL/non-AGPL; upstream source repository at <https://github.com/CensoredUsername/dynasm-rs>.
   - `rustc-hash` (`2.1.3`), `smallvec` (`1.16.5`), `memmap2` (`0.9.12`), `fnv` (`1.0.7`), `libc` (`0.2.191`), `windows-sys` (`0.61.2`): `MIT OR Apache-2.0` (`Apache-2.0 / MIT`).
   - `byteorder` (`1.5.0`): `Unlicense OR MIT`.
+
+---
+
+## Vulkan 1.1 Hardware GS Crates (`crates/ps2-gs`, opt-in `vulkan` feature)
+
+- **Usage**: Scoped strictly behind the opt-in `vulkan` Cargo feature in `crates/ps2-gs` (default GPU-less builds carry zero Vulkan dependencies and zero `unsafe` in `ps2-gs`):
+  - `ash` (`0.38`, `ash-rs/ash`): Raw Vulkan 1.1 FFI bindings with dynamic runtime loader (`libloading`), allowing graceful fallback to the reference SW GS when no Vulkan 1.1 ICD is installed.
+  - `gpu-allocator` (`0.28`, `Traverse-Research/gpu-allocator`, `default-features = false`, `features = ["std", "vulkan"]`): Pure-Rust TLSF GPU memory sub-allocator for Vulkan device/host buffers and offscreen render targets.
+  - `naga` (`30.0`, `gfx-rs/wgpu`, `default-features = false`, `features = ["wgsl-in", "spv-out"]`): Pure-Rust WGSL -> SPIR-V shader compiler (zero C++/CMake/`shaderc` toolchain dependencies).
+- **Licenses**:
+  - `ash` (`0.38`): `MIT OR Apache-2.0`.
+  - `gpu-allocator` (`0.28`): `MIT OR Apache-2.0`.
+  - `naga` (`30.0`): `MIT OR Apache-2.0`.

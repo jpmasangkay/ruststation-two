@@ -5,8 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+vulkan = ["dep:ash", "dep:gpu-allocator", "dep:naga", "dep:rustc-hash"]
+
 [dependencies]
+ash = { workspace = true, optional = true }
 bitflags.workspace = true
+bytemuck.workspace = true
+gpu-allocator = { workspace = true, optional = true }
+naga = { workspace = true, optional = true }
 ps2-common = { path = "../ps2-common" }
+rustc-hash = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true

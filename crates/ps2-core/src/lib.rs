@@ -10,6 +10,7 @@ pub mod elf;
 pub mod gif;
 pub mod iop;
 pub mod mmu;
+pub mod mtgs;
 pub mod mtvu;
 pub mod scheduler;
 pub mod vif;
