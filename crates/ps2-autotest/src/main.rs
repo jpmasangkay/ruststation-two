@@ -1198,12 +1198,13 @@ fn format_mtvu_stats_lines(st: &MtvuStats) -> String {
     let wait_ms = (st.sync_wait_ns as f64) / 1_000_000.0;
     let vt = st.vu1_telemetry;
     format!(
-        "MTVU: cmds={} | xgkicks={} (path1_qwc={}) | path2={} | syncs={} (wait={wait_ms:.3} ms) [vu1_mem={}, vif1_reg={}, cfc2={}, d1_rb={}, gif={}, gs={}, vif1_ctrl={}, vblank={}, explicit={}] | vu1_cyc={} (cap_hits={})\nMTVU-VU1-JIT: vu1_progs={} | hash_hits={} recompiles={} | vu1_jit_cyc={} vu1_interp_cyc={} | vu1_flags={}/{}",
+        "MTVU: cmds={} | xgkicks={} (path1_qwc={}) | path2={} | syncs={} (skipped_idle={}, wait={wait_ms:.3} ms) [vu1_mem={}, vif1_reg={}, cfc2={}, d1_rb={}, gif={}, gs={}, vif1_ctrl={}, vblank={}, explicit={}] | vu1_cyc={} (cap_hits={})\nMTVU-VU1-JIT: vu1_progs={} | hash_hits={} recompiles={} | vu1_jit_cyc={} vu1_interp_cyc={} | vu1_flags={}/{}",
         st.cmds_pushed,
         st.xgkicks_sent,
         st.path1_qwc_sent,
         st.path2_packets_sent,
         st.sync_total,
+        st.syncs_skipped_idle,
         st.sync_vu1_mem_read,
         st.sync_vif1_reg_read,
         st.sync_cfc2_vpu_stat,

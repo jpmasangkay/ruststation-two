@@ -1210,6 +1210,11 @@ impl Bus {
         self.mtvu.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn mtvu_ref(&self) -> Option<&MtvuHandle> {
+        self.mtvu.as_ref()
+    }
+
     /// Return current cumulative `MTVU` statistics (if attached). Call [`Self::sync_mtvu`] first
     /// to ensure Thread 2's latest `VU1` counters and `VuRunnerTelemetry` are reflected.
     #[inline]
@@ -1235,11 +1240,13 @@ impl Bus {
         Some(stats)
     }
 
-    /// Synchronize `MTVU` before an EE `CFC2` read of `VPU-STAT` (`$29`).
+    /// Synchronize `MTVU` before an EE `CFC2` read of `VPU-STAT` (`$29`), skipping the hard SPSC
+    /// round-trip when Thread 2 is provably idle with an up-to-date Thread-1 snapshot (while
+    /// keeping `take_vif1_irq()` active).
     #[inline]
     pub fn sync_mtvu_for_cfc2(&mut self, reg: usize) {
         if (reg & 0x1F) == 29 && self.mtvu.is_some() {
-            self.sync_mtvu_reason(MtvuSyncReason::Cfc2VpuStat);
+            self.sync_mtvu_unless_idle(MtvuSyncReason::Cfc2VpuStat);
         }
     }
 
@@ -1410,6 +1417,25 @@ impl Bus {
         }
         if !self.dmac_tick_scheduled && self.dmac.is_channel_active(dmac::dmac_ch::VIF1) {
             self.schedule_dmac_tick_if_needed();
+        }
+    }
+
+    /// Skip a hard `MTVU` sync on read-only status polls (`VIF1` register reads, `CFC2 $29`
+    /// `VPU-STAT`) whenever Thread 1's snapshot is already provably synchronized and Thread 2 was
+    /// completely idle, while always keeping `take_vif1_irq()` forwarding active.
+    #[inline]
+    fn sync_mtvu_unless_idle(&mut self, reason: MtvuSyncReason) {
+        let skip = match self.mtvu.as_mut() {
+            Some(mtvu) => {
+                if mtvu.take_vif1_irq() {
+                    self.intc.raise_irq(IntcFlags::VIF1);
+                }
+                mtvu.can_skip_idle_sync()
+            }
+            None => true,
+        };
+        if !skip {
+            self.sync_mtvu_reason(reason);
         }
     }
 
@@ -3403,7 +3429,7 @@ impl Bus {
             0x1000_3800..=0x1000_39FF => self.vif0.read32(paddr),
             0x1000_3C00..=0x1000_3DFF => {
                 if self.mtvu.is_some() {
-                    self.sync_mtvu_reason(MtvuSyncReason::Vif1RegRead);
+                    self.sync_mtvu_unless_idle(MtvuSyncReason::Vif1RegRead);
                 }
                 self.vif1.read32(paddr)
             }

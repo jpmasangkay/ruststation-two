@@ -130,6 +130,7 @@ pub struct MtvuStats {
     pub sync_vif1_ctrl: u64,
     pub sync_vblank: u64,
     pub sync_explicit: u64,
+    pub syncs_skipped_idle: u64,
     pub sync_wait_ns: u64,
     pub vu1_cycles_run: u64,
     pub vu1_kick_cap_hits: u64,
@@ -160,6 +161,8 @@ pub struct MtvuSnapshot {
     pub vu1_cycles_run: u64,
     pub vu1_kick_cap_hits: u64,
     pub vu1_telemetry: VuRunnerTelemetry,
+    pub staged_words_empty: bool,
+    pub path1_active: bool,
 }
 
 impl MtvuSnapshot {
@@ -176,6 +179,8 @@ impl MtvuSnapshot {
             vu1_cycles_run: 0,
             vu1_kick_cap_hits: 0,
             vu1_telemetry: VuRunnerTelemetry::default(),
+            staged_words_empty: true,
+            path1_active: false,
         })
     }
 }
@@ -814,6 +819,8 @@ impl MtvuWorkerState {
         dst.vu1_cycles_run = self.vu1_cycles_run;
         dst.vu1_kick_cap_hits = self.vu1_kick_cap_hits;
         dst.vu1_telemetry = vu_runner.vu1_telemetry();
+        dst.staged_words_empty = self.staged_words.is_empty();
+        dst.path1_active = self.path1.is_active();
     }
 }
 
@@ -1015,6 +1022,12 @@ pub struct MtvuHandle {
     /// Single pre-allocated recycled snapshot buffer (zero allocations per `sync_mtvu`).
     recycle_snapshot: Option<Box<MtvuSnapshot>>,
     submitted_work_seq: u64,
+    /// `submitted_work_seq` mirrored back to Thread 1 on the most recent `Sync` (or `spawn`).
+    last_synced_work_seq: u64,
+    /// `true` when Thread 2 was completely idle/halted (not running `VU1`, `VIF1` idle/unstalled/
+    /// not waiting on `GIF`, no staged words, no active `PATH1` kick) at `last_synced_work_seq`.
+    /// Cleared immediately on every non-`Sync`/`Shutdown` command push.
+    idle_at_last_sync: bool,
     next_sync_seq: u64,
     /// `true` while draining an active `PATH1` (`XGKICK`) burst from `gif_rx`.
     in_path1_burst: bool,
@@ -1136,6 +1149,8 @@ impl MtvuHandle {
             shutdown_requested: CachePadded::new(AtomicBool::new(false)),
         });
 
+        let initial_idle =
+            !init.vu1.running && init.vif1.is_idle() && !init.vif1.is_waiting_on_gif();
         let thread_shared = Arc::clone(&shared);
         let join_handle = thread::Builder::new()
             .name("ps2-mtvu".to_owned())
@@ -1153,6 +1168,8 @@ impl MtvuHandle {
             join_handle: Some(join_handle),
             recycle_snapshot: Some(MtvuSnapshot::new_zeroed()),
             submitted_work_seq: 0,
+            last_synced_work_seq: 0,
+            idle_at_last_sync: initial_idle,
             next_sync_seq: 1,
             in_path1_burst: false,
             in_path2_burst: false,
@@ -1178,7 +1195,31 @@ impl MtvuHandle {
 
     #[inline(always)]
     pub fn take_vif1_irq(&self) -> bool {
+        if !self.shared.vif1_irq_pending.load(Ordering::Acquire) {
+            return false;
+        }
         self.shared.vif1_irq_pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// Return `true` iff Thread 1's local `vif1`/`vu1` snapshot is provably up to date and
+    /// Thread 2 is completely idle (zero commands submitted since `last_synced_work_seq`, worker
+    /// halted/idle/unstalled with no `VGW` wait, staged words, or active `PATH1` kick, and
+    /// `MtvuGifRing` empty). Increments `stats.syncs_skipped_idle` when returning `true`.
+    #[inline]
+    pub fn can_skip_idle_sync(&mut self) -> bool {
+        let can_skip = self.idle_at_last_sync
+            && self.submitted_work_seq == self.last_synced_work_seq
+            && self.gif_rx.is_empty()
+            && !self.in_path1_burst
+            && !self.in_path2_burst;
+        if can_skip {
+            debug_assert_eq!(
+                self.shared.completed_work_seq.load(Ordering::Acquire),
+                self.last_synced_work_seq
+            );
+            self.stats.syncs_skipped_idle = self.stats.syncs_skipped_idle.saturating_add(1);
+        }
+        can_skip
     }
 
     /// Publish Thread 1's `GifUnit` pause / `PATH3` / `IMT` status bits to Thread 2's `MtvuGifSink`.
@@ -1199,6 +1240,7 @@ impl MtvuHandle {
     #[inline]
     fn next_work_seq(&mut self) -> u64 {
         self.submitted_work_seq = self.submitted_work_seq.wrapping_add(1);
+        self.idle_at_last_sync = false;
         self.stats.cmds_pushed = self.stats.cmds_pushed.saturating_add(1);
         self.submitted_work_seq
     }
@@ -1237,6 +1279,9 @@ impl MtvuHandle {
         _wake_burst: bool,
         mut pump_gif: impl FnMut(&mut Self),
     ) -> bool {
+        if !matches!(cmd, MtvuCmd::Sync { .. } | MtvuCmd::Shutdown) {
+            self.idle_at_last_sync = false;
+        }
         let mut pending = cmd;
         let mut spins = 0u32;
         loop {
@@ -1497,7 +1542,14 @@ impl MtvuHandle {
                     self.stats.vu1_cycles_run = snap.vu1_cycles_run;
                     self.stats.vu1_kick_cap_hits = snap.vu1_kick_cap_hits;
                     self.stats.vu1_telemetry = snap.vu1_telemetry;
+                    let worker_idle = !snap.vu1.running
+                        && snap.vif1.is_idle()
+                        && !snap.vif1.is_waiting_on_gif()
+                        && snap.staged_words_empty
+                        && !snap.path1_active;
                     apply(&snap);
+                    self.last_synced_work_seq = self.submitted_work_seq;
+                    self.idle_at_last_sync = worker_idle;
                     self.recycle_snapshot = Some(snap);
                     break;
                 }
@@ -2325,5 +2377,86 @@ mod tests {
         thread::sleep(std::time::Duration::from_millis(5));
         // Abrupt drop MUST wake and exit Thread 2 immediately without hanging!
         drop(handle);
+    }
+
+    #[test]
+    fn mtvu_can_skip_idle_sync_skips_idle_polls_and_resyncs_immediately_on_new_work() {
+        let mut bus = Bus::new();
+        bus.attach_mtvu(|| VuInterpreterRunner)
+            .expect("attach mtvu");
+
+        // Initially idle: repeated `VIF1_STAT` and `CFC2 $29` polls must skip hard SPSC syncs.
+        for _ in 0..10 {
+            let stat = bus.read32(0x1000_3C00);
+            assert_eq!(stat & 0x3, 0);
+            bus.sync_mtvu_for_cfc2(29);
+        }
+        let st0 = bus.mtvu_stats().expect("mtvu stats");
+        assert_eq!(st0.sync_total, 0);
+        assert_eq!(st0.syncs_skipped_idle, 20);
+
+        // Push new `VIF1` work (`MARK = 0x1234` via FIFO `0x1000_5000`: 1-word VIFcode `0x0700_1234`).
+        bus.write32(0x1000_5000, 0x0700_1234);
+        // Next `VIF1_MARK` read MUST perform a real sync and observe `0x1234`.
+        let mark = bus.read32(0x1000_3C30);
+        assert_eq!(mark, 0x0000_1234);
+        let st1 = bus.mtvu_stats().expect("mtvu stats");
+        assert_eq!(st1.sync_total, 1);
+        assert_eq!(st1.sync_vif1_reg_read, 1);
+
+        // Subsequent idle polls immediately resume skipping syncs.
+        for _ in 0..5 {
+            assert_eq!(bus.read32(0x1000_3C30), 0x0000_1234);
+            bus.sync_mtvu_for_cfc2(29);
+        }
+        let st2 = bus.mtvu_stats().expect("mtvu stats");
+        assert_eq!(st2.sync_total, 1);
+        assert_eq!(st2.syncs_skipped_idle, 30);
+
+        // Verify `take_vif1_irq()` remains active even when `can_skip_idle_sync()` takes the fast path.
+        bus.mtvu_ref()
+            .expect("mtvu")
+            .shared
+            .vif1_irq_pending
+            .store(true, Ordering::Release);
+        let _ = bus.read32(0x1000_3C00);
+        assert_ne!(
+            bus.intc.read_stat() & IntcFlags::VIF1.bits(),
+            0,
+            "take_vif1_irq() must fire on idle fast path"
+        );
+        bus.intc.write_stat(IntcFlags::VIF1.bits());
+        assert_eq!(bus.mtvu_stats().expect("mtvu").sync_total, 1);
+        assert_eq!(bus.mtvu_stats().expect("mtvu").syncs_skipped_idle, 31);
+
+        // Push a VIF1 `NOP` with `IRQ` bit 31 set (`0x8000_0000`) followed by a second `NOP`
+        // (`0x0000_0000`) -> raises `INT` (bit 11) + `VIS` stall (bit 10) + `IntcFlags::VIF1`.
+        bus.write32(0x1000_5000, 0x8000_0000);
+        bus.write32(0x1000_5000, 0x0000_0000);
+        let stat_irq = bus.read32(0x1000_3C00);
+        assert_ne!(stat_irq & (1 << 10), 0, "VIS stall bit must be visible");
+        assert_ne!(stat_irq & (1 << 11), 0, "INT flag bit must be visible");
+        assert_ne!(
+            bus.intc.read_stat() & IntcFlags::VIF1.bits(),
+            0,
+            "VIF1 IRQ must be forwarded to INTC"
+        );
+        // Because `VIF1` is stalled (`VIS == 1`), `idle_at_last_sync` is `false`: reading `VIF1_STAT`
+        // again must NOT skip sync!
+        let _ = bus.read32(0x1000_3C00);
+        let st3 = bus.mtvu_stats().expect("mtvu stats");
+        assert_eq!(st3.sync_total, 3);
+        assert_eq!(st3.syncs_skipped_idle, 31);
+
+        // Clear `VIS` stall (`FBRST.STC = 1 << 3` at `0x1000_3C10`), sync once, then confirm idle
+        // polls skip again.
+        bus.write32(0x1000_3C10, 1 << 3);
+        let stat_clear = bus.read32(0x1000_3C00);
+        assert_eq!(stat_clear & (1 << 10), 0);
+        let _ = bus.read32(0x1000_3C00);
+        let st4 = bus.mtvu_stats().expect("mtvu stats");
+        assert_eq!(st4.syncs_skipped_idle, 32);
+
+        let _ = bus.detach_mtvu();
     }
 }
