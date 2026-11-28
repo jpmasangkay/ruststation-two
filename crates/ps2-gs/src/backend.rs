@@ -37,6 +37,71 @@ pub enum CpuReadbackReason {
     SurfaceReadout,
 }
 
+/// Primary fast-path rejection reason causing a `CpuReadbackReason::TexInRtCrossFmt` readback
+/// (mutually exclusive per resolved `ColorTarget`; sums to `CpuReadbackBreakdown::tex_in_rt`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TexInRtReason {
+    /// Texture format or render-target format is not `PSMCT32`.
+    FmtMismatch,
+    /// Texture base pointer `TBP` is not `8 KiB` page-aligned (`(tbp & 31) != 0`).
+    SubpageTbp,
+    /// Overlapping dirty pages belong to a sibling `ColorTarget` whose `FBP != TBP / 32`.
+    DifferentFbp,
+    /// Render target buffer width `FBW` does not match texture buffer width `TBW`.
+    BwMismatch,
+    /// Declared power-of-two texture dimensions exceed the GPU `ColorTarget` dimensions.
+    DimExceedsRt,
+    /// `level_mask` includes pages not currently GPU-owned by `ColorTarget(FBP)`.
+    PartialOwner,
+}
+
+/// Per-reason breakdown summing to `CpuReadbackBreakdown::tex_in_rt`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TexInRtBreakdown {
+    pub fmt_mismatch: u64,
+    pub subpage_tbp: u64,
+    pub different_fbp: u64,
+    pub bw_mismatch: u64,
+    pub dim_exceeds_rt: u64,
+    pub partial_owner: u64,
+}
+
+impl TexInRtBreakdown {
+    #[inline]
+    pub fn record(&mut self, reason: TexInRtReason) {
+        match reason {
+            TexInRtReason::FmtMismatch => {
+                self.fmt_mismatch = self.fmt_mismatch.saturating_add(1);
+            }
+            TexInRtReason::SubpageTbp => {
+                self.subpage_tbp = self.subpage_tbp.saturating_add(1);
+            }
+            TexInRtReason::DifferentFbp => {
+                self.different_fbp = self.different_fbp.saturating_add(1);
+            }
+            TexInRtReason::BwMismatch => {
+                self.bw_mismatch = self.bw_mismatch.saturating_add(1);
+            }
+            TexInRtReason::DimExceedsRt => {
+                self.dim_exceeds_rt = self.dim_exceeds_rt.saturating_add(1);
+            }
+            TexInRtReason::PartialOwner => {
+                self.partial_owner = self.partial_owner.saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn total(self) -> u64 {
+        self.fmt_mismatch
+            + self.subpage_tbp
+            + self.different_fbp
+            + self.bw_mismatch
+            + self.dim_exceeds_rt
+            + self.partial_owner
+    }
+}
+
 /// Per-reason mutually-exclusive counts summing to `GsBackendTelemetry::exact_feedback_draws_total`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExactFeedbackBreakdown {
@@ -150,6 +215,7 @@ pub struct GsBackendTelemetry {
     pub channel_shuffles_folded: u64,
     pub cpu_rt_readbacks: u64,
     pub cpu_rb_reasons: CpuReadbackBreakdown,
+    pub tex_in_rt_reasons: TexInRtBreakdown,
     pub pipelines_compiled: u64,
     pub pipeline_cache_loaded_from_disk: bool,
     pub pipeline_cache_loaded_bytes: usize,

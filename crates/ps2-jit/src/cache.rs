@@ -111,14 +111,23 @@ struct IncomingLink {
     patch_rx: usize,
 }
 
+/// Hard cap on distinct 4 KB guest pages tracked in `CodeCache`'s diagnostic invalidation histogram.
+const MAX_INV_HIST_PAGES: usize = 4096;
+
 /// Runtime telemetry counters for [`CodeCache`] and `EeJit`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct JitStats {
     pub blocks_compiled: u64,
     pub blocks_executed: u64,
     pub smc_invalidations: u64,
+    /// Fastmem inline 256-byte SMC store hits that invalidated >= 1 compiled block.
+    pub smc_fastmem_inv: u64,
+    /// Bus/DMAC 4 KB dirty-page drains that invalidated >= 1 compiled block.
+    pub smc_bus_dmac_inv: u64,
     pub icache_invalidations: u64,
     pub tlb_invalidations: u64,
+    /// Hot-MMIO VEH slow-path promotions (`VEH_PROMOTE_THRESHOLD`) that invalidated 1 block.
+    pub veh_promote_inv: u64,
     pub cache_resets: u64,
     pub bytes_emitted: u64,
     pub links_patched: u64,
@@ -286,6 +295,9 @@ pub struct CodeCache {
     outgoing_links: FxHashMap<u32, SmallVec<[LinkSite; 2]>>,
     /// Currently patched incoming links keyed by `target_pc` (for O(deg) unlinking on SMC/invalidation).
     incoming_links: FxHashMap<u32, SmallVec<[IncomingLink; 4]>>,
+    /// Bounded diagnostic histogram mapping guest 4 KB page base (`addr & !0xFFF`) -> invalidation
+    /// count across `smc_fastmem`, `smc_bus_dmac`, and `veh_promote` events.
+    inv_page_counts: FxHashMap<u32, u64>,
     /// Compilation and invalidation telemetry.
     pub stats: JitStats,
 }
@@ -310,8 +322,48 @@ impl CodeCache {
             fault_site_origins: FxHashMap::default(),
             outgoing_links: FxHashMap::default(),
             incoming_links: FxHashMap::default(),
+            inv_page_counts: FxHashMap::default(),
             stats: JitStats::default(),
         }
+    }
+
+    #[inline]
+    fn record_inv_page(&mut self, addr: u32) {
+        let page_base = addr & !0xFFF;
+        if let Some(cnt) = self.inv_page_counts.get_mut(&page_base) {
+            *cnt = cnt.saturating_add(1);
+        } else if self.inv_page_counts.len() < MAX_INV_HIST_PAGES {
+            self.inv_page_counts.insert(page_base, 1);
+        }
+    }
+
+    /// Clear the diagnostic 4 KB guest-page invalidation histogram (e.g. at a steady-state window
+    /// boundary; does not affect JIT execution or compiled blocks).
+    pub fn reset_invalidation_histogram(&mut self) {
+        self.inv_page_counts.clear();
+    }
+
+    /// Return the top-8 most frequently invalidated 4 KB guest address ranges `(page_base, count)`,
+    /// sorted descending by count (ascending by `page_base` on ties), zero-padded when fewer than 8.
+    #[must_use]
+    pub fn top_invalidation_ranges(&self) -> [(u32, u64); 8] {
+        let mut top = [(0u32, 0u64); 8];
+        for (&page_base, &count) in &self.inv_page_counts {
+            if count == 0 {
+                continue;
+            }
+            for i in 0..8 {
+                let (cur_addr, cur_cnt) = top[i];
+                if count > cur_cnt || (count == cur_cnt && (cur_cnt == 0 || page_base < cur_addr)) {
+                    for j in (i + 1..8).rev() {
+                        top[j] = top[j - 1];
+                    }
+                    top[i] = (page_base, count);
+                    break;
+                }
+            }
+        }
+        top
     }
 
     #[inline(always)]
@@ -603,8 +655,18 @@ impl CodeCache {
     }
 
     /// Invalidate all compiled blocks overlapping physical 256-byte RDRAM granule `granule_idx`
-    /// (`0..131_072`), unlinking every live direct link pointing into those blocks.
+    /// (`0..131_072`) from an inline fastmem SMC store hit, unlinking every live direct link.
     pub fn invalidate_ram_granule(&mut self, granule_idx: u32) -> bool {
+        if self.invalidate_ram_granule_inner(granule_idx) {
+            self.stats.smc_fastmem_inv = self.stats.smc_fastmem_inv.saturating_add(1);
+            self.record_inv_page(granule_idx << CODE_GRANULE_SHIFT);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn invalidate_ram_granule_inner(&mut self, granule_idx: u32) -> bool {
         let g = granule_idx as usize;
         if g >= CODE_PAGE_BITMAP_WORDS * 64 {
             return false;
@@ -640,8 +702,15 @@ impl CodeCache {
     pub fn invalidate_ram_page(&mut self, page_idx: u32) {
         let base_granule = page_idx << (12 - CODE_GRANULE_SHIFT);
         let sub_count = 1u32 << (12 - CODE_GRANULE_SHIFT);
+        let mut invalidated_any = false;
         for sub in 0..sub_count {
-            let _ = self.invalidate_ram_granule(base_granule | sub);
+            if self.invalidate_ram_granule_inner(base_granule | sub) {
+                invalidated_any = true;
+            }
+        }
+        if invalidated_any {
+            self.stats.smc_bus_dmac_inv = self.stats.smc_bus_dmac_inv.saturating_add(1);
+            self.record_inv_page(page_idx << 12);
         }
     }
 
@@ -662,6 +731,8 @@ impl CodeCache {
             *slot = L1BlockEntry::EMPTY;
         }
         self.unlink_incoming_to(entry_pc);
+        self.stats.veh_promote_inv = self.stats.veh_promote_inv.saturating_add(1);
+        self.record_inv_page(entry_pc);
     }
 
     /// Drop every compiled block, clear L1 table, SMC bitmap, link tables, and fault table, and release slabs.

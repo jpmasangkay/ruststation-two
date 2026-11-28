@@ -22,7 +22,9 @@ use ps2_common::Reg128;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
-use crate::backend::{readout_vram_surface_rgba8, CpuReadbackReason, GsBackendTelemetry};
+use crate::backend::{
+    readout_vram_surface_rgba8, CpuReadbackReason, GsBackendTelemetry, TexInRtReason,
+};
 use crate::geometry::{
     bbox_union, bboxes_overlap, BlendAccuracy, ChannelShuffleMode, GsGeometryAssembler,
     KickOptions, ShuffleDrawState, MAX_RENDER_TARGET_DIM,
@@ -252,6 +254,10 @@ impl VulkanGsBackend {
             self.tex_cache.cpu_rt_readbacks,
             self.tex_cache.cpu_rb_reasons.total()
         );
+        debug_assert_eq!(
+            self.tex_cache.tex_in_rt_reasons.total(),
+            self.tex_cache.cpu_rb_reasons.tex_in_rt
+        );
         GsBackendTelemetry {
             dual_src_draws_total: self.tex_cache.dual_src_draws,
             one_one_blend_draws_total: self.tex_cache.one_one_blend_draws,
@@ -263,6 +269,7 @@ impl VulkanGsBackend {
             channel_shuffles_folded: self.tex_cache.channel_shuffles_folded,
             cpu_rt_readbacks: self.tex_cache.cpu_rt_readbacks,
             cpu_rb_reasons: self.tex_cache.cpu_rb_reasons,
+            tex_in_rt_reasons: self.tex_cache.tex_in_rt_reasons,
             pipelines_compiled: self.pipelines.pipelines_compiled,
             pipeline_cache_loaded_from_disk: self.pipelines.loaded_from_disk,
             pipeline_cache_loaded_bytes: self.pipelines.loaded_bytes,
@@ -1219,43 +1226,51 @@ impl VulkanGsBackend {
 
             let mut used_fast_rt_copy = false;
             if level_mask.intersects(self.page_table.gpu_dirty_mask()) {
-                let fast_src_image =
-                    if tex_fmt == PixelFormat::Psmct32 && (mip.tbp & (BLOCKS_PER_PAGE - 1)) == 0 {
-                        let fbp = mip.tbp / BLOCKS_PER_PAGE;
-                        self.color_targets.get(&fbp).and_then(|t| {
-                            if t.fb_psm == PixelFormat::Psmct32
-                                && t.fbw == mip.tbw
-                                && t.width >= mip.width
-                                && t.height >= mip.height
-                                && self.page_table.all_pages_gpu_owned_by(level_mask, fbp)
-                            {
-                                Some(t.image)
-                            } else {
-                                None
-                            }
-                        })
+                let fast_src_image: Result<vk::Image, TexInRtReason> =
+                    if tex_fmt != PixelFormat::Psmct32 {
+                        Err(TexInRtReason::FmtMismatch)
+                    } else if (mip.tbp & (BLOCKS_PER_PAGE - 1)) != 0 {
+                        Err(TexInRtReason::SubpageTbp)
                     } else {
-                        None
+                        let fbp = mip.tbp / BLOCKS_PER_PAGE;
+                        match self.color_targets.get(&fbp) {
+                            None => Err(TexInRtReason::DifferentFbp),
+                            Some(t) if t.fb_psm != PixelFormat::Psmct32 => {
+                                Err(TexInRtReason::FmtMismatch)
+                            }
+                            Some(t) if t.fbw != mip.tbw => Err(TexInRtReason::BwMismatch),
+                            Some(t) if t.width < mip.width || t.height < mip.height => {
+                                Err(TexInRtReason::DimExceedsRt)
+                            }
+                            Some(_) if !self.page_table.all_pages_gpu_owned_by(level_mask, fbp) => {
+                                Err(TexInRtReason::PartialOwner)
+                            }
+                            Some(t) => Ok(t.image),
+                        }
                     };
 
-                if let Some(src_rt_image) = fast_src_image {
-                    let digest = self.page_table.epoch_digest(level_mask);
-                    let (view, ma) = self.tex_cache.prepare_from_rt_copy(
-                        &mut self.ctx,
-                        src_rt_image,
-                        key,
-                        level_mask,
-                        digest,
-                        self.batch_id,
-                    )?;
-                    views[usize::from(lvl)] = view;
-                    max_tex_alpha = max_tex_alpha.max(ma);
-                    used_fast_rt_copy = true;
-                } else {
-                    self.resolve_gpu_dirty_pages_to_edram(
-                        level_mask,
-                        CpuReadbackReason::TexInRtCrossFmt,
-                    )?;
+                match fast_src_image {
+                    Ok(src_rt_image) => {
+                        let digest = self.page_table.epoch_digest(level_mask);
+                        let (view, ma) = self.tex_cache.prepare_from_rt_copy(
+                            &mut self.ctx,
+                            src_rt_image,
+                            key,
+                            level_mask,
+                            digest,
+                            self.batch_id,
+                        )?;
+                        views[usize::from(lvl)] = view;
+                        max_tex_alpha = max_tex_alpha.max(ma);
+                        used_fast_rt_copy = true;
+                    }
+                    Err(tex_rt_reason) => {
+                        self.resolve_gpu_dirty_pages_to_edram_with_tex_reason(
+                            level_mask,
+                            CpuReadbackReason::TexInRtCrossFmt,
+                            Some(tex_rt_reason),
+                        )?;
+                    }
                 }
             }
 
@@ -1290,9 +1305,22 @@ impl VulkanGsBackend {
         mask: PageMask,
         reason: CpuReadbackReason,
     ) -> Result<(), VulkanGsError> {
+        self.resolve_gpu_dirty_pages_to_edram_with_tex_reason(mask, reason, None)
+    }
+
+    fn resolve_gpu_dirty_pages_to_edram_with_tex_reason(
+        &mut self,
+        mask: PageMask,
+        reason: CpuReadbackReason,
+        tex_rt_reason: Option<TexInRtReason>,
+    ) -> Result<(), VulkanGsError> {
         let (owners, len) = self.page_table.gpu_dirty_owners(mask);
         for &owner in &owners[..len] {
-            self.resolve_color_target_to_edram(u32::from(owner), reason)?;
+            self.resolve_color_target_to_edram_with_tex_reason(
+                u32::from(owner),
+                reason,
+                tex_rt_reason,
+            )?;
         }
         Ok(())
     }
@@ -1304,12 +1332,21 @@ impl VulkanGsBackend {
         fbp: u32,
         reason: CpuReadbackReason,
     ) -> Result<(), VulkanGsError> {
+        self.resolve_color_target_to_edram_with_tex_reason(fbp, reason, None)
+    }
+
+    fn resolve_color_target_to_edram_with_tex_reason(
+        &mut self,
+        fbp: u32,
+        reason: CpuReadbackReason,
+        tex_rt_reason: Option<TexInRtReason>,
+    ) -> Result<(), VulkanGsError> {
         if !self.profile_timing || self.in_timed_gpu_op {
-            return self.resolve_color_target_to_edram_inner(fbp, reason);
+            return self.resolve_color_target_to_edram_inner(fbp, reason, tex_rt_reason);
         }
         self.in_timed_gpu_op = true;
         let t0 = std::time::Instant::now();
-        let res = self.resolve_color_target_to_edram_inner(fbp, reason);
+        let res = self.resolve_color_target_to_edram_inner(fbp, reason, tex_rt_reason);
         self.gpu_work_ns = self
             .gpu_work_ns
             .saturating_add(t0.elapsed().as_nanos() as u64);
@@ -1321,6 +1358,7 @@ impl VulkanGsBackend {
         &mut self,
         fbp: u32,
         reason: CpuReadbackReason,
+        tex_rt_reason: Option<TexInRtReason>,
     ) -> Result<(), VulkanGsError> {
         let Some((src_image, width, height, fbw, fb_psm, has_32bit_alpha, dirty_pages)) =
             self.color_targets.get(&fbp).map(|t| {
@@ -1343,6 +1381,9 @@ impl VulkanGsBackend {
 
         self.tex_cache.cpu_rt_readbacks += 1;
         self.tex_cache.cpu_rb_reasons.record(reason);
+        if let Some(tr) = tex_rt_reason {
+            self.tex_cache.tex_in_rt_reasons.record(tr);
+        }
         let staging_bytes = u64::from(width) * u64::from(height) * 4;
         self.ensure_readback_buffer(staging_bytes)?;
         let dst_buf = self

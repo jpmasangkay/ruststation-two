@@ -174,6 +174,19 @@ impl EeJit {
         self.cache.stats
     }
 
+    /// Reset the diagnostic 4 KB guest-page invalidation histogram (e.g. at a steady-state boundary).
+    #[inline]
+    pub fn reset_invalidation_histogram(&mut self) {
+        self.cache.reset_invalidation_histogram();
+    }
+
+    /// Return the top-8 most frequently invalidated 4 KB guest address ranges `(page_base, count)`.
+    #[inline]
+    #[must_use]
+    pub fn top_invalidation_ranges(&self) -> [(u32, u64); 8] {
+        self.cache.top_invalidation_ranges()
+    }
+
     /// Return current `VU0`/`VU1` Micro-JIT execution, compilation, and flag-elision statistics.
     #[inline]
     pub const fn vu_stats(&self) -> VuJitStats {

@@ -3237,6 +3237,7 @@ struct SteadyStateSnapshot {
     iop_blocks_compiled: u64,
     ee_compile_ns: u64,
     iop_compile_ns: u64,
+    ee_jit_stats: Option<JitStats>,
     mtvu_stats: Option<MtvuStats>,
     mtgs_stats: Option<MtgsStats>,
 }
@@ -3251,6 +3252,13 @@ struct SteadyStateDelta {
     gs_writes: u64,
     ee_blocks_compiled: u64,
     iop_blocks_compiled: u64,
+    ee_smc_fastmem_inv: u64,
+    ee_smc_bus_dmac_inv: u64,
+    ee_icache_inv: u64,
+    ee_tlb_inv: u64,
+    ee_veh_promote_inv: u64,
+    ee_cache_full_inv: u64,
+    ee_top_inv_pages: [(u32, u64); 8],
     ee_exec_ns: u64,
     iop_exec_ns: u64,
     jit_compile_ns: u64,
@@ -3267,6 +3275,7 @@ struct SteadyStateDelta {
     shuffles: u64,
     cpu_rb: u64,
     cpu_rb_reasons: ps2_gs::CpuReadbackBreakdown,
+    tex_in_rt_reasons: ps2_gs::TexInRtBreakdown,
     pipelines_compiled: u64,
     frame_percentiles: Option<FramePercentiles>,
 }
@@ -3571,6 +3580,9 @@ fn run_bios_boot_with_options(
                             }
                             bus.set_gs_profile_timing(true);
                         }
+                        if let Some(ref mut j) = jit {
+                            j.reset_invalidation_histogram();
+                        }
                         bus.sync_mtgs();
                         let now = Instant::now();
                         last_steady_frame_t = Some(now);
@@ -3588,6 +3600,7 @@ fn run_bios_boot_with_options(
                                 .map_or(0, |j| j.stats().blocks_compiled),
                             ee_compile_ns: jit.as_ref().map_or(0, |j| j.stats().compile_ns),
                             iop_compile_ns: iop_jit.as_ref().map_or(0, |j| j.stats().compile_ns),
+                            ee_jit_stats: jit.as_ref().map(EeJit::stats),
                             mtvu_stats: bus.mtvu_stats(),
                             mtgs_stats: bus.mtgs_stats(),
                         });
@@ -3670,6 +3683,9 @@ fn run_bios_boot_with_options(
     let steady_end_time = Instant::now();
     let steady_end_mtvu = bus.mtvu_stats();
     let steady_end_mtgs = bus.mtgs_stats();
+    let steady_top_inv_pages = jit
+        .as_ref()
+        .map_or([(0u32, 0u64); 8], EeJit::top_invalidation_ranges);
 
     let mtvu_stats = bus.detach_mtvu();
     // H6: Capture the final PCRTC frame BEFORE `bus.detach_mtgs()` drops a Vulkan backend!
@@ -3712,6 +3728,7 @@ fn run_bios_boot_with_options(
             shuffles,
             cpu_rb,
             cpu_rb_reasons,
+            tex_in_rt_reasons,
             pipelines_compiled,
         ) = match (snap.mtgs_stats, steady_end_mtgs.or(mtgs_stats)) {
             (Some(g0), Some(g1)) => {
@@ -3721,6 +3738,8 @@ fn run_bios_boot_with_options(
                 let f1 = t1.exact_feedback_reasons;
                 let r0 = t0.cpu_rb_reasons;
                 let r1 = t1.cpu_rb_reasons;
+                let tr0 = t0.tex_in_rt_reasons;
+                let tr1 = t1.tex_in_rt_reasons;
                 let g0_wait = g0.sync_wait_ns.saturating_add(g0.backpressure_wait_ns);
                 let g1_wait = g1.sync_wait_ns.saturating_add(g1.backpressure_wait_ns);
                 (
@@ -3758,6 +3777,14 @@ fn run_bios_boot_with_options(
                         pcrtc_fallback: r1.pcrtc_fallback.saturating_sub(r0.pcrtc_fallback),
                         surface_readout: r1.surface_readout.saturating_sub(r0.surface_readout),
                     },
+                    ps2_gs::TexInRtBreakdown {
+                        fmt_mismatch: tr1.fmt_mismatch.saturating_sub(tr0.fmt_mismatch),
+                        subpage_tbp: tr1.subpage_tbp.saturating_sub(tr0.subpage_tbp),
+                        different_fbp: tr1.different_fbp.saturating_sub(tr0.different_fbp),
+                        bw_mismatch: tr1.bw_mismatch.saturating_sub(tr0.bw_mismatch),
+                        dim_exceeds_rt: tr1.dim_exceeds_rt.saturating_sub(tr0.dim_exceeds_rt),
+                        partial_owner: tr1.partial_owner.saturating_sub(tr0.partial_owner),
+                    },
                     t1.pipelines_compiled.saturating_sub(t0.pipelines_compiled),
                 )
             }
@@ -3773,8 +3800,28 @@ fn run_bios_boot_with_options(
                 0,
                 0,
                 ps2_gs::CpuReadbackBreakdown::default(),
+                ps2_gs::TexInRtBreakdown::default(),
                 0,
             ),
+        };
+        let (
+            ee_smc_fastmem_inv,
+            ee_smc_bus_dmac_inv,
+            ee_icache_inv,
+            ee_tlb_inv,
+            ee_veh_promote_inv,
+            ee_cache_full_inv,
+        ) = match (snap.ee_jit_stats, jit_stats) {
+            (Some(j0), Some(j1)) => (
+                j1.smc_fastmem_inv.saturating_sub(j0.smc_fastmem_inv),
+                j1.smc_bus_dmac_inv.saturating_sub(j0.smc_bus_dmac_inv),
+                j1.icache_invalidations
+                    .saturating_sub(j0.icache_invalidations),
+                j1.tlb_invalidations.saturating_sub(j0.tlb_invalidations),
+                j1.veh_promote_inv.saturating_sub(j0.veh_promote_inv),
+                j1.cache_resets.saturating_sub(j0.cache_resets),
+            ),
+            _ => (0, 0, 0, 0, 0, 0),
         };
         let ee_compile_ns = jit_stats
             .map_or(0, |s| s.compile_ns)
@@ -3800,6 +3847,13 @@ fn run_bios_boot_with_options(
             iop_blocks_compiled: iop_jit_stats
                 .map_or(0, |s| s.blocks_compiled)
                 .saturating_sub(snap.iop_blocks_compiled),
+            ee_smc_fastmem_inv,
+            ee_smc_bus_dmac_inv,
+            ee_icache_inv,
+            ee_tlb_inv,
+            ee_veh_promote_inv,
+            ee_cache_full_inv,
+            ee_top_inv_pages: steady_top_inv_pages,
             ee_exec_ns,
             iop_exec_ns,
             jit_compile_ns: ee_compile_ns.saturating_add(iop_compile_ns),
@@ -3816,6 +3870,7 @@ fn run_bios_boot_with_options(
             shuffles,
             cpu_rb,
             cpu_rb_reasons,
+            tex_in_rt_reasons,
             pipelines_compiled,
             frame_percentiles: compute_frame_percentiles_ms(&steady_frame_times_ms),
         }
@@ -4006,6 +4061,37 @@ fn run_bench_browser(
         ns_to_ms(other_ns),
         pct(other_ns),
         ns_to_ms(ss.vk_gpu_ns)
+    );
+    let tr = ss.tex_in_rt_reasons;
+    let mut top8_str = String::new();
+    for (idx, &(page_base, cnt)) in ss.ee_top_inv_pages.iter().enumerate() {
+        if cnt == 0 {
+            break;
+        }
+        if idx > 0 {
+            top8_str.push_str(", ");
+        }
+        let end = page_base.saturating_add(0x0FFF);
+        top8_str.push_str(&format!("0x{page_base:08X}..0x{end:08X}:{cnt}"));
+    }
+    if top8_str.is_empty() {
+        top8_str.push_str("none");
+    }
+    println!(
+        "BENCH-BROWSER-DIAG | tex_rt[{}]=[fmt={}, subpage={}, diff_fbp={}, bw={}, dim={}, partial={}] | ee_inv=[smc_fm={}, smc_bus={}, icache={}, tlb={}, veh={}, full={}] | top8_4k=[{top8_str}]",
+        tr.total(),
+        tr.fmt_mismatch,
+        tr.subpage_tbp,
+        tr.different_fbp,
+        tr.bw_mismatch,
+        tr.dim_exceeds_rt,
+        tr.partial_owner,
+        ss.ee_smc_fastmem_inv,
+        ss.ee_smc_bus_dmac_inv,
+        ss.ee_icache_inv,
+        ss.ee_tlb_inv,
+        ss.ee_veh_promote_inv,
+        ss.ee_cache_full_inv
     );
     ExitCode::SUCCESS
 }
