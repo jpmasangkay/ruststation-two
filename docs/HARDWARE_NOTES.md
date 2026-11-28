@@ -1174,3 +1174,14 @@ Measured on the dev host (`NVIDIA GeForce RTX 5070 Laptop GPU`, Vulkan `1.4.357`
   - **`scph10000`** (`0100JC20000117`, `_args=0x0008BE00`, `slot=0x00089500`, prints `# Loader 'cdrom0:\TEST.ELF;1':pc=00100000`): `LSN 16 -> 257 -> 259 -> 261`, `ee_cycles=48,770,850`, `wall=0.458 s`, **`BIT-EXACT (320x240, diff_px=0)`** (`ProtoKernel` `IOPBTCONF` already binds `cdrom0:` before `EELOAD` `LoadElf`).
   - **End-to-End `.gs.zst` Replay (`local/fastboot_39001.gs.zst`, `ps2-gs-runner --replay-gs --backend vulkan --diff-sw --tolerance 0`)**: **`76,800/76,800 (100.0000%)` exact (`pm1=0, gt1=0, max_channel_delta=0`)** across both active frames (frames `9` Even & `10` Odd, `crc=0xBF6CFD34`, `transfers=5`, `vsyncs=11`).
   - **Default `--boot-disc` (without `--fast-boot`)**: Unchanged — `SCPH-39001` boots unmodified `rom0:OSDSYS` (`640x224`, `non_black_px=54,993`, `gs_writes=381,612` at 30 VBlanks).
+
+---
+
+## 33. Phase 4 Step 4b.3 — Unconfirmed Hardware Assumptions (`H-DMAC-GIF-TTE-01`)
+
+- **`H-DMAC-GIF-TTE-01` (`GUESS` — hardware unconfirmed; matches `Play!` BSD-2 only)**:
+  - **Primary-source conflict (`FETCHED`)**:
+    - `local/ps2tek/index.html` (`#dmacio` L1559, `#dmacchainmode` L1706–1709): states generically that `Dn_CHCR.TTE == 1` in source-chain mode transfers DMAtag bits `64..127` before `QWC`, without noting a channel-2 (`GIF`) exception.
+    - `Play!` (`BSD-2-Clause`, commit `1f272327`, `Source/ee/Dmac_Channel.cpp` L360–366 & `Source/ee/GIF.cpp` L494–498): `CGIF::ReceiveDMA` explicitly ignores the tag (`if (tagIncluded) { address += 0x10; size -= 1; }`), transferring `0` bytes of the DMAtag to `GIF` `PATH3` (which consumes strictly 128-bit QWCs, unlike 32-bit `VIF0`/`VIF1` streams).
+    - `ps2sdk` (`AFL-2.0`, `ee/dma/src/dma.c` L171/L211): only sets `DMA_FLAG_TRANSFERTAG` when explicitly requested; standard GIF packet builders emit 128-bit GIFtags.
+  - **Frozen pre-registered prediction**: Recorded in `docs/GS_GUESSES.md` before modifying `crates/ps2-core/src/bus/dmac.rs` (predicting `D2` `CHCR = 0x0000_0145` ignores bits `64..127` and delivers only the `QWC` quadwords, awaiting black-box PCSX2/hardware confirmation).

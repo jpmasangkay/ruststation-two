@@ -420,3 +420,32 @@ Written and committed **alone** before creating `tests/gs_probes/20..24_*.gsp`, 
       - 2 integer-precomputed Vulkan 1.0 `ONE, ONE` (`CsIntScaled`): `(0,2,1)` `(Cs * C >> 7) + Cd` (`AddOneOne`) and `(2,0,1)` `Cd - ((Cs * C + 127) >> 7)` (`RevSubOneOne`)
     - **3 always-`ExactFeedback` equations (`> 1.0` UNORM coefficients even when `C <= 0x80`):** `(1, 2, 1)`, `(0, 1, 0)`, `(1, 0, 1)`.
     - On all 22 `tests/gs_render/*.gsp` fixtures and on retail `SCPH-39001` `OSDSYS`, `DualSrcFast` produces **0** extra pixel differences vs `ExactFeedback`.
+
+---
+
+## Pre-Registered DMAC `D2` (`GIF`) Source-Chain `TTE = 1` Probe Prediction (`H-DMAC-GIF-TTE-01`, frozen pre-measurement)
+
+Written and committed **alone** before modifying `crates/ps2-core/src/bus/dmac.rs` or emitting/running any black-box probe ELF (`320x240` `PSMCT32`, `FBP=0, FBW=5`, `PRMODECONT = 1`, `XYOFFSET_1 = (2048.0, 2048.0)`, `SCISSOR_1 = [0..319, 0..239]`, `ZMSK = 1`, `TEST_1 = 0x0003_0000`).
+
+- **Hypothesis `H-DMAC-GIF-TTE-01` (`GUESS` — hardware unconfirmed; matches `Play!` BSD-2 `Source/ee/GIF.cpp` L494–498 only)**:
+  - **Primary-source conflict (`FETCHED`)**:
+    - `local/ps2tek/index.html` (`#dmacio` L1559, `#dmacchainmode` L1706–1709): states generically that when `Dn_CHCR.TTE == 1` in source-chain mode, DMAtag bits `64..127` are transferred before `QWC`, without stating a `D2`-specific exception.
+    - `Play!` (`BSD-2-Clause`, commit `1f272327`, `Source/ee/Dmac_Channel.cpp` L360–366 & `Source/ee/GIF.cpp` L494–498): `CGIF::ReceiveDMA` skips the entire 16-byte DMAtag (`if (tagIncluded) { address += 0x10; size -= 1; }`), transferring **0 bytes** of the DMAtag to `GIF` `PATH3` (which consumes strictly 128-bit QWCs, unlike 32-bit `VIF0`/`VIF1` streams).
+    - Retail `scph10000.bin` `rom0:PS2LOGO` (`EE PC = 0x0020_7230`) kicks `D2_CHCR = 0x0000_0145` (`DIR=1, MOD=1 [Chain], TTE=1, STR=1`).
+- **Probe Design (to be emitted as a standalone no-syscall R5900 ELF)**:
+  - Submit a 2-tag `D2` Source Chain (`D2_CHCR = 0x0000_0145`, `DIR=1, MOD=1, TTE=1, STR=1`, `D2_QWC = 0`):
+    1. **Tag 0 (`CNT`, `ID=1`, `QWC=4`)**:
+       - Bits `0..63`: `0x0000_0000_1000_0004` (`ID=CNT`, `QWC=4`).
+       - **Bits `64..127` (non-zero sentinel)**: `0xDEAD_BEEF_CAFE_BABE` (if transferred as a 64-bit half-QWC or zero-extended 128-bit QWC before `QWC`, it shifts/corrupts `GIFtag` framing and either drops the clear/sprite or draws with garbage `NLOOP`/`FLG`/`REGS`!).
+       - Followed by 4 QWCs (`GIFtag(NLOOP=3, EOP=0, FLG=PACKED, NREG=1, REGS=A+D)` + `FRAME_1`, `XYOFFSET_1`, `SCISSOR_1`).
+    2. **Tag 1 (`END`, `ID=7`, `QWC=9`)**:
+       - Bits `0..63`: `0x0000_0000_7000_0009` (`ID=END`, `QWC=9`).
+       - **Bits `64..127` (non-zero sentinel)**: `0x1122_3344_5566_7788`.
+       - Followed by 9 QWCs drawing a solid dark-blue background `[0..320, 0..240)` (`#102030`, `A=0x80`) and a centered `120x80` bright-green sprite `[100..220, 80..160)` (`#20E040`, `A=0x80`) with `EOP=1`.
+- **Frozen Hand-Derived Pixel Predictions (`4` pixels)**:
+  | Pixel `(x, y)` | Region | Model A (`H-DMAC-GIF-TTE-01`: `D2` ignores `TTE=1` bits `64..127`, matches `Play!`) | Model B (`D2` transfers bits `64..127` before `QWC`, shifting/corrupting GIFtag) |
+  |---|---|---|---|
+  | `(10, 10)` | Background | `0x8030_2010` (`#102030`) | `#000000` (uninitialized) or corrupted `GIFtag` / hang |
+  | `(160, 120)` | Sprite interior | `0x8040_E020` (`#20E040`) | `#000000` or wrong color / missing sprite |
+  | `(99, 120)` | 1 px left of sprite | `0x8030_2010` (`#102030`) | `#000000` or shifted geometry |
+  | `(220, 120)` | 1 px right of sprite (half-open) | `0x8030_2010` (`#102030`) | `#000000` or shifted geometry |
