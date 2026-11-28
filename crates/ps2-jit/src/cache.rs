@@ -29,12 +29,11 @@ use smallvec::SmallVec;
 pub const SLAB_SIZE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of concurrent code slabs (`8 x 4 MiB = 32 MiB` cap).
 pub const MAX_SLABS: usize = 8;
-/// Log2 byte size of each RDRAM SMC tracking granule (`2^8 = 256` bytes; 16x finer than 4 KB
-/// pages to eliminate `.text`/`.data` false sharing with identical 1-instruction `shr` + `bt`).
-pub const CODE_GRANULE_SHIFT: u32 = 8;
+/// Log2 byte size of each RDRAM SMC tracking granule (shared with `Bus`/`EeDmac`: `2^8 = 256` B).
+pub const CODE_GRANULE_SHIFT: u32 = ps2_common::SMC_GRANULE_SHIFT;
 /// Number of 64-bit words in the 256-byte RDRAM code-granule bitmap
 /// (`2,048 * 64 = 131,072` granules = 32 MiB RDRAM; `16 KiB` fits in L1d).
-pub const CODE_PAGE_BITMAP_WORDS: usize = 2048;
+pub const CODE_PAGE_BITMAP_WORDS: usize = ps2_common::EE_SMC_BITMAP_WORDS;
 /// Direct-mapped L1 hot block cache entry count (must be a power of 2; `8192 * 16 = 128 KiB`).
 pub const L1_CACHE_ENTRIES: usize = 8192;
 /// Index mask for `(entry_pc >> 2) & L1_CACHE_MASK`.
@@ -697,20 +696,15 @@ impl CodeCache {
         false
     }
 
-    /// Invalidate all compiled blocks residing on physical 4 KB RDRAM page `page_idx` (`0..8192`),
-    /// used when DMAC or non-JIT `Bus` writes dirty a 4 KB RAM page.
-    pub fn invalidate_ram_page(&mut self, page_idx: u32) {
-        let base_granule = page_idx << (12 - CODE_GRANULE_SHIFT);
-        let sub_count = 1u32 << (12 - CODE_GRANULE_SHIFT);
-        let mut invalidated_any = false;
-        for sub in 0..sub_count {
-            if self.invalidate_ram_granule_inner(base_granule | sub) {
-                invalidated_any = true;
-            }
-        }
-        if invalidated_any {
+    /// Invalidate all compiled blocks overlapping physical 256-byte RDRAM granule `granule_idx`
+    /// (`0..131_072`) from a `Bus` or `DMAC` dirty-granule drain, unlinking every live direct link.
+    pub fn invalidate_ram_granule_from_bus(&mut self, granule_idx: u32) -> bool {
+        if self.invalidate_ram_granule_inner(granule_idx) {
             self.stats.smc_bus_dmac_inv = self.stats.smc_bus_dmac_inv.saturating_add(1);
-            self.record_inv_page(page_idx << 12);
+            self.record_inv_page(granule_idx << CODE_GRANULE_SHIFT);
+            true
+        } else {
+            false
         }
     }
 

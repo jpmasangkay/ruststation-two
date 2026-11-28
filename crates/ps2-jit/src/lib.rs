@@ -230,11 +230,11 @@ impl EeJit {
         self.last_hle_mode != hle_mode
             || bus.icache_invalidate_epoch != self.last_icache_epoch
             || bus.vtlb.tlb_epoch() != self.last_tlb_epoch
-            || bus.has_smc_dirty_pages()
+            || bus.has_smc_dirty_granules()
     }
 
     /// Synchronize code-cache coherence against `CACHE` I-cache invalidations, dynamic `vtlb`
-    /// remappings, HLE/LLE mode switches, and Bus/DMAC RDRAM SMC dirty pages.
+    /// remappings, HLE/LLE mode switches, and Bus/DMAC 256-byte RDRAM SMC dirty granules.
     #[inline]
     fn sync_coherence(&mut self, bus: &mut Bus, hle_mode: bool) {
         if self.last_hle_mode != hle_mode {
@@ -252,18 +252,21 @@ impl EeJit {
             self.cache.stats.tlb_invalidations += 1;
             self.last_tlb_epoch = tlb_epoch;
         }
-        if bus.has_smc_dirty_pages() {
-            bus.drain_smc_dirty_pages(|page_idx| {
-                self.cache.invalidate_ram_page(page_idx);
-                #[cfg(target_arch = "x86_64")]
-                {
-                    if !self.known_slow_pcs.is_empty() {
-                        self.known_slow_pcs
-                            .retain(|&pc| ((pc & 0x01FF_FFFF) >> 12) != page_idx);
-                    }
-                    if !self.veh_fault_hits.is_empty() {
-                        self.veh_fault_hits
-                            .retain(|&pc, _| ((pc & 0x01FF_FFFF) >> 12) != page_idx);
+        if bus.has_smc_dirty_granules() {
+            bus.drain_smc_dirty_granules(|granule_idx| {
+                if self.cache.invalidate_ram_granule_from_bus(granule_idx) {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if !self.known_slow_pcs.is_empty() {
+                            self.known_slow_pcs.retain(|&pc| {
+                                ((pc & 0x01FF_FFFF) >> ps2_common::SMC_GRANULE_SHIFT) != granule_idx
+                            });
+                        }
+                        if !self.veh_fault_hits.is_empty() {
+                            self.veh_fault_hits.retain(|&pc, _| {
+                                ((pc & 0x01FF_FFFF) >> ps2_common::SMC_GRANULE_SHIFT) != granule_idx
+                            });
+                        }
                     }
                 }
             });
@@ -1535,7 +1538,7 @@ mod tests {
         // Step scheduler enough cycles for BUSCLK `DmacTick` to transfer the QWC from `sif0_fifo` to RDRAM.
         bus_j.step_timers(16);
         assert!(
-            bus_j.has_smc_dirty_pages(),
+            bus_j.has_smc_dirty_granules(),
             "SIF0 DMA write to 0x0010_0000 must mark DMAC SMC dirty bitmap"
         );
         assert_eq!(bus_j.read32(0x0010_0000), new_code[0]);
@@ -1551,5 +1554,92 @@ mod tests {
             "EeJit must execute freshly SIF0-loaded code at 0x0010_0000"
         );
         assert_eq!(cpu_j.gpr_u32(9), 0xBB);
+    }
+
+    #[test]
+    fn jit_granule_smc_isolates_same_4k_page_siblings_and_invalidates_unaligned_dma_range() {
+        // Place four 2-instruction blocks inside ONE 4 KB page (`0x0010_0000..0x0010_0FFF`) on
+        // four distinct 256-byte (`1 << SMC_GRANULE_SHIFT`) granules:
+        // - Granule `0x1000` (`0x0010_0000`): untouched neighbor before
+        // - Granule `0x1001` (`0x0010_0180`): mid-granule start target
+        // - Granule `0x1002` (`0x0010_0220`): mid-granule end target
+        // - Granule `0x1003` (`0x0010_0300`): untouched neighbor after
+        let mut cpu = EeCpuState::new();
+        let mut bus = Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        });
+        let mut jit = EeJit::new(JitConfig::default());
+
+        let write_block = |bus: &mut Bus, addr: u32, imm: u16| {
+            bus.write32(addr, asm_itype(0x09, 0, 8, imm)); // addiu $t0, $zero, imm
+            bus.write32(addr + 4, 0x03E0_0008); // jr $ra (terminates block cleanly at 3 insns = 12 B)
+            bus.write32(addr + 8, 0); // nop (delay slot)
+        };
+        write_block(&mut bus, 0x0010_0000, 0x11);
+        write_block(&mut bus, 0x0010_0180, 0x22);
+        write_block(&mut bus, 0x0010_0220, 0x33);
+        write_block(&mut bus, 0x0010_0300, 0x44);
+
+        // Compile and run all 4 blocks once (`max_insns = 3`, strictly contained within 1 granule each).
+        for &(pc, expected) in &[
+            (0x0010_0000u32, 0x11u32),
+            (0x0010_0180, 0x22),
+            (0x0010_0220, 0x33),
+            (0x0010_0300, 0x44),
+        ] {
+            cpu.pc = pc;
+            cpu.next_pc = pc + 4;
+            cpu.in_delay_slot = false;
+            cpu.gpr[31] = ps2_common::Reg128::from_u64_pair(u64::from(pc + 12), 0);
+            jit.run_batch(&mut cpu, &mut bus, 3);
+            assert_eq!(cpu.gpr_u32(8), expected);
+        }
+        let compiled_before = jit.stats().blocks_compiled;
+        assert_eq!(compiled_before, 4);
+        let inv_before = jit.stats().smc_bus_dmac_inv;
+
+        // Patch raw RAM directly at `0x0010_0180` and `0x0010_0220` and notify `EeDmac` with an
+        // unaligned range `[0x0010_0173, 0x0010_022B)` starting mid-granule `0x1001` and ending
+        // mid-granule `0x1002` (must NOT touch sibling granules `0x1000` or `0x1003`!).
+        let patch_raw = |bus: &mut Bus, addr: u32, imm: u16| {
+            let insn = asm_itype(0x09, 0, 8, imm).to_le_bytes();
+            let off = addr as usize;
+            bus.ram[off..off + 4].copy_from_slice(&insn);
+        };
+        patch_raw(&mut bus, 0x0010_0180, 0x2A);
+        patch_raw(&mut bus, 0x0010_0220, 0x3B);
+        bus.dmac.mark_ram_dirty_range(0x0010_0173, 0x00B8);
+        assert!(bus.has_smc_dirty_granules());
+
+        // Re-run untouched neighbors (`0x0010_0000` and `0x0010_0300`): must stay cached (0 new compiles!).
+        for &(pc, expected) in &[(0x0010_0000u32, 0x11u32), (0x0010_0300, 0x44)] {
+            cpu.pc = pc;
+            cpu.next_pc = pc + 4;
+            cpu.in_delay_slot = false;
+            cpu.gpr[31] = ps2_common::Reg128::from_u64_pair(u64::from(pc + 12), 0);
+            jit.run_batch(&mut cpu, &mut bus, 3);
+            assert_eq!(cpu.gpr_u32(8), expected);
+        }
+        assert_eq!(
+            jit.stats().blocks_compiled,
+            compiled_before,
+            "sibling granules 0x1000 and 0x1003 in the same 4 KB page must not be invalidated"
+        );
+        assert_eq!(
+            jit.stats().smc_bus_dmac_inv,
+            inv_before + 2,
+            "only the 2 mid-granule DMA target granules (0x1001, 0x1002) must invalidate"
+        );
+
+        // Re-run both invalidated target blocks: must recompile and execute the updated code!
+        for &(pc, expected) in &[(0x0010_0180u32, 0x2Au32), (0x0010_0220, 0x3B)] {
+            cpu.pc = pc;
+            cpu.next_pc = pc + 4;
+            cpu.in_delay_slot = false;
+            cpu.gpr[31] = ps2_common::Reg128::from_u64_pair(u64::from(pc + 12), 0);
+            jit.run_batch(&mut cpu, &mut bus, 3);
+            assert_eq!(cpu.gpr_u32(8), expected);
+        }
+        assert_eq!(jit.stats().blocks_compiled, compiled_before + 2);
     }
 }

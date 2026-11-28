@@ -772,6 +772,7 @@ impl<'a> BlockEmitter<'a> {
         let post_live = self.regalloc.snapshot_live();
 
         // Inline 256-byte `code_page_bitmap` check (skips Scratchpad via bit 30, indexes `[u64; 2048]`).
+        let smc_shift = ps2_common::SMC_GRANULE_SHIFT as i8;
         dynasm!(self.ops
             ; .arch x64
             ; =>smc_check_label
@@ -779,7 +780,7 @@ impl<'a> BlockEmitter<'a> {
             ; jnz =>done_label
             ; mov eax, ebx
             ; and eax, 0x01FF_FFFF
-            ; shr eax, 8
+            ; shr eax, smc_shift
             ; bt QWORD [r14], rax
             ; jc =>smc_hit_label
             ; =>done_label

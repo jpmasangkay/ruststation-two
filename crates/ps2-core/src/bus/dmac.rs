@@ -407,9 +407,13 @@ pub struct EeDmac {
     pub unimplemented_transfer: Option<UnimplementedDmaTransfer>,
     /// Incremental BUSCLK state for scheduler-driven FIFO channels (`VIF0`, `VIF1`, `GIF`, `SIF0`, `SIF1`).
     fifo_dma: [FifoDmaState; DMAC_CHANNEL_COUNT],
-    /// 4 KB RDRAM page dirty bitmap (`8,192` bits = `128 x u64`) marked whenever DMAC writes to
-    /// EE Main RDRAM (`fromSPR`, `fromIPU`, `SIF0`, `VIF1` GS readback) for `ps2-jit` SMC coherence.
-    pub ram_write_dirty_bitmap: [u64; 128],
+    /// 256-byte RDRAM granule dirty bitmap (`131,072` bits = `2,048 x u64` = `16 KiB`) marked
+    /// whenever DMAC writes to EE Main RDRAM (`fromSPR`, `fromIPU`, `SIF0`, `VIF1` GS readback)
+    /// for `ps2-jit` SMC coherence (shared [`ps2_common::SMC_GRANULE_SHIFT`]).
+    pub ram_write_dirty_bitmap: Box<[u64; ps2_common::EE_SMC_BITMAP_WORDS]>,
+    /// Second-level summary bitmap (`32 x u64` = `256` B, 1 bit per word in
+    /// [`Self::ram_write_dirty_bitmap`]) so `Bus::drain_smc_dirty_granules` visits only dirty words.
+    pub ram_write_dirty_summary: [u64; ps2_common::EE_SMC_SUMMARY_WORDS],
     /// Fast summary flag indicating whether any bit in [`Self::ram_write_dirty_bitmap`] is set.
     pub ram_write_dirty_any: bool,
     /// Bounded diagnostic log of `D2` (`GIF`) Source-Chain `TTE = 1` tags (`H-DMAC-GIF-TTE-01`).
@@ -426,7 +430,7 @@ impl Default for EeDmac {
 
 impl EeDmac {
     /// Create a newly initialized [`EeDmac`].
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             channels: [DmaChannel {
                 chcr: 0,
@@ -454,7 +458,8 @@ impl EeDmac {
                 madr_in_mfifo: false,
                 stalled: false,
             }; DMAC_CHANNEL_COUNT],
-            ram_write_dirty_bitmap: [0; 128],
+            ram_write_dirty_bitmap: Box::new([0; ps2_common::EE_SMC_BITMAP_WORDS]),
+            ram_write_dirty_summary: [0; ps2_common::EE_SMC_SUMMARY_WORDS],
             ram_write_dirty_any: false,
             gif_tte_tags: [GifTteTagRecord {
                 tadr: 0,
@@ -479,12 +484,35 @@ impl EeDmac {
         self.gif_tte_tags_total
     }
 
-    /// Record a DMA write into EE Main RDRAM at physical byte offset `ram_off` for JIT SMC tracking.
+    /// Record a single aligned DMA write into EE Main RDRAM at physical byte offset `ram_off`
+    /// (`SMC_GRANULE_SIZE`-granular) for JIT SMC tracking.
     #[inline(always)]
     fn mark_ram_dirty(&mut self, ram_off: usize) {
-        let page = (ram_off & (EE_RAM_SIZE - 1)) >> 12;
-        self.ram_write_dirty_bitmap[page >> 6] |= 1u64 << (page & 63);
+        let granule = (ram_off & (EE_RAM_SIZE - 1)) >> ps2_common::SMC_GRANULE_SHIFT;
+        let word = granule >> 6;
+        self.ram_write_dirty_bitmap[word] |= 1u64 << (granule & 63);
+        self.ram_write_dirty_summary[word >> 6] |= 1u64 << (word & 63);
         self.ram_write_dirty_any = true;
+    }
+
+    /// Record an arbitrary (possibly unaligned, mid-granule, or 32 MiB-wrapping) byte range
+    /// `[start_off, start_off + byte_len)` in EE Main RDRAM as dirty for JIT SMC tracking.
+    pub fn mark_ram_dirty_range(&mut self, start_off: usize, byte_len: usize) {
+        if byte_len == 0 {
+            return;
+        }
+        let mut rem = byte_len.min(EE_RAM_SIZE);
+        let mut cur = start_off & (EE_RAM_SIZE - 1);
+        loop {
+            self.mark_ram_dirty(cur);
+            let bytes_to_boundary =
+                ps2_common::SMC_GRANULE_SIZE - (cur & (ps2_common::SMC_GRANULE_SIZE - 1));
+            if rem <= bytes_to_boundary {
+                break;
+            }
+            rem -= bytes_to_boundary;
+            cur = (cur + bytes_to_boundary) & (EE_RAM_SIZE - 1);
+        }
     }
 
     /// Return the active MFIFO drain channel from `D_CTRL.MFD` (`bits 2..=3`: `2 = VIF1`, `3 = GIF`,
@@ -1932,6 +1960,7 @@ impl EeDmac {
         let final_madr = {
             let ch = &mut self.channels[dmac_ch::FROM_SPR];
             let dirty_bitmap = &mut self.ram_write_dirty_bitmap;
+            let dirty_summary = &mut self.ram_write_dirty_summary;
             let mut wrote_any = false;
             for _ in 0..count {
                 let spr_off = (ch.sadr as usize) & (SCRATCHPAD_SIZE - 16);
@@ -1942,8 +1971,10 @@ impl EeDmac {
                 };
                 let ram_off = (dst_madr as usize) & (EE_RAM_SIZE - 16);
                 ram[ram_off..ram_off + 16].copy_from_slice(&scratchpad[spr_off..spr_off + 16]);
-                let page = ram_off >> 12;
-                dirty_bitmap[page >> 6] |= 1u64 << (page & 63);
+                let granule = ram_off >> ps2_common::SMC_GRANULE_SHIFT;
+                let word = granule >> 6;
+                dirty_bitmap[word] |= 1u64 << (granule & 63);
+                dirty_summary[word >> 6] |= 1u64 << (word & 63);
                 wrote_any = true;
                 ch.sadr = ch.sadr.wrapping_add(16) & 0x3FF0;
                 ch.madr = if wrap_mfifo {
@@ -2707,5 +2738,42 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn dmac_mark_ram_dirty_range_handles_unaligned_mid_granule_start_end_and_wrap() {
+        let drain = |bus: &mut crate::bus::Bus| -> Vec<u32> {
+            let mut out = Vec::new();
+            bus.drain_smc_dirty_granules(|g| out.push(g));
+            out
+        };
+
+        let mut bus = crate::bus::Bus::new();
+
+        // 1. Zero length marks nothing.
+        bus.dmac.mark_ram_dirty_range(0x10F0, 0);
+        assert!(!bus.has_smc_dirty_granules());
+        assert!(drain(&mut bus).is_empty());
+
+        // 2. Mid-granule start (`0x10F0`) ending on exact granule boundary (`0x10FF`, len=16):
+        //    only granule `0x10` (`0x1000..0x10FF`).
+        bus.dmac.mark_ram_dirty_range(0x10F0, 16);
+        assert_eq!(drain(&mut bus), vec![0x10]);
+
+        // 3. Unaligned 16-byte range crossing one boundary (`0x10F8..0x1108`): granules `0x10`, `0x11`.
+        bus.dmac.mark_ram_dirty_range(0x10F8, 16);
+        assert_eq!(drain(&mut bus), vec![0x10, 0x11]);
+
+        // 4. Multi-granule range starting mid-granule (`0x1083`) and ending mid-granule (`0x1327`):
+        //    must mark ONLY `{0x10, 0x11, 0x12, 0x13}` (never `0x0F` or `0x14`).
+        bus.dmac.mark_ram_dirty_range(0x1083, 0x1327 - 0x1083 + 1);
+        assert_eq!(drain(&mut bus), vec![0x10, 0x11, 0x12, 0x13]);
+
+        // 5. Wraparound across 32 MiB RDRAM end (`0x01FF_FF80`, len `0x100` -> `0x01FF_FF80..0x0200_0080`):
+        //    must mark last granule `(32 MiB / 256) - 1 = 131_071` and granule `0`.
+        let last_granule = ((EE_RAM_SIZE >> ps2_common::SMC_GRANULE_SHIFT) - 1) as u32;
+        bus.dmac.mark_ram_dirty_range(EE_RAM_SIZE - 0x80, 0x100);
+        assert_eq!(drain(&mut bus), vec![0, last_granule]);
+        assert!(!bus.has_smc_dirty_granules());
     }
 }

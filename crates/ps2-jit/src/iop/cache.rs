@@ -25,8 +25,8 @@ pub const IOP_SLAB_SIZE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of concurrent IOP code slabs (`8 x 2 MiB = 16 MiB` cap; fits full retail BIOS +
 /// multiple IOP module reloads without cache resets).
 pub const MAX_IOP_SLABS: usize = 8;
-/// Log2 byte size of each IOP RAM SMC tracking granule (`2^8 = 256` bytes).
-pub const IOP_CODE_GRANULE_SHIFT: u32 = 8;
+/// Log2 byte size of each IOP RAM SMC tracking granule (shared `ps2_common::SMC_GRANULE_SHIFT = 8`).
+pub const IOP_CODE_GRANULE_SHIFT: u32 = ps2_common::SMC_GRANULE_SHIFT;
 /// Number of 64-bit words in the 256-byte IOP RAM code-granule bitmap
 /// (`128 * 64 = 8,192` granules = `2 MiB` IOP RAM; `1 KiB` fits in 16 L1d cache lines).
 pub const IOP_CODE_BITMAP_WORDS: usize = 128;

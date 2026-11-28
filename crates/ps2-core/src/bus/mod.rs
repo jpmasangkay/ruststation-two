@@ -518,9 +518,13 @@ pub struct Bus {
     /// Optional 4 GiB OS virtual-memory fastmem arena backing `ram`, `scratchpad`, and `bios`
     /// with coherent multi-segment aliases for `ps2-jit`.
     pub fastmem_arena: Option<FastmemArena>,
-    /// 4 KB RDRAM page dirty bitmap (`8,192` bits = `128 x u64`) marked by `Bus::write*` RDRAM
-    /// writes for `ps2-jit` self-modifying-code (SMC) invalidation.
-    pub smc_dirty_bitmap: [u64; 128],
+    /// 256-byte RDRAM granule dirty bitmap (`131,072` bits = `2,048 x u64` = `16 KiB`) marked by
+    /// `Bus::write*` RDRAM writes for `ps2-jit` self-modifying-code (SMC) invalidation
+    /// (shared [`ps2_common::SMC_GRANULE_SHIFT`]).
+    pub smc_dirty_bitmap: Box<[u64; ps2_common::EE_SMC_BITMAP_WORDS]>,
+    /// Second-level summary bitmap (`32 x u64` = `256` B, 1 bit per word in
+    /// [`Self::smc_dirty_bitmap`]) so [`Self::drain_smc_dirty_granules`] scans only dirty words.
+    pub smc_dirty_summary: [u64; ps2_common::EE_SMC_SUMMARY_WORDS],
     /// Fast summary flag indicating whether any bit in [`Self::smc_dirty_bitmap`] is set.
     pub smc_dirty_any: bool,
     /// 256-byte IOP RAM granule dirty bitmap (`8,192` bits = `128 x u64` = `1 KiB` covering 2 MiB
@@ -974,7 +978,8 @@ impl Bus {
             scratchpad,
             bios,
             fastmem_arena,
-            smc_dirty_bitmap: [0; 128],
+            smc_dirty_bitmap: Box::new([0; ps2_common::EE_SMC_BITMAP_WORDS]),
+            smc_dirty_summary: [0; ps2_common::EE_SMC_SUMMARY_WORDS],
             smc_dirty_any: false,
             iop_smc_dirty_bitmap: [0; 128],
             iop_smc_dirty_any: false,
@@ -1107,18 +1112,41 @@ impl Bus {
         }
     }
 
-    /// Record a write to EE Main RDRAM at physical offset `offset` for JIT SMC invalidation.
+    /// Record a write to EE Main RDRAM at physical offset `offset` (256-byte granule) for JIT SMC
+    /// invalidation.
     #[inline(always)]
     pub fn mark_ram_smc_dirty(&mut self, offset: u32) {
-        let page = ((offset as usize) & (EE_RAM_SIZE - 1)) >> 12;
-        self.smc_dirty_bitmap[page >> 6] |= 1u64 << (page & 63);
+        let granule = ((offset as usize) & (EE_RAM_SIZE - 1)) >> ps2_common::SMC_GRANULE_SHIFT;
+        let word = granule >> 6;
+        self.smc_dirty_bitmap[word] |= 1u64 << (granule & 63);
+        self.smc_dirty_summary[word >> 6] |= 1u64 << (word & 63);
         self.smc_dirty_any = true;
+    }
+
+    /// Record an arbitrary (possibly unaligned, mid-granule, or 32 MiB-wrapping) byte range
+    /// `[start_off, start_off + byte_len)` in EE Main RDRAM as dirty for JIT SMC invalidation.
+    pub fn mark_ram_smc_dirty_range(&mut self, start_off: u32, byte_len: usize) {
+        if byte_len == 0 {
+            return;
+        }
+        let mut rem = byte_len.min(EE_RAM_SIZE);
+        let mut cur = (start_off as usize) & (EE_RAM_SIZE - 1);
+        loop {
+            self.mark_ram_smc_dirty(cur as u32);
+            let bytes_to_boundary =
+                ps2_common::SMC_GRANULE_SIZE - (cur & (ps2_common::SMC_GRANULE_SIZE - 1));
+            if rem <= bytes_to_boundary {
+                break;
+            }
+            rem -= bytes_to_boundary;
+            cur = (cur + bytes_to_boundary) & (EE_RAM_SIZE - 1);
+        }
     }
 
     /// Record a write to IOP Main RAM at physical offset `offset` (256-byte granule) for `IopJit` SMC.
     #[inline(always)]
     pub fn mark_iop_ram_smc_dirty(&mut self, offset: u32) {
-        let granule = ((offset as usize) & (IOP_RAM_SIZE - 1)) >> 8;
+        let granule = ((offset as usize) & (IOP_RAM_SIZE - 1)) >> ps2_common::SMC_GRANULE_SHIFT;
         self.iop_smc_dirty_bitmap[granule >> 6] |= 1u64 << (granule & 63);
         self.iop_smc_dirty_any = true;
     }
@@ -1566,33 +1594,47 @@ impl Bus {
         )
     }
 
-    /// Return `true` if any Bus or DMAC write has dirtied an EE RDRAM 4 KB page since the last drain.
+    /// Return `true` if any Bus or DMAC write has dirtied an EE RDRAM 256-byte granule since the
+    /// last drain.
     #[inline(always)]
-    pub const fn has_smc_dirty_pages(&self) -> bool {
+    pub const fn has_smc_dirty_granules(&self) -> bool {
         self.smc_dirty_any || self.dmac.ram_write_dirty_any
     }
 
-    /// Drain all dirtied 4 KB EE RDRAM page indices (`0..8192`) from both Bus and DMAC bitmaps,
-    /// invoking `on_dirty_page(page_idx)` for each set bit.
-    pub fn drain_smc_dirty_pages(&mut self, mut on_dirty_page: impl FnMut(u32)) {
+    /// Drain all dirtied 256-byte EE RDRAM granule indices (`0..131_072`) from both Bus and DMAC
+    /// bitmaps in `O(dirty words)` using the second-level summary bitmaps, invoking
+    /// `on_dirty_granule(granule_idx)` for each set bit.
+    pub fn drain_smc_dirty_granules(&mut self, mut on_dirty_granule: impl FnMut(u32)) {
         if !self.smc_dirty_any && !self.dmac.ram_write_dirty_any {
             return;
         }
         self.smc_dirty_any = false;
         self.dmac.ram_write_dirty_any = false;
-        for word_idx in 0..128usize {
-            let mut bits =
-                self.smc_dirty_bitmap[word_idx] | self.dmac.ram_write_dirty_bitmap[word_idx];
-            if bits == 0 {
+        for sum_idx in 0..ps2_common::EE_SMC_SUMMARY_WORDS {
+            let mut sum_bits =
+                self.smc_dirty_summary[sum_idx] | self.dmac.ram_write_dirty_summary[sum_idx];
+            if sum_bits == 0 {
                 continue;
             }
-            self.smc_dirty_bitmap[word_idx] = 0;
-            self.dmac.ram_write_dirty_bitmap[word_idx] = 0;
-            while bits != 0 {
-                let tz = bits.trailing_zeros();
-                let page_idx = ((word_idx as u32) << 6) | tz;
-                on_dirty_page(page_idx);
-                bits &= bits - 1;
+            self.smc_dirty_summary[sum_idx] = 0;
+            self.dmac.ram_write_dirty_summary[sum_idx] = 0;
+            while sum_bits != 0 {
+                let sum_tz = sum_bits.trailing_zeros() as usize;
+                let word_idx = (sum_idx << 6) | sum_tz;
+                sum_bits &= sum_bits - 1;
+                let mut bits =
+                    self.smc_dirty_bitmap[word_idx] | self.dmac.ram_write_dirty_bitmap[word_idx];
+                if bits == 0 {
+                    continue;
+                }
+                self.smc_dirty_bitmap[word_idx] = 0;
+                self.dmac.ram_write_dirty_bitmap[word_idx] = 0;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros();
+                    let granule_idx = ((word_idx as u32) << 6) | tz;
+                    on_dirty_granule(granule_idx);
+                    bits &= bits - 1;
+                }
             }
         }
     }

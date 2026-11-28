@@ -174,7 +174,7 @@ pub unsafe extern "C" fn jit_exec_fallback(
     // If a fallback store (e.g. SWL/SWR/SDL/SDR/SWC1/SQC2) or DMAC kick dirtied RDRAM, exit the
     // block cleanly (pc/next_pc/in_delay_slot are already committed) so the outer loop drains SMC
     // dirty pages before executing the next instruction.
-    u64::from(broke || bus.has_smc_dirty_pages())
+    u64::from(broke || bus.has_smc_dirty_granules())
 }
 
 /// Slow-path EE load helper invoked on fastmem VEH faults (MMIO, VU Mem, IOP RAM, unmapped, custom
