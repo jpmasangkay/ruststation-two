@@ -403,17 +403,24 @@ pub struct CachedTexture {
     pub rt_write_gen: u64,
     pub max_alpha: u8,
     pub lru_tick: u64,
-    pub pinned_batch: u64,
+    /// True once at least one transfer transitioned `image` into `SHADER_READ_ONLY_OPTIMAL`.
+    pub initialized: bool,
+    /// Phase ID currently referencing this texture (prevents intra-phase in-place overwrite).
+    pub pinned_phase: u64,
+    /// Submit epoch currently referencing this texture (prevents eviction/destroy while in open cmdbuf).
+    pub pinned_submit: u64,
 }
 
 impl CachedTexture {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &mut VulkanContext,
         key: TexCacheKey,
         page_mask: PageMask,
         epoch_digest: u64,
         lru_tick: u64,
-        pinned_batch: u64,
+        pinned_phase: u64,
+        pinned_submit: u64,
     ) -> Result<Self, VulkanGsError> {
         let width = key.width.max(1);
         let height = key.height.max(1);
@@ -500,7 +507,9 @@ impl CachedTexture {
             rt_write_gen: 0,
             max_alpha: 0xFF,
             lru_tick,
-            pinned_batch,
+            initialized: false,
+            pinned_phase,
+            pinned_submit,
         })
     }
 
@@ -518,13 +527,14 @@ impl CachedTexture {
     }
 }
 
-/// Queued CPU->GPU staging upload to execute before render passes in `flush()`.
+/// Queued CPU->GPU staging upload to execute before render passes in `record_pending_batch()`.
 #[derive(Copy, Clone, Debug)]
 struct PendingTexUpload {
     dst_image: vk::Image,
     width: u32,
     height: u32,
     staging_offset: u64,
+    was_initialized: bool,
 }
 
 /// Queued zero-readback `PSMCT32` Tex-in-RT GPU image copy to execute before render passes.
@@ -534,6 +544,7 @@ struct PendingRtCopy {
     dst_image: vk::Image,
     width: u32,
     height: u32,
+    was_initialized: bool,
 }
 
 /// Diagnostic counters for tests and performance telemetry.
@@ -577,12 +588,15 @@ pub struct GsTextureCache {
     pub feedback_reasons: ExactFeedbackBreakdown,
     dummy_tex: CachedTexture,
     descriptor_pool: vk::DescriptorPool,
+    desc_sets_allocated: u32,
     upload_staging_buf: Option<GpuBuffer>,
+    staging_gpu_cursor: u64,
     pending_upload_bytes: Vec<u8>,
     pending_tex_uploads: Vec<PendingTexUpload>,
     pending_rt_copies: Vec<PendingRtCopy>,
     batch_bindings: Vec<[vk::ImageView; MAX_MIP_LEVELS]>,
     batch_desc_dedup: FxHashMap<[u64; DESC_VIEW_SLOTS], vk::DescriptorSet>,
+    phase_pinned_keys: Vec<TexCacheKey>,
     deferred_destroys: Vec<CachedTexture>,
 }
 
@@ -597,7 +611,7 @@ impl GsTextureCache {
             clut_hash: 0,
             texa_key: 0,
         };
-        let dummy_tex = CachedTexture::new(ctx, dummy_key, PageMask::EMPTY, 0, 0, 0)?;
+        let mut dummy_tex = CachedTexture::new(ctx, dummy_key, PageMask::EMPTY, 0, 0, 0, 0)?;
 
         // Clear `dummy_tex` to (0,0,0,0) and leave it permanently in `SHADER_READ_ONLY_OPTIMAL`.
         let range = color_subresource_range();
@@ -641,6 +655,7 @@ impl GsTextureCache {
             );
             Ok(())
         })?;
+        dummy_tex.initialized = true;
 
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::SAMPLED_IMAGE)
@@ -680,12 +695,15 @@ impl GsTextureCache {
             feedback_reasons: ExactFeedbackBreakdown::default(),
             dummy_tex,
             descriptor_pool,
+            desc_sets_allocated: 0,
             upload_staging_buf: None,
+            staging_gpu_cursor: 0,
             pending_upload_bytes: Vec::with_capacity(256 * 1024),
             pending_tex_uploads: Vec::with_capacity(64),
             pending_rt_copies: Vec::with_capacity(16),
             batch_bindings: Vec::with_capacity(64),
             batch_desc_dedup: FxHashMap::default(),
+            phase_pinned_keys: Vec::with_capacity(32),
             deferred_destroys: Vec::new(),
         })
     }
@@ -726,6 +744,41 @@ impl GsTextureCache {
     }
 
     #[inline]
+    pub fn can_fit_staging(&self, bytes: u64) -> bool {
+        self.upload_staging_buf
+            .as_ref()
+            .is_none_or(|b| self.staging_gpu_cursor.saturating_add(bytes) <= b.size_bytes)
+    }
+
+    #[inline]
+    pub fn desc_sets_remaining(&self) -> u32 {
+        MAX_BATCH_DESCRIPTOR_SETS.saturating_sub(self.desc_sets_allocated)
+    }
+
+    #[inline]
+    pub fn deferred_destroy_count(&self) -> usize {
+        self.deferred_destroys.len()
+    }
+
+    #[inline]
+    fn record_phase_pin(&mut self, key: TexCacheKey) {
+        if self.phase_pinned_keys.last().copied() != Some(key) {
+            self.phase_pinned_keys.push(key);
+        }
+    }
+
+    /// Pin every texture referenced by the current phase to `submit_epoch` right before recording
+    /// into that submit's open command buffer (protects entries even if a cap-flush advanced
+    /// `submit_epoch` after `prepare_*` ran).
+    pub fn commit_phase_pins(&mut self, submit_epoch: u64) {
+        for &key in &self.phase_pinned_keys {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.pinned_submit = submit_epoch;
+            }
+        }
+    }
+
+    #[inline]
     pub fn has_pending_transfers(&self) -> bool {
         !self.pending_tex_uploads.is_empty() || !self.pending_rt_copies.is_empty()
     }
@@ -760,7 +813,8 @@ impl GsTextureCache {
         epoch_digest: u64,
         texa: TexAReg,
         palette: Option<&ResolvedPalette>,
-        batch_id: u64,
+        phase_id: u64,
+        submit_epoch: u64,
     ) -> Result<(vk::ImageView, u8), VulkanGsError> {
         self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
         let tick = self.lru_clock;
@@ -771,15 +825,27 @@ impl GsTextureCache {
                 && entry.epoch_digest == epoch_digest
             {
                 entry.lru_tick = tick;
-                entry.pinned_batch = batch_id;
+                entry.pinned_phase = phase_id;
+                entry.pinned_submit = submit_epoch;
+                let res = (entry.view, entry.max_alpha);
                 self.hits += 1;
-                return Ok((entry.view, entry.max_alpha));
+                self.record_phase_pin(key);
+                return Ok(res);
             }
         }
 
         self.misses += 1;
-        let (dst_image, view) =
-            self.acquire_or_reuse_slot(ctx, key, level_mask, epoch_digest, 0, tick, batch_id)?;
+        let (dst_image, view, was_initialized) = self.acquire_or_reuse_slot(
+            ctx,
+            key,
+            level_mask,
+            epoch_digest,
+            0,
+            tick,
+            phase_id,
+            submit_epoch,
+        )?;
+        self.record_phase_pin(key);
 
         // Align staging offset to 4 bytes and decode swizzled eDRAM pixels directly into staging.
         let staging_offset = self.pending_upload_bytes.len();
@@ -800,6 +866,7 @@ impl GsTextureCache {
             width: key.width,
             height: key.height,
             staging_offset: staging_offset as u64,
+            was_initialized,
         });
         Ok((view, max_alpha))
     }
@@ -816,7 +883,8 @@ impl GsTextureCache {
         level_mask: PageMask,
         epoch_digest: u64,
         rt_write_gen: u64,
-        batch_id: u64,
+        phase_id: u64,
+        submit_epoch: u64,
     ) -> Result<(vk::ImageView, u8), VulkanGsError> {
         debug_assert_eq!(key.psm, PixelFormat::Psmct32);
         debug_assert!(rt_write_gen >= 1);
@@ -829,23 +897,28 @@ impl GsTextureCache {
                 && entry.epoch_digest == epoch_digest
             {
                 entry.lru_tick = tick;
-                entry.pinned_batch = batch_id;
+                entry.pinned_phase = phase_id;
+                entry.pinned_submit = submit_epoch;
+                let res = (entry.view, entry.max_alpha);
                 self.hits += 1;
-                return Ok((entry.view, entry.max_alpha));
+                self.record_phase_pin(key);
+                return Ok(res);
             }
         }
 
         self.misses += 1;
         self.rt_fast_copies += 1;
-        let (dst_image, view) = self.acquire_or_reuse_slot(
+        let (dst_image, view, was_initialized) = self.acquire_or_reuse_slot(
             ctx,
             key,
             level_mask,
             epoch_digest,
             rt_write_gen,
             tick,
-            batch_id,
+            phase_id,
+            submit_epoch,
         )?;
+        self.record_phase_pin(key);
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.max_alpha = 0xFF;
         }
@@ -855,6 +928,7 @@ impl GsTextureCache {
             dst_image,
             width: key.width,
             height: key.height,
+            was_initialized,
         });
         Ok((view, 0xFF))
     }
@@ -868,38 +942,54 @@ impl GsTextureCache {
         epoch_digest: u64,
         rt_write_gen: u64,
         tick: u64,
-        batch_id: u64,
-    ) -> Result<(vk::Image, vk::ImageView), VulkanGsError> {
-        // Reuse existing stale image in place when not pinned by the active unflushed batch.
+        phase_id: u64,
+        submit_epoch: u64,
+    ) -> Result<(vk::Image, vk::ImageView, bool), VulkanGsError> {
+        // Reuse existing stale image in place when not pinned by the active unrecorded phase.
+        // Cross-phase in-place reuse inside the same open command buffer is synchronized by a
+        // `SHADER_READ_ONLY_OPTIMAL [FRAGMENT_SHADER] -> TRANSFER_DST_OPTIMAL [TRANSFER]` barrier.
         if let Some(existing) = self.entries.get_mut(&key) {
-            if existing.pinned_batch != batch_id {
+            if existing.pinned_phase != phase_id {
+                let was_initialized = existing.initialized;
                 existing.page_mask = level_mask;
                 existing.epoch_digest = epoch_digest;
                 existing.rt_write_gen = rt_write_gen;
                 existing.lru_tick = tick;
-                existing.pinned_batch = batch_id;
-                return Ok((existing.image, existing.view));
+                existing.initialized = true;
+                existing.pinned_phase = phase_id;
+                existing.pinned_submit = submit_epoch;
+                return Ok((existing.image, existing.view, was_initialized));
             }
         }
-        // If replacing a same-key entry pinned in the current batch, retire the old entry safely.
+        // If replacing a same-key entry pinned in the current phase, retire the old entry safely
+        // until `on_submit_completed` (after `vkWaitForFences`).
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
             self.deferred_destroys.push(old);
         }
 
         let new_bytes = u64::from(key.width.max(1)) * u64::from(key.height.max(1)) * 4;
-        self.evict_lru_if_needed(new_bytes, batch_id);
+        self.evict_lru_if_needed(new_bytes, phase_id, submit_epoch);
 
-        let mut tex = CachedTexture::new(ctx, key, level_mask, epoch_digest, tick, batch_id)?;
+        let mut tex = CachedTexture::new(
+            ctx,
+            key,
+            level_mask,
+            epoch_digest,
+            tick,
+            phase_id,
+            submit_epoch,
+        )?;
         tex.rt_write_gen = rt_write_gen;
+        tex.initialized = true;
         let image = tex.image;
         let view = tex.view;
         self.total_bytes = self.total_bytes.saturating_add(tex.byte_size);
         self.entries.insert(key, tex);
-        Ok((image, view))
+        Ok((image, view, false))
     }
 
-    fn evict_lru_if_needed(&mut self, incoming_bytes: u64, current_batch: u64) {
+    fn evict_lru_if_needed(&mut self, incoming_bytes: u64, phase_id: u64, submit_epoch: u64) {
         while self.entries.len() >= self.max_entries
             || (self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes
                 && !self.entries.is_empty())
@@ -907,7 +997,7 @@ impl GsTextureCache {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(_, e)| e.pinned_batch != current_batch)
+                .filter(|(_, e)| e.pinned_phase != phase_id && e.pinned_submit != submit_epoch)
                 .min_by_key(|(_, e)| e.lru_tick)
                 .map(|(&k, _)| k);
             let Some(victim_key) = victim else {
@@ -921,21 +1011,29 @@ impl GsTextureCache {
         }
     }
 
-    /// Upload all pending CPU staging bytes into the reusable `CpuToGpu` staging buffer.
+    /// Upload all pending CPU staging bytes into the next disjoint region of the reusable
+    /// `CpuToGpu` staging buffer (advancing `staging_gpu_cursor` so earlier phases in the same
+    /// open command buffer are never overwritten).
     pub fn upload_staging_buffer(&mut self, ctx: &mut VulkanContext) -> Result<(), VulkanGsError> {
         if self.pending_upload_bytes.is_empty() {
             return Ok(());
         }
         let required = self.pending_upload_bytes.len() as u64;
+        let base_offset = self.staging_gpu_cursor;
+        let end_offset = base_offset.saturating_add(required);
         let needs_alloc = match &self.upload_staging_buf {
-            Some(buf) => buf.size_bytes < required,
+            Some(buf) => buf.size_bytes < end_offset,
             None => true,
         };
         if needs_alloc {
+            debug_assert!(
+                self.upload_staging_buf.is_none() || !ctx.is_cmd_open(),
+                "cannot reallocate active texture staging buffer while command buffer is open"
+            );
             if let Some(mut old) = self.upload_staging_buf.take() {
                 old.destroy(ctx);
             }
-            let alloc_size = required.max(256 * 1024).next_power_of_two();
+            let alloc_size = end_offset.max(4 * 1024 * 1024).next_power_of_two();
             self.upload_staging_buf = Some(GpuBuffer::new(
                 ctx,
                 "ps2_gs_tex_staging_buf",
@@ -945,23 +1043,14 @@ impl GsTextureCache {
             )?);
         }
         if let Some(ref mut buf) = self.upload_staging_buf {
-            buf.write_bytes(&self.pending_upload_bytes)?;
+            buf.write_bytes_at(base_offset, &self.pending_upload_bytes)?;
         }
-        Ok(())
-    }
-
-    /// Reset the per-flush descriptor pool prior to allocating deduplicated 8-binding descriptor
-    /// sets for all textured, shuffle, and feedback draws in this flush.
-    ///
-    /// Caller ensures the GPU is idle (`submit_and_wait` completed on the prior flush).
-    pub fn begin_batch_descriptors(&mut self, device: &ash::Device) -> Result<(), VulkanGsError> {
-        // SAFETY: Prior `submit_and_wait` guaranteed GPU idle before resetting the pool.
-        unsafe {
-            device
-                .reset_descriptor_pool(self.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
-                .map_err(|err| VulkanGsError::VkCall("vkResetDescriptorPool", err))?;
+        if base_offset > 0 {
+            for up in &mut self.pending_tex_uploads {
+                up.staging_offset = up.staging_offset.saturating_add(base_offset);
+            }
         }
-        self.batch_desc_dedup.clear();
+        self.staging_gpu_cursor = (end_offset + 15) & !15;
         Ok(())
     }
 
@@ -982,10 +1071,11 @@ impl GsTextureCache {
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.descriptor_pool)
             .set_layouts(&layouts);
-        // SAFETY: `descriptor_pool` has capacity `MAX_BATCH_DESCRIPTOR_SETS` >= batch draws.
+        // SAFETY: Caller verified `desc_sets_remaining() >= phase_draws` before recording phase.
         let sets = unsafe { device.allocate_descriptor_sets(&alloc_info) }
             .map_err(|err| VulkanGsError::VkCall("vkAllocateDescriptorSets", err))?;
         let set = sets[0];
+        self.desc_sets_allocated = self.desc_sets_allocated.saturating_add(1);
 
         let image_infos: [vk::DescriptorImageInfo; DESC_VIEW_SLOTS] = core::array::from_fn(|i| {
             vk::DescriptorImageInfo::default()
@@ -1013,16 +1103,29 @@ impl GsTextureCache {
     pub fn record_pending_transfers(&self, device: &ash::Device, cmd: vk::CommandBuffer) {
         if let Some(ref staging) = self.upload_staging_buf {
             for up in &self.pending_tex_uploads {
+                let (old_layout, src_access, src_stage) = if up.was_initialized {
+                    (
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    )
+                } else {
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::AccessFlags::empty(),
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                    )
+                };
                 cmd_image_barrier(
                     device,
                     cmd,
                     up.dst_image,
                     vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::UNDEFINED,
+                    old_layout,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::AccessFlags::empty(),
+                    src_access,
                     vk::AccessFlags::TRANSFER_WRITE,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    src_stage,
                     vk::PipelineStageFlags::TRANSFER,
                 );
                 let region = vk::BufferImageCopy::default()
@@ -1063,6 +1166,19 @@ impl GsTextureCache {
         }
 
         for copy in &self.pending_rt_copies {
+            let (old_layout, src_access, src_stage) = if copy.was_initialized {
+                (
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                )
+            } else {
+                (
+                    vk::ImageLayout::UNDEFINED,
+                    vk::AccessFlags::empty(),
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                )
+            };
             cmd_image_barrier(
                 device,
                 cmd,
@@ -1080,11 +1196,11 @@ impl GsTextureCache {
                 cmd,
                 copy.dst_image,
                 vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::UNDEFINED,
+                old_layout,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::AccessFlags::empty(),
+                src_access,
                 vk::AccessFlags::TRANSFER_WRITE,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
+                src_stage,
                 vk::PipelineStageFlags::TRANSFER,
             );
             let region = vk::ImageCopy::default()
@@ -1134,16 +1250,37 @@ impl GsTextureCache {
         }
     }
 
-    /// Clear per-batch transfer and binding queues after `submit_and_wait` completes.
-    pub fn finish_batch(&mut self, ctx: &mut VulkanContext) {
+    /// Clear per-phase transfer and binding queues after recording a phase into the open command
+    /// buffer (keeps descriptor sets, staging cursor, and deferred destroys alive until submit).
+    pub fn finish_phase(&mut self) {
         self.pending_upload_bytes.clear();
         self.pending_tex_uploads.clear();
         self.pending_rt_copies.clear();
         self.batch_bindings.clear();
-        self.batch_desc_dedup.clear();
+        self.phase_pinned_keys.clear();
+    }
+
+    /// Reset per-submit descriptor pool, staging ring cursor, and destroy evicted textures once
+    /// `vkWaitForFences` (or `device_wait_idle`) has guaranteed the GPU is idle.
+    pub fn on_submit_completed(&mut self, ctx: &mut VulkanContext) -> Result<(), VulkanGsError> {
+        if self.desc_sets_allocated > 0 || !self.batch_desc_dedup.is_empty() {
+            // SAFETY: Caller verified GPU is idle before resetting `descriptor_pool`.
+            unsafe {
+                ctx.device
+                    .reset_descriptor_pool(
+                        self.descriptor_pool,
+                        vk::DescriptorPoolResetFlags::empty(),
+                    )
+                    .map_err(|err| VulkanGsError::VkCall("vkResetDescriptorPool", err))?;
+            }
+            self.batch_desc_dedup.clear();
+            self.desc_sets_allocated = 0;
+        }
+        self.staging_gpu_cursor = 0;
         for mut old in self.deferred_destroys.drain(..) {
             old.destroy(ctx);
         }
+        Ok(())
     }
 
     /// Clear all cached textures (on `GsBackend::reset`), preserving `dummy_tex` and descriptor pool.
@@ -1152,7 +1289,8 @@ impl GsTextureCache {
         unsafe {
             let _ = ctx.device.device_wait_idle();
         }
-        self.finish_batch(ctx);
+        self.finish_phase();
+        let _ = self.on_submit_completed(ctx);
         let keys: Vec<TexCacheKey> = self.entries.keys().copied().collect();
         for k in keys {
             if let Some(mut tex) = self.entries.remove(&k) {

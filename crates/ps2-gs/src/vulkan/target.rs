@@ -137,6 +137,9 @@ pub struct ColorTarget {
     /// Monotonic non-zero generation counter incremented on every GPU draw, CPU tile upload, or
     /// target resize touching this target's pixels (keyed by GPU RT fast-copy cache entries).
     pub write_gen: u64,
+    /// Inclusive `[x0, y0, x1, y1]` superset of pixels modified on `self.image` since the last
+    /// `feedback_copy` snapshot (`None` when `feedback_copy` is globally coherent with `self.image`).
+    pub dirty_since_snap: Option<[u32; 4]>,
     /// Lazily allocated destination snapshot mirror (`0` VRAM until feedback or self-shuffle runs).
     pub feedback_copy: Option<FeedbackCopy>,
 }
@@ -236,9 +239,10 @@ impl ColorTarget {
             has_32bit_alpha: false,
             dirty_pages: PageMask::EMPTY,
             write_gen: 1,
+            dirty_since_snap: Some([0, 0, width.saturating_sub(1), height.saturating_sub(1)]),
             feedback_copy: None,
         };
-        if let Err(err) = target.clear_to_zero(ctx) {
+        if let Err(err) = target.record_clear_to_zero(ctx) {
             target.destroy(ctx);
             return Err(err);
         }
@@ -249,6 +253,20 @@ impl ColorTarget {
     #[inline]
     pub fn bump_write_gen(&mut self) {
         self.write_gen = self.write_gen.wrapping_add(1).max(1);
+    }
+
+    /// Mark inclusive rectangle `rect` dirty relative to `feedback_copy`.
+    #[inline]
+    pub fn mark_dirty_since_snap(&mut self, rect: [u32; 4]) {
+        self.dirty_since_snap = Some(match self.dirty_since_snap {
+            Some(prev) => [
+                prev[0].min(rect[0]),
+                prev[1].min(rect[1]),
+                prev[2].max(rect[2]),
+                prev[3].max(rect[3]),
+            ],
+            None => rect,
+        });
     }
 
     /// Lazily allocate (or resize) the matching-dimensions GPU-only [`FeedbackCopy`] snapshot image.
@@ -262,9 +280,19 @@ impl ColorTarget {
         };
         if needs_new {
             if let Some(mut old) = self.feedback_copy.take() {
+                debug_assert!(
+                    !ctx.is_cmd_open(),
+                    "cannot destroy active feedback copy while command buffer is open"
+                );
                 old.destroy(ctx);
             }
             self.feedback_copy = Some(FeedbackCopy::new(ctx, self.width, self.height)?);
+            self.dirty_since_snap = Some([
+                0,
+                0,
+                self.width.saturating_sub(1),
+                self.height.saturating_sub(1),
+            ]);
         }
         let view = self
             .feedback_copy
@@ -433,25 +461,44 @@ impl ColorTarget {
         );
     }
 
-    /// Record a copy from a `CpuToGpu` staging buffer into `[dst_x..dst_x+copy_w, dst_y..dst_y+copy_h)`
-    /// of this color target, transitioning `COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_DST_OPTIMAL -> COLOR_ATTACHMENT_OPTIMAL`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn cmd_upload_rect_from_buffer(
+    /// Record a batch of staging buffer -> image tile uploads into `self.image` with ONE pair of
+    /// `COLOR_ATTACHMENT_OPTIMAL <-> TRANSFER_DST_OPTIMAL` pipeline barriers.
+    pub fn cmd_upload_rects_from_buffer(
         &self,
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         src_buf: vk::Buffer,
-        buf_offset: u64,
-        dst_x: u32,
-        dst_y: u32,
-        copy_w: u32,
-        copy_h: u32,
+        base_buf_offset: u64,
+        rects: &[(u64, u32, u32, u32, u32)],
     ) {
-        if copy_w == 0 || copy_h == 0 || dst_x >= self.width || dst_y >= self.height {
+        let mut regions: Vec<vk::BufferImageCopy> = Vec::with_capacity(rects.len());
+        for &(offset, dst_x, dst_y, copy_w, copy_h) in rects {
+            if copy_w == 0 || copy_h == 0 || dst_x >= self.width || dst_y >= self.height {
+                continue;
+            }
+            let w = copy_w.min(self.width - dst_x);
+            let h = copy_h.min(self.height - dst_y);
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(base_buf_offset.saturating_add(offset))
+                    .buffer_row_length(copy_w)
+                    .buffer_image_height(copy_h)
+                    .image_subresource(color_subresource_layers())
+                    .image_offset(vk::Offset3D {
+                        x: dst_x as i32,
+                        y: dst_y as i32,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    }),
+            );
+        }
+        if regions.is_empty() {
             return;
         }
-        let w = copy_w.min(self.width - dst_x);
-        let h = copy_h.min(self.height - dst_y);
         cmd_image_barrier(
             device,
             cmd,
@@ -464,30 +511,15 @@ impl ColorTarget {
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             vk::PipelineStageFlags::TRANSFER,
         );
-        let region = vk::BufferImageCopy::default()
-            .buffer_offset(buf_offset)
-            .buffer_row_length(copy_w)
-            .buffer_image_height(copy_h)
-            .image_subresource(color_subresource_layers())
-            .image_offset(vk::Offset3D {
-                x: dst_x as i32,
-                y: dst_y as i32,
-                z: 0,
-            })
-            .image_extent(vk::Extent3D {
-                width: w,
-                height: h,
-                depth: 1,
-            });
         // SAFETY: `self.image` is in `TRANSFER_DST_OPTIMAL` and caller verified `src_buf` holds
-        // `copy_w * copy_h * 4` bytes starting at `buf_offset`.
+        // every tile's `copy_w * copy_h * 4` bytes starting at `base_buf_offset + offset`.
         unsafe {
             device.cmd_copy_buffer_to_image(
                 cmd,
                 src_buf,
                 self.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
+                &regions,
             );
         }
         cmd_image_barrier(
@@ -504,13 +536,14 @@ impl ColorTarget {
         );
     }
 
-    /// Clear target pixels to `(0, 0, 0, 0)` and leave layout in `COLOR_ATTACHMENT_OPTIMAL`.
-    pub fn clear_to_zero(&self, ctx: &VulkanContext) -> Result<(), VulkanGsError> {
+    /// Record zero-clear of target pixels to `(0, 0, 0, 0)` into the open command buffer and leave
+    /// layout in `COLOR_ATTACHMENT_OPTIMAL` (batched without a dedicated `vkQueueSubmit`).
+    pub fn record_clear_to_zero(&self, ctx: &VulkanContext) -> Result<(), VulkanGsError> {
         let range = color_subresource_range();
         let clear = vk::ClearColorValue {
             float32: [0.0, 0.0, 0.0, 0.0],
         };
-        ctx.submit_and_wait_with_reason(VkSubmitReason::Upload, |device, cmd| {
+        ctx.record_into_cmd(|device, cmd| {
             cmd_image_barrier(
                 device,
                 cmd,
@@ -724,22 +757,22 @@ impl DepthTarget {
             width,
             height,
         };
-        if let Err(err) = target.clear_to_zero(ctx) {
+        if let Err(err) = target.record_clear_to_zero(ctx) {
             target.destroy(ctx);
             return Err(err);
         }
         Ok(target)
     }
 
-    /// Clear `D32_SFLOAT` depth buffer to `0.0` (PS2 reversed-Z far value) and transition to
-    /// `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
-    pub fn clear_to_zero(&self, ctx: &VulkanContext) -> Result<(), VulkanGsError> {
+    /// Record clear of `D32_SFLOAT` depth buffer to `0.0` (PS2 reversed-Z far value) into the open
+    /// command buffer and transition to `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
+    pub fn record_clear_to_zero(&self, ctx: &VulkanContext) -> Result<(), VulkanGsError> {
         let range = depth_subresource_range();
         let clear = vk::ClearDepthStencilValue {
             depth: 0.0,
             stencil: 0,
         };
-        ctx.submit_and_wait_with_reason(VkSubmitReason::Upload, |device, cmd| {
+        ctx.record_into_cmd(|device, cmd| {
             cmd_image_barrier(
                 device,
                 cmd,
@@ -922,7 +955,7 @@ impl GpuBuffer {
         })
     }
 
-    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), VulkanGsError> {
+    pub fn write_bytes_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), VulkanGsError> {
         let alloc = self
             .allocation
             .as_mut()
@@ -930,14 +963,22 @@ impl GpuBuffer {
         let slice = alloc
             .mapped_slice_mut()
             .ok_or_else(|| VulkanGsError::Allocation("buffer is not host-mapped".to_owned()))?;
-        if bytes.len() > slice.len() {
+        let start = usize::try_from(offset).map_err(|_| {
+            VulkanGsError::Allocation(format!("buffer write offset overflow ({offset})"))
+        })?;
+        let end = start.checked_add(bytes.len()).ok_or_else(|| {
+            VulkanGsError::Allocation(format!(
+                "buffer write end overflow ({start} + {})",
+                bytes.len()
+            ))
+        })?;
+        if end > slice.len() {
             return Err(VulkanGsError::Allocation(format!(
-                "buffer write overflow ({} > {})",
-                bytes.len(),
+                "buffer write overflow ({end} > {})",
                 slice.len()
             )));
         }
-        slice[..bytes.len()].copy_from_slice(bytes);
+        slice[start..end].copy_from_slice(bytes);
         Ok(())
     }
 

@@ -53,6 +53,16 @@ pub use tex_cache::{GsTextureCache, TexCacheKey, TexCacheStats, VramPageTable};
 
 /// Explicit upper bound on cached color/depth offscreen targets.
 const MAX_OFFSCREEN_TARGETS: usize = 64;
+/// Upper bound on evicted Source Pool textures held until the open command buffer submits.
+const MAX_DEFERRED_TEX_DESTROYS: usize = 64;
+/// Upper bound on evicted CLUT textures held until the open command buffer submits.
+const MAX_DEFERRED_CLUT_DESTROYS: usize = 16;
+
+#[inline]
+const fn align_up_u64(val: u64, align: u64) -> u64 {
+    debug_assert!(align.is_power_of_two());
+    (val + (align - 1)) & !(align - 1)
+}
 
 /// Cold diagnostic metadata captured only when `profile_timing` is enabled and
 /// `tracing` `DEBUG` is active for target `ps2_gs::tex_rt`.
@@ -115,8 +125,10 @@ pub struct VulkanGsBackend {
     depth_targets: FxHashMap<u32, DepthTarget>,
     framebuffers: FxHashMap<(u64, u64, u32, u32), vk::Framebuffer>,
     vertex_buf: Option<GpuBuffer>,
+    vertex_buf_cursor: u64,
     readback_buf: Option<GpuBuffer>,
     rt_upload_buf: Option<GpuBuffer>,
+    rt_upload_cursor: u64,
     /// Authoritative CPU-side 4 MiB swizzled eDRAM mirror kept coherent via `page_table`.
     edram: GsVram,
     transfer: TransferState,
@@ -124,7 +136,12 @@ pub struct VulkanGsBackend {
     pending_host_to_local: Option<(PageMask, PixelFormat)>,
     batch_read_pages: PageMask,
     batch_write_pages: PageMask,
-    batch_id: u64,
+    /// Incremented after each recorded phase inside the open command buffer.
+    phase_id: u64,
+    /// Incremented only after `vkWaitForFences` completes on the open command buffer.
+    submit_epoch: u64,
+    open_cmd_had_draws: bool,
+    open_cmd_had_feedback_copy: bool,
     texflush_count: u64,
     pipeline_cache_path: Option<PathBuf>,
     exact_feedback_draws_cur_frame: u64,
@@ -189,14 +206,19 @@ impl VulkanGsBackend {
             depth_targets: FxHashMap::default(),
             framebuffers: FxHashMap::default(),
             vertex_buf: None,
+            vertex_buf_cursor: 0,
             readback_buf: None,
             rt_upload_buf: None,
+            rt_upload_cursor: 0,
             edram: GsVram::new(),
             transfer: TransferState::new(),
             pending_host_to_local: None,
             batch_read_pages: PageMask::EMPTY,
             batch_write_pages: PageMask::EMPTY,
-            batch_id: 1,
+            phase_id: 1,
+            submit_epoch: 1,
+            open_cmd_had_draws: false,
+            open_cmd_had_feedback_copy: false,
             texflush_count: 0,
             pipeline_cache_path,
             exact_feedback_draws_cur_frame: 0,
@@ -328,6 +350,11 @@ impl VulkanGsBackend {
         self.assembler.on_prim_write(self.regs.prim);
         self.batch_read_pages = PageMask::EMPTY;
         self.batch_write_pages = PageMask::EMPTY;
+        self.ctx.discard_open_cmd();
+        self.vertex_buf_cursor = 0;
+        self.rt_upload_cursor = 0;
+        self.open_cmd_had_draws = false;
+        self.open_cmd_had_feedback_copy = false;
         self.destroy_all_targets();
         self.page_table.reset();
         self.tex_cache.reset(&mut self.ctx);
@@ -389,13 +416,19 @@ impl VulkanGsBackend {
         self.pending_host_to_local = None;
         self.batch_read_pages = PageMask::EMPTY;
         self.batch_write_pages = PageMask::EMPTY;
-        self.batch_id = 1;
+        self.phase_id = 1;
+        self.submit_epoch = 1;
+        self.vertex_buf_cursor = 0;
+        self.rt_upload_cursor = 0;
+        self.open_cmd_had_draws = false;
+        self.open_cmd_had_feedback_copy = false;
         self.texflush_count = 0;
         self.exact_feedback_draws_cur_frame = 0;
         self.exact_feedback_draws_last_frame = 0;
         self.exact_feedback_draws_max_frame = 0;
         self.frames_counted = 0;
         self.gpu_work_ns = 0;
+        self.ctx.discard_open_cmd();
         self.ctx.reset_profiling_counters();
         self.tex_cache.reset(&mut self.ctx);
         self.clut_pool.reset(&mut self.ctx);
@@ -459,10 +492,13 @@ impl VulkanGsBackend {
 
     pub fn readout_pcrtc_frame(&mut self, field: VsyncField) -> Option<PcrtFrame> {
         self.finalize_pending_host_to_local();
-        let _ = self.flush_frame_end();
+        let _ = self.record_pending_batch();
 
         let priv_display = self.regs.priv_display;
-        let layout = pcrtc::resolve_display_layout(&priv_display)?;
+        let Some(layout) = pcrtc::resolve_display_layout(&priv_display) else {
+            let _ = self.submit_open_cmd_and_cleanup(VkSubmitReason::FrameEnd);
+            return None;
+        };
         let pmode = priv_display.pmode;
 
         // Classify each active circuit (`RC1`, `RC2`): Fast Direct GPU `ColorTarget` vs eDRAM.
@@ -548,6 +584,8 @@ impl VulkanGsBackend {
                     union_resolve_mask,
                     CpuReadbackReason::PcrtcFallback,
                 );
+            } else {
+                let _ = self.submit_open_cmd_and_cleanup(VkSubmitReason::FrameEnd);
             }
             return pcrtc::readout_frame(&self.regs.priv_display, &self.edram, field);
         }
@@ -753,7 +791,7 @@ impl VulkanGsBackend {
         if reloaded {
             let clut_mask = compute_clut_page_mask(tex0, self.regs.texclut);
             if clut_mask.intersects(self.batch_write_pages) {
-                let _ = self.flush();
+                let _ = self.record_pending_batch();
             }
             if clut_mask.intersects(self.page_table.gpu_dirty_mask()) {
                 let _ =
@@ -798,7 +836,7 @@ impl VulkanGsBackend {
                     rrh,
                 );
                 if dst_mask.intersects(self.batch_read_pages.union(self.batch_write_pages)) {
-                    let _ = self.flush();
+                    let _ = self.record_pending_batch();
                 }
                 if dst_mask.intersects(self.page_table.gpu_dirty_mask()) {
                     let _ =
@@ -811,7 +849,7 @@ impl VulkanGsBackend {
                 }
             }
             1 => {
-                // LOCAL_TO_HOST: flush + resolve GPU-dirty source pages to `edram` before readback.
+                // LOCAL_TO_HOST: record overlapping phase + resolve GPU-dirty source pages to `edram` before readback.
                 if let Some(src_fmt) = PixelFormat::from_raw(self.regs.bitbltbuf.spsm_raw()) {
                     let src_mask = compute_page_mask(
                         self.regs.bitbltbuf.sbp(),
@@ -823,7 +861,7 @@ impl VulkanGsBackend {
                         rrh,
                     );
                     if src_mask.intersects(self.batch_write_pages) {
-                        let _ = self.flush();
+                        let _ = self.record_pending_batch();
                     }
                     if src_mask.intersects(self.page_table.gpu_dirty_mask()) {
                         let _ = self.resolve_gpu_dirty_pages_to_edram(
@@ -864,7 +902,7 @@ impl VulkanGsBackend {
                         if both.intersects(self.batch_write_pages)
                             || dst_mask.intersects(self.batch_read_pages)
                         {
-                            let _ = self.flush();
+                            let _ = self.record_pending_batch();
                         }
                         if both.intersects(self.page_table.gpu_dirty_mask()) {
                             let _ = self.resolve_gpu_dirty_pages_to_edram(
@@ -894,7 +932,7 @@ impl VulkanGsBackend {
                 drawing_kick,
                 KickOptions::default(),
             ) {
-                let _ = self.flush();
+                let _ = self.record_pending_batch();
             }
             return;
         }
@@ -905,14 +943,14 @@ impl VulkanGsBackend {
         let ctxt = eff_prim.ctxt();
         let dst_frame = self.regs.ctx[ctxt].frame;
         let dst_fbp = dst_frame.fbp();
-        // Flush any queued draws to `dst_fbp` BEFORE switching target bit-depth (32 <-> 16).
+        // Record any queued draws to `dst_fbp` BEFORE switching target bit-depth (32 <-> 16).
         if let Some(dst_psm) = PixelFormat::from_raw(dst_frame.psm_raw()) {
             let depth_switch = self
                 .color_targets
                 .get(&dst_fbp)
                 .is_some_and(|t| t.fb_psm.storage_bpp() != dst_psm.storage_bpp());
             if depth_switch && !self.assembler.is_batch_empty() {
-                let _ = self.flush();
+                let _ = self.record_pending_batch();
             }
         }
 
@@ -994,7 +1032,7 @@ impl VulkanGsBackend {
         }
 
         if should_flush {
-            let _ = self.flush();
+            let _ = self.record_pending_batch();
         }
     }
 
@@ -1111,25 +1149,34 @@ impl VulkanGsBackend {
             return Ok(());
         }
 
-        self.ensure_rt_upload_buffer(staging_bytes.len() as u64)?;
-        if let Some(ref mut buf) = self.rt_upload_buf {
-            buf.write_bytes(&staging_bytes)?;
+        let req_bytes = staging_bytes.len() as u64;
+        if self.ctx.is_cmd_open() && !self.can_fit_rt_upload(req_bytes) {
+            self.submit_open_cmd_and_cleanup(VkSubmitReason::Flush)?;
         }
+        let base_off = self.rt_upload_cursor;
+        let end_off = base_off.saturating_add(req_bytes);
+        self.ensure_rt_upload_buffer(end_off)?;
+        if let Some(ref mut buf) = self.rt_upload_buf {
+            buf.write_bytes_at(base_off, &staging_bytes)?;
+        }
+        self.rt_upload_cursor = align_up_u64(end_off, 16);
         let src_buf = self
             .rt_upload_buf
             .as_ref()
             .ok_or_else(|| VulkanGsError::Allocation("rt upload buffer missing".to_owned()))?
             .buffer;
         let target = &self.color_targets[&fbp];
-        self.ctx
-            .submit_and_wait_with_reason(VkSubmitReason::Upload, |device, cmd| {
-                for &(offset, x, y, w, h) in &rects {
-                    target.cmd_upload_rect_from_buffer(device, cmd, src_buf, offset, x, y, w, h);
-                }
-                Ok(())
-            })?;
+        self.ctx.record_into_cmd(|device, cmd| {
+            target.cmd_upload_rects_from_buffer(device, cmd, src_buf, base_off, &rects);
+            Ok(())
+        })?;
         if let Some(target) = self.color_targets.get_mut(&fbp) {
             target.bump_write_gen();
+            for &(_, x, y, w, h) in &rects {
+                if w > 0 && h > 0 {
+                    target.mark_dirty_since_snap([x, y, x + w - 1, y + h - 1]);
+                }
+            }
         }
         Ok(())
     }
@@ -1220,10 +1267,10 @@ impl VulkanGsBackend {
                 .saturating_add((mip.width as usize) * (mip.height as usize) * 4);
         }
 
-        // Flush pending batch if:
+        // Record pending batch into the open command buffer (NO `vkQueueSubmit`) if:
         // (1) Tex-in-RT mid-batch hazard (`union_hazard_mask` overlaps `batch_write_pages`), OR
         // (2) Pending staging buffer would exceed `MAX_STAGING_UPLOAD_BYTES`.
-        // Note: A `self_sample` Channel Shuffle (`src_fbp == dst_fbp`) flushes prior draws if needed
+        // Note: A `self_sample` Channel Shuffle (`src_fbp == dst_fbp`) records prior draws if needed
         // so `page_table` reflects GPU ownership before detection!
         if union_hazard_mask.intersects(self.batch_write_pages)
             || self
@@ -1232,7 +1279,7 @@ impl VulkanGsBackend {
                 .saturating_add(worst_case_upload_bytes)
                 > MAX_STAGING_UPLOAD_BYTES
         {
-            self.flush()?;
+            self.record_pending_batch()?;
         }
 
         // Pre-detect GPU Shader-Folded Channel Shuffle (`PSMT8H`/`PSMT8`/`PSMCT16` over 32-bit RT)
@@ -1254,9 +1301,12 @@ impl VulkanGsBackend {
                 let max_tex_alpha = match shuffle.mode {
                     ChannelShuffleMode::Psmt8h | ChannelShuffleMode::Psmt8 => {
                         let pal = self.resolve_palette_cached(tex0, texa, false);
-                        let clut_view =
-                            self.clut_pool
-                                .prepare_clut(&mut self.ctx, &pal, self.batch_id)?;
+                        let clut_view = self.clut_pool.prepare_clut(
+                            &mut self.ctx,
+                            &pal,
+                            self.phase_id,
+                            self.submit_epoch,
+                        )?;
                         views[1] = clut_view;
                         pal.max_alpha
                     }
@@ -1400,7 +1450,8 @@ impl VulkanGsBackend {
                             copy_mask,
                             digest,
                             write_gen,
-                            self.batch_id,
+                            self.phase_id,
+                            self.submit_epoch,
                         )?;
                         views[usize::from(lvl)] = view;
                         max_tex_alpha = max_tex_alpha.max(ma);
@@ -1480,7 +1531,8 @@ impl VulkanGsBackend {
                     digest,
                     texa,
                     palette.as_ref(),
-                    self.batch_id,
+                    self.phase_id,
+                    self.submit_epoch,
                 )?;
                 views[usize::from(lvl)] = view;
                 max_tex_alpha = max_tex_alpha.max(ma);
@@ -1629,56 +1681,55 @@ impl VulkanGsBackend {
             .ok_or_else(|| VulkanGsError::Allocation("readback buffer missing".to_owned()))?
             .buffer;
 
-        self.ctx
-            .submit_and_wait_with_reason(VkSubmitReason::Readback, |device, cmd| {
-                cmd_image_barrier(
-                    device,
+        self.ctx.record_into_cmd(|device, cmd| {
+            cmd_image_barrier(
+                device,
+                cmd,
+                src_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(width)
+                .buffer_image_height(height)
+                .image_subresource(color_subresource_layers())
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                });
+            // SAFETY: `src_image` is in `TRANSFER_SRC_OPTIMAL` and `dst_buf` fits `staging_bytes`.
+            unsafe {
+                device.cmd_copy_image_to_buffer(
                     cmd,
                     src_image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::PipelineStageFlags::TRANSFER,
+                    dst_buf,
+                    &[region],
                 );
-                let region = vk::BufferImageCopy::default()
-                    .buffer_offset(0)
-                    .buffer_row_length(width)
-                    .buffer_image_height(height)
-                    .image_subresource(color_subresource_layers())
-                    .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                    .image_extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    });
-                // SAFETY: `src_image` is in `TRANSFER_SRC_OPTIMAL` and `dst_buf` fits `staging_bytes`.
-                unsafe {
-                    device.cmd_copy_image_to_buffer(
-                        cmd,
-                        src_image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        dst_buf,
-                        &[region],
-                    );
-                }
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    src_image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::AccessFlags::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                );
-                Ok(())
-            })?;
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                src_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            );
+            Ok(())
+        })?;
+        self.submit_open_cmd_and_cleanup(VkSubmitReason::Readback)?;
 
         let raw = self
             .readback_buf
@@ -1754,8 +1805,7 @@ impl VulkanGsBackend {
         Ok(())
     }
 
-    /// Submit all batched texture uploads, CLUT uploads, Tex-in-RT copies, feedback snapshots,
-    /// Channel Shuffles, and geometry/textured draws to Vulkan in ONE command buffer.
+    /// Record any queued draws/transfers and submit + fence-wait the open command buffer.
     pub fn flush(&mut self) -> Result<(), VulkanGsError> {
         self.flush_with_base_reason(VkSubmitReason::Flush)
     }
@@ -1768,11 +1818,14 @@ impl VulkanGsBackend {
 
     fn flush_with_base_reason(&mut self, base_reason: VkSubmitReason) -> Result<(), VulkanGsError> {
         if !self.profile_timing || self.in_timed_gpu_op {
-            return self.flush_inner(base_reason);
+            self.record_pending_batch_inner()?;
+            return self.submit_open_cmd_and_cleanup(base_reason);
         }
         self.in_timed_gpu_op = true;
         let t0 = std::time::Instant::now();
-        let res = self.flush_inner(base_reason);
+        let res = self
+            .record_pending_batch_inner()
+            .and_then(|()| self.submit_open_cmd_and_cleanup(base_reason));
         self.gpu_work_ns = self
             .gpu_work_ns
             .saturating_add(t0.elapsed().as_nanos() as u64);
@@ -1780,7 +1833,59 @@ impl VulkanGsBackend {
         res
     }
 
-    fn flush_inner(&mut self, base_reason: VkSubmitReason) -> Result<(), VulkanGsError> {
+    /// Submit and fence-wait the open command buffer (no-op if not open), resetting per-submit
+    /// host-visible buffer ring cursors, descriptor pool, and draining deferred destroys.
+    fn submit_open_cmd_and_cleanup(
+        &mut self,
+        base_reason: VkSubmitReason,
+    ) -> Result<(), VulkanGsError> {
+        if !self.ctx.is_cmd_open() {
+            return Ok(());
+        }
+        let reason = match base_reason {
+            VkSubmitReason::Readback => VkSubmitReason::Readback,
+            VkSubmitReason::FrameEnd => VkSubmitReason::FrameEnd,
+            VkSubmitReason::Upload => VkSubmitReason::Upload,
+            VkSubmitReason::Flush | VkSubmitReason::FeedbackCopy => {
+                if self.open_cmd_had_feedback_copy {
+                    VkSubmitReason::FeedbackCopy
+                } else if !self.open_cmd_had_draws {
+                    VkSubmitReason::Upload
+                } else {
+                    VkSubmitReason::Flush
+                }
+            }
+        };
+        let res = self.ctx.submit_open_cmd(reason);
+        self.vertex_buf_cursor = 0;
+        self.rt_upload_cursor = 0;
+        self.open_cmd_had_draws = false;
+        self.open_cmd_had_feedback_copy = false;
+        res?;
+        self.tex_cache.on_submit_completed(&mut self.ctx)?;
+        self.clut_pool.on_submit_completed(&mut self.ctx);
+        self.submit_epoch = self.submit_epoch.wrapping_add(1).max(1);
+        Ok(())
+    }
+
+    /// Record all currently queued draws, texture uploads, CLUT uploads, RT copies, and feedback
+    /// snapshots into the open command buffer WITHOUT submitting or waiting on a fence (except
+    /// when a ring/descriptor/resize capacity cap forces a clean flush first).
+    fn record_pending_batch(&mut self) -> Result<(), VulkanGsError> {
+        if !self.profile_timing || self.in_timed_gpu_op {
+            return self.record_pending_batch_inner();
+        }
+        self.in_timed_gpu_op = true;
+        let t0 = std::time::Instant::now();
+        let res = self.record_pending_batch_inner();
+        self.gpu_work_ns = self
+            .gpu_work_ns
+            .saturating_add(t0.elapsed().as_nanos() as u64);
+        self.in_timed_gpu_op = false;
+        res
+    }
+
+    fn record_pending_batch_inner(&mut self) -> Result<(), VulkanGsError> {
         if self.assembler.is_batch_empty()
             && !self.tex_cache.has_pending_transfers()
             && !self.clut_pool.has_pending_uploads()
@@ -1788,19 +1893,9 @@ impl VulkanGsBackend {
             return Ok(());
         }
 
-        // 1. Upload coalesced vertices, texture staging bytes, and shuffle CLUT staging bytes.
-        if !self.assembler.vertices().is_empty() {
-            let vbytes_len = core::mem::size_of_val(self.assembler.vertices()) as u64;
-            self.ensure_vertex_buffer(vbytes_len)?;
-            let vbytes: &[u8] = bytemuck::cast_slice(self.assembler.vertices());
-            if let Some(ref mut vb) = self.vertex_buf {
-                vb.write_bytes(vbytes)?;
-            }
-        }
-        self.tex_cache.upload_staging_buffer(&mut self.ctx)?;
-        self.clut_pool.upload_staging_buffer(&mut self.ctx)?;
-
-        // 2. Pre-warm targets, lazy feedback copies, framebuffers, pipelines, and 8-binding desc sets.
+        // 1. Pre-warm targets, lazy feedback copies, framebuffers, and pipelines FIRST so any
+        //    existing-target resize cleanly submits the open command buffer BEFORE we claim
+        //    disjoint sub-ranges in host-visible vertex/staging/CLUT rings or descriptor pool.
         let draw_count = self.assembler.draws().len();
         for i in 0..draw_count {
             let draw = self.assembler.draws()[i];
@@ -1846,7 +1941,44 @@ impl VulkanGsBackend {
                 .get_or_create(&self.ctx.device, draw.pipeline)?;
         }
 
-        self.tex_cache.begin_batch_descriptors(&self.ctx.device)?;
+        // 2. Enforce disjoint CPU->GPU write caps on all host-visible rings, descriptor pool, and
+        //    deferred destroys before writing any bytes or allocating descriptors for this phase.
+        let vbytes_len = core::mem::size_of_val(self.assembler.vertices()) as u64;
+        let tex_bytes = self.tex_cache.pending_upload_bytes_len() as u64;
+        let clut_bytes = self.clut_pool.pending_upload_bytes_len() as u64;
+        let needs_cap_flush = self.ctx.is_cmd_open()
+            && ((vbytes_len > 0 && !self.can_fit_vertices(vbytes_len))
+                || (tex_bytes > 0 && !self.tex_cache.can_fit_staging(tex_bytes))
+                || (clut_bytes > 0 && !self.clut_pool.can_fit_staging(clut_bytes))
+                || (draw_count > 0 && self.tex_cache.desc_sets_remaining() < draw_count as u32)
+                || self.tex_cache.deferred_destroy_count() >= MAX_DEFERRED_TEX_DESTROYS
+                || self.clut_pool.deferred_destroy_count() >= MAX_DEFERRED_CLUT_DESTROYS);
+        if needs_cap_flush {
+            self.submit_open_cmd_and_cleanup(VkSubmitReason::Flush)?;
+        }
+
+        // Pin all textures/CLUTs referenced by this phase to the active submit epoch so later
+        // phases inside the same open command buffer cannot evict them before submission.
+        self.tex_cache.commit_phase_pins(self.submit_epoch);
+        self.clut_pool.commit_phase_pins(self.submit_epoch);
+
+        // 3. Upload coalesced vertices, texture staging bytes, and shuffle CLUT staging bytes
+        //    into strictly disjoint `[cursor..cursor+len)` sub-ranges.
+        let mut vb_offset = 0u64;
+        if vbytes_len > 0 {
+            vb_offset = self.vertex_buf_cursor;
+            let end_off = vb_offset.saturating_add(vbytes_len);
+            self.ensure_vertex_buffer(end_off)?;
+            let vbytes: &[u8] = bytemuck::cast_slice(self.assembler.vertices());
+            if let Some(ref mut vb) = self.vertex_buf {
+                vb.write_bytes_at(vb_offset, vbytes)?;
+            }
+            self.vertex_buf_cursor = align_up_u64(end_off, 16);
+        }
+        self.tex_cache.upload_staging_buffer(&mut self.ctx)?;
+        self.clut_pool.upload_staging_buffer(&mut self.ctx)?;
+
+        // 4. Allocate/deduplicate 8-binding descriptor sets from the per-submit descriptor pool.
         let dummy = self.tex_cache.dummy_view();
         let mut draw_desc_sets: Vec<Option<vk::DescriptorSet>> = Vec::with_capacity(draw_count);
         for i in 0..draw_count {
@@ -1890,8 +2022,9 @@ impl VulkanGsBackend {
             draw_desc_sets.push(Some(set));
         }
 
-        // 3. Plan segmented RenderPassRuns handling `(fbp, zbp)`, bbox-overlap feedback snapshots,
-        //    and Guardrail #3 external `src_fbp != dst_fbp` Channel Shuffle layout transitions.
+        // 5. Plan segmented RenderPassRuns handling `(fbp, zbp)`, bbox-overlap feedback snapshots
+        //    (persisting `ColorTarget::dirty_since_snap` across phases!), and Guardrail #3
+        //    external `src_fbp != dst_fbp` Channel Shuffle layout transitions.
         struct RenderPassRun {
             fbp: u32,
             zbp: u32,
@@ -1903,13 +2036,11 @@ impl VulkanGsBackend {
 
         let draws = self.assembler.draws();
         let mut runs: Vec<RenderPassRun> = Vec::new();
-        // Per-FBP bbox written since last feedback copy (`None` = `feedback_copy` is 100% globally
-        // coherent with `ColorTarget`; `Some(d)` = superset of pixels where `ColorTarget` differs).
-        let mut dirty_since_snap: FxHashMap<u32, Option<[u32; 4]>> = FxHashMap::default();
+        let mut fb_initialized: FxHashMap<u32, bool> = FxHashMap::default();
         for (&fbp, t) in &self.color_targets {
-            dirty_since_snap.insert(
+            fb_initialized.insert(
                 fbp,
-                Some([0, 0, t.width.saturating_sub(1), t.height.saturating_sub(1)]),
+                t.feedback_copy.as_ref().is_some_and(|fc| fc.initialized),
             );
         }
 
@@ -1940,12 +2071,13 @@ impl VulkanGsBackend {
                 .filter(|s| !s.self_sample)
                 .map(|s| s.src_fbp);
 
-            let cur_dirty = dirty_since_snap
+            let is_fb_init = fb_initialized.get(&fbp).copied().unwrap_or(false);
+            let cur_dirty = self
+                .color_targets
                 .get(&fbp)
-                .copied()
-                .unwrap_or(Some(t_bounds));
-            let needs_fresh_snap =
-                reads_fb_copy && cur_dirty.is_some_and(|d| bboxes_overlap(d, req_snap_rect));
+                .map_or(Some(t_bounds), |t| t.dirty_since_snap);
+            let needs_fresh_snap = reads_fb_copy
+                && (!is_fb_init || cur_dirty.is_some_and(|d| bboxes_overlap(d, req_snap_rect)));
 
             let can_extend = if let Some(last_run) = runs.last() {
                 last_run.fbp == fbp && last_run.zbp == zbp && !needs_fresh_snap
@@ -1967,12 +2099,16 @@ impl VulkanGsBackend {
                 if let Some(src_fbp) = ext_shuffle_src {
                     shuffle_srcs.push(src_fbp);
                 }
-                // Copy the full dirty rect (`cur_dirty` clamped to target bounds) whenever a fresh
-                // snapshot is required so `feedback_copy` becomes globally coherent everywhere on
-                // `ColorTarget` with zero uncopied holes, then clear `dirty_since_snap[fbp] = None`.
                 let snap_bbox = if needs_fresh_snap {
-                    dirty_since_snap.insert(fbp, None);
-                    Some(clamp_rect(cur_dirty.unwrap_or(t_bounds), t_bounds))
+                    if let Some(t) = self.color_targets.get_mut(&fbp) {
+                        t.dirty_since_snap = None;
+                    }
+                    fb_initialized.insert(fbp, true);
+                    Some(if !is_fb_init {
+                        t_bounds
+                    } else {
+                        clamp_rect(cur_dirty.unwrap_or(t_bounds), t_bounds)
+                    })
                 } else {
                     None
                 };
@@ -1986,20 +2122,21 @@ impl VulkanGsBackend {
                 });
             }
 
-            // Record this draw's color write into `dirty_since_snap` so any future overlapping
-            // feedback/self-shuffle draw triggers a fresh snapshot!
+            // Record this draw's color write into `ColorTarget::dirty_since_snap` so any future
+            // overlapping feedback/self-shuffle draw (same phase or later phase!) snapshots it.
             if draw.pipeline.color_write_mask != 0 {
-                let next_dirty = match dirty_since_snap.get(&fbp).copied().flatten() {
-                    Some(prev) => Some(bbox_union(prev, draw.bbox)),
-                    None => Some(draw.bbox),
-                };
-                dirty_since_snap.insert(fbp, next_dirty);
+                if let Some(t) = self.color_targets.get_mut(&fbp) {
+                    t.dirty_since_snap = Some(match t.dirty_since_snap {
+                        Some(prev) => bbox_union(prev, draw.bbox),
+                        None => draw.bbox,
+                    });
+                }
             }
         }
 
         let vb_handle = self.vertex_buf.as_ref().map(|vb| vb.buffer);
 
-        // 4. Record pre-pass texture/CLUT uploads + segmented render passes in ONE command buffer.
+        // 6. Append pre-pass transfers + segmented render passes into the open command buffer.
         let render_pass = self.pipelines.render_pass;
         let pipeline_layout = self.pipelines.pipeline_layout;
         let color_targets = &mut self.color_targets;
@@ -2009,200 +2146,189 @@ impl VulkanGsBackend {
         let tex_cache = &self.tex_cache;
         let clut_pool = &self.clut_pool;
 
-        let submit_reason = if base_reason == VkSubmitReason::FrameEnd {
-            VkSubmitReason::FrameEnd
-        } else if runs.iter().any(|r| r.snap_bbox.is_some()) {
-            VkSubmitReason::FeedbackCopy
-        } else if runs.is_empty() {
-            VkSubmitReason::Upload
-        } else {
-            VkSubmitReason::Flush
-        };
+        let had_draws = !runs.is_empty();
+        let had_feedback_copy = runs.iter().any(|r| r.snap_bbox.is_some());
 
-        self.ctx
-            .submit_and_wait_with_reason(submit_reason, |device, cmd| {
-                // Phase A: staging texture uploads, zero-readback PSMCT32 RT copies, & 256x1 CLUT uploads.
-                tex_cache.record_pending_transfers(device, cmd);
-                clut_pool.record_pending_uploads(device, cmd);
+        self.ctx.record_into_cmd(|device, cmd| {
+            // Phase A: staging texture uploads, zero-readback PSMCT32 RT copies, & 256x1 CLUT uploads.
+            tex_cache.record_pending_transfers(device, cmd);
+            clut_pool.record_pending_uploads(device, cmd);
 
-                // Phase B: segmented render passes with snapshot copies & Guardrail #3 shuffle barriers.
-                if let Some(vb) = vb_handle {
-                    for run in &runs {
-                        // 1) Snapshot `ColorTarget -> feedback_copy` outside render pass when needed.
-                        if let Some(snap_bbox) = run.snap_bbox {
-                            if let Some(ct) = color_targets.get_mut(&run.fbp) {
-                                ct.cmd_copy_bbox_to_feedback(device, cmd, snap_bbox);
+            // Phase B: segmented render passes with snapshot copies & Guardrail #3 shuffle barriers.
+            if let Some(vb) = vb_handle {
+                for run in &runs {
+                    // 1) Snapshot `ColorTarget -> feedback_copy` outside render pass when needed.
+                    if let Some(snap_bbox) = run.snap_bbox {
+                        if let Some(ct) = color_targets.get_mut(&run.fbp) {
+                            ct.cmd_copy_bbox_to_feedback(device, cmd, snap_bbox);
+                        }
+                    }
+
+                    // 2) Guardrail #3: transition external `src_fbp != dst_fbp` shuffle sources to
+                    //    `SHADER_READ_ONLY_OPTIMAL` outside the render pass.
+                    for &src_fbp in &run.shuffle_srcs {
+                        if let Some(src_ct) = color_targets.get(&src_fbp) {
+                            src_ct.cmd_transition_to_shader_read(device, cmd);
+                        }
+                    }
+
+                    let color = &color_targets[&run.fbp];
+                    let depth = &depth_targets[&run.zbp];
+                    let rt_w = color.width.min(depth.width);
+                    let rt_h = color.height.min(depth.height);
+                    let fb_key = (
+                        vk::Handle::as_raw(color.view),
+                        vk::Handle::as_raw(depth.view),
+                        rt_w,
+                        rt_h,
+                    );
+                    let fb = framebuffers[&fb_key];
+
+                    let rp_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(render_pass)
+                        .framebuffer(fb)
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: rt_w,
+                                height: rt_h,
+                            },
+                        });
+                    let viewport = vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: rt_w as f32,
+                        height: rt_h as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    };
+
+                    // SAFETY: `cmd` is recording; `render_pass`, `fb`, and `vb[vb_offset..]` are
+                    // live and protected until `submit_open_cmd_and_cleanup`.
+                    unsafe {
+                        device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+                        device.cmd_set_viewport(cmd, 0, &[viewport]);
+                        device.cmd_bind_vertex_buffers(cmd, 0, &[vb], &[vb_offset]);
+                    }
+
+                    let mut active_pipe = None;
+                    let mut active_desc: Option<vk::DescriptorSet> = None;
+                    let mut last_pc: Option<[u8; core::mem::size_of::<GsPushConstants>()]> = None;
+
+                    for idx in run.start..run.end {
+                        let draw = draws[idx];
+                        if active_pipe != Some(draw.pipeline) {
+                            let pipe = pipelines.get_or_create(device, draw.pipeline)?;
+                            // SAFETY: `pipe` was created for `render_pass` and `pipeline_layout`.
+                            unsafe {
+                                device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pipe,
+                                );
                             }
+                            active_pipe = Some(draw.pipeline);
                         }
 
-                        // 2) Guardrail #3: transition external `src_fbp != dst_fbp` shuffle sources to
-                        //    `SHADER_READ_ONLY_OPTIMAL` outside the render pass.
-                        for &src_fbp in &run.shuffle_srcs {
-                            if let Some(src_ct) = color_targets.get(&src_fbp) {
-                                src_ct.cmd_transition_to_shader_read(device, cmd);
-                            }
-                        }
-
-                        let color = &color_targets[&run.fbp];
-                        let depth = &depth_targets[&run.zbp];
-                        let rt_w = color.width.min(depth.width);
-                        let rt_h = color.height.min(depth.height);
-                        let fb_key = (
-                            vk::Handle::as_raw(color.view),
-                            vk::Handle::as_raw(depth.view),
-                            rt_w,
-                            rt_h,
-                        );
-                        let fb = framebuffers[&fb_key];
-
-                        let rp_begin = vk::RenderPassBeginInfo::default()
-                            .render_pass(render_pass)
-                            .framebuffer(fb)
-                            .render_area(vk::Rect2D {
-                                offset: vk::Offset2D { x: 0, y: 0 },
-                                extent: vk::Extent2D {
-                                    width: rt_w,
-                                    height: rt_h,
-                                },
-                            });
-                        let viewport = vk::Viewport {
-                            x: 0.0,
-                            y: 0.0,
-                            width: rt_w as f32,
-                            height: rt_h as f32,
-                            min_depth: 0.0,
-                            max_depth: 1.0,
-                        };
-
-                        // SAFETY: `cmd` is recording; `render_pass`, `fb`, and `vb` are live and
-                        // synchronized by `submit_and_wait`.
-                        unsafe {
-                            device.cmd_begin_render_pass(
-                                cmd,
-                                &rp_begin,
-                                vk::SubpassContents::INLINE,
-                            );
-                            device.cmd_set_viewport(cmd, 0, &[viewport]);
-                            device.cmd_bind_vertex_buffers(cmd, 0, &[vb], &[0]);
-                        }
-
-                        let mut active_pipe = None;
-                        let mut active_desc: Option<vk::DescriptorSet> = None;
-                        let mut last_pc: Option<[u8; core::mem::size_of::<GsPushConstants>()]> =
-                            None;
-
-                        for idx in run.start..run.end {
-                            let draw = draws[idx];
-                            if active_pipe != Some(draw.pipeline) {
-                                let pipe = pipelines.get_or_create(device, draw.pipeline)?;
-                                // SAFETY: `pipe` was created for `render_pass` and `pipeline_layout`.
+                        if let Some(desc_set) = draw_desc_sets[idx] {
+                            if active_desc != Some(desc_set) {
+                                // SAFETY: `desc_set` was allocated for `pipeline_layout` set 0.
                                 unsafe {
-                                    device.cmd_bind_pipeline(
+                                    device.cmd_bind_descriptor_sets(
                                         cmd,
                                         vk::PipelineBindPoint::GRAPHICS,
-                                        pipe,
-                                    );
-                                }
-                                active_pipe = Some(draw.pipeline);
-                            }
-
-                            if let Some(desc_set) = draw_desc_sets[idx] {
-                                if active_desc != Some(desc_set) {
-                                    // SAFETY: `desc_set` was allocated for `pipeline_layout` set 0.
-                                    unsafe {
-                                        device.cmd_bind_descriptor_sets(
-                                            cmd,
-                                            vk::PipelineBindPoint::GRAPHICS,
-                                            pipeline_layout,
-                                            0,
-                                            &[desc_set],
-                                            &[],
-                                        );
-                                    }
-                                    active_desc = Some(desc_set);
-                                }
-                            }
-
-                            let pc = if let Some(tex) = draw.tex_state {
-                                GsPushConstants::textured(
-                                    rt_w,
-                                    rt_h,
-                                    tex,
-                                    draw.frag_state,
-                                    draw.shuffle_state,
-                                )
-                            } else {
-                                GsPushConstants::non_textured(rt_w, rt_h, draw.frag_state)
-                            };
-                            let bytes: [u8; core::mem::size_of::<GsPushConstants>()] =
-                                *bytemuck::bytes_of(&pc)
-                                    .as_chunks::<72>()
-                                    .0
-                                    .first()
-                                    .unwrap_or(&[0u8; 72]);
-                            if last_pc != Some(bytes) {
-                                // SAFETY: `pipeline_layout` declares 72-byte `VERTEX|FRAGMENT` push constants.
-                                unsafe {
-                                    device.cmd_push_constants(
-                                        cmd,
                                         pipeline_layout,
-                                        vk::ShaderStageFlags::VERTEX
-                                            | vk::ShaderStageFlags::FRAGMENT,
                                         0,
-                                        &bytes,
+                                        &[desc_set],
+                                        &[],
                                     );
                                 }
-                                last_pc = Some(bytes);
+                                active_desc = Some(desc_set);
                             }
+                        }
 
-                            let sc_x = draw.scissor.x.max(0) as u32;
-                            let sc_y = draw.scissor.y.max(0) as u32;
-                            if sc_x < rt_w && sc_y < rt_h {
-                                let sc_w = draw.scissor.width.min(rt_w - sc_x);
-                                let sc_h = draw.scissor.height.min(rt_h - sc_y);
-                                if sc_w > 0 && sc_h > 0 {
-                                    let scissor = vk::Rect2D {
-                                        offset: vk::Offset2D {
-                                            x: sc_x as i32,
-                                            y: sc_y as i32,
-                                        },
-                                        extent: vk::Extent2D {
-                                            width: sc_w,
-                                            height: sc_h,
-                                        },
-                                    };
-                                    // SAFETY: `scissor` is within `rt_w x rt_h` and vertex range fits `vb`.
-                                    unsafe {
-                                        device.cmd_set_scissor(cmd, 0, &[scissor]);
-                                        device.cmd_draw(
-                                            cmd,
-                                            draw.vertex_count,
-                                            1,
-                                            draw.first_vertex,
-                                            0,
-                                        );
-                                    }
+                        let pc = if let Some(tex) = draw.tex_state {
+                            GsPushConstants::textured(
+                                rt_w,
+                                rt_h,
+                                tex,
+                                draw.frag_state,
+                                draw.shuffle_state,
+                            )
+                        } else {
+                            GsPushConstants::non_textured(rt_w, rt_h, draw.frag_state)
+                        };
+                        let bytes: [u8; core::mem::size_of::<GsPushConstants>()] =
+                            *bytemuck::bytes_of(&pc)
+                                .as_chunks::<72>()
+                                .0
+                                .first()
+                                .unwrap_or(&[0u8; 72]);
+                        if last_pc != Some(bytes) {
+                            // SAFETY: `pipeline_layout` declares 72-byte `VERTEX|FRAGMENT` push constants.
+                            unsafe {
+                                device.cmd_push_constants(
+                                    cmd,
+                                    pipeline_layout,
+                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                                    0,
+                                    &bytes,
+                                );
+                            }
+                            last_pc = Some(bytes);
+                        }
+
+                        let sc_x = draw.scissor.x.max(0) as u32;
+                        let sc_y = draw.scissor.y.max(0) as u32;
+                        if sc_x < rt_w && sc_y < rt_h {
+                            let sc_w = draw.scissor.width.min(rt_w - sc_x);
+                            let sc_h = draw.scissor.height.min(rt_h - sc_y);
+                            if sc_w > 0 && sc_h > 0 {
+                                let scissor = vk::Rect2D {
+                                    offset: vk::Offset2D {
+                                        x: sc_x as i32,
+                                        y: sc_y as i32,
+                                    },
+                                    extent: vk::Extent2D {
+                                        width: sc_w,
+                                        height: sc_h,
+                                    },
+                                };
+                                // SAFETY: `scissor` is within `rt_w x rt_h` and vertex range fits `vb[vb_offset..]`.
+                                unsafe {
+                                    device.cmd_set_scissor(cmd, 0, &[scissor]);
+                                    device.cmd_draw(
+                                        cmd,
+                                        draw.vertex_count,
+                                        1,
+                                        draw.first_vertex,
+                                        0,
+                                    );
                                 }
-                            }
-                        }
-
-                        // SAFETY: Matches `cmd_begin_render_pass` above.
-                        unsafe {
-                            device.cmd_end_render_pass(cmd);
-                        }
-
-                        // 3) Guardrail #3: restore external shuffle sources back to `COLOR_ATTACHMENT_OPTIMAL`.
-                        for &src_fbp in &run.shuffle_srcs {
-                            if let Some(src_ct) = color_targets.get(&src_fbp) {
-                                src_ct.cmd_transition_from_shader_read(device, cmd);
                             }
                         }
                     }
-                }
-                Ok(())
-            })?;
 
-        // 5. Mark rendered target page footprints GPU-dirty and update blend/feedback telemetry.
+                    // SAFETY: Matches `cmd_begin_render_pass` above.
+                    unsafe {
+                        device.cmd_end_render_pass(cmd);
+                    }
+
+                    // 3) Guardrail #3: restore external shuffle sources back to `COLOR_ATTACHMENT_OPTIMAL`.
+                    for &src_fbp in &run.shuffle_srcs {
+                        if let Some(src_ct) = color_targets.get(&src_fbp) {
+                            src_ct.cmd_transition_from_shader_read(device, cmd);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        self.open_cmd_had_draws |= had_draws;
+        self.open_cmd_had_feedback_copy |= had_feedback_copy;
+
+        // 7. Mark rendered target page footprints GPU-dirty and update blend/feedback telemetry.
         self.tex_cache.render_passes_total = self
             .tex_cache
             .render_passes_total
@@ -2253,13 +2379,14 @@ impl VulkanGsBackend {
             }
         }
 
-        // 6. Clear batch state and destroy any evicted textures/CLUTs now that the GPU is idle.
+        // 8. Clear per-phase queues only (descriptor pool, ring cursors, and deferred destroys
+        //    remain alive until `submit_open_cmd_and_cleanup` waits on the GPU fence).
         self.assembler.clear_batch();
-        self.tex_cache.finish_batch(&mut self.ctx);
-        self.clut_pool.finish_batch(&mut self.ctx);
+        self.tex_cache.finish_phase();
+        self.clut_pool.finish_phase();
         self.batch_read_pages = PageMask::EMPTY;
         self.batch_write_pages = PageMask::EMPTY;
-        self.batch_id = self.batch_id.wrapping_add(1).max(1);
+        self.phase_id = self.phase_id.wrapping_add(1).max(1);
         Ok(())
     }
 
@@ -2288,12 +2415,13 @@ impl VulkanGsBackend {
         }
 
         self.finalize_pending_host_to_local();
-        self.flush()?;
+        self.record_pending_batch()?;
 
         let total_bytes = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
         if total_bytes == 0 {
+            self.submit_open_cmd_and_cleanup(VkSubmitReason::Flush)?;
             return Ok(Vec::new());
         }
 
@@ -2301,6 +2429,7 @@ impl VulkanGsBackend {
 
         // Case 1: Pure eDRAM (zero GPU-dirty pages, e.g. `01`..`03` transfer fixtures).
         if !surf_mask.intersects(self.page_table.gpu_dirty_mask()) {
+            self.submit_open_cmd_and_cleanup(VkSubmitReason::Flush)?;
             return readout_vram_surface_rgba8(&self.edram, bp_blocks, bw, format, width, height)
                 .map_err(|_| VulkanGsError::UnsupportedFormat(format));
         }
@@ -2357,11 +2486,13 @@ impl VulkanGsBackend {
             .saturating_mul(4);
         let mut out = vec![0u8; total_bytes];
         if offset_x >= src_w || offset_y >= src_h {
+            self.submit_open_cmd_and_cleanup(VkSubmitReason::Flush)?;
             return Ok(out);
         }
         let copy_w = width.min(src_w - offset_x);
         let copy_h = height.min(src_h - offset_y);
         if copy_w == 0 || copy_h == 0 {
+            self.submit_open_cmd_and_cleanup(VkSubmitReason::Flush)?;
             return Ok(out);
         }
 
@@ -2373,61 +2504,60 @@ impl VulkanGsBackend {
             .ok_or_else(|| VulkanGsError::Allocation("readback buffer missing".to_owned()))?
             .buffer;
 
-        self.ctx
-            .submit_and_wait_with_reason(VkSubmitReason::Readback, |device, cmd| {
-                cmd_image_barrier(
-                    device,
+        self.ctx.record_into_cmd(|device, cmd| {
+            cmd_image_barrier(
+                device,
+                cmd,
+                src_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(copy_w)
+                .buffer_image_height(copy_h)
+                .image_subresource(color_subresource_layers())
+                .image_offset(vk::Offset3D {
+                    x: offset_x as i32,
+                    y: offset_y as i32,
+                    z: 0,
+                })
+                .image_extent(vk::Extent3D {
+                    width: copy_w,
+                    height: copy_h,
+                    depth: 1,
+                });
+            // SAFETY: `src_image` is in `TRANSFER_SRC_OPTIMAL`, offset+extent is in bounds,
+            // and `dst_buf` fits `staging_bytes`.
+            unsafe {
+                device.cmd_copy_image_to_buffer(
                     cmd,
                     src_image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::PipelineStageFlags::TRANSFER,
+                    dst_buf,
+                    &[region],
                 );
-                let region = vk::BufferImageCopy::default()
-                    .buffer_offset(0)
-                    .buffer_row_length(copy_w)
-                    .buffer_image_height(copy_h)
-                    .image_subresource(color_subresource_layers())
-                    .image_offset(vk::Offset3D {
-                        x: offset_x as i32,
-                        y: offset_y as i32,
-                        z: 0,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: copy_w,
-                        height: copy_h,
-                        depth: 1,
-                    });
-                // SAFETY: `src_image` is in `TRANSFER_SRC_OPTIMAL`, offset+extent is in bounds,
-                // and `dst_buf` fits `staging_bytes`.
-                unsafe {
-                    device.cmd_copy_image_to_buffer(
-                        cmd,
-                        src_image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        dst_buf,
-                        &[region],
-                    );
-                }
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    src_image,
-                    vk::ImageAspectFlags::COLOR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::AccessFlags::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                );
-                Ok(())
-            })?;
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                src_image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            );
+            Ok(())
+        })?;
+        self.submit_open_cmd_and_cleanup(VkSubmitReason::Readback)?;
 
         let raw = self
             .readback_buf
@@ -2463,6 +2593,20 @@ impl VulkanGsBackend {
         self.readback_color_target_subrect(src_image, src_w, src_h, format, 0, 0, width, height)
     }
 
+    #[inline]
+    fn can_fit_vertices(&self, bytes: u64) -> bool {
+        self.vertex_buf
+            .as_ref()
+            .is_none_or(|b| self.vertex_buf_cursor.saturating_add(bytes) <= b.size_bytes)
+    }
+
+    #[inline]
+    fn can_fit_rt_upload(&self, bytes: u64) -> bool {
+        self.rt_upload_buf
+            .as_ref()
+            .is_none_or(|b| self.rt_upload_cursor.saturating_add(bytes) <= b.size_bytes)
+    }
+
     fn ensure_vertex_buffer(&mut self, required_bytes: u64) -> Result<(), VulkanGsError> {
         let needs_alloc = match &self.vertex_buf {
             Some(buf) => buf.size_bytes < required_bytes,
@@ -2471,10 +2615,14 @@ impl VulkanGsBackend {
         if !needs_alloc {
             return Ok(());
         }
+        debug_assert!(
+            self.vertex_buf.is_none() || !self.ctx.is_cmd_open(),
+            "cannot reallocate active vertex buffer while command buffer is open"
+        );
         if let Some(mut old) = self.vertex_buf.take() {
             old.destroy(&mut self.ctx);
         }
-        let alloc_size = required_bytes.max(64 * 1024).next_power_of_two();
+        let alloc_size = required_bytes.max(1024 * 1024).next_power_of_two();
         self.vertex_buf = Some(GpuBuffer::new(
             &mut self.ctx,
             "ps2_gs_vertex_buf",
@@ -2515,10 +2663,14 @@ impl VulkanGsBackend {
         if !needs_alloc {
             return Ok(());
         }
+        debug_assert!(
+            self.rt_upload_buf.is_none() || !self.ctx.is_cmd_open(),
+            "cannot reallocate active rt upload buffer while command buffer is open"
+        );
         if let Some(mut old) = self.rt_upload_buf.take() {
             old.destroy(&mut self.ctx);
         }
-        let alloc_size = required_bytes.max(64 * 1024).next_power_of_two();
+        let alloc_size = required_bytes.max(512 * 1024).next_power_of_two();
         self.rt_upload_buf = Some(GpuBuffer::new(
             &mut self.ctx,
             "ps2_gs_rt_upload_buf",
@@ -2542,6 +2694,11 @@ impl VulkanGsBackend {
                 return Ok(());
             }
         }
+        let is_resize = self.color_targets.contains_key(&fbp);
+        if is_resize && self.ctx.is_cmd_open() {
+            // Submit any prior work referencing the old target before copying & destroying it.
+            self.submit_open_cmd_and_cleanup(VkSubmitReason::Flush)?;
+        }
         let (new_w, new_h) = if let Some(existing) = self.color_targets.get(&fbp) {
             (existing.width.max(min_w), existing.height.max(min_h))
         } else {
@@ -2550,6 +2707,8 @@ impl VulkanGsBackend {
         };
         let mut new_target = ColorTarget::new(&mut self.ctx, new_w, new_h, fbw, fb_psm)?;
         if let Some(mut old) = self.color_targets.remove(&fbp) {
+            // `ColorTarget::new` recorded the zero-clear into the open cmdbuf; `copy_into` appends
+            // the preserve copy and submits+waits synchronously so `old` can be destroyed safely.
             old.copy_into(&self.ctx, &new_target)?;
             new_target.fbw = old.fbw;
             new_target.fb_psm = old.fb_psm;
@@ -2573,6 +2732,10 @@ impl VulkanGsBackend {
             if existing.width >= min_w && existing.height >= min_h {
                 return Ok(());
             }
+        }
+        let is_resize = self.depth_targets.contains_key(&zbp);
+        if is_resize && self.ctx.is_cmd_open() {
+            self.submit_open_cmd_and_cleanup(VkSubmitReason::Flush)?;
         }
         let (new_w, new_h) = if let Some(existing) = self.depth_targets.get(&zbp) {
             (existing.width.max(min_w), existing.height.max(min_h))
@@ -2661,6 +2824,7 @@ impl VulkanGsBackend {
 
 impl Drop for VulkanGsBackend {
     fn drop(&mut self) {
+        self.ctx.discard_open_cmd();
         // SAFETY: Ensure GPU is idle and all device resources / allocations are freed before
         // `VulkanContext::drop` destroys `gpu-allocator` and `vk::Device`.
         unsafe {
@@ -4656,7 +4820,255 @@ mod tests {
         assert_eq!(d_submits, d_reasons.total());
         assert_eq!(d_submits, d_hist.total());
         assert_eq!(d_reasons.frame_end, 1);
-        assert!(d_reasons.readback >= 1);
-        assert!(d_reasons.upload >= 1);
+        assert_eq!(d_reasons.readback, 1);
+        // Initial target clears are batched into the FrameEnd submit (0 separate upload submits).
+        assert_eq!(d_reasons.upload, 0);
+        assert_eq!(d_submits, 2);
+    }
+
+    #[test]
+    fn command_buffer_batching_fuses_multi_phase_rt_copy_feedback_and_shuffle_into_single_submit() {
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+        vk.set_profile_timing(true);
+
+        // Run a multi-phase frame exercising:
+        // (1) Target clears + draw into FBP=0 (64x32 PSMCT32),
+        // (2) Phase 2: `rt_copy` from FBP=0 -> FBP=4 (same-key RT copy),
+        // (3) Phase 3: Overwrite FBP=0 with a different color (bumps write_gen),
+        // (4) Phase 4: Re-sample FBP=0 -> FBP=4 with the EXACT SAME `TexCacheKey` (tests cross-phase
+        //     in-place `CachedTexture` reuse + `SHADER_READ_ONLY -> TRANSFER_DST` barrier!),
+        // (5) Phase 5: ExactFeedback draw (`COLCLAMP=0` + `ABE=1` on overlapping bbox in FBP=4),
+        // (6) Phase 6: External GPU Channel Shuffle (`PSMT8H` from FBP=0 -> FBP=8)
+        // — ALL batched into `vk_submits == 1` (`FrameEnd`) with `0` diff px vs SW GS!
+        let run_frame = |b: &mut GsBackend| {
+            // Seed 256-entry CLUT at CBP=640 (page 20) via TRXDIR=0 before GPU draws start.
+            b.write_internal_reg(gs_reg::BITBLTBUF, (1u64 << 48) | (640u64 << 32));
+            b.write_internal_reg(gs_reg::TRXPOS, 0);
+            b.write_internal_reg(gs_reg::TRXREG, (16u64 << 32) | 16u64);
+            b.write_internal_reg(gs_reg::TRXDIR, 0);
+            for i in 0..128u32 {
+                let c0 =
+                    0x8000_0000 | ((i * 2) & 0xFF) | (((255 - i * 2) & 0xFF) << 8) | (0x40 << 16);
+                let c1 = 0x8000_0000
+                    | ((i * 2 + 1) & 0xFF)
+                    | (((254 - i * 2) & 0xFF) << 8)
+                    | (0x90 << 16);
+                b.write_internal_reg(gs_reg::HWREG, u64::from(c0) | (u64::from(c1) << 32));
+            }
+
+            let tex0_ct32_fbp0: u64 =
+                (1u64 << 14) | (6u64 << 26) | (5u64 << 30) | (1u64 << 34) | (1u64 << 35);
+            let tex0_t8h_fbp0: u64 = (1u64 << 14)
+                | (0x1Bu64 << 20) // PSMT8H
+                | (6u64 << 26)
+                | (5u64 << 30)
+                | (1u64 << 34)
+                | (1u64 << 35)
+                | (640u64 << 37)
+                | (1u64 << 61); // CLD=1
+
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            b.write_internal_reg(gs_reg::ZBUF_1, 0x0000_0001_0000_0030);
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(gs_reg::SCISSOR_1, (31u64 << 48) | (63u64 << 16));
+            b.write_internal_reg(gs_reg::TEST_1, 0x0003_0000);
+            b.write_internal_reg(gs_reg::COLCLAMP, 1);
+
+            // Phase 1: Fill FBP=0 with (0x20, 0x40, 0xA0, 0x15).
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_15A0_4020);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+
+            // Phase 2: Sample FBP=0 -> FBP=4 left half [0..32, 0..32) (rt_copy #1).
+            b.write_internal_reg(gs_reg::FRAME_1, 4u64 | (1u64 << 16));
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::TEX1_1, 0);
+            b.write_internal_reg(gs_reg::CLAMP_1, 0x5);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_ct32_fbp0);
+            b.write_internal_reg(gs_reg::PRIM, 0x0116);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+            b.write_internal_reg(gs_reg::UV, 0);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::UV, (32u64 << 20) | (32u64 << 4));
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (32u64 << 4));
+
+            // Phase 3: Overwrite FBP=0 with (0xC0, 0x30, 0x10, 0x42).
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_4210_30C0);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+
+            // Phase 4: Re-sample FBP=0 -> FBP=4 right half [32..64, 0..32) (same TexCacheKey -> in-place reuse!).
+            b.write_internal_reg(gs_reg::FRAME_1, 4u64 | (1u64 << 16));
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_ct32_fbp0);
+            b.write_internal_reg(gs_reg::PRIM, 0x0116);
+            b.write_internal_reg(gs_reg::UV, 0);
+            b.write_internal_reg(gs_reg::XYZ2, 32u64 << 4);
+            b.write_internal_reg(gs_reg::UV, (32u64 << 20) | (32u64 << 4));
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+
+            // Phase 5: Overlapping ExactFeedback (`COLCLAMP=0`, `ABE=1`) draw on FBP=4 [16..48, 8..24).
+            b.write_internal_reg(gs_reg::COLCLAMP, 0);
+            b.write_internal_reg(gs_reg::ALPHA_1, 0x0000_0080_0000_0044); // (Cs-Cd)*As/128+Cd
+            b.write_internal_reg(gs_reg::PRIM, 0x0046); // Sprite + ABE
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_4055_6677);
+            b.write_internal_reg(gs_reg::XYZ2, (8u64 << 20) | (16u64 << 4));
+            b.write_internal_reg(gs_reg::XYZ2, (24u64 << 20) | (48u64 << 4));
+            b.write_internal_reg(gs_reg::COLCLAMP, 1);
+
+            // Phase 6: External GPU Channel Shuffle (`PSMT8H` of FBP=0 -> FBP=8).
+            b.write_internal_reg(gs_reg::FRAME_1, 8u64 | (1u64 << 16));
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_t8h_fbp0);
+            b.write_internal_reg(gs_reg::PRIM, 0x0116);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+            b.write_internal_reg(gs_reg::UV, 0);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::UV, (32u64 << 20) | (64u64 << 4));
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+        };
+
+        let t0 = vk.telemetry();
+        run_frame(&mut sw);
+        run_frame(&mut vk);
+        vk.flush_frame_end();
+        vk.on_frame_end();
+        let t1 = vk.telemetry();
+
+        let d_submits = t1.vk_submits_total.saturating_sub(t0.vk_submits_total);
+        let d_reasons = t1.vk_submit_reasons.saturating_sub(t0.vk_submit_reasons);
+        assert_eq!(
+            d_submits, 1,
+            "all 6 multi-phase passes must fuse into 1 FrameEnd submit (got {d_submits}, {d_reasons:?})"
+        );
+        assert_eq!(d_reasons.frame_end, 1);
+        assert_eq!(t1.cpu_rt_readbacks, 0);
+        assert!(t1.rt_fast_copies >= 2);
+        assert!(t1.exact_feedback_draws_total >= 1);
+        assert!(t1.channel_shuffles_folded >= 1);
+
+        let sw_f4 = sw
+            .readout_surface_rgba8(4 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("sw f4");
+        let vk_f4 = vk
+            .readout_surface_rgba8(4 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("vk f4");
+        assert_eq!(
+            vk_f4, sw_f4,
+            "batched FBP=4 (rt_copy reuse + ExactFeedback) must match SW GS 0 diff px"
+        );
+
+        let sw_f8 = sw
+            .readout_surface_rgba8(8 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("sw f8");
+        let vk_f8 = vk
+            .readout_surface_rgba8(8 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("vk f8");
+        assert_eq!(
+            vk_f8, sw_f8,
+            "batched FBP=8 (ChannelShuffle) must match SW GS 0 diff px"
+        );
+    }
+
+    #[test]
+    fn command_buffer_batching_flushes_cleanly_on_vertex_ring_capacity_overflow() {
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+        vk.set_profile_timing(true);
+
+        // Phase 1: 16 sprites into FBP=0, followed by a Tex-in-RT draw (hazard records Phase 1
+        // into the open cmdbuf, allocating the initial 1 MiB vertex ring with `cmd_open == true`).
+        // Phase 2: 5,000 sprites (>1 MiB vertices) exceeds the open 1 MiB vertex ring, forcing a
+        // clean mid-frame `Flush` submit + idle reallocation + `FrameEnd` submit with 0 corruption!
+        let run_stress = |b: &mut GsBackend| {
+            let tex0_ct32_fbp0: u64 =
+                (1u64 << 14) | (6u64 << 26) | (5u64 << 30) | (1u64 << 34) | (1u64 << 35);
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::ZBUF_1, 0x0000_0001_0000_0030);
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(gs_reg::SCISSOR_1, (31u64 << 48) | (63u64 << 16));
+            b.write_internal_reg(gs_reg::TEST_1, 0x0003_0000);
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            for i in 0..16u32 {
+                let x = i * 2;
+                let col = 0x8000_0000 | ((i * 11) & 0xFF) | (0x44 << 8) | (0x88 << 16);
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_0000_0000 | u64::from(col));
+                b.write_internal_reg(gs_reg::XYZ2, u64::from(x) << 4);
+                b.write_internal_reg(gs_reg::XYZ2, (16u64 << 20) | (u64::from(x + 2) << 4));
+            }
+            // Hazard phase boundary: sample FBP=0 into FBP=4 so Phase 1 records into open cmdbuf.
+            b.write_internal_reg(gs_reg::FRAME_1, 4u64 | (1u64 << 16));
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::TEX1_1, 0);
+            b.write_internal_reg(gs_reg::CLAMP_1, 0x5);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_ct32_fbp0);
+            b.write_internal_reg(gs_reg::PRIM, 0x0116);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+            b.write_internal_reg(gs_reg::UV, 0);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::UV, (32u64 << 20) | (64u64 << 4));
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+
+            // Phase 2: 7,000 sprites back into FBP=0 (>1 MiB vertices -> overflows 1 MiB ring!).
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            for i in 0..7_000u32 {
+                let x = i & 63;
+                let y = (i >> 6) & 31;
+                let col = 0x8000_0000
+                    | ((i * 7) & 0xFF)
+                    | (((i * 13) & 0xFF) << 8)
+                    | (((i * 19) & 0xFF) << 16);
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_0000_0000 | u64::from(col));
+                b.write_internal_reg(gs_reg::XYZ2, (u64::from(y) << 20) | (u64::from(x) << 4));
+                b.write_internal_reg(
+                    gs_reg::XYZ2,
+                    (u64::from(y + 1) << 20) | (u64::from(x + 1) << 4),
+                );
+            }
+        };
+
+        let t0 = vk.telemetry();
+        run_stress(&mut sw);
+        run_stress(&mut vk);
+        vk.flush_frame_end();
+        vk.on_frame_end();
+        let t1 = vk.telemetry();
+        let d_submits = t1.vk_submits_total.saturating_sub(t0.vk_submits_total);
+        let d_reasons = t1.vk_submit_reasons.saturating_sub(t0.vk_submit_reasons);
+        assert!(
+            d_submits >= 2 && d_reasons.flush >= 1 && d_reasons.frame_end == 1,
+            "vertex ring overflow must exercise >=1 cap flush + FrameEnd (got {d_submits}, {d_reasons:?})"
+        );
+        let sw_px0 = sw
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("sw stress f0");
+        let vk_px0 = vk
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("vk stress f0");
+        assert_eq!(
+            vk_px0, sw_px0,
+            "cap-overflow flushed FBP=0 must match SW GS 0 diff px"
+        );
+        let sw_px4 = sw
+            .readout_surface_rgba8(4 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("sw stress f4");
+        let vk_px4 = vk
+            .readout_surface_rgba8(4 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("vk stress f4");
+        assert_eq!(
+            vk_px4, sw_px4,
+            "cap-overflow flushed FBP=4 must match SW GS 0 diff px"
+        );
     }
 }

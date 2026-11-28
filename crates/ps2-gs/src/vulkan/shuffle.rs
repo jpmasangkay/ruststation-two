@@ -172,14 +172,16 @@ struct CachedClutTex {
     view: vk::ImageView,
     allocation: Option<Allocation>,
     lru_tick: u64,
-    pinned_batch: u64,
+    pinned_phase: u64,
+    pinned_submit: u64,
 }
 
 impl CachedClutTex {
     fn new(
         ctx: &mut VulkanContext,
         lru_tick: u64,
-        pinned_batch: u64,
+        pinned_phase: u64,
+        pinned_submit: u64,
     ) -> Result<Self, VulkanGsError> {
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -254,7 +256,8 @@ impl CachedClutTex {
             view,
             allocation: Some(alloc),
             lru_tick,
-            pinned_batch,
+            pinned_phase,
+            pinned_submit,
         })
     }
 
@@ -283,8 +286,10 @@ pub struct ClutTexturePool {
     entries: FxHashMap<u64, CachedClutTex>,
     lru_clock: u64,
     staging_buf: Option<GpuBuffer>,
+    staging_gpu_cursor: u64,
     pending_bytes: Vec<u8>,
     pending_uploads: Vec<PendingClutUpload>,
+    phase_pinned_keys: Vec<u64>,
     deferred_destroys: Vec<CachedClutTex>,
 }
 
@@ -294,8 +299,10 @@ impl ClutTexturePool {
             entries: FxHashMap::default(),
             lru_clock: 1,
             staging_buf: None,
+            staging_gpu_cursor: 0,
             pending_bytes: Vec::with_capacity(8 * 1024),
             pending_uploads: Vec::with_capacity(8),
+            phase_pinned_keys: Vec::with_capacity(8),
             deferred_destroys: Vec::new(),
         }
     }
@@ -305,27 +312,58 @@ impl ClutTexturePool {
         !self.pending_uploads.is_empty()
     }
 
+    #[inline]
+    pub fn pending_upload_bytes_len(&self) -> usize {
+        self.pending_bytes.len()
+    }
+
+    #[inline]
+    pub fn can_fit_staging(&self, bytes: u64) -> bool {
+        self.staging_buf
+            .as_ref()
+            .is_none_or(|b| self.staging_gpu_cursor.saturating_add(bytes) <= b.size_bytes)
+    }
+
+    #[inline]
+    pub fn deferred_destroy_count(&self) -> usize {
+        self.deferred_destroys.len()
+    }
+
+    pub fn commit_phase_pins(&mut self, submit_epoch: u64) {
+        for &k in &self.phase_pinned_keys {
+            if let Some(entry) = self.entries.get_mut(&k) {
+                entry.pinned_submit = submit_epoch;
+            }
+        }
+    }
+
     /// Return (or allocate + stage upload for) a `256×1` GPU texture containing `palette`.
     pub fn prepare_clut(
         &mut self,
         ctx: &mut VulkanContext,
         palette: &ResolvedPalette,
-        batch_id: u64,
+        phase_id: u64,
+        submit_epoch: u64,
     ) -> Result<vk::ImageView, VulkanGsError> {
         self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
         let tick = self.lru_clock;
 
         if let Some(entry) = self.entries.get_mut(&palette.hash) {
             entry.lru_tick = tick;
-            entry.pinned_batch = batch_id;
-            return Ok(entry.view);
+            entry.pinned_phase = phase_id;
+            entry.pinned_submit = submit_epoch;
+            let view = entry.view;
+            if self.phase_pinned_keys.last().copied() != Some(palette.hash) {
+                self.phase_pinned_keys.push(palette.hash);
+            }
+            return Ok(view);
         }
 
         while self.entries.len() >= MAX_CLUT_TEXTURES {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(_, e)| e.pinned_batch != batch_id)
+                .filter(|(_, e)| e.pinned_phase != phase_id && e.pinned_submit != submit_epoch)
                 .min_by_key(|(_, e)| e.lru_tick)
                 .map(|(&k, _)| k);
             let Some(victim_key) = victim else {
@@ -336,10 +374,13 @@ impl ClutTexturePool {
             }
         }
 
-        let tex = CachedClutTex::new(ctx, tick, batch_id)?;
+        let tex = CachedClutTex::new(ctx, tick, phase_id, submit_epoch)?;
         let image = tex.image;
         let view = tex.view;
         self.entries.insert(palette.hash, tex);
+        if self.phase_pinned_keys.last().copied() != Some(palette.hash) {
+            self.phase_pinned_keys.push(palette.hash);
+        }
 
         let offset = self.pending_bytes.len() as u64;
         self.pending_bytes.reserve(256 * 4);
@@ -358,15 +399,21 @@ impl ClutTexturePool {
             return Ok(());
         }
         let req = self.pending_bytes.len() as u64;
+        let base_offset = self.staging_gpu_cursor;
+        let end_offset = base_offset.saturating_add(req);
         let needs_alloc = match &self.staging_buf {
-            Some(b) => b.size_bytes < req,
+            Some(b) => b.size_bytes < end_offset,
             None => true,
         };
         if needs_alloc {
+            debug_assert!(
+                self.staging_buf.is_none() || !ctx.is_cmd_open(),
+                "cannot reallocate active CLUT staging buffer while command buffer is open"
+            );
             if let Some(mut old) = self.staging_buf.take() {
                 old.destroy(ctx);
             }
-            let alloc_size = req.max(16 * 1024).next_power_of_two();
+            let alloc_size = end_offset.max(64 * 1024).next_power_of_two();
             self.staging_buf = Some(GpuBuffer::new(
                 ctx,
                 "ps2_gs_clut_staging_buf",
@@ -376,8 +423,14 @@ impl ClutTexturePool {
             )?);
         }
         if let Some(ref mut buf) = self.staging_buf {
-            buf.write_bytes(&self.pending_bytes)?;
+            buf.write_bytes_at(base_offset, &self.pending_bytes)?;
         }
+        if base_offset > 0 {
+            for up in &mut self.pending_uploads {
+                up.staging_offset = up.staging_offset.saturating_add(base_offset);
+            }
+        }
+        self.staging_gpu_cursor = (end_offset + 15) & !15;
         Ok(())
     }
 
@@ -434,9 +487,14 @@ impl ClutTexturePool {
         }
     }
 
-    pub fn finish_batch(&mut self, ctx: &mut VulkanContext) {
+    pub fn finish_phase(&mut self) {
         self.pending_bytes.clear();
         self.pending_uploads.clear();
+        self.phase_pinned_keys.clear();
+    }
+
+    pub fn on_submit_completed(&mut self, ctx: &mut VulkanContext) {
+        self.staging_gpu_cursor = 0;
         for mut old in self.deferred_destroys.drain(..) {
             old.destroy(ctx);
         }
@@ -447,7 +505,8 @@ impl ClutTexturePool {
         unsafe {
             let _ = ctx.device.device_wait_idle();
         }
-        self.finish_batch(ctx);
+        self.finish_phase();
+        self.on_submit_completed(ctx);
         let keys: Vec<u64> = self.entries.keys().copied().collect();
         for k in keys {
             if let Some(mut tex) = self.entries.remove(&k) {

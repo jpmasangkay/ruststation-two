@@ -37,6 +37,12 @@ pub struct VulkanContext {
     profile_gpu_timestamps: Cell<bool>,
     gpu_timestamp_ns: Cell<u64>,
     submit_telemetry: Cell<VkSubmitTelemetry>,
+    /// True while `command_buffer` is currently in the recording state (`vkBeginCommandBuffer`
+    /// succeeded and `vkEndCommandBuffer` / `vkQueueSubmit` has not yet executed).
+    cmd_open: Cell<bool>,
+    /// True when the currently open command buffer recorded `vkCmdResetQueryPool` + `TOP_OF_PIPE`
+    /// timestamp 0 and therefore must record `BOTTOM_OF_PIPE` timestamp 1 before submission.
+    cmd_ts_active: Cell<bool>,
     /// Dropped strictly before `device` in [`Drop::drop`].
     allocator: Option<Allocator>,
 }
@@ -244,8 +250,15 @@ impl VulkanContext {
             profile_gpu_timestamps: Cell::new(false),
             gpu_timestamp_ns: Cell::new(0),
             submit_telemetry: Cell::new(VkSubmitTelemetry::default()),
+            cmd_open: Cell::new(false),
+            cmd_ts_active: Cell::new(false),
             allocator: Some(allocator),
         })
+    }
+
+    #[inline]
+    pub fn is_cmd_open(&self) -> bool {
+        self.cmd_open.get()
     }
 
     #[inline]
@@ -281,30 +294,21 @@ impl VulkanContext {
             .ok_or_else(|| VulkanGsError::Allocation("allocator already destroyed".to_owned()))
     }
 
-    /// Record commands into the primary command buffer, submit to the graphics queue, and wait
-    /// synchronously for completion via the context fence (default [`VkSubmitReason::Flush`]).
-    pub fn submit_and_wait<F>(&self, record: F) -> Result<(), VulkanGsError>
-    where
-        F: FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), VulkanGsError>,
-    {
-        self.submit_and_wait_with_reason(VkSubmitReason::Flush, record)
-    }
-
-    /// Record commands into the primary command buffer, submit to the graphics queue, wait
-    /// synchronously for completion via the context fence, and attribute the submit to `reason`.
-    pub fn submit_and_wait_with_reason<F>(
-        &self,
-        reason: VkSubmitReason,
-        record: F,
-    ) -> Result<(), VulkanGsError>
-    where
-        F: FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), VulkanGsError>,
-    {
-        let profile = self.profile_gpu_timestamps.get();
-        let ts_pool = if profile { self.timestamp_pool } else { None };
+    /// Begin the primary command buffer lazily if not already recording.
+    ///
+    /// Keeps `vkCmdResetQueryPool` and `TOP_OF_PIPE` timestamp 0 strictly outside any render pass.
+    fn ensure_cmd_open(&self) -> Result<(), VulkanGsError> {
+        if self.cmd_open.get() {
+            return Ok(());
+        }
+        let ts_pool = if self.profile_gpu_timestamps.get() {
+            self.timestamp_pool
+        } else {
+            None
+        };
 
         // SAFETY: Single-threaded ownership of `VulkanContext` ensures `command_buffer`, `fence`,
-        // and `timestamp_pool` are not in use by the GPU when `submit_and_wait` starts.
+        // and `timestamp_pool` are idle whenever `!self.cmd_open.get()`.
         unsafe {
             self.device
                 .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
@@ -330,10 +334,42 @@ impl VulkanContext {
                 );
             }
         }
+        self.cmd_ts_active.set(ts_pool.is_some());
+        self.cmd_open.set(true);
+        Ok(())
+    }
 
-        record(&self.device, self.command_buffer)?;
+    /// Append Vulkan commands into the open primary command buffer (lazily opening it on first
+    /// use) WITHOUT submitting to the graphics queue or stalling on the fence.
+    pub fn record_into_cmd<F>(&self, record: F) -> Result<(), VulkanGsError>
+    where
+        F: FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), VulkanGsError>,
+    {
+        self.ensure_cmd_open()?;
+        if let Err(err) = record(&self.device, self.command_buffer) {
+            self.discard_open_cmd();
+            return Err(err);
+        }
+        Ok(())
+    }
 
-        // SAFETY: `command_buffer` is in the recording state and `fence` was reset above.
+    /// End, submit, and fence-wait the currently open command buffer (no-op if not open),
+    /// accumulating hardware GPU timestamps across multiple submits within a frame.
+    pub fn submit_open_cmd(&self, reason: VkSubmitReason) -> Result<(), VulkanGsError> {
+        if !self.cmd_open.get() {
+            return Ok(());
+        }
+        let profile = self.profile_gpu_timestamps.get();
+        let ts_pool = if self.cmd_ts_active.get() {
+            self.timestamp_pool
+        } else {
+            None
+        };
+        self.cmd_open.set(false);
+        self.cmd_ts_active.set(false);
+
+        // SAFETY: `command_buffer` is in the recording state, strictly outside any render pass,
+        // and `fence` was reset when `ensure_cmd_open` opened the buffer.
         let (submit_ns, wait_ns) = unsafe {
             if let Some(pool) = ts_pool {
                 self.device.cmd_write_timestamp(
@@ -403,6 +439,44 @@ impl VulkanContext {
         self.submit_telemetry.set(st);
 
         Ok(())
+    }
+
+    /// Reset and discard any unsubmitted open command buffer (used on `reset()` / `Drop` / errors).
+    pub fn discard_open_cmd(&self) {
+        if self.cmd_open.get() {
+            // SAFETY: Command buffer is open/recording and has never been submitted to `queue`.
+            unsafe {
+                let _ = self.device.reset_command_buffer(
+                    self.command_buffer,
+                    vk::CommandBufferResetFlags::empty(),
+                );
+            }
+            self.cmd_open.set(false);
+            self.cmd_ts_active.set(false);
+        }
+    }
+
+    /// Record commands into the primary command buffer, submit to the graphics queue, and wait
+    /// synchronously for completion via the context fence (default [`VkSubmitReason::Flush`]).
+    pub fn submit_and_wait<F>(&self, record: F) -> Result<(), VulkanGsError>
+    where
+        F: FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), VulkanGsError>,
+    {
+        self.submit_and_wait_with_reason(VkSubmitReason::Flush, record)
+    }
+
+    /// Record commands into the primary command buffer, submit to the graphics queue, wait
+    /// synchronously for completion via the context fence, and attribute the submit to `reason`.
+    pub fn submit_and_wait_with_reason<F>(
+        &self,
+        reason: VkSubmitReason,
+        record: F,
+    ) -> Result<(), VulkanGsError>
+    where
+        F: FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), VulkanGsError>,
+    {
+        self.record_into_cmd(record)?;
+        self.submit_open_cmd(reason)
     }
 }
 
