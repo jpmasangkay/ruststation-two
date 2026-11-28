@@ -453,7 +453,44 @@ pub unsafe extern "C" fn jit_slow_write(
     }
 
     let translate_addr = if kind == 4 { vaddr & !0xF } else { vaddr };
-    let target = bus.vtlb.translate(translate_addr).target;
+    let TranslatedAddr { target, offset } = bus.vtlb.translate(translate_addr);
+    let jit_handles_smc = target == VtlbTarget::Ram
+        && !is_io
+        && !cpu.batch_break_requested()
+        && bus.vtlb.fastmem_divergent_pages() == 0;
+
+    if jit_handles_smc {
+        debug_assert_eq!(offset, translate_addr & 0x01FF_FFFF);
+        let off = offset as usize;
+        match kind {
+            0 => bus.ram[off & (ps2_core::bus::EE_RAM_SIZE - 1)] = (cpu.gpr_u32(rt) & 0xFF) as u8,
+            1 => {
+                let idx = off & (ps2_core::bus::EE_RAM_SIZE - 2);
+                bus.ram[idx..idx + 2]
+                    .copy_from_slice(&((cpu.gpr_u32(rt) & 0xFFFF) as u16).to_le_bytes());
+            }
+            2 => {
+                let idx = off & (ps2_core::bus::EE_RAM_SIZE - 4);
+                bus.ram[idx..idx + 4].copy_from_slice(&cpu.gpr_u32(rt).to_le_bytes());
+            }
+            3 => {
+                let idx = off & (ps2_core::bus::EE_RAM_SIZE - 8);
+                bus.ram[idx..idx + 8].copy_from_slice(&cpu.gpr_u64(rt).to_le_bytes());
+            }
+            4 => {
+                let idx = off & (ps2_core::bus::EE_RAM_SIZE - 16);
+                let q = cpu.gpr_128(rt);
+                bus.ram[idx..idx + 8].copy_from_slice(&q.lo_u64().to_le_bytes());
+                bus.ram[idx + 8..idx + 16].copy_from_slice(&q.hi_u64().to_le_bytes());
+            }
+            5 => {
+                let idx = off & (ps2_core::bus::EE_RAM_SIZE - 4);
+                bus.ram[idx..idx + 4].copy_from_slice(&cpu.fpr[rt & 31].to_le_bytes());
+            }
+            _ => {}
+        }
+        return SLOW_WRITE_CONTINUE_CHECK_SMC;
+    }
 
     match kind {
         0 => bus.write8(vaddr, (cpu.gpr_u32(rt) & 0xFF) as u8),
@@ -491,8 +528,8 @@ pub unsafe extern "C" fn jit_slow_write(
 /// Cold handler invoked when an inline JIT store hits a set bit in the 256-byte `code_page_bitmap`.
 ///
 /// Commits `cpu.pc` / `cpu.next_pc` and `cycle_countdown` so the block exits immediately with the
-/// hit 256-byte granule index (`eax = 3`) and the outer loop invalidates ONLY that 256-byte
-/// granule (eliminating 4 KB `.text`/`.data` false sharing).
+/// packed `(phys_addr, width_code)` payload (`eax = 3`) and the outer loop performs exact-range
+/// sub-granule SMC filtering against compiled block byte ranges `[ram_phys_start, ram_phys_end)`.
 ///
 /// Argument packing:
 /// - `granule_and_insns`: `(granule_idx as u64) | ((insns_completed as u64) << 32)`

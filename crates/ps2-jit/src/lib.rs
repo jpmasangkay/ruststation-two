@@ -476,8 +476,11 @@ impl EeJit {
                 let src_pc = (dispatch_ret >> 32) as u32;
                 let _ = self.cache.try_link_existing(src_pc, cpu.pc);
             } else if (dispatch_ret & 0x4000_0000) != 0 {
-                let granule_idx = (dispatch_ret >> 32) as u32;
-                if self.cache.invalidate_ram_granule(granule_idx) {
+                let packed = (dispatch_ret >> 32) as u32;
+                let phys_addr = packed & 0x01FF_FFFF;
+                let width_code = (packed >> 25) & 7;
+                let write_width = 1u32 << width_code.min(4);
+                if self.cache.invalidate_ram_range(phys_addr, write_width) {
                     self.idle_poll_cache.clear();
                     self.active_idle_poll = None;
                 }
@@ -2113,6 +2116,160 @@ mod tests {
         assert!(
             run_case(&pure_intc, 0, 200) > 100,
             "same pure INTC_STAT loop with PCCR.CTE=0 must skip"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_exact_range_smc_keeps_sibling_trampoline_intact_and_invalidates_delay_slot_and_wide_stores(
+    ) {
+        // 1. Reproduce the exact `0x0008_1F00` granule sharing pattern (IRQ stack pushes at
+        //    `0x0008_1F70..=0x0008_1FB4` vs kernel trampoline at `0x0008_1FE0..=0x0008_1FF8`)
+        //    under BOTH fastmem=true AND fastmem=false (`SlowWrite -> smc_check_label`).
+        for enable_fastmem in [true, false] {
+            let mut cpu = EeCpuState::new();
+            let mut bus = if enable_fastmem {
+                Bus::new_with_vmem(VmemConfig {
+                    enable_os_fastmem: true,
+                })
+            } else {
+                Bus::new()
+            };
+
+            // Trampoline at `0x0008_1FE0..=0x0008_1FF4` (4 instructions + fused branch+delay = 6 insns,
+            // physical range `[0x0008_1FE0, 0x0008_1FF8)`):
+            //   0x0008_1FE0: nop
+            //   0x0008_1FE4: nop
+            //   0x0008_1FE8: nop
+            //   0x0008_1FEC: nop
+            //   0x0008_1FF0: jr   $ra
+            //   0x0008_1FF4: addiu $v0, $zero, 0x11   <- fused branch delay slot!
+            let tramp = [
+                0u32,
+                0,
+                0,
+                0,
+                asm_special(31, 0, 0, 0, 0x08), // jr $ra
+                asm_itype(0x09, 0, 2, 0x0011),  // delay slot: addiu $v0, $zero, 0x11
+            ];
+            for (i, &w) in tramp.iter().enumerate() {
+                bus.write32(0x0008_1FE0 + (i as u32) * 4, w);
+            }
+
+            // Caller at `0x0010_0000` calls `0x0008_1FE0` via `jal`, then performs `SW`, `SD`, `SQ`
+            // stack pushes into `0x0008_1F70..=0x0008_1FB0` (same 256-byte granule `0x081F`, NO
+            // overlap with `[0x0008_1FE0, 0x0008_1FF8)`), then calls `0x0008_1FE0` again!
+            let caller = [
+                asm_jtype(0x03, 0x0008_1FE0),  // 0x0010_0000: jal 0x0008_1FE0
+                0,                             // 0x0010_0004: nop
+                asm_itype(0x0F, 0, 8, 0x0008), // 0x0010_0008: lui $t0, 0x0008
+                asm_itype(0x0D, 8, 8, 0x1F70), // 0x0010_000C: ori $t0, $t0, 0x1F70
+                asm_itype(0x2B, 8, 2, 0x0000), // 0x0010_0010: sw  $v0, 0x00($t0) -> 0x0008_1F70
+                asm_itype(0x3F, 8, 2, 0x0010), // 0x0010_0014: sd  $v0, 0x10($t0) -> 0x0008_1F80
+                asm_itype(0x1F, 8, 2, 0x0033), // 0x0010_0018: sq  $v0, 0x33($t0) -> masks to 0x0008_1FA0..0x1FB0!
+                asm_jtype(0x03, 0x0008_1FE0),  // 0x0010_001C: jal 0x0008_1FE0
+                0,                             // 0x0010_0020: nop
+                asm_itype(0x09, 0, 9, 0x0022), // 0x0010_0024: addiu $t1, $zero, 0x22 (patch value)
+            ];
+            load_program(&mut cpu, &mut bus, 0x0010_0000, &caller);
+
+            let mut jit = EeJit::new(JitConfig {
+                enable_fastmem,
+                ..JitConfig::default()
+            });
+            // Run through first call + 3 stack stores + second call + addiu: 2 + 6 + 7 + 6 + 1 = 22 cycles.
+            let ran = jit.run_batch(&mut cpu, &mut bus, 22);
+            assert_eq!(ran, 22);
+            assert_eq!(cpu.gpr_u32(2), 0x11);
+            assert_eq!(cpu.gpr_u32(9), 0x22);
+            assert_eq!(
+                jit.stats().smc_fastmem_inv,
+                0,
+                "non-overlapping stores at 0x0008_1F70..1FB0 must NOT invalidate 0x0008_1FE0 (fastmem={enable_fastmem})"
+            );
+            assert!(
+                jit.stats().smc_fastmem_false_hits >= 3,
+                "expected >= 3 exact-range false hits on granule 0x081F (fastmem={enable_fastmem}), got {}",
+                jit.stats().smc_fastmem_false_hits
+            );
+            assert_eq!(
+                jit.stats().links_unlinked,
+                0,
+                "direct links into surviving trampoline 0x0008_1FE0 must remain intact"
+            );
+            let compiled_before_patch = jit.stats().blocks_compiled;
+
+            // 2. Now overwrite the fused branch delay slot at `0x0008_1FF4` (`addiu $v0, $zero, 0x77`)
+            //    from JIT code and call `0x0008_1FE0` again: MUST invalidate, unlink, and execute 0x77!
+            let patch_insn = asm_itype(0x09, 0, 2, 0x0077);
+            let patch_prog = [
+                asm_itype(0x0F, 0, 10, (patch_insn >> 16) as u16),
+                asm_itype(0x0D, 10, 10, (patch_insn & 0xFFFF) as u16),
+                asm_itype(0x2B, 8, 10, 0x0084), // sw $t2, 0x84($t0) -> 0x0008_1F70 + 0x84 = 0x0008_1FF4!
+                asm_jtype(0x03, 0x0008_1FE0),   // jal 0x0008_1FE0
+                0,
+            ];
+            load_program(&mut cpu, &mut bus, 0x0010_0200, &patch_prog);
+            let ran2 = jit.run_batch(&mut cpu, &mut bus, 11);
+            assert_eq!(ran2, 11);
+            assert_eq!(
+                cpu.gpr_u32(2),
+                0x77,
+                "delay-slot store at 0x0008_1FF4 must invalidate 0x0008_1FE0 (fastmem={enable_fastmem})"
+            );
+            assert_eq!(jit.stats().smc_fastmem_inv, 1);
+            assert!(jit.stats().blocks_compiled > compiled_before_patch);
+        }
+
+        // 3. Direct unit check of MIPS alignment masks (`SH/SW/SD/SQ`), wide `SQ` tail-word overlap,
+        //    and multi-granule block bitmap-bit preservation for surviving sibling blocks.
+        let mut cpu = EeCpuState::new();
+        let mut bus = Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        });
+        // Block A spans across a 256 B granule boundary: `0x0010_00FC..=0x0010_0104` (granules `0x1000` and `0x1001`).
+        // Block B lives strictly in granule `0x1001`: `0x0010_0140..=0x0010_0148`.
+        let blk_a = [
+            asm_itype(0x09, 0, 2, 0xAA),
+            asm_special(31, 0, 0, 0, 0x08), // jr $ra
+            0u32,
+        ];
+        for (i, &w) in blk_a.iter().enumerate() {
+            bus.write32(0x0010_00FC + (i as u32) * 4, w);
+        }
+        let blk_b = [
+            asm_itype(0x09, 0, 2, 0xBB),
+            asm_special(31, 0, 0, 0, 0x08),
+            0u32,
+        ];
+        for (i, &w) in blk_b.iter().enumerate() {
+            bus.write32(0x0010_0140 + (i as u32) * 4, w);
+        }
+        let mut jit = EeJit::new(JitConfig::default());
+        for &(pc, exp) in &[(0x0010_00FCu32, 0xAAu32), (0x0010_0140, 0xBB)] {
+            cpu.pc = pc;
+            cpu.next_pc = pc + 4;
+            cpu.in_delay_slot = false;
+            cpu.gpr[31] = Reg128::from_u64_pair(u64::from(pc + 12), 0);
+            jit.run_batch(&mut cpu, &mut bus, 3);
+            assert_eq!(cpu.gpr_u32(2), exp);
+        }
+        // Unaligned `SQ` at `0x0010_010F` masks to `[0x0010_0100, 0x0010_0110)` -> overlaps Block A's
+        // tail `[0x0010_00FC, 0x0010_0108)`, MUST invalidate Block A, and MUST keep granule `0x1001`'s
+        // bitmap bit SET because Block B (`0x0010_0140`) is still alive there!
+        assert!(jit.cache.invalidate_ram_range(0x0010_010F, 16));
+        let compiled_after_a = jit.stats().blocks_compiled;
+        // Block B must still be cached (0 new compiles), and patching Block B at `0x0010_0140`
+        // must STILL trigger SMC invalidation (proving granule `0x1001`'s bitmap bit stayed `1`)!
+        cpu.pc = 0x0010_0140;
+        cpu.next_pc = 0x0010_0144;
+        cpu.gpr[31] = Reg128::from_u64_pair(0x0010_014C, 0);
+        jit.run_batch(&mut cpu, &mut bus, 3);
+        assert_eq!(cpu.gpr_u32(2), 0xBB);
+        assert_eq!(jit.stats().blocks_compiled, compiled_after_a);
+        assert!(
+            jit.cache.invalidate_ram_range(0x0010_0143, 4),
+            "SW alignment mask (`0x143 & !3 == 0x140`) must hit surviving Block B on granule 0x1001"
         );
     }
 }

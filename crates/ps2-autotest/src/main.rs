@@ -3310,6 +3310,7 @@ struct SteadyStateDelta {
     ee_blocks_compiled: u64,
     iop_blocks_compiled: u64,
     ee_smc_fastmem_inv: u64,
+    ee_smc_fastmem_false: u64,
     ee_smc_bus_dmac_inv: u64,
     ee_icache_inv: u64,
     ee_tlb_inv: u64,
@@ -3919,6 +3920,7 @@ fn run_bios_boot_with_options(
         };
         let (
             ee_smc_fastmem_inv,
+            ee_smc_fastmem_false,
             ee_smc_bus_dmac_inv,
             ee_icache_inv,
             ee_tlb_inv,
@@ -3928,6 +3930,8 @@ fn run_bios_boot_with_options(
         ) = match (snap.ee_jit_stats, jit_stats) {
             (Some(j0), Some(j1)) => (
                 j1.smc_fastmem_inv.saturating_sub(j0.smc_fastmem_inv),
+                j1.smc_fastmem_false_hits
+                    .saturating_sub(j0.smc_fastmem_false_hits),
                 j1.smc_bus_dmac_inv.saturating_sub(j0.smc_bus_dmac_inv),
                 j1.icache_invalidations
                     .saturating_sub(j0.icache_invalidations),
@@ -3936,7 +3940,7 @@ fn run_bios_boot_with_options(
                 j1.cache_resets.saturating_sub(j0.cache_resets),
                 j1.idle_skip_cycles.saturating_sub(j0.idle_skip_cycles),
             ),
-            _ => (0, 0, 0, 0, 0, 0, 0),
+            _ => (0, 0, 0, 0, 0, 0, 0, 0),
         };
         let ee_compile_ns = jit_stats
             .map_or(0, |s| s.compile_ns)
@@ -3963,6 +3967,7 @@ fn run_bios_boot_with_options(
                 .map_or(0, |s| s.blocks_compiled)
                 .saturating_sub(snap.iop_blocks_compiled),
             ee_smc_fastmem_inv,
+            ee_smc_fastmem_false,
             ee_smc_bus_dmac_inv,
             ee_icache_inv,
             ee_tlb_inv,
@@ -4204,7 +4209,7 @@ fn run_bench_browser(
         top8_str.push_str("none");
     }
     println!(
-        "BENCH-BROWSER-DIAG | rp={} rt_copy={} | tex_rt[{}]=[fmt={}, subpage={}, diff_fbp={}, bw={}, dim={}, partial={}] | ee_inv=[smc_fm={}, smc_bus={}, icache={}, tlb={}, veh={}, full={}] | idle_skip={} | top8_4k=[{top8_str}]",
+        "BENCH-BROWSER-DIAG | rp={} rt_copy={} | tex_rt[{}]=[fmt={}, subpage={}, diff_fbp={}, bw={}, dim={}, partial={}] | ee_inv=[smc_fm={}(false={}), smc_bus={}, icache={}, tlb={}, veh={}, full={}] | idle_skip={} | top8_4k=[{top8_str}]",
         ss.render_passes,
         ss.rt_fast_copies,
         tr.total(),
@@ -4215,6 +4220,7 @@ fn run_bench_browser(
         tr.dim_exceeds_rt,
         tr.partial_owner,
         ss.ee_smc_fastmem_inv,
+        ss.ee_smc_fastmem_false,
         ss.ee_smc_bus_dmac_inv,
         ss.ee_icache_inv,
         ss.ee_tlb_inv,

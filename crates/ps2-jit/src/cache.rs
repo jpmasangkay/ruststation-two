@@ -119,9 +119,12 @@ pub struct JitStats {
     pub blocks_compiled: u64,
     pub blocks_executed: u64,
     pub smc_invalidations: u64,
-    /// Fastmem inline 256-byte SMC store hits that invalidated >= 1 compiled block.
+    /// Fastmem inline 256-byte SMC store hits that overlapped and invalidated >= 1 compiled block.
     pub smc_fastmem_inv: u64,
-    /// Bus/DMAC 4 KB dirty-page drains that invalidated >= 1 compiled block.
+    /// Fastmem inline 256-byte SMC store hits whose exact byte range missed all compiled blocks
+    /// in the granule (e.g., IRQ stack writes sharing `0x0008_1F00` with the kernel trampoline).
+    pub smc_fastmem_false_hits: u64,
+    /// Bus/DMAC 256-byte dirty-granule drains that invalidated >= 1 compiled block.
     pub smc_bus_dmac_inv: u64,
     pub icache_invalidations: u64,
     pub tlb_invalidations: u64,
@@ -146,8 +149,11 @@ pub struct CompiledBlock {
     pub entry_ptr: *const u8,
     /// Maximum EE instructions executed by this block (used to prevent `cycle_countdown` overrun).
     pub max_insns: u16,
-    /// Physical byte address in Main RDRAM (`0..32 MiB`) if this block was compiled from RDRAM.
+    /// Physical start byte address in Main RDRAM (`0..32 MiB`) if this block was compiled from RDRAM.
     pub ram_phys_addr: Option<u32>,
+    /// Exclusive physical end byte address in Main RDRAM covering every instruction byte read at
+    /// translation time (including fused branch delay slots); `0` when `ram_phys_addr` is `None`.
+    pub ram_phys_end: u32,
     /// Guest 4 KB virtual page (`entry_pc >> 12`).
     pub virt_page: u32,
 }
@@ -574,17 +580,30 @@ impl CodeCache {
             );
         }
 
-        // If replacing an existing block at `entry_pc`, unlink callers pointing to the old address.
-        if self.blocks.contains_key(&entry_pc) {
+        // If replacing an existing block at `entry_pc`, clean up its old granule registrations and
+        // unlink callers pointing to the old address.
+        if let Some(old_block) = self.blocks.remove(&entry_pc) {
+            self.remove_block_from_granules(old_block);
             self.outgoing_links.remove(&entry_pc);
             self.unlink_incoming_to(entry_pc);
         }
+
+        let ram_phys_end = match ram_phys_addr {
+            Some(paddr) => {
+                let byte_len = u32::from(max_insns.max(1)).saturating_mul(4);
+                let end = paddr.saturating_add(byte_len);
+                debug_assert_eq!(end - paddr, byte_len);
+                end
+            }
+            None => 0,
+        };
 
         let block = CompiledBlock {
             entry_pc,
             entry_ptr,
             max_insns,
             ram_phys_addr,
+            ram_phys_end,
             virt_page,
         };
         self.blocks.insert(entry_pc, block);
@@ -596,9 +615,9 @@ impl CodeCache {
         };
 
         if let Some(paddr) = ram_phys_addr {
-            let byte_len = u32::from(max_insns.max(1)).saturating_mul(4);
+            debug_assert!(ram_phys_end > paddr);
             let g_start = paddr >> CODE_GRANULE_SHIFT;
-            let g_end = paddr.saturating_add(byte_len - 1) >> CODE_GRANULE_SHIFT;
+            let g_end = (ram_phys_end - 1) >> CODE_GRANULE_SHIFT;
             for granule in g_start..=g_end {
                 let g = granule as usize;
                 debug_assert!(g < CODE_PAGE_BITMAP_WORDS * 64);
@@ -655,6 +674,112 @@ impl CodeCache {
         Ok(block)
     }
 
+    /// Remove `block.entry_pc` from every 256-byte RDRAM granule spanned by
+    /// `[block.ram_phys_addr, block.ram_phys_end)`, clearing a granule's `code_page_bitmap` bit
+    /// ONLY when no compiled blocks remain in that granule.
+    fn remove_block_from_granules(&mut self, block: CompiledBlock) {
+        let Some(start) = block.ram_phys_addr else {
+            return;
+        };
+        debug_assert!(block.ram_phys_end > start);
+        let g_start = start >> CODE_GRANULE_SHIFT;
+        let g_end = (block.ram_phys_end - 1) >> CODE_GRANULE_SHIFT;
+        for granule in g_start..=g_end {
+            let became_empty = if let Some(pcs) = self.ram_granule_blocks.get_mut(&granule) {
+                pcs.retain(|pc| *pc != block.entry_pc);
+                pcs.is_empty()
+            } else {
+                false
+            };
+            if became_empty {
+                self.ram_granule_blocks.remove(&granule);
+                let g = granule as usize;
+                if g < CODE_PAGE_BITMAP_WORDS * 64 {
+                    self.code_page_bitmap[g >> 6] &= !(1u64 << (g & 63));
+                }
+            }
+        }
+    }
+
+    /// Remove a set of compiled blocks from `blocks`, `outgoing_links`, `l1_table`, and all
+    /// spanned granules, then unlink every surviving direct caller jumping into them.
+    fn remove_blocks_exact(&mut self, pcs: &[u32]) {
+        // Phase 1: detach all dead blocks first so cross-block links inside `pcs` are ignored.
+        for &pc in pcs {
+            if let Some(blk) = self.blocks.remove(&pc) {
+                self.remove_block_from_granules(blk);
+            }
+            self.outgoing_links.remove(&pc);
+            let slot = &mut self.l1_table[Self::l1_index(pc)];
+            if slot.entry_pc == pc {
+                *slot = L1BlockEntry::EMPTY;
+            }
+        }
+        // Phase 2: unlink every surviving caller elsewhere that jumped into `pcs`.
+        for &pc in pcs {
+            self.unlink_incoming_to(pc);
+        }
+    }
+
+    /// Sub-granule exact-range SMC invalidation for an inline fastmem store at `phys_addr` of
+    /// `write_width` bytes (`1`, `2`, `4`, `8`, or `16`).
+    ///
+    /// Applies MIPS alignment masks (`SH & !1`, `SW & !3`, `SD & !7`, `SQ & !15`) to compute the
+    /// exact written byte interval `[write_start, write_end)`, checks exact overlap against every
+    /// compiled block `[ram_phys_start, ram_phys_end)` in the touched 256-byte granule(s), and
+    /// leaves non-overlapping sibling blocks (and their `code_page_bitmap` bit & direct links)
+    /// completely intact.
+    pub fn invalidate_ram_range(&mut self, phys_addr: u32, write_width: u32) -> bool {
+        let clamped_width = write_width.clamp(1, 16);
+        let align_mask = match clamped_width {
+            2 => !1u32,
+            4 => !3u32,
+            8 => !7u32,
+            16 => !15u32,
+            _ => !0u32,
+        };
+        let write_start = (phys_addr & 0x01FF_FFFF) & align_mask;
+        let write_end = write_start.saturating_add(clamped_width);
+        let g_start = write_start >> CODE_GRANULE_SHIFT;
+        let g_end = write_end.saturating_sub(1) >> CODE_GRANULE_SHIFT;
+
+        let mut overlapping = SmallVec::<[u32; 16]>::new();
+        for granule in g_start..=g_end {
+            let g = granule as usize;
+            if g >= CODE_PAGE_BITMAP_WORDS * 64 {
+                continue;
+            }
+            if (self.code_page_bitmap[g >> 6] & (1u64 << (g & 63))) == 0 {
+                continue;
+            }
+            if let Some(pcs) = self.ram_granule_blocks.get(&granule) {
+                for &pc in pcs {
+                    if let Some(blk) = self.blocks.get(&pc) {
+                        if let Some(b_start) = blk.ram_phys_addr {
+                            if b_start < write_end
+                                && write_start < blk.ram_phys_end
+                                && !overlapping.contains(&pc)
+                            {
+                                overlapping.push(pc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if overlapping.is_empty() {
+            self.stats.smc_fastmem_false_hits = self.stats.smc_fastmem_false_hits.saturating_add(1);
+            return false;
+        }
+
+        self.remove_blocks_exact(&overlapping);
+        self.stats.smc_invalidations = self.stats.smc_invalidations.saturating_add(1);
+        self.stats.smc_fastmem_inv = self.stats.smc_fastmem_inv.saturating_add(1);
+        self.record_inv_page(write_start);
+        true
+    }
+
     /// Invalidate all compiled blocks overlapping physical 256-byte RDRAM granule `granule_idx`
     /// (`0..131_072`) from an inline fastmem SMC store hit, unlinking every live direct link.
     pub fn invalidate_ram_granule(&mut self, granule_idx: u32) -> bool {
@@ -676,25 +801,17 @@ impl CodeCache {
         if (self.code_page_bitmap[g >> 6] & mask) == 0 {
             return false;
         }
-        self.code_page_bitmap[g >> 6] &= !mask;
-        if let Some(pcs) = self.ram_granule_blocks.remove(&granule_idx) {
-            // Phase 1: remove all blocks on this granule from live maps first so cross-block links
-            // within the same dead granule are not treated as live callers.
-            for &pc in &pcs {
-                self.blocks.remove(&pc);
-                self.outgoing_links.remove(&pc);
-                let slot = &mut self.l1_table[Self::l1_index(pc)];
-                if slot.entry_pc == pc {
-                    *slot = L1BlockEntry::EMPTY;
-                }
-            }
-            // Phase 2: unlink every surviving caller elsewhere that jumped into `pcs`.
-            for &pc in &pcs {
-                self.unlink_incoming_to(pc);
-            }
-            self.stats.smc_invalidations += 1;
+        if let Some(pcs) = self.ram_granule_blocks.get(&granule_idx).cloned() {
+            self.remove_blocks_exact(&pcs);
+            debug_assert!(
+                !self.ram_granule_blocks.contains_key(&granule_idx)
+                    && (self.code_page_bitmap[g >> 6] & mask) == 0,
+                "full-granule invalidation must empty the granule and clear its bitmap bit"
+            );
+            self.stats.smc_invalidations = self.stats.smc_invalidations.saturating_add(1);
             return true;
         }
+        self.code_page_bitmap[g >> 6] &= !mask;
         false
     }
 
@@ -720,13 +837,7 @@ impl CodeCache {
     /// promotion of hot MMIO/VU-memory instructions off the OS VEH trap path without RWX patching),
     /// unlinking any live direct callers pointing into it.
     pub fn invalidate_block(&mut self, entry_pc: u32) {
-        self.blocks.remove(&entry_pc);
-        self.outgoing_links.remove(&entry_pc);
-        let slot = &mut self.l1_table[Self::l1_index(entry_pc)];
-        if slot.entry_pc == entry_pc {
-            *slot = L1BlockEntry::EMPTY;
-        }
-        self.unlink_incoming_to(entry_pc);
+        self.remove_blocks_exact(&[entry_pc]);
         self.stats.veh_promote_inv = self.stats.veh_promote_inv.saturating_add(1);
         self.record_inv_page(entry_pc);
     }

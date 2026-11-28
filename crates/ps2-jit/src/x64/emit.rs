@@ -110,6 +110,7 @@ pub(super) enum ColdStub {
     },
     SmcHit {
         label: DynamicLabel,
+        kind: SlowWriteKind,
         instr_pc: u32,
         insns_completed: u16,
         was_in_delay_slot: bool,
@@ -802,6 +803,7 @@ impl<'a> BlockEmitter<'a> {
         });
         self.cold_stubs.push(ColdStub::SmcHit {
             label: smc_hit_label,
+            kind,
             instr_pc: insn.pc,
             insns_completed: insns_before + 1,
             was_in_delay_slot,
@@ -1688,20 +1690,33 @@ impl<'a> BlockEmitter<'a> {
                 }
                 ColdStub::SmcHit {
                     label,
+                    kind,
                     instr_pc,
                     insns_completed,
                     was_in_delay_slot,
                     dirty_regs,
                 } => {
                     let insns_hi = u64::from(insns_completed) << 32;
+                    let width_code: u32 = match kind {
+                        SlowWriteKind::Sb => 0,
+                        SlowWriteKind::Sh => 1,
+                        SlowWriteKind::Sw | SlowWriteKind::Fpr => 2,
+                        SlowWriteKind::Sd => 3,
+                        SlowWriteKind::Sq => 4,
+                    };
+                    let width_tag = (width_code << 25) as i32;
                     dynasm!(self.ops ; .arch x64 ; =>label);
-                    // `eax` holds physical 256-byte RDRAM granule index (`0..131_072`); flush
-                    // dirty regs first (uses only `rbp` + `ALLOC_HOST_GPRS`, preserves `eax`/`r15d`).
+                    // On entry, `ebx` still holds the exact 32-bit guest `vaddr` on BOTH fastmem
+                    // and `SlowWrite -> smc_check_label` paths, and `eax` holds `granule_idx`.
+                    // Flush dirty regs first (uses only `rbp` + `ALLOC_HOST_GPRS`, preserving
+                    // `ebx`/`eax`/`r15d`).
                     dirty_regs.emit_flush(&mut self.ops);
                     dynasm!(self.ops
                         ; .arch x64
-                        // Preserve `granule_idx` in callee-saved `ebx` across `jit_smc_hit`.
-                        ; mov ebx, eax
+                        // Pack `(phys_addr = ebx & 0x01FF_FFFF) | (width_code << 25)` into
+                        // callee-saved `ebx` across `jit_smc_hit`.
+                        ; and ebx, 0x01FF_FFFF
+                        ; or ebx, width_tag
                         ; mov r8d, eax
                         ; mov rdx, QWORD insns_hi as i64
                         ; or r8, rdx
