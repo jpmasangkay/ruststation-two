@@ -465,9 +465,13 @@ struct Args {
     #[arg(long = "boot-disc", visible_alias = "disc", value_name = "DISC_PATH")]
     boot_disc: Option<PathBuf>,
 
-    /// Emit a clean-room synthetic ISO/IEC 9660 Level 1 homebrew `.iso` (`SYSTEM.CNF` + `TEST.ELF` from `04_sprite_flat.gsp`) and exit (keep under gitignored `local/`).
+    /// Emit a clean-room synthetic ISO/IEC 9660 Level 1 homebrew `.iso` (`SYSTEM.CNF` + boot ELF from `04_sprite_flat.gsp`) and exit (keep under gitignored `local/`).
     #[arg(long, value_name = "ISO_PATH")]
     emit_synthetic_iso: Option<PathBuf>,
+
+    /// Override the ISO9660 Level 1 boot ELF filename used by `--emit-synthetic-iso` (default: `TEST.ELF`; e.g., `SLUS_000.01` or `SLPS_000.01`).
+    #[arg(long, value_name = "NAME", default_value = "TEST.ELF")]
+    synthetic_boot_name: String,
 
     /// Enable the opt-in bounded CDVD + IOP DMA Ch 3 chronological trace log during `--boot-bios` / `--boot-disc`.
     #[arg(long)]
@@ -5519,7 +5523,10 @@ fn main() -> ExitCode {
         );
     }
     if let Some(ref iso_out) = args.emit_synthetic_iso {
-        let (iso_bytes, _elf) = match disc_synth::build_synthetic_homebrew_iso("NTSC") {
+        let (iso_bytes, _elf) = match disc_synth::build_synthetic_homebrew_iso_with_boot(
+            &args.synthetic_boot_name,
+            "NTSC",
+        ) {
             Ok(v) => v,
             Err(err) => {
                 eprintln!("ERROR: {err}");
@@ -6432,11 +6439,14 @@ mod tests {
             "ps2-autotest",
             "--emit-synthetic-iso",
             "local/test_homebrew.iso",
+            "--synthetic-boot-name",
+            "SLUS_000.01",
         ])
         .expect("parse --emit-synthetic-iso");
         assert_eq!(
             emit.emit_synthetic_iso.as_deref(),
             Some(Path::new("local/test_homebrew.iso"))
         );
+        assert_eq!(emit.synthetic_boot_name, "SLUS_000.01");
     }
 }

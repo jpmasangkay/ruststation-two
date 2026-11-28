@@ -41,23 +41,55 @@ pub fn expected_synthetic_test_elf_rgb() -> Result<(u32, u32, Vec<u8>), String> 
     Ok((frame.width, frame.height, frame.rgb))
 }
 
+/// Format a standard PlayStation 2 `SYSTEM.CNF` launching `cdrom0:\<boot_name>;1`.
+pub fn format_synthetic_system_cnf_with_boot(boot_name: &str, vmode: &str) -> Vec<u8> {
+    let trimmed = boot_name.trim().trim_end_matches(";1").to_ascii_uppercase();
+    format!("BOOT2 = cdrom0:\\{trimmed};1\r\nVER = 1.00\r\nVMODE = {vmode}\r\n").into_bytes()
+}
+
 /// Format a standard PlayStation 2 `SYSTEM.CNF` launching `cdrom0:\TEST.ELF;1`.
+#[allow(dead_code)]
 pub fn format_synthetic_system_cnf(vmode: &str) -> Vec<u8> {
-    format!("BOOT2 = cdrom0:\\TEST.ELF;1\r\nVER = 1.00\r\nVMODE = {vmode}\r\n").into_bytes()
+    format_synthetic_system_cnf_with_boot("TEST.ELF", vmode)
 }
 
 /// Synthesize a clean-room ISO/IEC 9660 Level 1 `.iso` (`Ps2Dvd`, 2048 B/sector) containing
-/// `SYSTEM.CNF;1` and `TEST.ELF;1` with zeroed `LSN 0..=15` (zero copyrighted assets).
-pub fn build_synthetic_homebrew_iso(vmode: &str) -> Result<(Vec<u8>, EmittedElf), String> {
+/// `SYSTEM.CNF;1` and `<boot_name>;1` (default `TEST.ELF;1`) with zeroed `LSN 0..=15`.
+pub fn build_synthetic_homebrew_iso_with_boot(
+    boot_name: &str,
+    vmode: &str,
+) -> Result<(Vec<u8>, EmittedElf), String> {
+    let trimmed = boot_name.trim().trim_end_matches(";1").to_ascii_uppercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 12
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || trimmed.contains(';')
+    {
+        return Err(format!(
+            "invalid ISO9660 Level 1 boot filename {boot_name:?} (expected 8.3 uppercase name like TEST.ELF or SLUS_000.01)"
+        ));
+    }
+    let iso_entry_name = format!("{trimmed};1");
     let (elf, _) = build_synthetic_test_elf()?;
-    let cnf = format_synthetic_system_cnf(vmode);
+    let cnf = format_synthetic_system_cnf_with_boot(&trimmed, vmode);
     let iso = build_iso9660_level1_image(
         SYNTHETIC_VOLUME_ID,
-        &[("SYSTEM.CNF;1", &cnf), ("TEST.ELF;1", &elf.bytes)],
+        &[
+            ("SYSTEM.CNF;1", &cnf),
+            (iso_entry_name.as_str(), &elf.bytes),
+        ],
         MIN_SYNTHETIC_ISO_SECTORS,
     )
     .map_err(|e: CdvdError| format!("failed to build synthetic ISO9660 image: {e}"))?;
     Ok((iso, elf))
+}
+
+/// Synthesize a clean-room ISO/IEC 9660 Level 1 `.iso` (`Ps2Dvd`, 2048 B/sector) containing
+/// `SYSTEM.CNF;1` and `TEST.ELF;1` with zeroed `LSN 0..=15` (zero copyrighted assets).
+#[allow(dead_code)]
+pub fn build_synthetic_homebrew_iso(vmode: &str) -> Result<(Vec<u8>, EmittedElf), String> {
+    build_synthetic_homebrew_iso_with_boot("TEST.ELF", vmode)
 }
 
 #[cfg(test)]
