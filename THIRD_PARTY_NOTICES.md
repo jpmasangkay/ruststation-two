@@ -310,3 +310,12 @@ the express written permission of its copyright owner.
   - `ash` (`0.38`): `MIT OR Apache-2.0`.
   - `gpu-allocator` (`0.28`): `MIT OR Apache-2.0`.
   - `naga` (`30.0`): `MIT OR Apache-2.0`.
+
+---
+
+## Concurrency Model-Checking Dev-Dependency (`crates/ps2-common`, `[dev-dependencies]` only)
+
+- **Usage**: `loom` (`0.7.3`, `tokio-rs/loom`) is scoped strictly to `crates/ps2-common`'s `[dev-dependencies]` for exhaustive Dekker `fence(Ordering::SeqCst)` and lock-free SPSC ring model checking (`RUSTFLAGS="--cfg loom" cargo test -p ps2-common --lib` and fence-omission mutation testing). Zero `loom` code is compiled into library or release binaries.
+- **Licenses**:
+  - `loom` (`0.7.3`): `MIT`.
+  - `generator` (`0.8.12`), `scoped-tls` (`1.0.1`), `cfg-if` (`1.0.5`), and `windows-*` helper crates: `MIT OR Apache-2.0`.

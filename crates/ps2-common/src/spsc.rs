@@ -7,12 +7,170 @@
 //! - Phase 4: `EE + MTVU -> MTGS` (`MtgsCommandQueue`, readback ack ring)
 //! - Audio: `SPU2 -> Audio Device` 48 kHz PCM ring
 
-use std::cell::{Cell, UnsafeCell};
-use std::mem::{align_of, MaybeUninit};
+use std::cell::Cell;
+use std::mem::align_of;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::thread::Thread;
+
+#[cfg(not(all(test, loom)))]
+mod sync {
+    use std::cell::UnsafeCell;
+    use std::mem::MaybeUninit;
+    use std::sync::OnceLock;
+
+    pub use std::sync::atomic::{
+        fence, AtomicBool, AtomicU64 as TelemetryAtomicU64, AtomicUsize, Ordering,
+    };
+    pub use std::sync::Arc;
+    pub use std::thread::{self, Thread};
+
+    #[derive(Debug)]
+    pub struct TargetSlot(OnceLock<Thread>);
+
+    impl TargetSlot {
+        #[inline]
+        pub fn new_empty() -> Self {
+            Self(OnceLock::new())
+        }
+
+        #[inline]
+        pub fn new_bound(thread: Thread) -> Self {
+            let slot = OnceLock::new();
+            let _ = slot.set(thread);
+            Self(slot)
+        }
+
+        #[inline]
+        pub fn register(&self, thread: Thread) {
+            let _ = self.0.set(thread);
+        }
+
+        #[inline]
+        pub fn unpark_if_set(&self) -> bool {
+            if let Some(t) = self.0.get() {
+                t.unpark();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    #[repr(transparent)]
+    pub struct SlotCell<T>(UnsafeCell<MaybeUninit<T>>);
+
+    impl<T> SlotCell<T> {
+        #[inline(always)]
+        pub fn uninit() -> Self {
+            Self(UnsafeCell::new(MaybeUninit::uninit()))
+        }
+
+        #[inline(always)]
+        pub unsafe fn write(&self, value: T) {
+            // SAFETY: Caller guarantees exclusive producer ownership of this uninitialized slot.
+            unsafe {
+                (*self.0.get()).write(value);
+            }
+        }
+
+        #[inline(always)]
+        pub unsafe fn read(&self) -> T {
+            // SAFETY: Caller guarantees this slot was initialized by the producer and is now
+            // exclusively owned by the single consumer.
+            unsafe { (*self.0.get()).assume_init_read() }
+        }
+
+        #[inline(always)]
+        pub unsafe fn as_ref(&self) -> &T {
+            // SAFETY: Caller guarantees this slot is initialized and immutable for the borrow.
+            unsafe { (*self.0.get()).assume_init_ref() }
+        }
+
+        #[inline(always)]
+        pub unsafe fn drop_in_place(&self) {
+            // SAFETY: Caller guarantees exclusive drop ownership of this initialized slot.
+            unsafe {
+                (*self.0.get()).assume_init_drop();
+            }
+        }
+    }
+}
+
+#[cfg(all(test, loom))]
+mod sync {
+    use loom::cell::UnsafeCell;
+    use std::mem::MaybeUninit;
+    use std::sync::OnceLock;
+
+    pub use loom::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
+    pub use loom::sync::Arc;
+    pub use loom::thread::{self, Thread};
+    // Pure diagnostic counters (`park_count`/`unpark_count`) never gate control flow; keep them
+    // off `loom`'s DPOR scheduler so model checking focuses strictly on synchronization atomics.
+    pub use std::sync::atomic::AtomicU64 as TelemetryAtomicU64;
+
+    /// Under `loom`, all simulated threads run cooperatively on one OS thread; using `OnceLock`
+    /// mirrors production without introducing `loom::sync::Mutex` `Notify::wait` blocking inside
+    /// `unpark_if_set`.
+    #[derive(Debug)]
+    pub struct TargetSlot(OnceLock<Thread>);
+
+    impl TargetSlot {
+        pub fn new_empty() -> Self {
+            Self(OnceLock::new())
+        }
+
+        pub fn new_bound(thread: Thread) -> Self {
+            let slot = OnceLock::new();
+            let _ = slot.set(thread);
+            Self(slot)
+        }
+
+        pub fn register(&self, thread: Thread) {
+            let _ = self.0.set(thread);
+        }
+
+        pub fn unpark_if_set(&self) -> bool {
+            if let Some(t) = self.0.get() {
+                t.unpark();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    pub struct SlotCell<T>(UnsafeCell<MaybeUninit<T>>);
+
+    impl<T> SlotCell<T> {
+        pub fn uninit() -> Self {
+            Self(UnsafeCell::new(MaybeUninit::uninit()))
+        }
+
+        pub unsafe fn write(&self, value: T) {
+            // SAFETY: Caller guarantees exclusive producer ownership of this uninitialized slot.
+            self.0.with_mut(|ptr| unsafe {
+                (*ptr).write(value);
+            });
+        }
+
+        pub unsafe fn read(&self) -> T {
+            // SAFETY: Caller guarantees this slot was initialized by the producer and is now
+            // exclusively owned by the single consumer.
+            self.0.with(|ptr| unsafe { (*ptr).assume_init_read() })
+        }
+
+        pub unsafe fn drop_in_place(&self) {
+            // SAFETY: Caller guarantees exclusive drop ownership of this initialized slot.
+            self.0.with_mut(|ptr| unsafe {
+                (*ptr).assume_init_drop();
+            });
+        }
+    }
+}
+
+use sync::{
+    fence, Arc, AtomicBool, AtomicUsize, Ordering, SlotCell, TargetSlot, TelemetryAtomicU64, Thread,
+};
 
 /// Wrapper aligning `T` to a 64-byte host cache line to eliminate false sharing across cores.
 #[repr(align(64))]
@@ -68,9 +226,9 @@ const _: () = {
 #[derive(Debug)]
 pub struct ThreadWakeSignal {
     parked: CachePadded<AtomicBool>,
-    target: OnceLock<Thread>,
-    park_count: CachePadded<AtomicU64>,
-    unpark_count: CachePadded<AtomicU64>,
+    target: TargetSlot,
+    park_count: CachePadded<TelemetryAtomicU64>,
+    unpark_count: CachePadded<TelemetryAtomicU64>,
 }
 
 impl Default for ThreadWakeSignal {
@@ -83,13 +241,11 @@ impl ThreadWakeSignal {
     /// Construct a wake signal bound immediately to `target_thread`.
     #[must_use]
     pub fn new(target_thread: Thread) -> Self {
-        let target = OnceLock::new();
-        let _ = target.set(target_thread);
         Self {
             parked: CachePadded::new(AtomicBool::new(false)),
-            target,
-            park_count: CachePadded::new(AtomicU64::new(0)),
-            unpark_count: CachePadded::new(AtomicU64::new(0)),
+            target: TargetSlot::new_bound(target_thread),
+            park_count: CachePadded::new(TelemetryAtomicU64::new(0)),
+            unpark_count: CachePadded::new(TelemetryAtomicU64::new(0)),
         }
     }
 
@@ -99,44 +255,42 @@ impl ThreadWakeSignal {
     pub fn new_unbound() -> Self {
         Self {
             parked: CachePadded::new(AtomicBool::new(false)),
-            target: OnceLock::new(),
-            park_count: CachePadded::new(AtomicU64::new(0)),
-            unpark_count: CachePadded::new(AtomicU64::new(0)),
+            target: TargetSlot::new_empty(),
+            park_count: CachePadded::new(TelemetryAtomicU64::new(0)),
+            unpark_count: CachePadded::new(TelemetryAtomicU64::new(0)),
         }
     }
 
     /// Return the total number of times the sleeper thread entered `std::thread::park()` on this signal.
     #[inline]
     pub fn park_count(&self) -> u64 {
-        self.park_count.load(Ordering::Relaxed)
+        self.park_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Return the total number of times a waker thread invoked `Thread::unpark()` on this signal.
     #[inline]
     pub fn unpark_count(&self) -> u64 {
-        self.unpark_count.load(Ordering::Relaxed)
+        self.unpark_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Idempotently register the sleeper's [`Thread`] handle (safe to call from both spawner and
     /// newly spawned worker).
     #[inline]
     pub fn register_sleeper(&self, thread: Thread) {
-        let _ = self.target.set(thread);
+        self.target.register(thread);
     }
 
     /// Wake the sleeper if it has armed `parked == true`.
     ///
     /// Must be called **after** the caller's `Ordering::Release` store that publishes new work or
-    /// sets `disconnected = true`. Call at burst boundaries (`Sync`, DMA completion, `MSCAL`, or
-    /// empty-to-nonempty transitions) rather than per-QWC to keep `SeqCst` overhead near zero.
+    /// sets `disconnected = true`. Uses `Relaxed` atomic load + explicit `fence(Ordering::SeqCst)`
+    /// (matching both C++20 `[atomics.fences]` p4 and `loom 0.7`'s fence model).
     #[inline]
     pub fn wake_if_parked(&self) {
         fence(Ordering::SeqCst);
-        if self.parked.load(Ordering::Relaxed) {
-            if let Some(t) = self.target.get() {
-                self.unpark_count.fetch_add(1, Ordering::Relaxed);
-                t.unpark();
-            }
+        if self.parked.load(Ordering::Relaxed) && self.target.unpark_if_set() {
+            self.unpark_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -144,9 +298,9 @@ impl ThreadWakeSignal {
     #[inline]
     pub fn wake_unconditional(&self) {
         fence(Ordering::SeqCst);
-        if let Some(t) = self.target.get() {
-            self.unpark_count.fetch_add(1, Ordering::Relaxed);
-            t.unpark();
+        if self.target.unpark_if_set() {
+            self.unpark_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -157,8 +311,9 @@ impl ThreadWakeSignal {
         self.parked.store(true, Ordering::Relaxed);
         fence(Ordering::SeqCst);
         if still_idle() {
-            self.park_count.fetch_add(1, Ordering::Relaxed);
-            std::thread::park();
+            self.park_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            sync::thread::park();
         }
         self.parked.store(false, Ordering::Release);
     }
@@ -188,7 +343,7 @@ impl<T> PushError<T> {
 }
 
 struct SpscInner<T> {
-    buf: Box<[UnsafeCell<MaybeUninit<T>>]>,
+    buf: Box<[SlotCell<T>]>,
     mask: usize,
     cap: usize,
     /// Producer-owned write cursor on its own 64-byte cache line.
@@ -214,7 +369,7 @@ impl<T> Drop for SpscInner<T> {
         while idx != head {
             // SAFETY: Every slot in `[tail..head)` was initialized by the producer and never popped.
             unsafe {
-                (*self.buf[idx & self.mask].get()).assume_init_drop();
+                self.buf[idx & self.mask].drop_in_place();
             }
             idx = idx.wrapping_add(1);
         }
@@ -283,7 +438,7 @@ pub fn spsc_channel_with_wakes<T>(
 
     let mut slots = Vec::with_capacity(cap);
     for _ in 0..cap {
-        slots.push(UnsafeCell::new(MaybeUninit::uninit()));
+        slots.push(SlotCell::uninit());
     }
 
     let inner = Arc::new(SpscInner {
@@ -384,7 +539,7 @@ impl<T> SpscProducer<T> {
         // SAFETY: `head.wrapping_sub(tail) < cap`, so slot `head & mask` is uninitialized and
         // exclusively owned by this single producer until `head` is published via `Release`.
         unsafe {
-            (*self.inner.buf[slot].get()).write(value);
+            self.inner.buf[slot].write(value);
         }
 
         let next_head = head.wrapping_add(1);
@@ -420,18 +575,31 @@ impl<T> SpscProducer<T> {
             return Ok(0);
         }
 
-        let start = head & self.inner.mask;
-        let first_len = count.min(self.inner.cap - start);
-        let second_len = count - first_len;
+        #[cfg(not(all(test, loom)))]
+        {
+            let start = head & self.inner.mask;
+            let first_len = count.min(self.inner.cap - start);
+            let second_len = count - first_len;
 
-        // SAFETY: Slots `[head .. head + count)` are exclusively owned by this producer
-        // (`count <= free`) and split into at most two contiguous in-bounds sub-ranges of `buf`.
-        // `UnsafeCell<MaybeUninit<T>>` has identical layout to `T` (`#[repr(transparent)]`).
-        unsafe {
-            let base = self.inner.buf.as_ptr() as *mut T;
-            core::ptr::copy_nonoverlapping(items.as_ptr(), base.add(start), first_len);
-            if second_len > 0 {
-                core::ptr::copy_nonoverlapping(items.as_ptr().add(first_len), base, second_len);
+            // SAFETY: Slots `[head .. head + count)` are exclusively owned by this producer
+            // (`count <= free`) and split into at most two contiguous in-bounds sub-ranges of `buf`.
+            // `SlotCell<T>` is `#[repr(transparent)]` over `UnsafeCell<MaybeUninit<T>>`.
+            unsafe {
+                let base = self.inner.buf.as_ptr() as *mut T;
+                core::ptr::copy_nonoverlapping(items.as_ptr(), base.add(start), first_len);
+                if second_len > 0 {
+                    core::ptr::copy_nonoverlapping(items.as_ptr().add(first_len), base, second_len);
+                }
+            }
+        }
+        #[cfg(all(test, loom))]
+        {
+            for (offset, &item) in items[..count].iter().enumerate() {
+                let slot = head.wrapping_add(offset) & self.inner.mask;
+                // SAFETY: `count <= free`, so each slot is exclusively owned by this producer.
+                unsafe {
+                    self.inner.buf[slot].write(item);
+                }
             }
         }
 
@@ -481,6 +649,7 @@ impl<T> SpscConsumer<T> {
     }
 
     /// Peek at the next unread item without removing it from the ring.
+    #[cfg(not(all(test, loom)))]
     #[inline]
     pub fn peek(&mut self) -> Option<&T> {
         let tail = self.local_tail.get();
@@ -495,7 +664,7 @@ impl<T> SpscConsumer<T> {
         let slot = tail & self.inner.mask;
         // SAFETY: `head` was loaded with `Acquire` and `tail != head`, so `buf[slot]` is
         // initialized and immutable while `&mut self` prevents concurrent pops.
-        Some(unsafe { (*self.inner.buf[slot].get()).assume_init_ref() })
+        Some(unsafe { self.inner.buf[slot].as_ref() })
     }
 
     /// Attempt to pop the next unread item without blocking.
@@ -513,7 +682,7 @@ impl<T> SpscConsumer<T> {
         let slot = tail & self.inner.mask;
         // SAFETY: `head` was observed via `Acquire` and `tail != head`, so `buf[slot]` was
         // initialized by the producer and is exclusively owned by this consumer until `tail` updates.
-        let value = unsafe { (*self.inner.buf[slot].get()).assume_init_read() };
+        let value = unsafe { self.inner.buf[slot].read() };
         let next_tail = tail.wrapping_add(1);
         self.local_tail.set(next_tail);
         self.inner.tail.store(next_tail, Ordering::Release);
@@ -541,17 +710,32 @@ impl<T> SpscConsumer<T> {
             return 0;
         }
 
-        let start = tail & self.inner.mask;
-        let first_len = count.min(self.inner.cap - start);
-        let second_len = count - first_len;
+        #[cfg(not(all(test, loom)))]
+        {
+            let start = tail & self.inner.mask;
+            let first_len = count.min(self.inner.cap - start);
+            let second_len = count - first_len;
 
-        // SAFETY: Slots `[tail .. tail + count)` were initialized before `head`'s `Release` store
-        // observed via `Acquire`, and `UnsafeCell<MaybeUninit<T>>` has identical layout to `T`.
-        unsafe {
-            let base = self.inner.buf.as_ptr() as *const T;
-            core::ptr::copy_nonoverlapping(base.add(start), out.as_mut_ptr(), first_len);
-            if second_len > 0 {
-                core::ptr::copy_nonoverlapping(base, out.as_mut_ptr().add(first_len), second_len);
+            // SAFETY: Slots `[tail .. tail + count)` were initialized before `head`'s `Release` store
+            // observed via `Acquire`, and `SlotCell<T>` is `#[repr(transparent)]` over `T`.
+            unsafe {
+                let base = self.inner.buf.as_ptr() as *const T;
+                core::ptr::copy_nonoverlapping(base.add(start), out.as_mut_ptr(), first_len);
+                if second_len > 0 {
+                    core::ptr::copy_nonoverlapping(
+                        base,
+                        out.as_mut_ptr().add(first_len),
+                        second_len,
+                    );
+                }
+            }
+        }
+        #[cfg(all(test, loom))]
+        {
+            for (offset, dst) in out[..count].iter_mut().enumerate() {
+                let slot = tail.wrapping_add(offset) & self.inner.mask;
+                // SAFETY: `count <= avail`, so each slot was initialized before `head`'s `Release`.
+                *dst = unsafe { self.inner.buf[slot].read() };
             }
         }
 
@@ -571,7 +755,7 @@ impl<T> Drop for SpscConsumer<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -746,5 +930,319 @@ mod tests {
 
         let received = consumer.join().expect("consumer thread panicked");
         assert_eq!(received, TOTAL);
+    }
+}
+
+/// Loom 0.7 Dekker `fence(Ordering::SeqCst)` verification & mutation tests.
+///
+/// Runs under both standard `cargo test` and `RUSTFLAGS="--cfg loom" cargo test -p ps2-common --lib`.
+#[cfg(test)]
+mod loom_dekker_mutation_tests {
+    use loom::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
+    use loom::sync::Arc;
+    use loom::thread;
+
+    #[test]
+    fn loom_dekker_seqcst_fence_prevents_lost_wakeup() {
+        loom::model(|| {
+            let ready = Arc::new(AtomicUsize::new(0));
+            let parked = Arc::new(AtomicBool::new(false));
+
+            let r_rx = Arc::clone(&ready);
+            let p_rx = Arc::clone(&parked);
+            // Spawn the sleeper so the waker (main) calls `join()` without ever being an
+            // `unpark()` target during `loom`'s `Notify::wait()`.
+            let sleeper = thread::spawn(move || {
+                // Exact `ThreadWakeSignal::park_if_still_idle`:
+                // `parked.store(true, Relaxed)` + `fence(SeqCst)` + `Acquire` re-check.
+                let mut spins = 0usize;
+                while r_rx.load(Ordering::Acquire) == 0 {
+                    spins += 1;
+                    assert!(spins <= 4, "bounded park/recheck guard");
+                    p_rx.store(true, Ordering::Relaxed);
+                    fence(Ordering::SeqCst);
+                    if r_rx.load(Ordering::Acquire) == 0 {
+                        thread::park();
+                    }
+                    p_rx.store(false, Ordering::Release);
+                }
+                r_rx.load(Ordering::Acquire)
+            });
+            let sleeper_thread = sleeper.thread().clone();
+
+            // Exact `SpscProducer::try_push` (`Release`) + `ThreadWakeSignal::wake_if_parked`
+            // (`fence(SeqCst)` + `parked.load(Relaxed)`).
+            ready.store(1, Ordering::Release);
+            fence(Ordering::SeqCst);
+            if parked.load(Ordering::Relaxed) {
+                sleeper_thread.unpark();
+            }
+
+            assert_eq!(sleeper.join().expect("sleeper thread panicked"), 1);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "lost wakeup")]
+    fn loom_mutation_omitting_seqcst_fence_catches_lost_wakeup() {
+        loom::model(|| {
+            let ready = Arc::new(AtomicUsize::new(0));
+            let parked = Arc::new(AtomicBool::new(false));
+
+            let r_rx = Arc::clone(&ready);
+            let p_rx = Arc::clone(&parked);
+            // Assert the exact Dekker lost-wakeup condition (`will_park && !will_unpark`) after
+            // `join()` so `loom` catches the Store-Load violation cleanly without unwinding a
+            // suspended `generator` coroutine on Windows (`loom 0.7.3` `active == None` drop bug).
+            let sleeper = thread::spawn(move || {
+                p_rx.store(true, Ordering::Relaxed);
+                // MUTATION: intentionally omit `fence(Ordering::SeqCst)` before `Acquire` re-check.
+                let will_park = r_rx.load(Ordering::Acquire) == 0;
+                p_rx.store(false, Ordering::Release);
+                will_park
+            });
+
+            // MUTATION: intentionally omit `fence(Ordering::SeqCst)` between `Release` store
+            // and `Relaxed` `parked` load; `loom` must find `(will_park && !will_unpark)`.
+            ready.store(1, Ordering::Release);
+            let will_unpark = parked.load(Ordering::Relaxed);
+
+            let will_park = sleeper.join().expect("sleeper thread panicked");
+            assert!(
+                !(will_park && !will_unpark),
+                "lost wakeup: sleeper decided to park (ready == 0) while waker saw parked == false"
+            );
+        });
+    }
+}
+
+/// Exhaustive `loom 0.7` model checks directly over production `SpscProducer`, `SpscConsumer`,
+/// and `ThreadWakeSignal` (`RUSTFLAGS="--cfg loom" cargo test -p ps2-common --lib`).
+#[cfg(all(test, loom))]
+mod loom_spsc_tests {
+    use super::*;
+
+    #[test]
+    fn loom_spsc_producer_to_consumer_empty_wake_cap2() {
+        // Exhaustive (unbounded preemptions) check of producer -> consumer wakeup on empty `cap = 2`.
+        loom::model(|| {
+            let wake_consumer = Arc::new(ThreadWakeSignal::new_unbound());
+            let (mut tx, mut rx) =
+                spsc_channel_with_wakes::<u32>(2, Some(Arc::clone(&wake_consumer)), None);
+
+            let c_wake = Arc::clone(&wake_consumer);
+            let consumer = sync::thread::spawn(move || {
+                c_wake.register_sleeper(sync::thread::current());
+                let mut got = [0u32; 2];
+                let mut count = 0usize;
+                for _ in 0..8 {
+                    if count == 2 {
+                        break;
+                    }
+                    if let Some(v) = rx.try_pop() {
+                        got[count] = v;
+                        count += 1;
+                    } else {
+                        c_wake.park_if_still_idle(|| rx.is_empty() && !rx.is_disconnected());
+                    }
+                }
+                assert_eq!(count, 2);
+                got
+            });
+            wake_consumer.register_sleeper(consumer.thread().clone());
+
+            assert!(tx.try_push(100).is_ok());
+            wake_consumer.wake_if_parked();
+            assert!(tx.try_push(200).is_ok());
+            wake_consumer.wake_if_parked();
+
+            assert_eq!(consumer.join().expect("consumer join"), [100, 200]);
+        });
+    }
+
+    #[test]
+    fn loom_spsc_consumer_to_producer_full_backpressure_wake_cap2() {
+        // Exhaustive (unbounded preemptions) check of consumer -> producer full-ring wakeup on `cap = 2`.
+        loom::model(|| {
+            let wake_producer = Arc::new(ThreadWakeSignal::new_unbound());
+            let (mut tx, mut rx) =
+                spsc_channel_with_wakes::<u32>(2, None, Some(Arc::clone(&wake_producer)));
+
+            assert!(tx.try_push(10).is_ok());
+            assert!(tx.try_push(20).is_ok());
+
+            let p_wake = Arc::clone(&wake_producer);
+            let producer = sync::thread::spawn(move || {
+                p_wake.register_sleeper(sync::thread::current());
+                let mut pushed = false;
+                for _ in 0..8 {
+                    match tx.try_push(30) {
+                        Ok(_) => {
+                            pushed = true;
+                            break;
+                        }
+                        Err(PushError::Full(_)) => {
+                            p_wake.park_if_still_idle(|| {
+                                !tx.is_disconnected() && tx.free_slots() == 0
+                            });
+                        }
+                        Err(PushError::Disconnected(_)) => panic!("unexpected disconnect"),
+                    }
+                }
+                assert!(pushed);
+            });
+            wake_producer.register_sleeper(producer.thread().clone());
+
+            // Pop first two items, waking the full-blocked producer unconditionally after each pop.
+            assert_eq!(rx.try_pop(), Some(10));
+            wake_producer.wake_if_parked();
+            assert_eq!(rx.try_pop(), Some(20));
+            wake_producer.wake_if_parked();
+
+            producer.join().expect("producer join");
+            assert_eq!(rx.try_pop(), Some(30));
+        });
+    }
+
+    #[test]
+    fn loom_spsc_bidirectional_dekker_push_pop_cap2() {
+        // Simultaneous bidirectional empty-wake + full-backpressure wake (`cap = 2`, `TOTAL = 3`)
+        // with `preemption_bound = Some(2)` (complementing the unbounded directional tests above).
+        const TOTAL: u32 = 3;
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let wake_consumer = Arc::new(ThreadWakeSignal::new_unbound());
+            let wake_producer = Arc::new(ThreadWakeSignal::new_unbound());
+
+            let (mut tx, mut rx) = spsc_channel_with_wakes::<u32>(
+                2,
+                Some(Arc::clone(&wake_consumer)),
+                Some(Arc::clone(&wake_producer)),
+            );
+
+            let c_self_wake = Arc::clone(&wake_consumer);
+            let c_peer_wake = Arc::clone(&wake_producer);
+            let consumer = sync::thread::spawn(move || {
+                c_self_wake.register_sleeper(sync::thread::current());
+                let mut expected = 0u32;
+                let mut iters = 0usize;
+                while expected < TOTAL {
+                    iters += 1;
+                    assert!(iters <= 32, "consumer exceeded bounded iteration cap");
+                    if let Some(v) = rx.try_pop() {
+                        assert_eq!(v, expected, "out-of-order SPSC value");
+                        expected += 1;
+                        c_peer_wake.wake_if_parked();
+                    } else {
+                        c_peer_wake.wake_if_parked();
+                        c_self_wake.park_if_still_idle(|| rx.is_empty() && !rx.is_disconnected());
+                    }
+                }
+                c_peer_wake.wake_if_parked();
+                expected
+            });
+            wake_consumer.register_sleeper(consumer.thread().clone());
+
+            let p_self_wake = Arc::clone(&wake_producer);
+            let p_peer_wake = Arc::clone(&wake_consumer);
+            let producer = sync::thread::spawn(move || {
+                p_self_wake.register_sleeper(sync::thread::current());
+                let mut sent = 0u32;
+                let mut iters = 0usize;
+                while sent < TOTAL {
+                    iters += 1;
+                    assert!(iters <= 32, "producer exceeded bounded iteration cap");
+                    match tx.try_push(sent) {
+                        Ok(_) => {
+                            sent += 1;
+                            p_peer_wake.wake_if_parked();
+                        }
+                        Err(PushError::Full(_)) => {
+                            p_peer_wake.wake_if_parked();
+                            p_self_wake.park_if_still_idle(|| {
+                                !tx.is_disconnected() && tx.free_slots() == 0
+                            });
+                        }
+                        Err(PushError::Disconnected(_)) => panic!("consumer disconnected early"),
+                    }
+                }
+                p_peer_wake.wake_if_parked();
+                sent
+            });
+            wake_producer.register_sleeper(producer.thread().clone());
+
+            assert_eq!(producer.join().expect("producer thread panicked"), TOTAL);
+            assert_eq!(consumer.join().expect("consumer thread panicked"), TOTAL);
+        });
+    }
+
+    #[test]
+    fn loom_spsc_disconnect_wakes_parked_producer_cap2() {
+        loom::model(|| {
+            let wake_producer = Arc::new(ThreadWakeSignal::new_unbound());
+            let (mut tx, rx) =
+                spsc_channel_with_wakes::<u32>(2, None, Some(Arc::clone(&wake_producer)));
+
+            assert!(tx.try_push(10).is_ok());
+            assert!(tx.try_push(20).is_ok());
+
+            let p_wake = Arc::clone(&wake_producer);
+            let producer = sync::thread::spawn(move || {
+                p_wake.register_sleeper(sync::thread::current());
+                let mut disconnected = false;
+                for _ in 0..8 {
+                    match tx.try_push(30) {
+                        Err(PushError::Disconnected(30)) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Err(PushError::Full(_)) => {
+                            p_wake.park_if_still_idle(|| {
+                                !tx.is_disconnected() && tx.free_slots() == 0
+                            });
+                        }
+                        other => {
+                            panic!("unexpected push result on full disconnecting ring: {other:?}")
+                        }
+                    }
+                }
+                disconnected
+            });
+            wake_producer.register_sleeper(producer.thread().clone());
+
+            drop(rx);
+            assert!(producer.join().expect("producer join"));
+        });
+    }
+
+    #[test]
+    fn loom_spsc_disconnect_wakes_parked_consumer_cap2() {
+        loom::model(|| {
+            let wake_worker = Arc::new(ThreadWakeSignal::new_unbound());
+            let (tx, mut rx) =
+                spsc_channel_with_wakes::<u32>(2, Some(Arc::clone(&wake_worker)), None);
+
+            let w_wake = Arc::clone(&wake_worker);
+            let consumer = sync::thread::spawn(move || {
+                w_wake.register_sleeper(sync::thread::current());
+                let mut saw_disconnect = false;
+                for _ in 0..8 {
+                    if rx.try_pop().is_some() {
+                        panic!("no items were pushed");
+                    }
+                    if rx.is_disconnected() {
+                        saw_disconnect = true;
+                        break;
+                    }
+                    w_wake.park_if_still_idle(|| rx.is_empty() && !rx.is_disconnected());
+                }
+                saw_disconnect
+            });
+            wake_worker.register_sleeper(consumer.thread().clone());
+
+            drop(tx);
+            assert!(consumer.join().expect("consumer join"));
+        });
     }
 }
