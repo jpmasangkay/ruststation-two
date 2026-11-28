@@ -133,6 +133,9 @@ pub struct ColorTarget {
     pub has_32bit_alpha: bool,
     /// Page footprint currently GPU-dirty on this target.
     pub dirty_pages: PageMask,
+    /// Monotonic non-zero generation counter incremented on every GPU draw, CPU tile upload, or
+    /// target resize touching this target's pixels (keyed by GPU RT fast-copy cache entries).
+    pub write_gen: u64,
     /// Lazily allocated destination snapshot mirror (`0` VRAM until feedback or self-shuffle runs).
     pub feedback_copy: Option<FeedbackCopy>,
 }
@@ -231,6 +234,7 @@ impl ColorTarget {
             fb_psm,
             has_32bit_alpha: false,
             dirty_pages: PageMask::EMPTY,
+            write_gen: 1,
             feedback_copy: None,
         };
         if let Err(err) = target.clear_to_zero(ctx) {
@@ -238,6 +242,12 @@ impl ColorTarget {
             return Err(err);
         }
         Ok(target)
+    }
+
+    /// Advance this target's non-zero write-generation counter (`>= 1`, `0` reserved for eDRAM).
+    #[inline]
+    pub fn bump_write_gen(&mut self) {
+        self.write_gen = self.write_gen.wrapping_add(1).max(1);
     }
 
     /// Lazily allocate (or resize) the matching-dimensions GPU-only [`FeedbackCopy`] snapshot image.

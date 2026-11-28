@@ -840,6 +840,43 @@ impl GsGeometryAssembler {
         self.queue_len + 1 >= required
     }
 
+    /// Preview the `1..=3` latched vertices that will form the next assembled primitive for
+    /// `xyz_raw` without mutating the vertex queue (used for conservative Tex-in-RT bounds checks).
+    #[inline]
+    pub fn preview_primitive_vertices(
+        &self,
+        regs: &GsRegs,
+        xyz_raw: u64,
+        has_fog: bool,
+    ) -> ([GsVertex; 3], usize) {
+        let next_v = latch_vertex(regs, xyz_raw, has_fog);
+        let mut out = [next_v; 3];
+        let count = match self.prim_type {
+            PrimitiveType::Point => 1,
+            PrimitiveType::Line | PrimitiveType::LineStrip | PrimitiveType::Sprite => {
+                if self.queue_len >= 1 {
+                    out[0] = self.queue[0];
+                    out[1] = next_v;
+                    2
+                } else {
+                    0
+                }
+            }
+            PrimitiveType::Triangle | PrimitiveType::TriangleStrip | PrimitiveType::TriangleFan => {
+                if self.queue_len >= 2 {
+                    out[0] = self.queue[0];
+                    out[1] = self.queue[1];
+                    out[2] = next_v;
+                    3
+                } else {
+                    0
+                }
+            }
+            PrimitiveType::Reserved => 0,
+        };
+        (out, count)
+    }
+
     /// Process a vertex kick (`XYZ2`/`XYZF2` with `drawing_kick = true`, `XYZ3`/`XYZF3` with `false`).
     pub fn vertex_kick(
         &mut self,

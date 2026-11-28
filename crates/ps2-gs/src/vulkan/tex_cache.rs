@@ -49,6 +49,9 @@ pub struct PageState {
     pub active_psm: Option<PixelFormat>,
     /// Base `FBP` owning GPU-dirty color pixels (`NO_OWNER` when none).
     pub owner_fbp: u16,
+    /// Base `FBP` whose `ColorTarget` currently holds bit-coherent pixels for this page (preserved
+    /// across `resolve_color_target_to_edram`, cleared on CPU writes or writes by another target).
+    pub coherent_fbp: u16,
     /// Base `ZBP` owning GPU-dirty depth values (`NO_OWNER` when none).
     pub owner_zbp: u16,
 }
@@ -61,6 +64,7 @@ impl Default for PageState {
             gpu_dirty: false,
             active_psm: None,
             owner_fbp: NO_OWNER,
+            coherent_fbp: NO_OWNER,
             owner_zbp: NO_OWNER,
         }
     }
@@ -132,6 +136,7 @@ impl VramPageTable {
             st.cpu_dirty = true;
             st.gpu_dirty = false;
             st.owner_fbp = NO_OWNER;
+            st.coherent_fbp = NO_OWNER;
             st.active_psm = Some(psm);
         });
         self.cpu_dirty_mask.union_assign(mask);
@@ -151,6 +156,7 @@ impl VramPageTable {
             st.gpu_dirty = true;
             st.cpu_dirty = false;
             st.owner_fbp = owner;
+            st.coherent_fbp = owner;
             st.active_psm = Some(psm);
         });
         self.gpu_dirty_mask.union_assign(mask);
@@ -175,13 +181,16 @@ impl VramPageTable {
         });
     }
 
-    /// Clear `cpu_dirty` on pages in `mask` after uploading `edram` tiles into a GPU render target.
-    pub fn mark_cpu_synced_to_rt(&mut self, mask: PageMask) {
+    /// Clear `cpu_dirty` on pages in `mask` after uploading `edram` tiles into `ColorTarget(fbp)`.
+    pub fn mark_cpu_synced_to_rt(&mut self, mask: PageMask, fbp: u32) {
         if mask.is_empty() {
             return;
         }
+        let owner = fbp as u16;
         mask.for_each_page(|p| {
-            self.pages[p].cpu_dirty = false;
+            let st = &mut self.pages[p];
+            st.cpu_dirty = false;
+            st.coherent_fbp = owner;
         });
         self.cpu_dirty_mask.subtract_assign(mask);
     }
@@ -240,6 +249,34 @@ impl VramPageTable {
             }
         });
         ok
+    }
+
+    /// Return `true` iff `ColorTarget(fbp)` holds authoritative `PSMCT32` pixels for every page in
+    /// `mask`: zero `cpu_dirty` pages, at least one GPU-dirty page owned by `fbp`, and every page
+    /// in `mask` is either coherent with `ColorTarget(fbp)` (`coherent_fbp == fbp` with `PSMCT32`)
+    /// or virgin zero-initialized VRAM (`!gpu_dirty && write_epoch == 0`).
+    pub fn all_pages_gpu_owned_or_virgin_by(&self, mask: PageMask, fbp: u32) -> bool {
+        if mask.is_empty() || mask.intersects(self.cpu_dirty_mask) {
+            return false;
+        }
+        let owner = fbp as u16;
+        let mut ok = true;
+        let mut any_owned = false;
+        mask.for_each_page(|p| {
+            let st = self.pages[p];
+            if st.gpu_dirty {
+                if st.owner_fbp == owner && st.active_psm == Some(PixelFormat::Psmct32) {
+                    any_owned = true;
+                } else {
+                    ok = false;
+                }
+            } else if st.write_epoch != 0
+                && (st.coherent_fbp != owner || st.active_psm != Some(PixelFormat::Psmct32))
+            {
+                ok = false;
+            }
+        });
+        ok && any_owned
     }
 }
 
@@ -360,6 +397,8 @@ pub struct CachedTexture {
     pub byte_size: u64,
     pub page_mask: PageMask,
     pub epoch_digest: u64,
+    /// `0` for CPU eDRAM-decoded textures; `ColorTarget::write_gen` (`>= 1`) for GPU RT fast copies.
+    pub rt_write_gen: u64,
     pub max_alpha: u8,
     pub lru_tick: u64,
     pub pinned_batch: u64,
@@ -456,6 +495,7 @@ impl CachedTexture {
             byte_size: u64::from(width) * u64::from(height) * 4,
             page_mask,
             epoch_digest,
+            rt_write_gen: 0,
             max_alpha: 0xFF,
             lru_tick,
             pinned_batch,
@@ -503,6 +543,7 @@ pub struct TexCacheStats {
     pub misses: u64,
     pub evictions: u64,
     pub rt_fast_copies: u64,
+    pub render_passes_total: u64,
     pub channel_shuffles_folded: u64,
     pub channel_shuffle_strips: u64,
     pub cpu_rt_readbacks: u64,
@@ -521,7 +562,8 @@ pub struct GsTextureCache {
     hits: u64,
     misses: u64,
     evictions: u64,
-    rt_fast_copies: u64,
+    pub rt_fast_copies: u64,
+    pub render_passes_total: u64,
     pub channel_shuffles_folded: u64,
     pub channel_shuffle_strips: u64,
     pub cpu_rt_readbacks: u64,
@@ -624,6 +666,7 @@ impl GsTextureCache {
             misses: 0,
             evictions: 0,
             rt_fast_copies: 0,
+            render_passes_total: 0,
             channel_shuffles_folded: 0,
             channel_shuffle_strips: 0,
             cpu_rt_readbacks: 0,
@@ -659,6 +702,7 @@ impl GsTextureCache {
             misses: self.misses,
             evictions: self.evictions,
             rt_fast_copies: self.rt_fast_copies,
+            render_passes_total: self.render_passes_total,
             channel_shuffles_folded: self.channel_shuffles_folded,
             channel_shuffle_strips: self.channel_shuffle_strips,
             cpu_rt_readbacks: self.cpu_rt_readbacks,
@@ -720,7 +764,10 @@ impl GsTextureCache {
         let tick = self.lru_clock;
 
         if let Some(entry) = self.entries.get_mut(&key) {
-            if entry.page_mask == level_mask && entry.epoch_digest == epoch_digest {
+            if entry.rt_write_gen == 0
+                && entry.page_mask == level_mask
+                && entry.epoch_digest == epoch_digest
+            {
                 entry.lru_tick = tick;
                 entry.pinned_batch = batch_id;
                 self.hits += 1;
@@ -730,7 +777,7 @@ impl GsTextureCache {
 
         self.misses += 1;
         let (dst_image, view) =
-            self.acquire_or_reuse_slot(ctx, key, level_mask, epoch_digest, tick, batch_id)?;
+            self.acquire_or_reuse_slot(ctx, key, level_mask, epoch_digest, 0, tick, batch_id)?;
 
         // Align staging offset to 4 bytes and decode swizzled eDRAM pixels directly into staging.
         let staging_offset = self.pending_upload_bytes.len();
@@ -755,7 +802,9 @@ impl GsTextureCache {
         Ok((view, max_alpha))
     }
 
-    /// Fetch or schedule a zero-readback `vkCmdCopyImage` Tex-in-RT copy (`PSMCT32` ONLY).
+    /// Fetch or schedule a zero-readback `vkCmdCopyImage` Tex-in-RT copy (`PSMCT32` ONLY),
+    /// keyed by BOTH `rt_write_gen` (`>= 1`) and `epoch_digest` so any subsequent RT write forces
+    /// a fresh copy.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_from_rt_copy(
         &mut self,
@@ -764,14 +813,19 @@ impl GsTextureCache {
         key: TexCacheKey,
         level_mask: PageMask,
         epoch_digest: u64,
+        rt_write_gen: u64,
         batch_id: u64,
     ) -> Result<(vk::ImageView, u8), VulkanGsError> {
         debug_assert_eq!(key.psm, PixelFormat::Psmct32);
+        debug_assert!(rt_write_gen >= 1);
         self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
         let tick = self.lru_clock;
 
         if let Some(entry) = self.entries.get_mut(&key) {
-            if entry.page_mask == level_mask && entry.epoch_digest == epoch_digest {
+            if entry.rt_write_gen == rt_write_gen
+                && entry.page_mask == level_mask
+                && entry.epoch_digest == epoch_digest
+            {
                 entry.lru_tick = tick;
                 entry.pinned_batch = batch_id;
                 self.hits += 1;
@@ -781,8 +835,15 @@ impl GsTextureCache {
 
         self.misses += 1;
         self.rt_fast_copies += 1;
-        let (dst_image, view) =
-            self.acquire_or_reuse_slot(ctx, key, level_mask, epoch_digest, tick, batch_id)?;
+        let (dst_image, view) = self.acquire_or_reuse_slot(
+            ctx,
+            key,
+            level_mask,
+            epoch_digest,
+            rt_write_gen,
+            tick,
+            batch_id,
+        )?;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.max_alpha = 0xFF;
         }
@@ -796,12 +857,14 @@ impl GsTextureCache {
         Ok((view, 0xFF))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn acquire_or_reuse_slot(
         &mut self,
         ctx: &mut VulkanContext,
         key: TexCacheKey,
         level_mask: PageMask,
         epoch_digest: u64,
+        rt_write_gen: u64,
         tick: u64,
         batch_id: u64,
     ) -> Result<(vk::Image, vk::ImageView), VulkanGsError> {
@@ -810,6 +873,7 @@ impl GsTextureCache {
             if existing.pinned_batch != batch_id {
                 existing.page_mask = level_mask;
                 existing.epoch_digest = epoch_digest;
+                existing.rt_write_gen = rt_write_gen;
                 existing.lru_tick = tick;
                 existing.pinned_batch = batch_id;
                 return Ok((existing.image, existing.view));
@@ -824,7 +888,8 @@ impl GsTextureCache {
         let new_bytes = u64::from(key.width.max(1)) * u64::from(key.height.max(1)) * 4;
         self.evict_lru_if_needed(new_bytes, batch_id);
 
-        let tex = CachedTexture::new(ctx, key, level_mask, epoch_digest, tick, batch_id)?;
+        let mut tex = CachedTexture::new(ctx, key, level_mask, epoch_digest, tick, batch_id)?;
+        tex.rt_write_gen = rt_write_gen;
         let image = tex.image;
         let view = tex.view;
         self.total_bytes = self.total_bytes.saturating_add(tex.byte_size);
@@ -1098,6 +1163,7 @@ impl GsTextureCache {
         self.misses = 0;
         self.evictions = 0;
         self.rt_fast_copies = 0;
+        self.render_passes_total = 0;
         self.channel_shuffles_folded = 0;
         self.channel_shuffle_strips = 0;
         self.cpu_rt_readbacks = 0;

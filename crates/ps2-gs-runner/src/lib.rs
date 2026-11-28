@@ -1081,7 +1081,7 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
             let fb = telem.exact_feedback_reasons;
             let rb = telem.cpu_rb_reasons;
             println!(
-                "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], pipelines={}, disk_cache_hit={} ({}B)",
+                "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, rt_copy={}, rp={}, cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], pipelines={}, disk_cache_hit={} ({}B)",
                 telem.dual_src_draws_total,
                 telem.one_one_blend_draws_total,
                 telem.exact_feedback_draws_total,
@@ -1098,6 +1098,8 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
                 fb.afail_rgb_only,
                 fb.forced_exact,
                 telem.channel_shuffles_folded,
+                telem.rt_fast_copies,
+                telem.render_passes_total,
                 telem.cpu_rt_readbacks,
                 rb.tex_in_rt,
                 rb.clut_from_rt,
@@ -1173,7 +1175,7 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
         let fb = telem.exact_feedback_reasons;
         let rb = telem.cpu_rb_reasons;
         println!(
-            "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], pipelines={}, disk_cache_hit={} ({}B)",
+            "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, rt_copy={}, rp={}, cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], pipelines={}, disk_cache_hit={} ({}B)",
             telem.dual_src_draws_total,
             telem.one_one_blend_draws_total,
             telem.exact_feedback_draws_total,
@@ -1190,6 +1192,8 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
             fb.afail_rgb_only,
             fb.forced_exact,
             telem.channel_shuffles_folded,
+            telem.rt_fast_copies,
+            telem.render_passes_total,
             telem.cpu_rt_readbacks,
             rb.tex_in_rt,
             rb.clut_from_rt,

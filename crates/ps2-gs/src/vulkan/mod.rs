@@ -267,6 +267,8 @@ impl VulkanGsBackend {
             exact_feedback_draws_max_frame: self.exact_feedback_draws_max_frame,
             exact_feedback_reasons: self.tex_cache.feedback_reasons,
             channel_shuffles_folded: self.tex_cache.channel_shuffles_folded,
+            rt_fast_copies: self.tex_cache.rt_fast_copies,
+            render_passes_total: self.tex_cache.render_passes_total,
             cpu_rt_readbacks: self.tex_cache.cpu_rt_readbacks,
             cpu_rb_reasons: self.tex_cache.cpu_rb_reasons,
             tex_in_rt_reasons: self.tex_cache.tex_in_rt_reasons,
@@ -877,7 +879,11 @@ impl VulkanGsBackend {
         }
 
         let (tex_binding_id, max_tex_alpha, shuffle) = if eff_prim.tme() {
-            match self.prepare_texture_chain_for_context(ctxt, dst_fbp) {
+            let (pv_buf, pv_len) = self
+                .assembler
+                .preview_primitive_vertices(&self.regs, xyz_raw, has_fog);
+            match self.prepare_texture_chain_for_context(ctxt, dst_fbp, eff_prim, &pv_buf[..pv_len])
+            {
                 Ok(res) => res,
                 Err(err) => {
                     tracing::error!(error = %err, "Failed to prepare Vulkan texture chain");
@@ -994,7 +1000,7 @@ impl VulkanGsBackend {
         }
 
         self.upload_edram_pages_to_color_target(fbp, fbw, fb_psm, dirty_to_upload)?;
-        self.page_table.mark_cpu_synced_to_rt(dirty_to_upload);
+        self.page_table.mark_cpu_synced_to_rt(dirty_to_upload, fbp);
         Ok(())
     }
 
@@ -1083,6 +1089,9 @@ impl VulkanGsBackend {
             }
             Ok(())
         })?;
+        if let Some(target) = self.color_targets.get_mut(&fbp) {
+            target.bump_write_gen();
+        }
         Ok(())
     }
 
@@ -1110,11 +1119,14 @@ impl VulkanGsBackend {
         &mut self,
         ctxt: usize,
         dst_fbp: u32,
+        eff_prim: crate::regs::PrimReg,
+        prim_verts: &[crate::raster::GsVertex],
     ) -> Result<(u32, u8, Option<ShuffleDrawState>), VulkanGsError> {
         let ctx_regs = self.regs.ctx[ctxt];
         let tex0 = ctx_regs.tex0;
         let tex1 = ctx_regs.tex1;
         let texa = self.regs.texa;
+        let prim_type = self.assembler.prim_type();
         let Some(tex_fmt) = PixelFormat::from_raw(tex0.psm_raw()) else {
             let dummy = self.tex_cache.dummy_view();
             return Ok((
@@ -1132,24 +1144,49 @@ impl VulkanGsBackend {
         };
 
         // Compute total mip page footprint and worst-case staging bytes across `0..=active_mxl`.
-        let mut union_tex_mask = PageMask::EMPTY;
+        // When a `PSMCT32` mip level targets an existing same-stride RT and all sampled texels
+        // (including bilinear `±1` taps and `CLAMP` wrap modes) are proven strictly inside
+        // `[0, copy_w) x [0, copy_h)`, tighten its hazard mask to the proven sub-rect so sibling
+        // RTs beyond `t.width x t.height` do not trigger false mid-batch flushes / RP breaks.
+        let mut union_hazard_mask = PageMask::EMPTY;
         let mut worst_case_upload_bytes = 0usize;
         let mut level_masks = [PageMask::EMPTY; MAX_MIP_LEVELS];
         for lvl in 0..=active_mxl {
             let mip = mip_level_info(&ctx_regs, lvl);
-            let m = compute_page_mask(mip.tbp, mip.tbw, tex_fmt, 0, 0, mip.width, mip.height);
-            level_masks[usize::from(lvl)] = m;
-            union_tex_mask.union_assign(m);
+            let full_mask =
+                compute_page_mask(mip.tbp, mip.tbw, tex_fmt, 0, 0, mip.width, mip.height);
+            level_masks[usize::from(lvl)] = full_mask;
+
+            let hazard_mask =
+                if tex_fmt == PixelFormat::Psmct32 && (mip.tbp & (BLOCKS_PER_PAGE - 1)) == 0 {
+                    let fbp = mip.tbp / BLOCKS_PER_PAGE;
+                    match self.color_targets.get(&fbp) {
+                        Some(t) if t.fb_psm == PixelFormat::Psmct32 && t.fbw == mip.tbw => {
+                            if let Some((cw, ch)) = prove_sampled_texels_in_rt(
+                                prim_type, eff_prim, &ctx_regs, prim_verts, lvl, mip.width,
+                                mip.height, t.width, t.height,
+                            ) {
+                                compute_page_mask(mip.tbp, mip.tbw, tex_fmt, 0, 0, cw, ch)
+                            } else {
+                                full_mask
+                            }
+                        }
+                        _ => full_mask,
+                    }
+                } else {
+                    full_mask
+                };
+            union_hazard_mask.union_assign(hazard_mask);
             worst_case_upload_bytes = worst_case_upload_bytes
                 .saturating_add((mip.width as usize) * (mip.height as usize) * 4);
         }
 
         // Flush pending batch if:
-        // (1) Tex-in-RT mid-batch hazard (`union_tex_mask` overlaps `batch_write_pages`), OR
+        // (1) Tex-in-RT mid-batch hazard (`union_hazard_mask` overlaps `batch_write_pages`), OR
         // (2) Pending staging buffer would exceed `MAX_STAGING_UPLOAD_BYTES`.
         // Note: A `self_sample` Channel Shuffle (`src_fbp == dst_fbp`) flushes prior draws if needed
         // so `page_table` reflects GPU ownership before detection!
-        if union_tex_mask.intersects(self.batch_write_pages)
+        if union_hazard_mask.intersects(self.batch_write_pages)
             || self
                 .tex_cache
                 .pending_upload_bytes_len()
@@ -1163,7 +1200,7 @@ impl VulkanGsBackend {
         // BEFORE any CPU eDRAM readback occurs (`0` CPU readbacks!).
         if active_mxl == 0 {
             if let Some(shuffle) = detect_channel_shuffle(
-                self.assembler.prim_type(),
+                prim_type,
                 tex0,
                 tex1,
                 texa,
@@ -1211,6 +1248,7 @@ impl VulkanGsBackend {
 
         let mut views = [self.tex_cache.dummy_view(); MAX_MIP_LEVELS];
         let mut max_tex_alpha = 0u8;
+        let mut effective_read_mask = PageMask::EMPTY;
         for lvl in 0..=active_mxl {
             let mip = mip_level_info(&ctx_regs, lvl);
             let level_mask = level_masks[usize::from(lvl)];
@@ -1225,46 +1263,124 @@ impl VulkanGsBackend {
             };
 
             let mut used_fast_rt_copy = false;
+            let mut edram_key = key;
+            let mut edram_mask = level_mask;
             if level_mask.intersects(self.page_table.gpu_dirty_mask()) {
-                let fast_src_image: Result<vk::Image, TexInRtReason> =
-                    if tex_fmt != PixelFormat::Psmct32 {
-                        Err(TexInRtReason::FmtMismatch)
-                    } else if (mip.tbp & (BLOCKS_PER_PAGE - 1)) != 0 {
-                        Err(TexInRtReason::SubpageTbp)
-                    } else {
-                        let fbp = mip.tbp / BLOCKS_PER_PAGE;
-                        match self.color_targets.get(&fbp) {
-                            None => Err(TexInRtReason::DifferentFbp),
-                            Some(t) if t.fb_psm != PixelFormat::Psmct32 => {
-                                Err(TexInRtReason::FmtMismatch)
-                            }
-                            Some(t) if t.fbw != mip.tbw => Err(TexInRtReason::BwMismatch),
-                            Some(t) if t.width < mip.width || t.height < mip.height => {
-                                Err(TexInRtReason::DimExceedsRt)
-                            }
-                            Some(_) if !self.page_table.all_pages_gpu_owned_by(level_mask, fbp) => {
-                                Err(TexInRtReason::PartialOwner)
-                            }
-                            Some(t) => Ok(t.image),
-                        }
-                    };
+                enum RtCopyPlan {
+                    FastCopy {
+                        src_image: vk::Image,
+                        copy_w: u32,
+                        copy_h: u32,
+                        copy_mask: PageMask,
+                        write_gen: u64,
+                    },
+                    CleanEdramSubrect {
+                        copy_w: u32,
+                        copy_h: u32,
+                        copy_mask: PageMask,
+                    },
+                    FallbackEdram(TexInRtReason),
+                }
 
-                match fast_src_image {
-                    Ok(src_rt_image) => {
-                        let digest = self.page_table.epoch_digest(level_mask);
+                let plan = if tex_fmt != PixelFormat::Psmct32 {
+                    RtCopyPlan::FallbackEdram(TexInRtReason::FmtMismatch)
+                } else if (mip.tbp & (BLOCKS_PER_PAGE - 1)) != 0 {
+                    RtCopyPlan::FallbackEdram(TexInRtReason::SubpageTbp)
+                } else {
+                    let fbp = mip.tbp / BLOCKS_PER_PAGE;
+                    match self.color_targets.get(&fbp) {
+                        None => RtCopyPlan::FallbackEdram(TexInRtReason::DifferentFbp),
+                        Some(t) if t.fb_psm != PixelFormat::Psmct32 => {
+                            RtCopyPlan::FallbackEdram(TexInRtReason::FmtMismatch)
+                        }
+                        Some(t) if t.fbw != mip.tbw => {
+                            RtCopyPlan::FallbackEdram(TexInRtReason::BwMismatch)
+                        }
+                        Some(t) => {
+                            let contained = if t.width >= mip.width && t.height >= mip.height {
+                                Some((mip.width, mip.height, level_mask))
+                            } else {
+                                prove_sampled_texels_in_rt(
+                                    prim_type, eff_prim, &ctx_regs, prim_verts, lvl, mip.width,
+                                    mip.height, t.width, t.height,
+                                )
+                                .map(|(cw, ch)| {
+                                    let cm =
+                                        compute_page_mask(mip.tbp, mip.tbw, tex_fmt, 0, 0, cw, ch);
+                                    (cw, ch, cm)
+                                })
+                            };
+                            match contained {
+                                None => RtCopyPlan::FallbackEdram(TexInRtReason::DimExceedsRt),
+                                Some((copy_w, copy_h, copy_mask)) => {
+                                    debug_assert!(copy_w <= t.width && copy_h <= t.height);
+                                    if !copy_mask.intersects(self.page_table.gpu_dirty_mask()) {
+                                        RtCopyPlan::CleanEdramSubrect {
+                                            copy_w,
+                                            copy_h,
+                                            copy_mask,
+                                        }
+                                    } else if self
+                                        .page_table
+                                        .all_pages_gpu_owned_or_virgin_by(copy_mask, fbp)
+                                    {
+                                        RtCopyPlan::FastCopy {
+                                            src_image: t.image,
+                                            copy_w,
+                                            copy_h,
+                                            copy_mask,
+                                            write_gen: t.write_gen,
+                                        }
+                                    } else {
+                                        RtCopyPlan::FallbackEdram(TexInRtReason::PartialOwner)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                match plan {
+                    RtCopyPlan::FastCopy {
+                        src_image,
+                        copy_w,
+                        copy_h,
+                        copy_mask,
+                        write_gen,
+                    } => {
+                        let copy_key = TexCacheKey {
+                            width: copy_w,
+                            height: copy_h,
+                            ..key
+                        };
+                        let digest = self.page_table.epoch_digest(copy_mask);
                         let (view, ma) = self.tex_cache.prepare_from_rt_copy(
                             &mut self.ctx,
-                            src_rt_image,
-                            key,
-                            level_mask,
+                            src_image,
+                            copy_key,
+                            copy_mask,
                             digest,
+                            write_gen,
                             self.batch_id,
                         )?;
                         views[usize::from(lvl)] = view;
                         max_tex_alpha = max_tex_alpha.max(ma);
+                        effective_read_mask.union_assign(copy_mask);
                         used_fast_rt_copy = true;
                     }
-                    Err(tex_rt_reason) => {
+                    RtCopyPlan::CleanEdramSubrect {
+                        copy_w,
+                        copy_h,
+                        copy_mask,
+                    } => {
+                        edram_key = TexCacheKey {
+                            width: copy_w,
+                            height: copy_h,
+                            ..key
+                        };
+                        edram_mask = copy_mask;
+                    }
+                    RtCopyPlan::FallbackEdram(tex_rt_reason) => {
                         self.resolve_gpu_dirty_pages_to_edram_with_tex_reason(
                             level_mask,
                             CpuReadbackReason::TexInRtCrossFmt,
@@ -1275,12 +1391,12 @@ impl VulkanGsBackend {
             }
 
             if !used_fast_rt_copy {
-                let digest = self.page_table.epoch_digest(level_mask);
+                let digest = self.page_table.epoch_digest(edram_mask);
                 let (view, ma) = self.tex_cache.prepare_from_edram(
                     &mut self.ctx,
                     &self.edram,
-                    key,
-                    level_mask,
+                    edram_key,
+                    edram_mask,
                     digest,
                     texa,
                     palette.as_ref(),
@@ -1288,10 +1404,11 @@ impl VulkanGsBackend {
                 )?;
                 views[usize::from(lvl)] = view;
                 max_tex_alpha = max_tex_alpha.max(ma);
+                effective_read_mask.union_assign(edram_mask);
             }
         }
 
-        self.batch_read_pages.union_assign(union_tex_mask);
+        self.batch_read_pages.union_assign(effective_read_mask);
         Ok((
             self.tex_cache.register_batch_binding(views),
             max_tex_alpha,
@@ -1937,6 +2054,10 @@ impl VulkanGsBackend {
         })?;
 
         // 5. Mark rendered target page footprints GPU-dirty and update blend/feedback telemetry.
+        self.tex_cache.render_passes_total = self
+            .tex_cache
+            .render_passes_total
+            .saturating_add(runs.len() as u64);
         for draw in self.assembler.draws() {
             if draw.pipeline.hw_blend.uses_dual_src() {
                 self.tex_cache.dual_src_draws += 1;
@@ -1971,6 +2092,7 @@ impl VulkanGsBackend {
                     target.fbw = draw.target.fbw;
                     target.fb_psm = draw.target.fb_psm;
                     target.dirty_pages.union_assign(rt_mask);
+                    target.bump_write_gen();
                     if matches!(
                         draw.target.fb_psm,
                         PixelFormat::Psmct32 | PixelFormat::Psmz32
@@ -2282,6 +2404,7 @@ impl VulkanGsBackend {
             new_target.fb_psm = old.fb_psm;
             new_target.has_32bit_alpha = old.has_32bit_alpha;
             new_target.dirty_pages = old.dirty_pages;
+            new_target.write_gen = old.write_gen.wrapping_add(1).max(1);
             self.invalidate_framebuffers_for_view(vk::Handle::as_raw(old.view));
             old.destroy(&mut self.ctx);
         }
@@ -2414,6 +2537,292 @@ impl Drop for VulkanGsBackend {
             ub.destroy(&mut self.ctx);
         }
         self.pipelines.destroy(&self.ctx.device);
+    }
+}
+
+/// Prove whether every post-clamp texel index along one axis at mip level `lvl` lies strictly
+/// inside `[0, rt_dim)`, matching `gs_tex.wgsl::apply_clamp_coord` for all 4 `CLAMP` modes.
+#[inline]
+fn prove_axis_in_rt(
+    mode: u8,
+    mip_size: u32,
+    rt_dim: u32,
+    min_val: u32,
+    max_val: u32,
+    lvl: u32,
+    coord_range: Option<(i32, i32)>,
+) -> bool {
+    debug_assert!(mip_size >= 1 && rt_dim >= 1);
+    if mip_size <= rt_dim {
+        return true;
+    }
+    let mask = mip_size - 1;
+    let min_l = min_val >> lvl;
+    let max_l = max_val >> lvl;
+    match mode & 3 {
+        // `REPEAT`: `coord & mask`. Since `mip_size > rt_dim`, any negative coord wraps to
+        // `>= rt_dim` and any coord `>= rt_dim` falls outside the RT.
+        0 => coord_range.is_some_and(|(lo, hi)| lo >= 0 && hi < rt_dim as i32),
+        // `CLAMP`: `clamp(coord, 0, mask)`. Negatives clamp safely to `0`.
+        1 => coord_range.is_some_and(|(_lo, hi)| hi < rt_dim as i32),
+        // `REGION_CLAMP`: `min(max_l, max(coord, min_l)) & mask`.
+        2 => {
+            if max_l < rt_dim && max_l < mip_size {
+                return true;
+            }
+            coord_range.is_some_and(|(lo, hi)| {
+                lo >= 0
+                    && hi < rt_dim as i32
+                    && (hi as u32) < mip_size
+                    && min_l < rt_dim
+                    && min_l < mip_size
+            })
+        }
+        // `REGION_REPEAT`: `((coord & min_l) | max_l) & mask`.
+        _ => {
+            if ((min_l | max_l) & mask) < rt_dim {
+                return true;
+            }
+            coord_range.is_some_and(|(lo, hi)| {
+                hi >= lo
+                    && (i64::from(hi) - i64::from(lo)) <= 2048
+                    && (lo..=hi).all(|c| ((((c as u32) & min_l) | max_l) & mask) < rt_dim)
+            })
+        }
+    }
+}
+
+/// Compute conservative pre-clamp integer texel bounds `((u_lo, u_hi), (v_lo, v_hi))` for `lvl`,
+/// including the exact bilinear `±1` texel tap window (`u0 = (u_fp - 8) >> 4`, `u1 = u0 + 1`)
+/// whenever bilinear filtering can execute at `lvl`. Returns `None` if bounds cannot be proven
+/// (e.g. non-finite/zero/mixed-sign `Q`).
+fn compute_level_texel_bounds(
+    prim_type: crate::regs::PrimitiveType,
+    eff_prim: crate::regs::PrimReg,
+    ctx_regs: &crate::regs::ContextRegs,
+    prim_verts: &[crate::raster::GsVertex],
+    lvl: u32,
+    mip_w: u32,
+    mip_h: u32,
+) -> Option<((i32, i32), (i32, i32))> {
+    if prim_verts.is_empty() {
+        return None;
+    }
+    let tex1 = ctx_regs.tex1;
+    let uses_bilinear = if lvl == 0 {
+        tex1.mmag() != 0 || matches!(tex1.mmin(), 1 | 4 | 5)
+    } else {
+        matches!(tex1.mmin(), 4 | 5)
+    };
+    let tw = ctx_regs.tex0.tw_log2().min(10);
+    let th = ctx_regs.tex0.th_log2().min(10);
+    let u_shift = lvl.min(tw);
+    let v_shift = lvl.min(th);
+
+    if eff_prim.fst() {
+        // `UV` (12.4 fixed-point): linearly interpolated across vertices.
+        let (u_fp_lo, u_fp_hi, v_fp_lo, v_fp_hi) =
+            if matches!(prim_type, crate::regs::PrimitiveType::Sprite) && prim_verts.len() >= 2 {
+                let v0 = prim_verts[0];
+                let v1 = prim_verts[1];
+                let x0_fp = i32::from(v0.x_raw) - i32::from(ctx_regs.xyoffset.ofx_raw());
+                let y0_fp = i32::from(v0.y_raw) - i32::from(ctx_regs.xyoffset.ofy_raw());
+                let x1_fp = i32::from(v1.x_raw) - i32::from(ctx_regs.xyoffset.ofx_raw());
+                let y1_fp = i32::from(v1.y_raw) - i32::from(ctx_regs.xyoffset.ofy_raw());
+                let (min_x_fp, max_x_fp, left_u, right_u) = if x0_fp <= x1_fp {
+                    (x0_fp, x1_fp, f64::from(v0.u_raw), f64::from(v1.u_raw))
+                } else {
+                    (x1_fp, x0_fp, f64::from(v1.u_raw), f64::from(v0.u_raw))
+                };
+                let (min_y_fp, max_y_fp, top_v, bot_v) = if y0_fp <= y1_fp {
+                    (y0_fp, y1_fp, f64::from(v0.v_raw), f64::from(v1.v_raw))
+                } else {
+                    (y1_fp, y0_fp, f64::from(v1.v_raw), f64::from(v0.v_raw))
+                };
+                if min_x_fp >= max_x_fp || min_y_fp >= max_y_fp {
+                    return None;
+                }
+                let x0 = f64::from(min_x_fp) / 16.0;
+                let x1 = f64::from(max_x_fp) / 16.0;
+                let y0 = f64::from(min_y_fp) / 16.0;
+                let y1 = f64::from(max_y_fp) / 16.0;
+                // Half-open covered pixel-center bounds clamped to `SCISSOR`.
+                let scax0 = f64::from(ctx_regs.scissor.scax0());
+                let scax1 = f64::from(ctx_regs.scissor.scax1());
+                let scay0 = f64::from(ctx_regs.scissor.scay0());
+                let scay1 = f64::from(ctx_regs.scissor.scay1());
+                let px_first = x0.ceil().max(scax0);
+                let px_last = (x1.ceil() - 1.0).min(scax1);
+                let py_first = y0.ceil().max(scay0);
+                let py_last = (y1.ceil() - 1.0).min(scay1);
+                if px_first > px_last || py_first > py_last {
+                    // Fully clipped sprite draws zero fragments -> vacuously contained.
+                    return Some(((0, 0), (0, 0)));
+                }
+                let tx0 = ((px_first + 0.5 - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                let tx1 = ((px_last + 0.5 - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                let ty0 = ((py_first + 0.5 - y0) / (y1 - y0)).clamp(0.0, 1.0);
+                let ty1 = ((py_last + 0.5 - y0) / (y1 - y0)).clamp(0.0, 1.0);
+                let ua = left_u + tx0 * (right_u - left_u);
+                let ub = left_u + tx1 * (right_u - left_u);
+                let va = top_v + ty0 * (bot_v - top_v);
+                let vb = top_v + ty1 * (bot_v - top_v);
+                // Conservative ±2 sub-texel (`±0.125` texel) slack absorbs GPU interpolator ULP jitter.
+                (
+                    (ua.min(ub).floor() as i32) - 2,
+                    (ua.max(ub).ceil() as i32) + 2,
+                    (va.min(vb).floor() as i32) - 2,
+                    (va.max(vb).ceil() as i32) + 2,
+                )
+            } else {
+                let mut u_min = i32::MAX;
+                let mut u_max = i32::MIN;
+                let mut v_min = i32::MAX;
+                let mut v_max = i32::MIN;
+                for v in prim_verts {
+                    u_min = u_min.min(i32::from(v.u_raw));
+                    u_max = u_max.max(i32::from(v.u_raw));
+                    v_min = v_min.min(i32::from(v.v_raw));
+                    v_max = v_max.max(i32::from(v.v_raw));
+                }
+                (u_min - 2, u_max + 2, v_min - 2, v_max + 2)
+            };
+
+        if uses_bilinear {
+            let u0_lo = ((u_fp_lo >> u_shift) - 8) >> 4;
+            let u1_hi = (((u_fp_hi >> u_shift) - 8) >> 4) + 1;
+            let v0_lo = ((v_fp_lo >> v_shift) - 8) >> 4;
+            let v1_hi = (((v_fp_hi >> v_shift) - 8) >> 4) + 1;
+            Some(((u0_lo, u1_hi), (v0_lo, v1_hi)))
+        } else {
+            let iu_lo = (u_fp_lo >> u_shift) >> 4;
+            let iu_hi = (u_fp_hi >> u_shift) >> 4;
+            let iv_lo = (v_fp_lo >> v_shift) >> 4;
+            let iv_hi = (v_fp_hi >> v_shift) >> 4;
+            Some(((iu_lo, iu_hi), (iv_lo, iv_hi)))
+        }
+    } else {
+        // `STQ`: require finite `S, T, Q` and (for non-Sprite perspective interpolation) strictly
+        // same-sign non-zero `Q` across all vertices so `S/Q` and `T/Q` are convex.
+        let is_sprite = matches!(prim_type, crate::regs::PrimitiveType::Sprite);
+        let mut q_sign: Option<bool> = None;
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        for v in prim_verts {
+            let s = f32::from_bits(v.s_bits);
+            let t = f32::from_bits(v.t_bits);
+            let q = f32::from_bits(v.q_bits);
+            let q_exp = (v.q_bits >> 23) & 0xFF;
+            if !s.is_finite() || !t.is_finite() || !q.is_finite() || q == 0.0 || q_exp == 0xFF {
+                return None;
+            }
+            if !is_sprite {
+                let pos = q > 0.0;
+                if let Some(prev) = q_sign {
+                    if prev != pos {
+                        return None;
+                    }
+                } else {
+                    q_sign = Some(pos);
+                }
+            }
+            let un = f64::from(s) / f64::from(q);
+            let vn = f64::from(t) / f64::from(q);
+            if !un.is_finite() || !vn.is_finite() {
+                return None;
+            }
+            u_min = u_min.min(un);
+            u_max = u_max.max(un);
+            v_min = v_min.min(vn);
+            v_max = v_max.max(vn);
+        }
+        let u_tex_min = u_min * f64::from(mip_w);
+        let u_tex_max = u_max * f64::from(mip_w);
+        let v_tex_min = v_min * f64::from(mip_h);
+        let v_tex_max = v_max * f64::from(mip_h);
+        if !u_tex_min.is_finite()
+            || !u_tex_max.is_finite()
+            || !v_tex_min.is_finite()
+            || !v_tex_max.is_finite()
+            || u_tex_min.abs() > 65_536.0
+            || u_tex_max.abs() > 65_536.0
+            || v_tex_min.abs() > 65_536.0
+            || v_tex_max.abs() > 65_536.0
+        {
+            return None;
+        }
+        if uses_bilinear {
+            let u_fp_lo = (u_tex_min * 16.0 - 2.0).floor() as i32;
+            let u_fp_hi = (u_tex_max * 16.0 + 2.0).ceil() as i32;
+            let v_fp_lo = (v_tex_min * 16.0 - 2.0).floor() as i32;
+            let v_fp_hi = (v_tex_max * 16.0 + 2.0).ceil() as i32;
+            let u0_lo = (u_fp_lo - 8) >> 4;
+            let u1_hi = ((u_fp_hi - 8) >> 4) + 1;
+            let v0_lo = (v_fp_lo - 8) >> 4;
+            let v1_hi = ((v_fp_hi - 8) >> 4) + 1;
+            Some(((u0_lo, u1_hi), (v0_lo, v1_hi)))
+        } else {
+            let iu_lo = (u_tex_min - 0.01).floor() as i32;
+            let iu_hi = (u_tex_max + 0.01).floor() as i32;
+            let iv_lo = (v_tex_min - 0.01).floor() as i32;
+            let iv_hi = (v_tex_max + 0.01).floor() as i32;
+            Some(((iu_lo, iu_hi), (iv_lo, iv_hi)))
+        }
+    }
+}
+
+/// Prove whether every texel sampled by `prim_verts` at mip level `lvl` (after `CLAMP` wrap modes
+/// and bilinear `±1` taps) is guaranteed to fall within `[0, copy_w) x [0, copy_h)` where
+/// `copy_w = mip_w.min(rt_w)` and `copy_h = mip_h.min(rt_h)`. Returns `None` whenever containment
+/// cannot be mathematically proven (triggering safe `edram` fallback).
+#[allow(clippy::too_many_arguments)]
+fn prove_sampled_texels_in_rt(
+    prim_type: crate::regs::PrimitiveType,
+    eff_prim: crate::regs::PrimReg,
+    ctx_regs: &crate::regs::ContextRegs,
+    prim_verts: &[crate::raster::GsVertex],
+    lvl: u8,
+    mip_w: u32,
+    mip_h: u32,
+    rt_w: u32,
+    rt_h: u32,
+) -> Option<(u32, u32)> {
+    if rt_w == 0 || rt_h == 0 || mip_w == 0 || mip_h == 0 {
+        return None;
+    }
+    let copy_w = mip_w.min(rt_w);
+    let copy_h = mip_h.min(rt_h);
+    let lvl_u32 = u32::from(lvl);
+    let clamp = ctx_regs.clamp;
+    let bounds = compute_level_texel_bounds(
+        prim_type, eff_prim, ctx_regs, prim_verts, lvl_u32, mip_w, mip_h,
+    );
+    let u_range = bounds.map(|(u, _)| u);
+    let v_range = bounds.map(|(_, v)| v);
+    let u_ok = prove_axis_in_rt(
+        clamp.wms(),
+        mip_w,
+        rt_w,
+        u32::from(clamp.minu()),
+        u32::from(clamp.maxu()),
+        lvl_u32,
+        u_range,
+    );
+    let v_ok = prove_axis_in_rt(
+        clamp.wmt(),
+        mip_h,
+        rt_h,
+        u32::from(clamp.minv()),
+        u32::from(clamp.maxv()),
+        lvl_u32,
+        v_range,
+    );
+    if u_ok && v_ok {
+        Some((copy_w, copy_h))
+    } else {
+        None
     }
 }
 
@@ -3758,5 +4167,312 @@ mod tests {
                 "expected hardware dual-source draws to execute on dualSrcBlend-capable GPU"
             );
         }
+    }
+
+    #[test]
+    fn tex_in_rt_dim_exceeds_contained_clamp_region_wrap_bilinear_and_write_gen_match_sw() {
+        // Headless Vulkan vs SW GS fixture (`0` diff px) where `ColorTarget(FBP=0)` is `64x32`
+        // (`FBW=1`) while `TEX0` declares oversized power-of-two `128x64` (`TW=7, TH=6, TBW=1`):
+        // (1) Contained `CLAMP`, (2) Contained `REGION_CLAMP` with edge bilinear,
+        // (3) Contained `REGION_REPEAT` wrap (`(MINU|MAXU)=63 < 64`, `(MINV|MAXV)=31 < 32`),
+        // (4) Interior bilinear under `REPEAT`, AND
+        // (5) Subsequent RT write bumps `write_gen`, forcing a fresh GPU copy (never stale cache!)
+        // — ALL with `cpu_rb == 0` and `0` diff pixels vs SW GS!
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        let tex0_128x64_fbp0: u64 = (1u64 << 14) // TBW=1 (64 px)
+            | (7u64 << 26) // TW=7 (128)
+            | (6u64 << 30) // TH=6 (64)
+            | (1u64 << 34) // TCC=1
+            | (1u64 << 35); // TFX=DECAL
+        let clamp_edge = 0x5u64; // WMS=CLAMP(1), WMT=CLAMP(1)
+        let clamp_region_clamp = 2u64
+            | (2u64 << 2)
+            | (63u64 << 14) // MAXU=63
+            | (31u64 << 34); // MAXV=31
+        let clamp_region_repeat = 3u64
+            | (3u64 << 2)
+            | (0x1Fu64 << 4) // MINU=0x1F
+            | (0x20u64 << 14) // MAXU=0x20 -> (0x1F|0x20)=63 < 64
+            | (0x0Fu64 << 24) // MINV=0x0F
+            | (0x10u64 << 34); // MAXV=0x10 -> (0x0F|0x10)=31 < 32
+        let tex1_bilinear: u64 = (1u64 << 5) | (1u64 << 6); // MMAG=1, MMIN=1
+
+        let setup_src_rt = |b: &mut GsBackend, c_left: u32, c_right: u32| {
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16); // FBP=0, FBW=1, PSMCT32
+            b.write_internal_reg(gs_reg::ZBUF_1, 0x0000_0001_0000_0030);
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(gs_reg::SCISSOR_1, (31u64 << 48) | (63u64 << 16));
+            b.write_internal_reg(gs_reg::TEST_1, 0x0003_0000);
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            // Left half [0..32, 0..32) = c_left
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_0000_0000 | u64::from(c_left));
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (32u64 << 4));
+            // Right half [32..64, 0..32) = c_right
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_0000_0000 | u64::from(c_right));
+            b.write_internal_reg(gs_reg::XYZ2, 32u64 << 4);
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+        };
+
+        let sample_sprite = |b: &mut GsBackend,
+                             dst_fbp: u32,
+                             tex1: u64,
+                             clamp: u64,
+                             u0_fp: u16,
+                             v0_fp: u16,
+                             u1_fp: u16,
+                             v1_fp: u16,
+                             x0: u16,
+                             y0: u16,
+                             x1: u16,
+                             y1: u16| {
+            b.write_internal_reg(gs_reg::FRAME_1, u64::from(dst_fbp) | (1u64 << 16));
+            b.write_internal_reg(gs_reg::SCISSOR_1, (31u64 << 48) | (63u64 << 16));
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::TEX1_1, tex1);
+            b.write_internal_reg(gs_reg::CLAMP_1, clamp);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_128x64_fbp0);
+            b.write_internal_reg(gs_reg::PRIM, 0x0116); // Sprite + TME + FST
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+            b.write_internal_reg(gs_reg::UV, u64::from(u0_fp) | (u64::from(v0_fp) << 16));
+            b.write_internal_reg(gs_reg::XYZ2, (u64::from(x0) << 4) | (u64::from(y0) << 20));
+            b.write_internal_reg(gs_reg::UV, u64::from(u1_fp) | (u64::from(v1_fp) << 16));
+            b.write_internal_reg(gs_reg::XYZ2, (u64::from(x1) << 4) | (u64::from(y1) << 20));
+        };
+
+        for b in [&mut sw, &mut vk] {
+            setup_src_rt(b, 0x8020_40E0, 0x80E0_8020);
+            // Draw into dst FBP=4 (pages 4..5, separate from FBP=0):
+            // Q1 [0..16, 0..16): Contained CLAMP (nearest, u=[2, 60], v=[2, 28])
+            sample_sprite(
+                b,
+                4,
+                0,
+                clamp_edge,
+                2 * 16,
+                2 * 16,
+                60 * 16,
+                28 * 16,
+                0,
+                0,
+                16,
+                16,
+            );
+            // Q2 [16..32, 0..16): Contained REGION_CLAMP with full-edge bilinear (u=[0, 64], v=[0, 32])
+            sample_sprite(
+                b,
+                4,
+                tex1_bilinear,
+                clamp_region_clamp,
+                0,
+                0,
+                64 * 16,
+                32 * 16,
+                16,
+                0,
+                32,
+                16,
+            );
+            // Q3 [32..48, 0..16): Contained REGION_REPEAT wrap (u=[0, 128] wraps into [32..63])
+            sample_sprite(
+                b,
+                4,
+                0,
+                clamp_region_repeat,
+                0,
+                0,
+                128 * 16,
+                64 * 16,
+                32,
+                0,
+                48,
+                16,
+            );
+            // Q4 [48..64, 0..16): Interior bilinear under REPEAT (u=[2, 60], v=[2, 28])
+            sample_sprite(
+                b,
+                4,
+                tex1_bilinear,
+                0,
+                2 * 16,
+                2 * 16,
+                60 * 16,
+                28 * 16,
+                48,
+                0,
+                64,
+                16,
+            );
+        }
+
+        let telem1 = vk.telemetry();
+        assert_eq!(
+            telem1.cpu_rt_readbacks, 0,
+            "contained dim-exceeds-RT draws must perform 0 CPU readbacks (got {:?})",
+            telem1.cpu_rb_reasons
+        );
+        assert!(
+            telem1.rt_fast_copies >= 1,
+            "expected >= 1 GPU RT fast copy for contained dim-exceeds-RT draws"
+        );
+        let rt_copies_after_pass1 = telem1.rt_fast_copies;
+
+        // Pass 2: Overwrite FBP=0 with completely different colors and re-sample into [0..64, 16..32)
+        // of FBP=4 using the exact same TexCacheKey — `write_gen` MUST force a fresh GPU RT copy!
+        for b in [&mut sw, &mut vk] {
+            setup_src_rt(b, 0x80F0_1090, 0x8010_D0F0);
+            sample_sprite(
+                b,
+                4,
+                tex1_bilinear,
+                clamp_region_clamp,
+                0,
+                0,
+                64 * 16,
+                32 * 16,
+                0,
+                16,
+                64,
+                32,
+            );
+        }
+
+        let telem2 = vk.telemetry();
+        assert_eq!(
+            telem2.cpu_rt_readbacks, 0,
+            "write_gen refresh must still perform 0 CPU readbacks"
+        );
+        assert!(
+            telem2.rt_fast_copies > rt_copies_after_pass1,
+            "subsequent RT write must bump write_gen and force a fresh GPU RT copy ({} -> {})",
+            rt_copies_after_pass1,
+            telem2.rt_fast_copies
+        );
+
+        let sw_px = sw
+            .readout_surface_rgba8(4 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("sw readout");
+        let vk_px = vk
+            .readout_surface_rgba8(4 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("vk readout");
+        assert_eq!(
+            vk_px, sw_px,
+            "contained dim-exceeds-RT GPU fast-copy + write_gen refresh must have 0 diff px vs SW GS"
+        );
+    }
+
+    #[test]
+    fn tex_in_rt_dim_exceeds_edge_bilinear_and_repeat_wrap_fallback_to_edram_match_sw() {
+        // Headless Vulkan vs SW GS fixture (`0` diff px) verifying SAFE `edram` fallback
+        // (`cpu_rb >= 1`, `dim_exceeds_rt >= 1`) whenever sampling crosses `t.width = 64` on a
+        // `64x32` RT declared as `128x64` (`TW=7, TH=6, TBW=1`):
+        // (1) Out-of-RT bilinear at edge (`u = 63.5`, `CLAMP`, `MMAG=1` -> `u1 = 64 >= 64`), and
+        // (2) `REPEAT` wrap crossing `t.width` (`u = [60, 72]`, `WMS=REPEAT`, nearest).
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        let tex0_128x64_fbp0: u64 =
+            (1u64 << 14) | (7u64 << 26) | (6u64 << 30) | (1u64 << 34) | (1u64 << 35);
+        let tex1_bilinear: u64 = (1u64 << 5) | (1u64 << 6);
+
+        let run_case = |b: &mut GsBackend, use_bilinear_edge: bool| {
+            // Seed page 1 (`TBP=32`, right next to `FBP=0` page 0) via `TRXDIR=0` with bright
+            // cyan so texels at `u >= 64` (which wrap into page 1 under `TBW=1`) are distinctly
+            // non-zero and differ from `FBP=0`'s red pixels!
+            b.write_internal_reg(gs_reg::BITBLTBUF, (1u64 << 48) | (32u64 << 32)); // DBP=32, DBW=1, PSMCT32
+            b.write_internal_reg(gs_reg::TRXPOS, 0);
+            b.write_internal_reg(gs_reg::TRXREG, (32u64 << 32) | 64u64);
+            b.write_internal_reg(gs_reg::TRXDIR, 0);
+            for _ in 0..(64 * 32 / 2) {
+                b.write_internal_reg(gs_reg::HWREG, 0x80FF_FF00_80FF_FF00);
+            }
+
+            // Render red into `ColorTarget(FBP=0, 64x32)`.
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::ZBUF_1, 0x0000_0001_0000_0030);
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(gs_reg::SCISSOR_1, (31u64 << 48) | (63u64 << 16));
+            b.write_internal_reg(gs_reg::TEST_1, 0x0003_0000);
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8010_20F0);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+
+            // Sample into `FBP=8` (separate pages 8..9):
+            b.write_internal_reg(gs_reg::FRAME_1, 8u64 | (1u64 << 16));
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_128x64_fbp0);
+            b.write_internal_reg(gs_reg::PRIM, 0x0116);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+            if use_bilinear_edge {
+                // Edge bilinear under CLAMP (`u = [62.0, 64.0]` -> `u1 = 64 >= t.width = 64`).
+                b.write_internal_reg(gs_reg::TEX1_1, tex1_bilinear);
+                b.write_internal_reg(gs_reg::CLAMP_1, 0x5);
+                b.write_internal_reg(gs_reg::UV, (4u64 * 16) << 16 | (62u64 * 16));
+                b.write_internal_reg(gs_reg::XYZ2, 0);
+                b.write_internal_reg(gs_reg::UV, (20u64 * 16) << 16 | (64u64 * 16));
+                b.write_internal_reg(gs_reg::XYZ2, (16u64 << 20) | (16u64 << 4));
+            } else {
+                // Nearest `REPEAT` crossing `t.width = 64` (`u = [60.0, 72.0]`).
+                b.write_internal_reg(gs_reg::TEX1_1, 0);
+                b.write_internal_reg(gs_reg::CLAMP_1, 0);
+                b.write_internal_reg(gs_reg::UV, (4u64 * 16) << 16 | (60u64 * 16));
+                b.write_internal_reg(gs_reg::XYZ2, 0);
+                b.write_internal_reg(gs_reg::UV, (20u64 * 16) << 16 | (72u64 * 16));
+                b.write_internal_reg(gs_reg::XYZ2, (16u64 << 20) | (16u64 << 4));
+            }
+        };
+
+        // Case A: Out-of-RT bilinear at right edge (`u1 = 64 >= 64`).
+        run_case(&mut sw, true);
+        run_case(&mut vk, true);
+        let telem_a = vk.telemetry();
+        assert!(
+            telem_a.cpu_rt_readbacks >= 1 && telem_a.tex_in_rt_reasons.dim_exceeds_rt >= 1,
+            "out-of-RT edge bilinear must safely fall back to edram (got rb={}, tex_rt={:?})",
+            telem_a.cpu_rt_readbacks,
+            telem_a.tex_in_rt_reasons
+        );
+        let sw_a = sw
+            .readout_surface_rgba8(8 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 16, 16)
+            .expect("sw a");
+        let vk_a = vk
+            .readout_surface_rgba8(8 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 16, 16)
+            .expect("vk a");
+        assert_eq!(
+            vk_a, sw_a,
+            "edge bilinear edram fallback must match SW GS 0 diff px"
+        );
+
+        // Case B: `REPEAT` wrap crossing `t.width = 64`.
+        sw.reset();
+        vk.reset();
+        run_case(&mut sw, false);
+        run_case(&mut vk, false);
+        let telem_b = vk.telemetry();
+        assert!(
+            telem_b.cpu_rt_readbacks >= 1 && telem_b.tex_in_rt_reasons.dim_exceeds_rt >= 1,
+            "REPEAT crossing t.width must safely fall back to edram (got rb={}, tex_rt={:?})",
+            telem_b.cpu_rt_readbacks,
+            telem_b.tex_in_rt_reasons
+        );
+        let sw_b = sw
+            .readout_surface_rgba8(8 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 16, 16)
+            .expect("sw b");
+        let vk_b = vk
+            .readout_surface_rgba8(8 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 16, 16)
+            .expect("vk b");
+        assert_eq!(
+            vk_b, sw_b,
+            "REPEAT wrap edram fallback must match SW GS 0 diff px"
+        );
     }
 }

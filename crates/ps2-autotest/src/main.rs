@@ -3273,6 +3273,8 @@ struct SteadyStateDelta {
     exact_feedback_draws: u64,
     exact_feedback_reasons: ps2_gs::ExactFeedbackBreakdown,
     shuffles: u64,
+    rt_fast_copies: u64,
+    render_passes: u64,
     cpu_rb: u64,
     cpu_rb_reasons: ps2_gs::CpuReadbackBreakdown,
     tex_in_rt_reasons: ps2_gs::TexInRtBreakdown,
@@ -3726,6 +3728,8 @@ fn run_bios_boot_with_options(
             exact_feedback_draws,
             exact_feedback_reasons,
             shuffles,
+            rt_fast_copies,
+            render_passes,
             cpu_rb,
             cpu_rb_reasons,
             tex_in_rt_reasons,
@@ -3767,6 +3771,9 @@ fn run_bios_boot_with_options(
                     },
                     t1.channel_shuffles_folded
                         .saturating_sub(t0.channel_shuffles_folded),
+                    t1.rt_fast_copies.saturating_sub(t0.rt_fast_copies),
+                    t1.render_passes_total
+                        .saturating_sub(t0.render_passes_total),
                     t1.cpu_rt_readbacks.saturating_sub(t0.cpu_rt_readbacks),
                     ps2_gs::CpuReadbackBreakdown {
                         tex_in_rt: r1.tex_in_rt.saturating_sub(r0.tex_in_rt),
@@ -3797,6 +3804,8 @@ fn run_bios_boot_with_options(
                 0,
                 0,
                 ps2_gs::ExactFeedbackBreakdown::default(),
+                0,
+                0,
                 0,
                 0,
                 ps2_gs::CpuReadbackBreakdown::default(),
@@ -3868,6 +3877,8 @@ fn run_bios_boot_with_options(
             exact_feedback_draws,
             exact_feedback_reasons,
             shuffles,
+            rt_fast_copies,
+            render_passes,
             cpu_rb,
             cpu_rb_reasons,
             tex_in_rt_reasons,
@@ -4078,7 +4089,9 @@ fn run_bench_browser(
         top8_str.push_str("none");
     }
     println!(
-        "BENCH-BROWSER-DIAG | tex_rt[{}]=[fmt={}, subpage={}, diff_fbp={}, bw={}, dim={}, partial={}] | ee_inv=[smc_fm={}, smc_bus={}, icache={}, tlb={}, veh={}, full={}] | top8_4k=[{top8_str}]",
+        "BENCH-BROWSER-DIAG | rp={} rt_copy={} | tex_rt[{}]=[fmt={}, subpage={}, diff_fbp={}, bw={}, dim={}, partial={}] | ee_inv=[smc_fm={}, smc_bus={}, icache={}, tlb={}, veh={}, full={}] | top8_4k=[{top8_str}]",
+        ss.render_passes,
+        ss.rt_fast_copies,
         tr.total(),
         tr.fmt_mismatch,
         tr.subpage_tbp,

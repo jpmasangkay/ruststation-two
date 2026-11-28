@@ -213,6 +213,8 @@ pub struct GsBackendTelemetry {
     pub exact_feedback_draws_max_frame: u64,
     pub exact_feedback_reasons: ExactFeedbackBreakdown,
     pub channel_shuffles_folded: u64,
+    pub rt_fast_copies: u64,
+    pub render_passes_total: u64,
     pub cpu_rt_readbacks: u64,
     pub cpu_rb_reasons: CpuReadbackBreakdown,
     pub tex_in_rt_reasons: TexInRtBreakdown,
