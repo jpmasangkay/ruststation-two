@@ -158,6 +158,11 @@ impl GsPushConstants {
         flags |= u32::from(tex.clamp.wms() & 0x3) << 15;
         flags |= u32::from(tex.clamp.wmt() & 0x3) << 17;
         flags |= u32::from(tex.is_sprite_stq) << 19;
+        if let Some(texa) = tex.psmct24_texa_expand {
+            flags |= 1u32 << 20;
+            flags |= u32::from(texa.aem()) << 21;
+            flags |= u32::from(texa.ta0()) << 22;
+        }
 
         let lod_k = if let Some(shuf) = shuffle {
             // Pack `TEXA` + `tex_tbw` + `src_fbw` + `mode` into unused `lod_k` (`MMIN <= 1`).

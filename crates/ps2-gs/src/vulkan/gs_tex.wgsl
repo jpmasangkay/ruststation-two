@@ -87,7 +87,14 @@ fn fetch_mip_texel(lvl: u32, u: i32, v: i32) -> vec4<u32> {
         case 5u: { sample = textureLoad(tex_mip5, coord, 0); }
         default: { sample = textureLoad(tex_mip6, coord, 0); }
     }
-    return vec4<u32>(round(clamp(sample, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+    var rgba = vec4<u32>(round(clamp(sample, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+    if ((pc.flags & (1u << 20u)) != 0u) {
+        let aem = (pc.flags >> 21u) & 1u;
+        let ta0 = (pc.flags >> 22u) & 0xFFu;
+        let is_black = (rgba.r == 0u) && (rgba.g == 0u) && (rgba.b == 0u);
+        rgba.a = select(ta0, 0u, (aem != 0u) && is_black);
+    }
+    return rgba;
 }
 
 fn fetch_clamped_level_texel(lvl: u32, iu: i32, iv: i32) -> vec4<u32> {

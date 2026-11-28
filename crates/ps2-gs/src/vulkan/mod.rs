@@ -32,7 +32,7 @@ use crate::geometry::{
 };
 use crate::pcrtc::{self, PcrtFrame, VsyncField};
 use crate::raster::{expand_rgb5551_to_rgba32, pack_rgba32_to_rgb5551};
-use crate::regs::{gs_reg, DispFbReg, GsRegs};
+use crate::regs::{gs_reg, DispFbReg, GsRegs, TexAReg};
 use crate::texture::{mip_level_info, ClutCache};
 use crate::transfer::{TransferMode, TransferState};
 use crate::vram::{
@@ -46,8 +46,8 @@ use pipeline::{GsPushConstants, PipelineCache};
 use shuffle::{detect_channel_shuffle, ClutTexturePool};
 use target::{cmd_image_barrier, color_subresource_layers, ColorTarget, DepthTarget, GpuBuffer};
 use tex_cache::{
-    compute_clut_page_mask, encode_texa_key, ResolvedPalette, DESC_VIEW_SLOTS, MAX_MIP_LEVELS,
-    MAX_STAGING_UPLOAD_BYTES,
+    compute_clut_page_mask, encode_texa_key, ResolvedPalette, RtCopyRect, RtCopySpec,
+    DESC_VIEW_SLOTS, MAX_MIP_LEVELS, MAX_STAGING_UPLOAD_BYTES,
 };
 pub use tex_cache::{GsTextureCache, TexCacheKey, TexCacheStats, VramPageTable};
 
@@ -954,7 +954,7 @@ impl VulkanGsBackend {
             }
         }
 
-        let (tex_binding_id, max_tex_alpha, shuffle) = if eff_prim.tme() {
+        let (tex_binding_id, max_tex_alpha, shuffle, psmct24_texa_expand) = if eff_prim.tme() {
             let (pv_buf, pv_len) = self
                 .assembler
                 .preview_primitive_vertices(&self.regs, xyz_raw, has_fog);
@@ -963,11 +963,11 @@ impl VulkanGsBackend {
                 Ok(res) => res,
                 Err(err) => {
                     tracing::error!(error = %err, "Failed to prepare Vulkan texture chain");
-                    (0, 0xFF, None)
+                    (0, 0xFF, None, None)
                 }
             }
         } else {
-            (0, 0xFF, None)
+            (0, 0xFF, None, None)
         };
 
         let prev_draws_len = self.assembler.draws().len();
@@ -978,6 +978,7 @@ impl VulkanGsBackend {
             dual_src_blend_cap: self.ctx.caps.dual_src_blend,
             blend_accuracy: self.blend_accuracy,
             shuffle,
+            psmct24_texa_expand,
         };
         let should_flush = self.assembler.vertex_kick_with_options(
             &self.regs,
@@ -1200,14 +1201,15 @@ impl VulkanGsBackend {
     }
 
     /// Resolve every mip level `0..=active_mxl` (or detect a zero-CPU-readback GPU Channel Shuffle)
-    /// and return `(tex_binding_id, max_tex_alpha, Option<ShuffleDrawState>)`.
+    /// and return `(tex_binding_id, max_tex_alpha, Option<ShuffleDrawState>, Option<TexAReg>)`.
+    #[allow(clippy::type_complexity)]
     fn prepare_texture_chain_for_context(
         &mut self,
         ctxt: usize,
         dst_fbp: u32,
         eff_prim: crate::regs::PrimReg,
         prim_verts: &[crate::raster::GsVertex],
-    ) -> Result<(u32, u8, Option<ShuffleDrawState>), VulkanGsError> {
+    ) -> Result<(u32, u8, Option<ShuffleDrawState>, Option<TexAReg>), VulkanGsError> {
         let ctx_regs = self.regs.ctx[ctxt];
         let tex0 = ctx_regs.tex0;
         let tex1 = ctx_regs.tex1;
@@ -1220,6 +1222,7 @@ impl VulkanGsBackend {
                     .register_batch_binding([dummy; MAX_MIP_LEVELS]),
                 0xFF,
                 None,
+                None,
             ));
         };
 
@@ -1229,11 +1232,22 @@ impl VulkanGsBackend {
             0
         };
 
+        let rt_fmt_ok = |fb_psm: PixelFormat| -> bool {
+            match tex_fmt {
+                PixelFormat::Psmct32 => fb_psm == PixelFormat::Psmct32,
+                PixelFormat::Psmct24 => {
+                    matches!(fb_psm, PixelFormat::Psmct32 | PixelFormat::Psmct24)
+                }
+                _ => false,
+            }
+        };
+
         // Compute total mip page footprint and worst-case staging bytes across `0..=active_mxl`.
-        // When a `PSMCT32` mip level targets an existing same-stride RT and all sampled texels
-        // (including bilinear `±1` taps and `CLAMP` wrap modes) are proven strictly inside
-        // `[0, copy_w) x [0, copy_h)`, tighten its hazard mask to the proven sub-rect so sibling
-        // RTs beyond `t.width x t.height` do not trigger false mid-batch flushes / RP breaks.
+        // When a `PSMCT32`/`PSMCT24` mip level targets an existing same-stride RT and all sampled
+        // texels (including bilinear `±1` taps and `CLAMP` wrap modes) are proven inside the
+        // bounded GPU-copyable window (`rt_w x rt_h` or page-aligned `+64 x +32` overflow),
+        // tighten its hazard mask to the exact touched pages so unrelated targets do not trigger
+        // false mid-batch flushes / RP breaks.
         let mut union_hazard_mask = PageMask::EMPTY;
         let mut worst_case_upload_bytes = 0usize;
         let mut level_masks = [PageMask::EMPTY; MAX_MIP_LEVELS];
@@ -1243,25 +1257,31 @@ impl VulkanGsBackend {
                 compute_page_mask(mip.tbp, mip.tbw, tex_fmt, 0, 0, mip.width, mip.height);
             level_masks[usize::from(lvl)] = full_mask;
 
-            let hazard_mask =
-                if tex_fmt == PixelFormat::Psmct32 && (mip.tbp & (BLOCKS_PER_PAGE - 1)) == 0 {
-                    let fbp = mip.tbp / BLOCKS_PER_PAGE;
-                    match self.color_targets.get(&fbp) {
-                        Some(t) if t.fb_psm == PixelFormat::Psmct32 && t.fbw == mip.tbw => {
-                            if let Some((cw, ch)) = prove_sampled_texels_in_rt(
-                                prim_type, eff_prim, &ctx_regs, prim_verts, lvl, mip.width,
-                                mip.height, t.width, t.height,
-                            ) {
-                                compute_page_mask(mip.tbp, mip.tbw, tex_fmt, 0, 0, cw, ch)
-                            } else {
-                                full_mask
-                            }
+            let hazard_mask = if matches!(tex_fmt, PixelFormat::Psmct32 | PixelFormat::Psmct24)
+                && (mip.tbp & (BLOCKS_PER_PAGE - 1)) == 0
+            {
+                let fbp = mip.tbp / BLOCKS_PER_PAGE;
+                match self.color_targets.get(&fbp) {
+                    Some(t) if rt_fmt_ok(t.fb_psm) && t.fbw == mip.tbw => {
+                        let fbw = t.fbw.max(1);
+                        let can_wrap =
+                            t.width == fbw * 64 && t.height >= 32 && (t.height & 31) == 0;
+                        let max_w = if can_wrap { t.width + 64 } else { t.width };
+                        let max_h = if can_wrap { t.height + 32 } else { t.height };
+                        if let Some((cw, ch)) = prove_sampled_texels_bounds(
+                            prim_type, eff_prim, &ctx_regs, prim_verts, lvl, mip.width, mip.height,
+                            t.width, t.height, max_w, max_h,
+                        ) {
+                            compute_page_mask(mip.tbp, mip.tbw, tex_fmt, 0, 0, cw, ch)
+                        } else {
+                            full_mask
                         }
-                        _ => full_mask,
                     }
-                } else {
-                    full_mask
-                };
+                    _ => full_mask,
+                }
+            } else {
+                full_mask
+            };
             union_hazard_mask.union_assign(hazard_mask);
             worst_case_upload_bytes = worst_case_upload_bytes
                 .saturating_add((mip.width as usize) * (mip.height as usize) * 4);
@@ -1314,7 +1334,7 @@ impl VulkanGsBackend {
                 };
                 self.batch_read_pages.union_assign(level_masks[0]);
                 let id = self.tex_cache.register_batch_binding(views);
-                return Ok((id, max_tex_alpha, Some(shuffle)));
+                return Ok((id, max_tex_alpha, Some(shuffle), None));
             }
         }
 
@@ -1338,6 +1358,7 @@ impl VulkanGsBackend {
         let mut views = [self.tex_cache.dummy_view(); MAX_MIP_LEVELS];
         let mut max_tex_alpha = 0u8;
         let mut effective_read_mask = PageMask::EMPTY;
+        let mut psmct24_texa_expand: Option<TexAReg> = None;
         for lvl in 0..=active_mxl {
             let mip = mip_level_info(&ctx_regs, lvl);
             let level_mask = level_masks[usize::from(lvl)];
@@ -1357,11 +1378,10 @@ impl VulkanGsBackend {
             if level_mask.intersects(self.page_table.gpu_dirty_mask()) {
                 enum RtCopyPlan {
                     FastCopy {
-                        src_image: vk::Image,
+                        spec: RtCopySpec,
                         copy_w: u32,
                         copy_h: u32,
                         copy_mask: PageMask,
-                        write_gen: u64,
                     },
                     CleanEdramSubrect {
                         copy_w: u32,
@@ -1371,7 +1391,7 @@ impl VulkanGsBackend {
                     FallbackEdram(TexInRtReason),
                 }
 
-                let plan = if tex_fmt != PixelFormat::Psmct32 {
+                let plan = if !matches!(tex_fmt, PixelFormat::Psmct32 | PixelFormat::Psmct24) {
                     RtCopyPlan::FallbackEdram(TexInRtReason::FmtMismatch)
                 } else if (mip.tbp & (BLOCKS_PER_PAGE - 1)) != 0 {
                     RtCopyPlan::FallbackEdram(TexInRtReason::SubpageTbp)
@@ -1379,30 +1399,32 @@ impl VulkanGsBackend {
                     let fbp = mip.tbp / BLOCKS_PER_PAGE;
                     match self.color_targets.get(&fbp) {
                         None => RtCopyPlan::FallbackEdram(TexInRtReason::DifferentFbp),
-                        Some(t) if t.fb_psm != PixelFormat::Psmct32 => {
+                        Some(t) if !rt_fmt_ok(t.fb_psm) => {
                             RtCopyPlan::FallbackEdram(TexInRtReason::FmtMismatch)
                         }
                         Some(t) if t.fbw != mip.tbw => {
                             RtCopyPlan::FallbackEdram(TexInRtReason::BwMismatch)
                         }
                         Some(t) => {
-                            let contained = if t.width >= mip.width && t.height >= mip.height {
-                                Some((mip.width, mip.height, level_mask))
+                            let fbw = t.fbw.max(1);
+                            let can_wrap =
+                                t.width == fbw * 64 && t.height >= 32 && (t.height & 31) == 0;
+                            let max_w = if can_wrap { t.width + 64 } else { t.width };
+                            let max_h = if can_wrap { t.height + 32 } else { t.height };
+                            let bounded = if t.width >= mip.width && t.height >= mip.height {
+                                Some((mip.width, mip.height))
                             } else {
-                                prove_sampled_texels_in_rt(
+                                prove_sampled_texels_bounds(
                                     prim_type, eff_prim, &ctx_regs, prim_verts, lvl, mip.width,
-                                    mip.height, t.width, t.height,
+                                    mip.height, t.width, t.height, max_w, max_h,
                                 )
-                                .map(|(cw, ch)| {
-                                    let cm =
-                                        compute_page_mask(mip.tbp, mip.tbw, tex_fmt, 0, 0, cw, ch);
-                                    (cw, ch, cm)
-                                })
                             };
-                            match contained {
+                            match bounded {
                                 None => RtCopyPlan::FallbackEdram(TexInRtReason::DimExceedsRt),
-                                Some((copy_w, copy_h, copy_mask)) => {
-                                    debug_assert!(copy_w <= t.width && copy_h <= t.height);
+                                Some((copy_w, copy_h)) if copy_w <= t.width && copy_h <= t.height => {
+                                    let copy_mask = compute_page_mask(
+                                        mip.tbp, mip.tbw, tex_fmt, 0, 0, copy_w, copy_h,
+                                    );
                                     if !copy_mask.intersects(self.page_table.gpu_dirty_mask()) {
                                         RtCopyPlan::CleanEdramSubrect {
                                             copy_w,
@@ -1411,17 +1433,219 @@ impl VulkanGsBackend {
                                         }
                                     } else if self
                                         .page_table
-                                        .all_pages_gpu_owned_or_virgin_by(copy_mask, fbp)
+                                        .pages_coherent_or_virgin_for_rt(copy_mask, fbp, tex_fmt)
                                     {
                                         RtCopyPlan::FastCopy {
-                                            src_image: t.image,
+                                            spec: RtCopySpec {
+                                                primary_image: t.image,
+                                                primary_write_gen: t.write_gen,
+                                                primary_rects: [
+                                                    RtCopyRect {
+                                                        src_x: 0,
+                                                        src_y: 0,
+                                                        dst_x: 0,
+                                                        dst_y: 0,
+                                                        width: copy_w,
+                                                        height: copy_h,
+                                                    },
+                                                    RtCopyRect::default(),
+                                                ],
+                                                primary_count: 1,
+                                                sibling_image: None,
+                                                sibling_write_gen: 0,
+                                                sibling_rects: [RtCopyRect::default(); 3],
+                                                sibling_count: 0,
+                                                clear_zero_first: false,
+                                            },
                                             copy_w,
                                             copy_h,
                                             copy_mask,
-                                            write_gen: t.write_gen,
                                         }
                                     } else {
                                         RtCopyPlan::FallbackEdram(TexInRtReason::PartialOwner)
+                                    }
+                                }
+                                Some((copy_w, copy_h)) => {
+                                    // Bounded PS2 `64x32` page-wrapped GPU RT copy (`<= rt_w+64 x rt_h+32`).
+                                    debug_assert!(can_wrap);
+                                    let extra_w = copy_w.saturating_sub(t.width);
+                                    let extra_h = copy_h.saturating_sub(t.height);
+                                    debug_assert!(extra_w <= 64 && extra_h <= 32);
+                                    let rt_rows = t.height / 32;
+                                    let sibling_fbp =
+                                        (fbp + rt_rows * fbw) & (VRAM_PAGES as u32 - 1);
+                                    let primary_mask = compute_page_mask(
+                                        fbp * BLOCKS_PER_PAGE,
+                                        fbw,
+                                        tex_fmt,
+                                        0,
+                                        0,
+                                        t.width,
+                                        t.height,
+                                    );
+                                    let mut sibling_mask = PageMask::EMPTY;
+                                    if extra_w > 0 {
+                                        sibling_mask.set(sibling_fbp as usize);
+                                    }
+                                    if extra_h > 0 {
+                                        for px in 0..fbw {
+                                            sibling_mask.set(
+                                                ((sibling_fbp + px) as usize) & (VRAM_PAGES - 1),
+                                            );
+                                        }
+                                    }
+                                    if extra_w > 0 && extra_h > 0 {
+                                        sibling_mask.set(
+                                            ((sibling_fbp + fbw) as usize) & (VRAM_PAGES - 1),
+                                        );
+                                    }
+                                    let copy_mask = primary_mask.union(sibling_mask);
+                                    debug_assert_eq!(
+                                        copy_mask,
+                                        compute_page_mask(
+                                            mip.tbp, mip.tbw, tex_fmt, 0, 0, copy_w, copy_h
+                                        )
+                                    );
+
+                                    if !copy_mask.intersects(self.page_table.gpu_dirty_mask()) {
+                                        RtCopyPlan::CleanEdramSubrect {
+                                            copy_w,
+                                            copy_h,
+                                            copy_mask,
+                                        }
+                                    } else if !self.page_table.pages_coherent_or_virgin_for_rt(
+                                        primary_mask,
+                                        fbp,
+                                        tex_fmt,
+                                    ) {
+                                        RtCopyPlan::FallbackEdram(TexInRtReason::PartialOwner)
+                                    } else {
+                                        // Primary regions: main body + optional right-upper page wrap.
+                                        let mut primary_rects = [RtCopyRect::default(); 2];
+                                        primary_rects[0] = RtCopyRect {
+                                            src_x: 0,
+                                            src_y: 0,
+                                            dst_x: 0,
+                                            dst_y: 0,
+                                            width: t.width,
+                                            height: t.height,
+                                        };
+                                        let mut primary_count = 1u8;
+                                        if extra_w > 0 && t.height > 32 {
+                                            primary_rects[1] = RtCopyRect {
+                                                src_x: 0,
+                                                src_y: 32,
+                                                dst_x: t.width,
+                                                dst_y: 0,
+                                                width: extra_w,
+                                                height: t.height - 32,
+                                            };
+                                            primary_count = 2;
+                                        }
+
+                                        if self.page_table.all_pages_virgin(sibling_mask) {
+                                            // Case S1: overflow pages are virgin zero-initialized VRAM.
+                                            RtCopyPlan::FastCopy {
+                                                spec: RtCopySpec {
+                                                    primary_image: t.image,
+                                                    primary_write_gen: t.write_gen,
+                                                    primary_rects,
+                                                    primary_count,
+                                                    sibling_image: None,
+                                                    sibling_write_gen: 0,
+                                                    sibling_rects: [RtCopyRect::default(); 3],
+                                                    sibling_count: 0,
+                                                    clear_zero_first: true,
+                                                },
+                                                copy_w,
+                                                copy_h,
+                                                copy_mask,
+                                            }
+                                        } else if sibling_fbp != fbp
+                                            && self.page_table.pages_coherent_or_virgin_for_rt(
+                                                sibling_mask,
+                                                sibling_fbp,
+                                                tex_fmt,
+                                            )
+                                        {
+                                            // Case S2: overflow pages live in a coherent sibling `ColorTarget`.
+                                            match self.color_targets.get(&sibling_fbp) {
+                                                Some(sib)
+                                                    if rt_fmt_ok(sib.fb_psm)
+                                                        && sib.fbw == fbw
+                                                        && (extra_w == 0
+                                                            || (sib.width >= extra_w
+                                                                && sib.height >= 32))
+                                                        && (extra_h == 0
+                                                            || (sib.width >= t.width
+                                                                && sib.height >= extra_h))
+                                                        && (extra_w == 0
+                                                            || extra_h == 0
+                                                            || (sib.width >= extra_w
+                                                                && sib.height >= 32 + extra_h)) =>
+                                                {
+                                                    let mut sib_rects = [RtCopyRect::default(); 3];
+                                                    let mut sib_count = 0usize;
+                                                    if extra_w > 0 {
+                                                        // Right-lower `[rt_w..req_w, rt_h-32..rt_h)` -> `sib[0..extra_w, 0..32)`
+                                                        sib_rects[sib_count] = RtCopyRect {
+                                                            src_x: 0,
+                                                            src_y: 0,
+                                                            dst_x: t.width,
+                                                            dst_y: t.height - 32,
+                                                            width: extra_w,
+                                                            height: 32,
+                                                        };
+                                                        sib_count += 1;
+                                                    }
+                                                    if extra_h > 0 {
+                                                        // Bottom `[0..rt_w, rt_h..req_h)` -> `sib[0..rt_w, 0..extra_h)`
+                                                        sib_rects[sib_count] = RtCopyRect {
+                                                            src_x: 0,
+                                                            src_y: 0,
+                                                            dst_x: 0,
+                                                            dst_y: t.height,
+                                                            width: t.width,
+                                                            height: extra_h,
+                                                        };
+                                                        sib_count += 1;
+                                                    }
+                                                    if extra_w > 0 && extra_h > 0 {
+                                                        // Bottom-right corner `[rt_w..req_w, rt_h..req_h)` -> `sib[0..extra_w, 32..32+extra_h)`
+                                                        sib_rects[sib_count] = RtCopyRect {
+                                                            src_x: 0,
+                                                            src_y: 32,
+                                                            dst_x: t.width,
+                                                            dst_y: t.height,
+                                                            width: extra_w,
+                                                            height: extra_h,
+                                                        };
+                                                        sib_count += 1;
+                                                    }
+                                                    RtCopyPlan::FastCopy {
+                                                        spec: RtCopySpec {
+                                                            primary_image: t.image,
+                                                            primary_write_gen: t.write_gen,
+                                                            primary_rects,
+                                                            primary_count,
+                                                            sibling_image: Some(sib.image),
+                                                            sibling_write_gen: sib.write_gen,
+                                                            sibling_rects: sib_rects,
+                                                            sibling_count: sib_count as u8,
+                                                            clear_zero_first: false,
+                                                        },
+                                                        copy_w,
+                                                        copy_h,
+                                                        copy_mask,
+                                                    }
+                                                }
+                                                _ => RtCopyPlan::FallbackEdram(
+                                                    TexInRtReason::DimExceedsRt,
+                                                ),
+                                            }
+                                        } else {
+                                            RtCopyPlan::FallbackEdram(TexInRtReason::DimExceedsRt)
+                                        }
                                     }
                                 }
                             }
@@ -1431,13 +1655,15 @@ impl VulkanGsBackend {
 
                 match plan {
                     RtCopyPlan::FastCopy {
-                        src_image,
+                        spec,
                         copy_w,
                         copy_h,
                         copy_mask,
-                        write_gen,
                     } => {
+                        // Raw `PSMCT32` copy shared across `PSMCT32` and shader-expanded `PSMCT24`.
                         let copy_key = TexCacheKey {
+                            psm: PixelFormat::Psmct32,
+                            texa_key: 0,
                             width: copy_w,
                             height: copy_h,
                             ..key
@@ -1445,16 +1671,20 @@ impl VulkanGsBackend {
                         let digest = self.page_table.epoch_digest(copy_mask);
                         let (view, ma) = self.tex_cache.prepare_from_rt_copy(
                             &mut self.ctx,
-                            src_image,
+                            spec,
                             copy_key,
                             copy_mask,
                             digest,
-                            write_gen,
                             self.phase_id,
                             self.submit_epoch,
                         )?;
                         views[usize::from(lvl)] = view;
-                        max_tex_alpha = max_tex_alpha.max(ma);
+                        if tex_fmt == PixelFormat::Psmct24 {
+                            psmct24_texa_expand = Some(texa);
+                            max_tex_alpha = max_tex_alpha.max(texa.ta0());
+                        } else {
+                            max_tex_alpha = max_tex_alpha.max(ma);
+                        }
                         effective_read_mask.union_assign(copy_mask);
                         used_fast_rt_copy = true;
                     }
@@ -1545,6 +1775,7 @@ impl VulkanGsBackend {
             self.tex_cache.register_batch_binding(views),
             max_tex_alpha,
             None,
+            psmct24_texa_expand,
         ))
     }
 
@@ -1638,9 +1869,11 @@ impl VulkanGsBackend {
             self.tex_cache.tex_in_rt_reasons.record(tr);
             if let Some(d) = diag {
                 let all_gpu_owned = self.page_table.all_pages_gpu_owned_by(d.level_mask, fbp);
-                let all_gpu_or_virgin = self
-                    .page_table
-                    .all_pages_gpu_owned_or_virgin_by(d.level_mask, fbp);
+                let all_gpu_or_virgin = self.page_table.pages_coherent_or_virgin_for_rt(
+                    d.level_mask,
+                    fbp,
+                    d.tex_fmt,
+                );
                 tracing::debug!(
                     target: "ps2_gs::tex_rt",
                     reason = ?tr,
@@ -2855,54 +3088,90 @@ impl Drop for VulkanGsBackend {
     }
 }
 
-/// Prove whether every post-clamp texel index along one axis at mip level `lvl` lies strictly
-/// inside `[0, rt_dim)`, matching `gs_tex.wgsl::apply_clamp_coord` for all 4 `CLAMP` modes.
+/// Compute the required copy extent `req_dim <= mip_size.min(max_copy_dim)` along one axis such
+/// that every post-clamp texel index at mip level `lvl` lies strictly inside `[0, req_dim)`,
+/// matching `gs_tex.wgsl::apply_clamp_coord` for all 4 `CLAMP` modes.
+///
+/// On `REPEAT` (`mode == 0`), requires `lo >= 0` AFTER the bilinear `-8` shift (Guardrail #2) so
+/// negative wraparound to `mip_size - 1` safely falls back to `edram`.
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn prove_axis_in_rt(
+fn prove_axis_req_dim(
     mode: u8,
     mip_size: u32,
     rt_dim: u32,
+    max_copy_dim: u32,
     min_val: u32,
     max_val: u32,
     lvl: u32,
     coord_range: Option<(i32, i32)>,
-) -> bool {
-    debug_assert!(mip_size >= 1 && rt_dim >= 1);
+) -> Option<u32> {
+    debug_assert!(mip_size >= 1 && rt_dim >= 1 && max_copy_dim >= rt_dim);
     if mip_size <= rt_dim {
-        return true;
+        return Some(mip_size);
     }
+    let cap = mip_size.min(max_copy_dim);
     let mask = mip_size - 1;
     let min_l = min_val >> lvl;
     let max_l = max_val >> lvl;
+    let finalize = |max_coord: u32| -> Option<u32> {
+        if max_coord < cap {
+            Some(if max_coord < rt_dim {
+                rt_dim
+            } else {
+                max_coord + 1
+            })
+        } else {
+            None
+        }
+    };
     match mode & 3 {
-        // `REPEAT`: `coord & mask`. Since `mip_size > rt_dim`, any negative coord wraps to
-        // `>= rt_dim` and any coord `>= rt_dim` falls outside the RT.
-        0 => coord_range.is_some_and(|(lo, hi)| lo >= 0 && hi < rt_dim as i32),
+        // `REPEAT`: `coord & mask`. Negative coords wrap to `mip_size - 1 >= rt_dim`!
+        0 => {
+            let (lo, hi) = coord_range?;
+            if lo < 0 || hi < lo {
+                return None;
+            }
+            finalize(hi as u32)
+        }
         // `CLAMP`: `clamp(coord, 0, mask)`. Negatives clamp safely to `0`.
-        1 => coord_range.is_some_and(|(_lo, hi)| hi < rt_dim as i32),
+        1 => {
+            let (_lo, hi) = coord_range?;
+            if hi >= cap as i32 {
+                return None;
+            }
+            finalize(hi.max(0) as u32)
+        }
         // `REGION_CLAMP`: `min(max_l, max(coord, min_l)) & mask`.
         2 => {
-            if max_l < rt_dim && max_l < mip_size {
-                return true;
+            if max_l < cap && max_l < mip_size {
+                return finalize(max_l);
             }
-            coord_range.is_some_and(|(lo, hi)| {
-                lo >= 0
-                    && hi < rt_dim as i32
-                    && (hi as u32) < mip_size
-                    && min_l < rt_dim
-                    && min_l < mip_size
-            })
+            let (lo, hi) = coord_range?;
+            if lo < 0 || hi < lo || (hi as u32) >= cap || min_l >= cap || min_l >= mip_size {
+                return None;
+            }
+            finalize((hi as u32).max(min_l))
         }
         // `REGION_REPEAT`: `((coord & min_l) | max_l) & mask`.
         _ => {
-            if ((min_l | max_l) & mask) < rt_dim {
-                return true;
+            let upper = (min_l | max_l) & mask;
+            if upper < cap {
+                return finalize(upper);
             }
-            coord_range.is_some_and(|(lo, hi)| {
-                hi >= lo
-                    && (i64::from(hi) - i64::from(lo)) <= 2048
-                    && (lo..=hi).all(|c| ((((c as u32) & min_l) | max_l) & mask) < rt_dim)
-            })
+            let (lo, hi) = coord_range?;
+            if hi < lo || (i64::from(hi) - i64::from(lo)) > 2048 {
+                return None;
+            }
+            let mut max_out = 0u32;
+            for c in lo..=hi {
+                let out = (((c as u32) & min_l) | max_l) & mask;
+                if out >= cap {
+                    return None;
+                }
+                max_out = max_out.max(out);
+            }
+            finalize(max_out)
         }
     }
 }
@@ -2974,21 +3243,40 @@ fn compute_level_texel_bounds(
                     // Fully clipped sprite draws zero fragments -> vacuously contained.
                     return Some(((0, 0), (0, 0)));
                 }
-                let tx0 = ((px_first + 0.5 - x0) / (x1 - x0)).clamp(0.0, 1.0);
-                let tx1 = ((px_last + 0.5 - x0) / (x1 - x0)).clamp(0.0, 1.0);
-                let ty0 = ((py_first + 0.5 - y0) / (y1 - y0)).clamp(0.0, 1.0);
-                let ty1 = ((py_last + 0.5 - y0) / (y1 - y0)).clamp(0.0, 1.0);
+                // Match `vs_main` (`+0.5` pixel-center offset) and `raster.rs` (`IntegerCenter`):
+                // fragment center `(px + 0.5, py + 0.5)` evaluates `in.pos_xy` at integer `(px, py)`.
+                let tx0 = ((px_first - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                let tx1 = ((px_last - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                let ty0 = ((py_first - y0) / (y1 - y0)).clamp(0.0, 1.0);
+                let ty1 = ((py_last - y0) / (y1 - y0)).clamp(0.0, 1.0);
                 let ua = left_u + tx0 * (right_u - left_u);
                 let ub = left_u + tx1 * (right_u - left_u);
                 let va = top_v + ty0 * (bot_v - top_v);
                 let vb = top_v + ty1 * (bot_v - top_v);
-                // Conservative ±2 sub-texel (`±0.125` texel) slack absorbs GPU interpolator ULP jitter.
-                (
-                    (ua.min(ub).floor() as i32) - 2,
-                    (ua.max(ub).ceil() as i32) + 2,
-                    (va.min(vb).floor() as i32) - 2,
-                    (va.max(vb).ceil() as i32) + 2,
-                )
+                // Exact integer UV at vertex boundary (`t == 0.0` or `t == 1.0`, matching
+                // `gs_tex.wgsl`'s `floor(u_in + 0.0001)`), plus ±0.05 sub-texel slack on interior
+                // interpolated endpoints to absorb GPU `f32` interpolator ULP jitter.
+                let u_lo = if (tx0 == 0.0 && ua <= ub) || (tx1 == 1.0 && ub <= ua) {
+                    ua.min(ub).floor() as i32
+                } else {
+                    (ua.min(ub) - 0.05).floor() as i32
+                };
+                let u_hi = if (tx0 == 0.0 && ua >= ub) || (tx1 == 1.0 && ub >= ua) {
+                    ua.max(ub).ceil() as i32
+                } else {
+                    (ua.max(ub) + 0.05).ceil() as i32
+                };
+                let v_lo = if (ty0 == 0.0 && va <= vb) || (ty1 == 1.0 && vb <= va) {
+                    va.min(vb).floor() as i32
+                } else {
+                    (va.min(vb) - 0.05).floor() as i32
+                };
+                let v_hi = if (ty0 == 0.0 && va >= vb) || (ty1 == 1.0 && vb >= va) {
+                    va.max(vb).ceil() as i32
+                } else {
+                    (va.max(vb) + 0.05).ceil() as i32
+                };
+                (u_lo, u_hi, v_lo, v_hi)
             } else {
                 let mut u_min = i32::MAX;
                 let mut u_max = i32::MIN;
@@ -3090,10 +3378,10 @@ fn compute_level_texel_bounds(
 
 /// Prove whether every texel sampled by `prim_verts` at mip level `lvl` (after `CLAMP` wrap modes
 /// and bilinear `±1` taps) is guaranteed to fall within `[0, copy_w) x [0, copy_h)` where
-/// `copy_w = mip_w.min(rt_w)` and `copy_h = mip_h.min(rt_h)`. Returns `None` whenever containment
-/// cannot be mathematically proven (triggering safe `edram` fallback).
+/// `copy_w <= mip_w.min(max_copy_w)` and `copy_h <= mip_h.min(max_copy_h)`. Returns `None`
+/// whenever containment cannot be mathematically proven (triggering safe `edram` fallback).
 #[allow(clippy::too_many_arguments)]
-fn prove_sampled_texels_in_rt(
+fn prove_sampled_texels_bounds(
     prim_type: crate::regs::PrimitiveType,
     eff_prim: crate::regs::PrimReg,
     ctx_regs: &crate::regs::ContextRegs,
@@ -3103,12 +3391,12 @@ fn prove_sampled_texels_in_rt(
     mip_h: u32,
     rt_w: u32,
     rt_h: u32,
+    max_copy_w: u32,
+    max_copy_h: u32,
 ) -> Option<(u32, u32)> {
     if rt_w == 0 || rt_h == 0 || mip_w == 0 || mip_h == 0 {
         return None;
     }
-    let copy_w = mip_w.min(rt_w);
-    let copy_h = mip_h.min(rt_h);
     let lvl_u32 = u32::from(lvl);
     let clamp = ctx_regs.clamp;
     let bounds = compute_level_texel_bounds(
@@ -3116,29 +3404,27 @@ fn prove_sampled_texels_in_rt(
     );
     let u_range = bounds.map(|(u, _)| u);
     let v_range = bounds.map(|(_, v)| v);
-    let u_ok = prove_axis_in_rt(
+    let copy_w = prove_axis_req_dim(
         clamp.wms(),
         mip_w,
         rt_w,
+        max_copy_w,
         u32::from(clamp.minu()),
         u32::from(clamp.maxu()),
         lvl_u32,
         u_range,
-    );
-    let v_ok = prove_axis_in_rt(
+    )?;
+    let copy_h = prove_axis_req_dim(
         clamp.wmt(),
         mip_h,
         rt_h,
+        max_copy_h,
         u32::from(clamp.minv()),
         u32::from(clamp.maxv()),
         lvl_u32,
         v_range,
-    );
-    if u_ok && v_ok {
-        Some((copy_w, copy_h))
-    } else {
-        None
-    }
+    )?;
+    Some((copy_w, copy_h))
 }
 
 #[inline]
@@ -3712,10 +3998,14 @@ mod tests {
             "PSMCT24 Tex-in-RT (TEXA TA0/AEM) and truncated HOST_TO_LOCAL must match SW GS bit-for-bit"
         );
         if let GsBackend::Vulkan(ref v) = vk {
+            let stats = v.tex_cache_stats();
+            assert!(
+                stats.rt_fast_copies >= 1,
+                "PSMCT24 Tex-in-RT should use zero-readback GPU fast copy with shader TEXA expansion"
+            );
             assert_eq!(
-                v.tex_cache_stats().rt_fast_copies,
-                0,
-                "PSMCT24 Tex-in-RT must NOT use zero-readback PSMCT32 fast GPU copy"
+                stats.cpu_rt_readbacks, 0,
+                "PSMCT24 Tex-in-RT must incur 0 CPU readbacks"
             );
         }
     }
@@ -5069,6 +5359,410 @@ mod tests {
         assert_eq!(
             vk_px4, sw_px4,
             "cap-overflow flushed FBP=4 must match SW GS 0 diff px"
+        );
+    }
+
+    #[test]
+    fn tex_in_rt_psmct24_shader_texa_aem_and_ta0_variants_match_sw_zero_readback() {
+        // Verify GPU fast-copy `PSMCT32 -> PSMCT24` applies `TEXA` (`TA0` + `AEM`, `TA1` ignored
+        // for 24-bit) per texel inside `gs_tex.wgsl::fetch_mip_texel` BEFORE bilinear filtering —
+        // never leaking non-zero RT alpha (`0xAB`, `0xFF`, `0x17`) — across `AEM ∈ {0,1}`,
+        // `TA0 ∈ {0x40, 0x80, 0xFF}`, nearest & bilinear, with `cpu_rb == 0` and `0` diff px!
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        let tex0_ct24_fbp10: u64 = 320u64 // TBP0=320 (FBP=10)
+            | (1u64 << 14) // TBW=1
+            | (0x01u64 << 20) // PSMCT24
+            | (6u64 << 26) // TW=6 (64)
+            | (5u64 << 30) // TH=5 (32)
+            | (1u64 << 34) // TCC=1
+            | (1u64 << 35); // TFX=DECAL
+
+        let cases: &[(u8, bool, bool)] = &[
+            (0x40, false, false),
+            (0x40, true, false),
+            (0x80, false, true),
+            (0x80, true, true),
+            (0xFF, false, true),
+            (0xFF, true, true),
+        ];
+
+        for &(ta0, aem, bilinear) in cases {
+            sw.reset();
+            vk.reset();
+            // Include non-zero TA1 (0x33) to confirm 24-bit ignores TA1 and uses TA0 only.
+            let texa_val = u64::from(ta0) | (u64::from(aem) << 15) | (0x33u64 << 32);
+            let tex1_val = if bilinear { (1u64 << 5) | (1u64 << 6) } else { 0 };
+
+            for b in [&mut sw, &mut vk] {
+                b.write_internal_reg(gs_reg::PRMODECONT, 1);
+                b.write_internal_reg(gs_reg::ZBUF_1, 0x0000_0001_0000_0030);
+                b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+                b.write_internal_reg(gs_reg::SCISSOR_1, (31u64 << 48) | (63u64 << 16));
+                b.write_internal_reg(gs_reg::TEST_1, 0x0003_0000);
+                // Render FBP=10 as PSMCT32 with non-zero RT alphas (`0xAB`, `0xFF`, `0x17`)
+                // and both black `(0,0,0)` and non-black RGB tiles adjacent for bilinear edge test!
+                b.write_internal_reg(gs_reg::FRAME_1, 10u64 | (1u64 << 16));
+                b.write_internal_reg(gs_reg::PRIM, 6);
+                // [0..32, 0..16): non-black RGB + RT alpha = 0xAB
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_AB90_6030);
+                b.write_internal_reg(gs_reg::XYZ2, 0);
+                b.write_internal_reg(gs_reg::XYZ2, (16u64 << 20) | (32u64 << 4));
+                // [32..64, 0..16): black RGB (0,0,0) + RT alpha = 0xFF
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_FF00_0000);
+                b.write_internal_reg(gs_reg::XYZ2, 32u64 << 4);
+                b.write_internal_reg(gs_reg::XYZ2, (16u64 << 20) | (64u64 << 4));
+                // [0..64, 16..32): mixed RGB + RT alpha = 0x17
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_1722_88EE);
+                b.write_internal_reg(gs_reg::XYZ2, 16u64 << 20);
+                b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+
+                // Sample FBP=10 as PSMCT24 into FBP=0 (including sub-texel shift for bilinear mix across black/non-black!)
+                b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+                b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+                b.write_internal_reg(gs_reg::TEXA, texa_val);
+                b.write_internal_reg(gs_reg::TEX1_1, tex1_val);
+                b.write_internal_reg(gs_reg::CLAMP_1, 0x5);
+                b.write_internal_reg(gs_reg::TEX0_1, tex0_ct24_fbp10);
+                b.write_internal_reg(gs_reg::PRIM, 0x0116);
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+                b.write_internal_reg(gs_reg::UV, (4u64 << 16) | 4u64);
+                b.write_internal_reg(gs_reg::XYZ2, 0);
+                b.write_internal_reg(gs_reg::UV, ((31u64 * 16 + 12) << 16) | (63u64 * 16 + 12));
+                b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+            }
+
+            let telem = vk.telemetry();
+            assert_eq!(
+                telem.cpu_rt_readbacks, 0,
+                "PSMCT24 case (ta0={ta0:#x}, aem={aem}, bilinear={bilinear}) must have 0 CPU readbacks"
+            );
+            assert!(
+                telem.rt_fast_copies >= 1,
+                "PSMCT24 case (ta0={ta0:#x}, aem={aem}, bilinear={bilinear}) must use GPU RT fast copy"
+            );
+
+            let sw_px = sw
+                .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+                .expect("sw readout");
+            let vk_px = vk
+                .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+                .expect("vk readout");
+            assert_eq!(
+                vk_px, sw_px,
+                "PSMCT24 TEXA mismatch (ta0={ta0:#x}, aem={aem}, bilinear={bilinear})"
+            );
+        }
+    }
+
+    #[test]
+    fn tex_in_rt_page_wrapped_640x224_corner_bilinear_and_sibling_fbp_match_sw_zero_readback() {
+        // Guardrail #2: Verify exact `640x224` (`FBW=10`) primary `FBP=0` + adjacent `640x224`
+        // sibling `FBP=70` GPU page-wrapped fast-copy covering ALL 5 sub-regions including the
+        // bottom-right corner `[640..642, 224..225)` mapped to `sibling_fbp` at `[0..2, 32..33)`!
+        // Tests both `PSMCT32` (`CLAMP`) and `PSMCT24` (`REPEAT`, `u=[0..641], v=[0..224]`) with
+        // bilinear ON: `cpu_rb == 0`, `0` diff px vs SW GS!
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        let tex0_1024x256_ct32: u64 =
+            (10u64 << 14) | (10u64 << 26) | (8u64 << 30) | (1u64 << 34) | (1u64 << 35);
+        let tex0_1024x256_ct24: u64 = (10u64 << 14)
+            | (0x01u64 << 20)
+            | (10u64 << 26)
+            | (8u64 << 30)
+            | (1u64 << 34)
+            | (1u64 << 35);
+        let tex1_bilinear: u64 = (1u64 << 5) | (1u64 << 6);
+
+        let setup_640x224_pair = |b: &mut GsBackend| {
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            b.write_internal_reg(gs_reg::ZBUF_1, 140u64 | (1u64 << 32)); // ZBP=140, ZMSK=1
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(gs_reg::SCISSOR_1, (223u64 << 48) | (639u64 << 16));
+            b.write_internal_reg(gs_reg::TEST_1, 0x0003_0000);
+            b.write_internal_reg(gs_reg::TEXA, 0x80u64 | (1u64 << 15)); // TA0=0x80, AEM=1
+
+            // Primary FBP=0 (pages 0..70, 640x224): distinct colors across 32-px page rows so
+            // right-upper page wrap `[640..642, 0..192) -> primary[0..2, 32..224)` is verified!
+            b.write_internal_reg(gs_reg::FRAME_1, 10u64 << 16);
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_9030_50C0);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::XYZ2, (112u64 << 20) | (640u64 << 4));
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_B0D0_2080);
+            b.write_internal_reg(gs_reg::XYZ2, 112u64 << 20);
+            b.write_internal_reg(gs_reg::XYZ2, (224u64 << 20) | (640u64 << 4));
+
+            // Sibling FBP=70 (pages 70..140, 640x224): distinct colors on row 0..32 (pages 70..79)
+            // AND row 32..64 (page 80 = bottom-right corner `(640, 224)` -> `sibling (0, 32)`!)
+            b.write_internal_reg(gs_reg::FRAME_1, 70u64 | (10u64 << 16));
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_C010_F0E0);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (640u64 << 4));
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_D0FF_2010);
+            b.write_internal_reg(gs_reg::XYZ2, 32u64 << 20);
+            b.write_internal_reg(gs_reg::XYZ2, (64u64 << 20) | (640u64 << 4));
+        };
+
+        for b in [&mut sw, &mut vk] {
+            setup_640x224_pair(b);
+
+            // Draw 1 (D1-style `PSMCT32`, `CLAMP`, bilinear, 64x64 corner sprite over
+            // `u=[578.0..642.0], v=[161.0..225.0]` — exact dyadic step sampling main body,
+            // right-upper wrap `primary[0..2, 32..224)`, right-lower `sibling[0..2, 0..32)`,
+            // bottom strip `sibling[578..640, 0..1)`, AND bottom-right corner `sibling[0..2, 32..33)`!)
+            b.write_internal_reg(gs_reg::FRAME_1, 210u64 | (10u64 << 16));
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::TEX1_1, tex1_bilinear);
+            b.write_internal_reg(gs_reg::CLAMP_1, 0x5);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_1024x256_ct32);
+            b.write_internal_reg(gs_reg::PRIM, 0x0116);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+            b.write_internal_reg(
+                gs_reg::UV,
+                ((161u64 * 16 + 4) << 16) | (578u64 * 16 + 4),
+            );
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(
+                gs_reg::UV,
+                ((225u64 * 16 + 4) << 16) | (642u64 * 16 + 4),
+            );
+            b.write_internal_reg(gs_reg::XYZ2, (64u64 << 20) | (64u64 << 4));
+
+            // Draw 2 (F2-style `PSMCT24`, `REPEAT`, bilinear, full `640x224` span shifted right by
+            // +1.0 texel (`u=[1.5..641.5], v=[0.5..224.5]`) AND corner `64x64` PSMCT24 check!)
+            b.write_internal_reg(gs_reg::FRAME_1, 280u64 | (10u64 << 16));
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::CLAMP_1, 0x0);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_1024x256_ct24);
+            b.write_internal_reg(
+                gs_reg::UV,
+                ((161u64 * 16 + 12) << 16) | (578u64 * 16 + 12),
+            );
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(
+                gs_reg::UV,
+                ((225u64 * 16 + 12) << 16) | (642u64 * 16 + 12),
+            );
+            b.write_internal_reg(gs_reg::XYZ2, (64u64 << 20) | (64u64 << 4));
+        }
+
+        let telem = vk.telemetry();
+        assert_eq!(
+            telem.cpu_rt_readbacks, 0,
+            "640x224 page-wrapped D1 + F2 draws must perform 0 CPU readbacks (got {:?})",
+            telem.cpu_rb_reasons
+        );
+        assert!(
+            telem.rt_fast_copies >= 2,
+            "expected >= 2 page-wrapped GPU RT fast copies (got {})",
+            telem.rt_fast_copies
+        );
+
+        let sw_210 = sw
+            .readout_surface_rgba8(210 * BLOCKS_PER_PAGE, 10, PixelFormat::Psmct32, 64, 64)
+            .expect("sw 210");
+        let vk_210 = vk
+            .readout_surface_rgba8(210 * BLOCKS_PER_PAGE, 10, PixelFormat::Psmct32, 64, 64)
+            .expect("vk 210");
+        assert_eq!(
+            vk_210, sw_210,
+            "640x224 D1 page-wrapped corner bilinear must match SW GS 0 diff px"
+        );
+
+        let sw_280 = sw
+            .readout_surface_rgba8(280 * BLOCKS_PER_PAGE, 10, PixelFormat::Psmct32, 64, 64)
+            .expect("sw 280");
+        let vk_280 = vk
+            .readout_surface_rgba8(280 * BLOCKS_PER_PAGE, 10, PixelFormat::Psmct32, 64, 64)
+            .expect("vk 280");
+        assert_eq!(
+            vk_280, sw_280,
+            "640x224 F2 PSMCT24 page-wrapped corner bilinear must match SW GS 0 diff px"
+        );
+
+        // Negative test: overwrite sibling page 80 (`sibling[0..64, 32..64)`) via CPU `TRXDIR=0`
+        // (`cpu_dirty`) and re-sample the corner -> MUST safely fall back to `edram` with 0 diff px!
+        for b in [&mut sw, &mut vk] {
+            b.write_internal_reg(gs_reg::BITBLTBUF, (10u64 << 48) | ((80u64 * 32) << 32));
+            b.write_internal_reg(gs_reg::TRXPOS, 0);
+            b.write_internal_reg(gs_reg::TRXREG, (32u64 << 32) | 64u64);
+            b.write_internal_reg(gs_reg::TRXDIR, 0);
+            for _ in 0..(64 * 32 / 2) {
+                b.write_internal_reg(gs_reg::HWREG, 0x8033_EE11_8033_EE11);
+            }
+            b.write_internal_reg(gs_reg::FRAME_1, 210u64 | (10u64 << 16));
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::CLAMP_1, 0x5);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_1024x256_ct32);
+            b.write_internal_reg(gs_reg::PRIM, 0x0116);
+            b.write_internal_reg(
+                gs_reg::UV,
+                ((161u64 * 16 + 4) << 16) | (578u64 * 16 + 4),
+            );
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(
+                gs_reg::UV,
+                ((225u64 * 16 + 4) << 16) | (642u64 * 16 + 4),
+            );
+            b.write_internal_reg(gs_reg::XYZ2, (64u64 << 20) | (64u64 << 4));
+        }
+        assert!(
+            vk.telemetry().cpu_rt_readbacks >= 1,
+            "cpu_dirty sibling corner page must trigger safe eDRAM fallback"
+        );
+        let sw_neg = sw
+            .readout_surface_rgba8(210 * BLOCKS_PER_PAGE, 10, PixelFormat::Psmct32, 64, 64)
+            .expect("sw neg");
+        let vk_neg = vk
+            .readout_surface_rgba8(210 * BLOCKS_PER_PAGE, 10, PixelFormat::Psmct32, 64, 64)
+            .expect("vk neg");
+        assert_eq!(
+            vk_neg, sw_neg,
+            "cpu_dirty sibling corner fallback must match SW GS 0 diff px"
+        );
+    }
+
+    #[test]
+    fn tex_in_rt_seeded_random_uv_sweep_matches_sw_zero_diff() {
+        // Seeded randomized property test sweeping UV windows, `REPEAT`/`CLAMP`/`REGION_CLAMP`/
+        // `REGION_REPEAT`, nearest & bilinear, negative `REPEAT` wrap (Guardrail #2), page-boundary
+        // crossings, and `PSMCT32` vs `PSMCT24` (`TEXA` variants) against SW GS (`0` diff px).
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        // Setup 128x64 (`FBW=2`, pages 0..4) primary RT + 128x64 (`FBW=2`, pages 4..8) sibling RT,
+        // sampled as oversized `256x128` (`TW=8, TH=7, TBW=2`) into `FBP=16`.
+        let tex0_base: u64 = (2u64 << 14) | (8u64 << 26) | (7u64 << 30) | (1u64 << 34) | (1u64 << 35);
+        let setup_rts = |b: &mut GsBackend| {
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            b.write_internal_reg(gs_reg::ZBUF_1, 32u64 | (1u64 << 32));
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(gs_reg::SCISSOR_1, (63u64 << 48) | (127u64 << 16));
+            b.write_internal_reg(gs_reg::TEST_1, 0x0003_0000);
+            // Primary FBP=0 (128x64) with 4 distinct quadrants including black tile for AEM check
+            b.write_internal_reg(gs_reg::FRAME_1, 2u64 << 16);
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            for (i, &(x0, y0, x1, y1, col)) in [
+                (0u64, 0u64, 64u64, 32u64, 0xA510_40D0u64),
+                (64, 0, 128, 32, 0xE200_0000),
+                (0, 32, 64, 64, 0x77E0_9020),
+                (64, 32, 128, 64, 0xFF30_C080),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let _ = i;
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_0000_0000 | col);
+                b.write_internal_reg(gs_reg::XYZ2, (y0 << 20) | (x0 << 4));
+                b.write_internal_reg(gs_reg::XYZ2, (y1 << 20) | (x1 << 4));
+            }
+            // Sibling FBP=4 (128x64) with distinct colors in row 0..32 AND row 32..64 (corner!)
+            b.write_internal_reg(gs_reg::FRAME_1, 4u64 | (2u64 << 16));
+            for &(x0, y0, x1, y1, col) in &[
+                (0u64, 0u64, 64u64, 32u64, 0x55F0_1070u64),
+                (64, 0, 128, 32, 0x9920_F040),
+                (0, 32, 64, 64, 0xCC40_20F0),
+                (64, 32, 128, 64, 0x3300_0000),
+            ] {
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_0000_0000 | col);
+                b.write_internal_reg(gs_reg::XYZ2, (y0 << 20) | (x0 << 4));
+                b.write_internal_reg(gs_reg::XYZ2, (y1 << 20) | (x1 << 4));
+            }
+        };
+
+        let mut rng: u64 = 0x5EED_4B52_CAFE_BEEF;
+        let mut next_u32 = || -> u32 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (rng >> 32) as u32
+        };
+
+        let mut fast_copy_cases = 0u32;
+        for case_idx in 0..40u32 {
+            // Re-render RTs before each case so every case starts with genuinely GPU-dirty RTs
+            // (so earlier fallback cases never mask later fast-copy coverage!).
+            setup_rts(&mut sw);
+            setup_rts(&mut vk);
+
+            let is_ct24 = (next_u32() & 1) != 0;
+            let bilinear = (next_u32() & 1) != 0;
+            let wms = (next_u32() & 3) as u64;
+            let wmt = (next_u32() & 3) as u64;
+            let ta0 = match next_u32() % 3 {
+                0 => 0x40u64,
+                1 => 0x80u64,
+                _ => 0xFFu64,
+            };
+            let aem = u64::from((next_u32() & 1) != 0);
+            let texa = ta0 | (aem << 15);
+            let tex0 = tex0_base | if is_ct24 { 0x01u64 << 20 } else { 0 };
+            let tex1 = if bilinear { (1u64 << 5) | (1u64 << 6) } else { 0 };
+
+            // Include edge cases: case 0 forces negative REPEAT bilinear wrap (`u0=0, v0=0`),
+            // case 1 forces exact corner `(128, 64)` page wrap, remaining sweep randomized UV windows!
+            let (u0_fp, v0_fp, u1_fp, v1_fp) = match case_idx {
+                0 => (0u64, 0u64, 64 * 16, 32 * 16), // negative REPEAT wrap after -8 shift!
+                1 => (124 * 16, 60 * 16, 132 * 16, 68 * 16), // corner wrap across sibling (0,32)
+                2 => (0, 0, 200 * 16, 100 * 16),     // > +64/+32 overflow -> safe edram fallback
+                _ => {
+                    let u0 = u64::from(4 + (next_u32() % 130)) * 16 + u64::from(next_u32() & 15);
+                    let v0 = u64::from(4 + (next_u32() % 64)) * 16 + u64::from(next_u32() & 15);
+                    let du = u64::from(16 + (next_u32() % 48)) * 16;
+                    let dv = u64::from(16 + (next_u32() % 32)) * 16;
+                    (u0, v0, (u0 + du).min(188 * 16), (v0 + dv).min(92 * 16))
+                }
+            };
+            let clamp_reg = if wms == 2 || wmt == 2 {
+                // REGION_CLAMP within primary/sibling
+                wms | (wmt << 2) | (8u64 << 4) | (135u64 << 14) | (4u64 << 24) | (67u64 << 34)
+            } else if wms == 3 || wmt == 3 {
+                // REGION_REPEAT within [0..127] x [0..63]
+                wms | (wmt << 2) | (0x3Fu64 << 4) | (0x40u64 << 14) | (0x1Fu64 << 24) | (0x20u64 << 34)
+            } else {
+                wms | (wmt << 2)
+            };
+
+            let before_fc = vk.telemetry().rt_fast_copies;
+            for b in [&mut sw, &mut vk] {
+                b.write_internal_reg(gs_reg::FRAME_1, 16u64 | (2u64 << 16));
+                b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+                b.write_internal_reg(gs_reg::TEXA, texa);
+                b.write_internal_reg(gs_reg::TEX1_1, tex1);
+                b.write_internal_reg(gs_reg::CLAMP_1, clamp_reg);
+                b.write_internal_reg(gs_reg::TEX0_1, tex0);
+                b.write_internal_reg(gs_reg::PRIM, 0x0116);
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+                b.write_internal_reg(gs_reg::UV, (v0_fp << 16) | u0_fp);
+                b.write_internal_reg(gs_reg::XYZ2, 0);
+                b.write_internal_reg(gs_reg::UV, (v1_fp << 16) | u1_fp);
+                b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (32u64 << 4));
+            }
+            if vk.telemetry().rt_fast_copies > before_fc {
+                fast_copy_cases += 1;
+            }
+
+            let sw_px = sw
+                .readout_surface_rgba8(16 * BLOCKS_PER_PAGE, 2, PixelFormat::Psmct32, 32, 32)
+                .expect("sw sweep");
+            let vk_px = vk
+                .readout_surface_rgba8(16 * BLOCKS_PER_PAGE, 2, PixelFormat::Psmct32, 32, 32)
+                .expect("vk sweep");
+            assert_eq!(
+                vk_px, sw_px,
+                "randomized UV sweep case {case_idx} failed (ct24={is_ct24}, bilinear={bilinear}, wms={wms}, wmt={wmt}, uv=({u0_fp}..{u1_fp}, {v0_fp}..{v1_fp}))"
+            );
+        }
+        assert!(
+            fast_copy_cases >= 5,
+            "expected randomized UV sweep to exercise >= 5 GPU fast-copy cases (got {fast_copy_cases})"
         );
     }
 }

@@ -304,6 +304,9 @@ pub struct TexDrawState {
     pub sprite_q_bits: u32,
     /// Opaque backend texture-chain binding slot within the current batch.
     pub tex_binding_id: u32,
+    /// When `Some(texa)`, the textured fragment shader expands raw `PSMCT32` RT alpha with
+    /// `PSMCT24` `TEXA` (`TA0` + `AEM`) per texel before bilinear/trilinear filtering.
+    pub psmct24_texa_expand: Option<TexAReg>,
 }
 
 /// Aliased GPU channel-shuffle mode sampling a 32-bit `ColorTarget` directly in `gs_shuffle.wgsl`.
@@ -392,6 +395,8 @@ pub struct KickOptions {
     pub dual_src_blend_cap: bool,
     pub blend_accuracy: BlendAccuracy,
     pub shuffle: Option<ShuffleDrawState>,
+    /// When `Some(texa)`, apply `PSMCT24` `TEXA` (`TA0` + `AEM`) inside `gs_tex.wgsl` per texel.
+    pub psmct24_texa_expand: Option<TexAReg>,
 }
 
 impl Default for KickOptions {
@@ -402,6 +407,7 @@ impl Default for KickOptions {
             dual_src_blend_cap: false,
             blend_accuracy: BlendAccuracy::DualSrcFast,
             shuffle: None,
+            psmct24_texa_expand: None,
         }
     }
 }
@@ -1043,6 +1049,7 @@ impl GsGeometryAssembler {
                     is_sprite_stq,
                     sprite_q_bits,
                     tex_binding_id: opts.tex_binding_id,
+                    psmct24_texa_expand: opts.psmct24_texa_expand,
                 })
             }
         };

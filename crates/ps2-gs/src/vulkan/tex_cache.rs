@@ -253,32 +253,59 @@ impl VramPageTable {
         ok
     }
 
-    /// Return `true` iff `ColorTarget(fbp)` holds authoritative `PSMCT32` pixels for every page in
-    /// `mask`: zero `cpu_dirty` pages, at least one GPU-dirty page owned by `fbp`, and every page
-    /// in `mask` is either coherent with `ColorTarget(fbp)` (`coherent_fbp == fbp` with `PSMCT32`)
-    /// or virgin zero-initialized VRAM (`!gpu_dirty && write_epoch == 0`).
-    pub fn all_pages_gpu_owned_or_virgin_by(&self, mask: PageMask, fbp: u32) -> bool {
+    /// Return `true` iff every page in `mask` is virgin zero-initialized VRAM
+    /// (`!cpu_dirty && !gpu_dirty && write_epoch == 0`).
+    pub fn all_pages_virgin(&self, mask: PageMask) -> bool {
+        if mask.is_empty() {
+            return true;
+        }
+        if mask.intersects(self.cpu_dirty_mask) || mask.intersects(self.gpu_dirty_mask) {
+            return false;
+        }
+        let mut ok = true;
+        mask.for_each_page(|p| {
+            if self.pages[p].write_epoch != 0 {
+                ok = false;
+            }
+        });
+        ok
+    }
+
+    /// Return `true` iff `ColorTarget(fbp)` holds authoritative pixels compatible with `tex_fmt`
+    /// (`Psmct32` requires `active_psm == Psmct32`; `Psmct24` accepts `Psmct32 | Psmct24`) for
+    /// every page in `mask`: zero `cpu_dirty` pages, and every page is either coherent with `fbp`
+    /// (with compatible `active_psm`) or virgin zero-initialized VRAM (`!gpu_dirty && write_epoch == 0`).
+    pub fn pages_coherent_or_virgin_for_rt(
+        &self,
+        mask: PageMask,
+        fbp: u32,
+        tex_fmt: PixelFormat,
+    ) -> bool {
         if mask.is_empty() || mask.intersects(self.cpu_dirty_mask) {
             return false;
         }
         let owner = fbp as u16;
+        let psm_ok = |active: Option<PixelFormat>| -> bool {
+            match tex_fmt {
+                PixelFormat::Psmct32 => active == Some(PixelFormat::Psmct32),
+                PixelFormat::Psmct24 => {
+                    matches!(active, Some(PixelFormat::Psmct32 | PixelFormat::Psmct24))
+                }
+                _ => false,
+            }
+        };
         let mut ok = true;
-        let mut any_owned = false;
         mask.for_each_page(|p| {
             let st = self.pages[p];
             if st.gpu_dirty {
-                if st.owner_fbp == owner && st.active_psm == Some(PixelFormat::Psmct32) {
-                    any_owned = true;
-                } else {
+                if st.owner_fbp != owner || !psm_ok(st.active_psm) {
                     ok = false;
                 }
-            } else if st.write_epoch != 0
-                && (st.coherent_fbp != owner || st.active_psm != Some(PixelFormat::Psmct32))
-            {
+            } else if st.write_epoch != 0 && (st.coherent_fbp != owner || !psm_ok(st.active_psm)) {
                 ok = false;
             }
         });
-        ok && any_owned
+        ok
     }
 }
 
@@ -399,8 +426,10 @@ pub struct CachedTexture {
     pub byte_size: u64,
     pub page_mask: PageMask,
     pub epoch_digest: u64,
-    /// `0` for CPU eDRAM-decoded textures; `ColorTarget::write_gen` (`>= 1`) for GPU RT fast copies.
+    /// `0` for CPU eDRAM-decoded textures; primary `ColorTarget::write_gen` (`>= 1`) for GPU RT fast copies.
     pub rt_write_gen: u64,
+    /// `0` when no sibling RT contributed to this GPU RT copy; otherwise sibling `ColorTarget::write_gen`.
+    pub sibling_write_gen: u64,
     pub max_alpha: u8,
     pub lru_tick: u64,
     /// True once at least one transfer transitioned `image` into `SHADER_READ_ONLY_OPTIMAL`.
@@ -505,6 +534,7 @@ impl CachedTexture {
             page_mask,
             epoch_digest,
             rt_write_gen: 0,
+            sibling_write_gen: 0,
             max_alpha: 0xFF,
             lru_tick,
             initialized: false,
@@ -537,13 +567,40 @@ struct PendingTexUpload {
     was_initialized: bool,
 }
 
-/// Queued zero-readback `PSMCT32` Tex-in-RT GPU image copy to execute before render passes.
+/// One rectangular GPU image-to-image copy sub-region inside a [`PendingRtCopy`].
+#[derive(Copy, Clone, Debug, Default)]
+pub struct RtCopyRect {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Complete fixed-size (zero-allocation) GPU RT fast-copy specification covering a primary RT
+/// (up to 2 regions: main body + right-upper page wrap) and an optional adjacent sibling RT
+/// (up to 3 regions: right-lower, bottom strip, and bottom-right corner at `(0, 32)`).
+#[derive(Copy, Clone, Debug)]
+pub struct RtCopySpec {
+    pub primary_image: vk::Image,
+    pub primary_write_gen: u64,
+    pub primary_rects: [RtCopyRect; 2],
+    pub primary_count: u8,
+    pub sibling_image: Option<vk::Image>,
+    pub sibling_write_gen: u64,
+    pub sibling_rects: [RtCopyRect; 3],
+    pub sibling_count: u8,
+    /// True when overflow strips target virgin zero-initialized pages so `dst_image` must be
+    /// zero-cleared before copying primary regions.
+    pub clear_zero_first: bool,
+}
+
+/// Queued zero-readback `PSMCT32`/`PSMCT24` Tex-in-RT GPU image copy to execute before render passes.
 #[derive(Copy, Clone, Debug)]
 struct PendingRtCopy {
-    src_image: vk::Image,
+    spec: RtCopySpec,
     dst_image: vk::Image,
-    width: u32,
-    height: u32,
     was_initialized: bool,
 }
 
@@ -841,6 +898,7 @@ impl GsTextureCache {
             level_mask,
             epoch_digest,
             0,
+            0,
             tick,
             phase_id,
             submit_epoch,
@@ -871,28 +929,31 @@ impl GsTextureCache {
         Ok((view, max_alpha))
     }
 
-    /// Fetch or schedule a zero-readback `vkCmdCopyImage` Tex-in-RT copy (`PSMCT32` ONLY),
-    /// keyed by BOTH `rt_write_gen` (`>= 1`) and `epoch_digest` so any subsequent RT write forces
-    /// a fresh copy.
+    /// Fetch or schedule a zero-readback `vkCmdCopyImage` Tex-in-RT copy (`PSMCT32` raw storage,
+    /// shared by both `PSMCT32` and shader-expanded `PSMCT24`), keyed by `primary_write_gen`,
+    /// `sibling_write_gen`, and `epoch_digest` so any subsequent write to either RT forces a
+    /// fresh GPU copy.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_from_rt_copy(
         &mut self,
         ctx: &mut VulkanContext,
-        src_rt_image: vk::Image,
+        spec: RtCopySpec,
         key: TexCacheKey,
         level_mask: PageMask,
         epoch_digest: u64,
-        rt_write_gen: u64,
         phase_id: u64,
         submit_epoch: u64,
     ) -> Result<(vk::ImageView, u8), VulkanGsError> {
         debug_assert_eq!(key.psm, PixelFormat::Psmct32);
-        debug_assert!(rt_write_gen >= 1);
+        debug_assert!(spec.primary_write_gen >= 1);
+        debug_assert!(spec.primary_count >= 1 && usize::from(spec.primary_count) <= 2);
+        debug_assert!(usize::from(spec.sibling_count) <= 3);
         self.lru_clock = self.lru_clock.wrapping_add(1).max(1);
         let tick = self.lru_clock;
 
         if let Some(entry) = self.entries.get_mut(&key) {
-            if entry.rt_write_gen == rt_write_gen
+            if entry.rt_write_gen == spec.primary_write_gen
+                && entry.sibling_write_gen == spec.sibling_write_gen
                 && entry.page_mask == level_mask
                 && entry.epoch_digest == epoch_digest
             {
@@ -913,7 +974,8 @@ impl GsTextureCache {
             key,
             level_mask,
             epoch_digest,
-            rt_write_gen,
+            spec.primary_write_gen,
+            spec.sibling_write_gen,
             tick,
             phase_id,
             submit_epoch,
@@ -924,10 +986,8 @@ impl GsTextureCache {
         }
 
         self.pending_rt_copies.push(PendingRtCopy {
-            src_image: src_rt_image,
+            spec,
             dst_image,
-            width: key.width,
-            height: key.height,
             was_initialized,
         });
         Ok((view, 0xFF))
@@ -941,6 +1001,7 @@ impl GsTextureCache {
         level_mask: PageMask,
         epoch_digest: u64,
         rt_write_gen: u64,
+        sibling_write_gen: u64,
         tick: u64,
         phase_id: u64,
         submit_epoch: u64,
@@ -954,6 +1015,7 @@ impl GsTextureCache {
                 existing.page_mask = level_mask;
                 existing.epoch_digest = epoch_digest;
                 existing.rt_write_gen = rt_write_gen;
+                existing.sibling_write_gen = sibling_write_gen;
                 existing.lru_tick = tick;
                 existing.initialized = true;
                 existing.pinned_phase = phase_id;
@@ -981,6 +1043,7 @@ impl GsTextureCache {
             submit_epoch,
         )?;
         tex.rt_write_gen = rt_write_gen;
+        tex.sibling_write_gen = sibling_write_gen;
         tex.initialized = true;
         let image = tex.image;
         let view = tex.view;
@@ -1179,10 +1242,13 @@ impl GsTextureCache {
                     vk::PipelineStageFlags::TOP_OF_PIPE,
                 )
             };
+            let spec = copy.spec;
+            let distinct_sibling = spec.sibling_image.filter(|&sib| sib != spec.primary_image);
+
             cmd_image_barrier(
                 device,
                 cmd,
-                copy.src_image,
+                spec.primary_image,
                 vk::ImageAspectFlags::COLOR,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -1191,6 +1257,20 @@ impl GsTextureCache {
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                 vk::PipelineStageFlags::TRANSFER,
             );
+            if let Some(sib_img) = distinct_sibling {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    sib_img,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+            }
             cmd_image_barrier(
                 device,
                 cmd,
@@ -1203,30 +1283,103 @@ impl GsTextureCache {
                 src_stage,
                 vk::PipelineStageFlags::TRANSFER,
             );
-            let region = vk::ImageCopy::default()
-                .src_subresource(color_subresource_layers())
-                .dst_subresource(color_subresource_layers())
-                .extent(vk::Extent3D {
-                    width: copy.width,
-                    height: copy.height,
-                    depth: 1,
-                });
-            // SAFETY: `src_image` is a distinct `ColorTarget` in `TRANSFER_SRC_OPTIMAL` and
-            // `dst_image` is a distinct Source Pool image in `TRANSFER_DST_OPTIMAL` of at least `width x height`.
-            unsafe {
-                device.cmd_copy_image(
+
+            if spec.clear_zero_first {
+                let clear = vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 0.0],
+                };
+                let range = color_subresource_range();
+                // SAFETY: `copy.dst_image` is in `TRANSFER_DST_OPTIMAL` with `TRANSFER_DST` usage.
+                unsafe {
+                    device.cmd_clear_color_image(
+                        cmd,
+                        copy.dst_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &clear,
+                        &[range],
+                    );
+                }
+                // Order the clear strictly before subsequent `cmd_copy_image` writes (no WAW hazard).
+                cmd_image_barrier(
+                    device,
                     cmd,
-                    copy.src_image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     copy.dst_image,
+                    vk::ImageAspectFlags::COLOR,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
                 );
             }
+
+            let to_vk_copy = |r: RtCopyRect| -> vk::ImageCopy {
+                vk::ImageCopy::default()
+                    .src_subresource(color_subresource_layers())
+                    .src_offset(vk::Offset3D {
+                        x: r.src_x as i32,
+                        y: r.src_y as i32,
+                        z: 0,
+                    })
+                    .dst_subresource(color_subresource_layers())
+                    .dst_offset(vk::Offset3D {
+                        x: r.dst_x as i32,
+                        y: r.dst_y as i32,
+                        z: 0,
+                    })
+                    .extent(vk::Extent3D {
+                        width: r.width,
+                        height: r.height,
+                        depth: 1,
+                    })
+            };
+
+            let p_count = usize::from(spec.primary_count).min(spec.primary_rects.len());
+            if p_count > 0 {
+                let mut vk_regions = [vk::ImageCopy::default(); 2];
+                for i in 0..p_count {
+                    vk_regions[i] = to_vk_copy(spec.primary_rects[i]);
+                }
+                // SAFETY: `primary_image` is in `TRANSFER_SRC_OPTIMAL`, `dst_image` is a distinct
+                // Source Pool image in `TRANSFER_DST_OPTIMAL`, and every region was bounds-checked.
+                unsafe {
+                    device.cmd_copy_image(
+                        cmd,
+                        spec.primary_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        copy.dst_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk_regions[..p_count],
+                    );
+                }
+            }
+
+            let s_count = usize::from(spec.sibling_count).min(spec.sibling_rects.len());
+            if let (Some(sib_img), true) = (spec.sibling_image, s_count > 0) {
+                let mut vk_regions = [vk::ImageCopy::default(); 3];
+                for i in 0..s_count {
+                    vk_regions[i] = to_vk_copy(spec.sibling_rects[i]);
+                }
+                // SAFETY: `sib_img` is in `TRANSFER_SRC_OPTIMAL`, `dst_image` is distinct in
+                // `TRANSFER_DST_OPTIMAL`, and all sibling regions (including bottom-right `(0, 32)`)
+                // were bounds-checked against `sibling.width x sibling.height`.
+                unsafe {
+                    device.cmd_copy_image(
+                        cmd,
+                        sib_img,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        copy.dst_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk_regions[..s_count],
+                    );
+                }
+            }
+
             cmd_image_barrier(
                 device,
                 cmd,
-                copy.src_image,
+                spec.primary_image,
                 vk::ImageAspectFlags::COLOR,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
@@ -1235,6 +1388,21 @@ impl GsTextureCache {
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             );
+            if let Some(sib_img) = distinct_sibling {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    sib_img,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                );
+            }
             cmd_image_barrier(
                 device,
                 cmd,
