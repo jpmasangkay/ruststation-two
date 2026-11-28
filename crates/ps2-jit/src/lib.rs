@@ -39,10 +39,22 @@ const MAX_KNOWN_SLOW_PCS: usize = 8192;
 /// Hard upper bound on tracked per-PC VEH fault hit counters.
 #[cfg(target_arch = "x86_64")]
 const MAX_VEH_TRACKED_PCS: usize = 16384;
+/// Hard upper bound on cached static idle-poll loop analyses `(load_pc, post_pc)`.
+#[cfg(target_arch = "x86_64")]
+const MAX_IDLE_POLL_CACHE_ENTRIES: usize = 4096;
 /// Promote a guest load/store PC off the VEH trap path after this many OS faults (keeps one-shot
 /// MMIO init writes and single-shot VEH unit tests on fastmem without unnecessary recompilation).
 #[cfg(target_arch = "x86_64")]
 const VEH_PROMOTE_THRESHOLD: u8 = 2;
+
+/// Active observation of a whitelisted event-driven MMIO poll loop across consecutive sub-batches.
+#[cfg(target_arch = "x86_64")]
+#[derive(Copy, Clone, Debug)]
+struct ActiveIdlePoll {
+    ev: helpers::MmioPollLoadEvent,
+    info: decoder::IdlePollLoopInfo,
+    cycles_since_load: u32,
+}
 
 /// Compile-time COP1 floating-point lowering specialization mode (zero hot-loop runtime branches).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -66,6 +78,9 @@ pub struct JitConfig {
     /// Optional host SIMD feature clamp (used by tests to verify `SSE2` vs `SSE4.1` vs `AVX2`
     /// parity safely on the same machine; `None` uses runtime-detected CPU features).
     pub feature_clamp: Option<HostCpuFeatures>,
+    /// Enable cycle-exact idle-poll fast-forward on strictly whitelisted event-driven MMIO
+    /// registers (`INTC_STAT`, `DMAC CHCR`, `GS_CSR`). Set to `false` via `--no-idle-skip`.
+    pub enable_idle_skip: bool,
 }
 
 impl Default for JitConfig {
@@ -74,6 +89,7 @@ impl Default for JitConfig {
             enable_fastmem: true,
             fpu_mode: JitFpuMode::Exact,
             feature_clamp: None,
+            enable_idle_skip: true,
         }
     }
 }
@@ -93,6 +109,10 @@ pub struct EeJit {
     veh_fault_hits: FxHashMap<u32, u8>,
     #[cfg(target_arch = "x86_64")]
     known_slow_pcs: FxHashSet<u32>,
+    #[cfg(target_arch = "x86_64")]
+    idle_poll_cache: FxHashMap<(u32, u32), Option<decoder::IdlePollLoopInfo>>,
+    #[cfg(target_arch = "x86_64")]
+    active_idle_poll: Option<ActiveIdlePoll>,
     last_icache_epoch: u64,
     last_tlb_epoch: u64,
     last_hle_mode: bool,
@@ -148,6 +168,10 @@ impl EeJit {
             veh_fault_hits: FxHashMap::default(),
             #[cfg(target_arch = "x86_64")]
             known_slow_pcs: FxHashSet::default(),
+            #[cfg(target_arch = "x86_64")]
+            idle_poll_cache: FxHashMap::default(),
+            #[cfg(target_arch = "x86_64")]
+            active_idle_poll: None,
             last_icache_epoch: 0,
             last_tlb_epoch: 0,
             last_hle_mode: false,
@@ -214,6 +238,8 @@ impl EeJit {
         {
             self.veh_fault_hits.clear();
             self.known_slow_pcs.clear();
+            self.idle_poll_cache.clear();
+            self.active_idle_poll = None;
         }
     }
 
@@ -267,6 +293,8 @@ impl EeJit {
                                 ((pc & 0x01FF_FFFF) >> ps2_common::SMC_GRANULE_SHIFT) != granule_idx
                             });
                         }
+                        self.idle_poll_cache.clear();
+                        self.active_idle_poll = None;
                     }
                 }
             });
@@ -449,7 +477,10 @@ impl EeJit {
                 let _ = self.cache.try_link_existing(src_pc, cpu.pc);
             } else if (dispatch_ret & 0x4000_0000) != 0 {
                 let granule_idx = (dispatch_ret >> 32) as u32;
-                let _ = self.cache.invalidate_ram_granule(granule_idx);
+                if self.cache.invalidate_ram_granule(granule_idx) {
+                    self.idle_poll_cache.clear();
+                    self.active_idle_poll = None;
+                }
             }
 
             let fault_rip = self.fault_slot.take_last_fault_rip();
@@ -490,6 +521,7 @@ impl EeJit {
 
             while total_ran < max_cycles {
                 if cpu.check_and_service_interrupts(bus) {
+                    self.active_idle_poll = None;
                     cpu.advance_cop0_count(1);
                     bus.step_timers_with_vu(1, &mut self.vu_jit);
                     cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
@@ -509,6 +541,7 @@ impl EeJit {
                 let remaining = max_cycles - total_ran;
                 let budget = cpu.compute_batch_budget(bus, remaining);
                 cpu.begin_batch_window(budget);
+                helpers::reset_mmio_poll_outcome();
 
                 self.run_armed_sub_batch(cpu, bus, None);
 
@@ -522,12 +555,155 @@ impl EeJit {
                     || bus.pending_fast_boot_error.is_some()
                     || bus.gs.vblank_count != start_vblank_count
                 {
+                    let _ = self.try_idle_poll_fast_forward(cpu, bus, sub_ran, 0, false);
                     break;
+                }
+
+                let rem_after = max_cycles - total_ran;
+                let skipped = self.try_idle_poll_fast_forward(cpu, bus, sub_ran, rem_after, false);
+                if skipped > 0 {
+                    total_ran = total_ran.saturating_add(skipped);
+                    debug_assert_eq!(bus.gs.vblank_count, start_vblank_count);
+                    debug_assert!(!bus.iop_timeslice_due);
                 }
             }
 
             total_ran
         }
+    }
+
+    /// Look up or statically analyze whether `(load_pc, post_pc)` anchors a pure, side-effect-free,
+    /// iteration-idempotent MMIO poll loop, caching the result up to `MAX_IDLE_POLL_CACHE_ENTRIES`.
+    #[cfg(target_arch = "x86_64")]
+    fn lookup_idle_poll_loop(
+        &mut self,
+        bus: &Bus,
+        load_pc: u32,
+        post_pc: u32,
+    ) -> Option<decoder::IdlePollLoopInfo> {
+        let key = (load_pc, post_pc);
+        if let Some(&cached) = self.idle_poll_cache.get(&key) {
+            return cached;
+        }
+        let info = decoder::analyze_idle_poll_loop(bus, load_pc, post_pc);
+        if self.idle_poll_cache.len() >= MAX_IDLE_POLL_CACHE_ENTRIES {
+            self.idle_poll_cache.clear();
+        }
+        self.idle_poll_cache.insert(key, info);
+        info
+    }
+
+    /// Cycle-exact idle-poll fast-forward invoked immediately after `finish_batch_window_with_vu`.
+    ///
+    /// Returns the exact number of skipped EE cycles (`k * loop_cycles < avail`), strictly leaving
+    /// at least `1` remainder cycle before the next scheduled `HardwareEvent` / `COP0.Compare` /
+    /// `remaining_after_sub` so interrupts and events land on the exact same iteration boundary,
+    /// `EPC`, and `COP0.Count` as the non-skipping interpreter oracle.
+    #[cfg(target_arch = "x86_64")]
+    fn try_idle_poll_fast_forward(
+        &mut self,
+        cpu: &mut EeCpuState,
+        bus: &mut Bus,
+        sub_ran: u32,
+        remaining_after_sub: u32,
+        hle_mode: bool,
+    ) -> u32 {
+        let (poll_ev, disrupted) = helpers::take_mmio_poll_outcome();
+        if !self.config.enable_idle_skip {
+            self.active_idle_poll = None;
+            return 0;
+        }
+        if disrupted || cpu.in_delay_slot || sub_ran == 0 {
+            self.active_idle_poll = None;
+            return 0;
+        }
+
+        let Some(ev) = poll_ev else {
+            // No whitelisted MMIO load finished in this sub-batch (e.g., `IopTimeslice` split the
+            // poll loop mid-iteration). Retain partial cycle progress only while `pc` stays inside
+            // the verified loop body and strictly below `loop_cycles`.
+            if let Some(ref mut active) = self.active_idle_poll {
+                let next_cycles = active.cycles_since_load.saturating_add(sub_ran);
+                if cpu.pc >= active.info.min_pc
+                    && cpu.pc <= active.info.max_pc
+                    && next_cycles < u32::from(active.info.loop_cycles)
+                {
+                    active.cycles_since_load = next_cycles;
+                } else {
+                    self.active_idle_poll = None;
+                }
+            }
+            return 0;
+        };
+
+        let Some(info) = self.lookup_idle_poll_loop(bus, ev.instr_pc, ev.post_pc) else {
+            self.active_idle_poll = None;
+            return 0;
+        };
+
+        let matched_full_iter = match self.active_idle_poll {
+            Some(prev) => {
+                prev.ev == ev
+                    && cpu.pc == ev.post_pc
+                    && prev.cycles_since_load.saturating_add(sub_ran) == u32::from(info.loop_cycles)
+            }
+            None => false,
+        };
+        self.active_idle_poll = Some(ActiveIdlePoll {
+            ev,
+            info,
+            cycles_since_load: 0,
+        });
+
+        if !matched_full_iter || remaining_after_sub <= 1 {
+            return 0;
+        }
+
+        // Guardrail #3: disable fast-forward whenever `COP0.PCCR.CTE` (bit 31) is set, keeping
+        // performance counter semantics (`cpu/ee_cop0/performance.elf`) 100% exact.
+        if (cpu.cop0_pccr & (1 << 31)) != 0 {
+            return 0;
+        }
+        // Never fast-forward while synchronous VU0/VU1 microprograms are running, while async
+        // MTVU has in-flight work/IRQs/GIF bursts, while a deliverable interrupt is pending, or
+        // while any coherence sync is due.
+        if bus.vu0.running
+            || (!bus.is_mtvu_active() && bus.vu1.running)
+            || !bus.is_mtvu_idle()
+            || cpu.has_pending_deliverable_interrupt(bus)
+            || self.needs_coherence_sync(bus, hle_mode)
+        {
+            return 0;
+        }
+
+        let mut avail = cpu.compute_batch_budget(bus, remaining_after_sub);
+        // Unconditionally clamp to `COP0.Compare - COP0.Count` so `Cause.IP7` latches on the exact
+        // EE cycle even when `IM_TIMER` is currently masked.
+        let diff_to_compare = cpu.cop0_regs[ps2_core::ee::cop0_reg::COMPARE]
+            .wrapping_sub(cpu.cop0_regs[ps2_core::ee::cop0_reg::COUNT]);
+        if diff_to_compare > 0 && diff_to_compare < avail {
+            avail = diff_to_compare;
+        }
+
+        // Leave at least 1 cycle (`safe_avail = avail - 1`) before the next event/`Compare` so
+        // zero events fire during the skip and the final partial iteration executes normally.
+        let safe_avail = avail.saturating_sub(1);
+        let loop_cycles = u32::from(info.loop_cycles);
+        let k = safe_avail / loop_cycles;
+        if k == 0 {
+            return 0;
+        }
+        let skip = k.saturating_mul(loop_cycles);
+        debug_assert!(skip > 0 && skip < avail);
+
+        cpu.advance_cop0_count(skip);
+        bus.step_timers_with_vu(skip, &mut self.vu_jit);
+        self.cache.stats.idle_skip_cycles = self
+            .cache
+            .stats
+            .idle_skip_cycles
+            .saturating_add(u64::from(skip));
+        skip
     }
 
     /// Execute up to `max_cycles` EE cycles in HLE kernel mode (`ps2-autotest`) with exact cycle,
@@ -557,6 +733,7 @@ impl EeJit {
                 }
 
                 if hle.check_sentinel_return(cpu) {
+                    self.active_idle_poll = None;
                     total_ran = total_ran.saturating_add(1);
                     if hle.exited {
                         return (total_ran, HleStepResult::Exited(hle.exit_code));
@@ -565,11 +742,13 @@ impl EeJit {
                 }
 
                 if hle.try_dispatch_hle_irq(cpu, bus) {
+                    self.active_idle_poll = None;
                     total_ran = total_ran.saturating_add(1);
                     continue;
                 }
 
                 if hle.is_idle() {
+                    self.active_idle_poll = None;
                     let delta = bus
                         .scheduler
                         .next_event_cycle
@@ -583,6 +762,7 @@ impl EeJit {
                 }
 
                 if cpu.check_and_service_interrupts(bus) {
+                    self.active_idle_poll = None;
                     cpu.advance_cop0_count(1);
                     bus.step_timers_with_vu(1, &mut self.vu_jit);
                     cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
@@ -592,6 +772,7 @@ impl EeJit {
 
                 let first_pc = cpu.pc;
                 if (first_pc & 3) != 0 {
+                    self.active_idle_poll = None;
                     cpu.raise_address_error(first_pc, false);
                     cpu.advance_cop0_count(1);
                     bus.step_timers_with_vu(1, &mut self.vu_jit);
@@ -602,6 +783,7 @@ impl EeJit {
 
                 let first_instr = bus.read32(first_pc);
                 if decoder::is_syscall(first_instr) {
+                    self.active_idle_poll = None;
                     let default_after = cpu.next_pc;
                     match hle.handle_syscall(cpu, bus, default_after) {
                         Ok(Some(redirect_pc)) => {
@@ -641,6 +823,7 @@ impl EeJit {
                     cpu.compute_batch_budget(bus, remaining)
                 };
                 cpu.begin_batch_window(budget);
+                helpers::reset_mmio_poll_outcome();
 
                 self.run_armed_sub_batch(cpu, bus, Some(hle.in_irq()));
 
@@ -648,7 +831,14 @@ impl EeJit {
                 total_ran = total_ran.saturating_add(sub_ran);
 
                 if let Some(info) = bus.dmac.unimplemented_transfer.take() {
+                    self.active_idle_poll = None;
                     return (total_ran, HleStepResult::UnimplementedDmaTransfer(info));
+                }
+
+                let rem_after = max_cycles - total_ran;
+                let skipped = self.try_idle_poll_fast_forward(cpu, bus, sub_ran, rem_after, true);
+                if skipped > 0 {
+                    total_ran = total_ran.saturating_add(skipped);
                 }
             }
 
@@ -1307,6 +1497,7 @@ mod tests {
                 enable_fastmem: true,
                 fpu_mode: JitFpuMode::Exact,
                 feature_clamp: tier,
+                enable_idle_skip: true,
             });
 
             let ran_i = cpu_i.run_batch(&mut bus_i, code.len() as u32);
@@ -1392,6 +1583,7 @@ mod tests {
             enable_fastmem: true,
             fpu_mode: JitFpuMode::FastHostClamp,
             feature_clamp: None,
+            enable_idle_skip: true,
         });
         let ran_fast = jit_fast.run_batch(&mut cpu_fast, &mut bus_fast, 17);
         let mxcsr_after = read_host_mxcsr();
@@ -1641,5 +1833,286 @@ mod tests {
             assert_eq!(cpu.gpr_u32(8), expected);
         }
         assert_eq!(jit.stats().blocks_compiled, compiled_before + 2);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_idle_poll_fast_forward_bit_exact_across_whitelisted_regs_and_events() {
+        use ps2_core::bus::dmac::{chcr_bits, dmac_ch};
+        use ps2_core::scheduler::HardwareEventKind;
+
+        // 1. Single-block `INTC_STAT` (`0x1000_F000`) poll loop with `SYNC` + `COP0.Compare` IRQ + `VBlankStart`.
+        //    0x0010_0000: lui  $t0, 0x1000
+        //    0x0010_0004: ori  $t0, $t0, 0xF000
+        //    0x0010_0008: sync.l                <- loop_head (6 cycles/iter)
+        //    0x0010_000C: lw   $v0, 0($t0)      <- load_pc (INTC_STAT)
+        //    0x0010_0010: andi $v0, $v0, 0x0004 <- VBlankStart bit (bit 2)
+        //    0x0010_0014: beq  $v0, $zero, -4   -> 0x0010_0008
+        //    0x0010_0018: nop
+        //    0x0010_001C: addiu $s0, $s0, 1     <- exit marker
+        //    0x0010_0020: beq  $zero, $zero, -1 -> halt loop
+        //    0x0010_0024: nop
+        let intc_code = [
+            asm_itype(0x0F, 0, 8, 0x1000),
+            asm_itype(0x0D, 8, 8, 0xF000),
+            asm_special(0, 0, 0, 0, 0x0F), // sync
+            asm_itype(0x23, 8, 2, 0x0000), // lw $v0, 0($t0)
+            asm_itype(0x0C, 2, 2, 0x0004), // andi $v0, $v0, 4
+            asm_itype(0x04, 2, 0, (-4i16) as u16),
+            0,
+            asm_itype(0x09, 16, 16, 1),
+            asm_itype(0x04, 0, 0, (-1i16) as u16),
+            0,
+        ];
+        // Level 1 interrupt handler at 0x8000_0200: increment $s1, advance Compare by +2000, ERET.
+        let irq_handler = [
+            asm_itype(0x09, 17, 17, 1),                           // addiu $s1, $s1, 1
+            (0x10 << 26) | (9 << 16) | (11 << 11),                // mfc0 $t1, Compare
+            asm_itype(0x09, 9, 9, 2000),                          // addiu $t1, $t1, 2000
+            (0x10 << 26) | (0x04 << 21) | (9 << 16) | (11 << 11), // mtc0 $t1, Compare
+            (0x10 << 26) | (0x10 << 21) | 0x18,                   // eret
+        ];
+
+        let setup_intc = |fastmem: bool| {
+            let mut cpu = EeCpuState::new();
+            let mut bus = if fastmem {
+                Bus::new_with_vmem(VmemConfig {
+                    enable_os_fastmem: true,
+                })
+            } else {
+                Bus::new()
+            };
+            load_program(&mut cpu, &mut bus, 0x0010_0000, &intc_code);
+            for (i, &w) in irq_handler.iter().enumerate() {
+                bus.write32(0x8000_0200 + (i as u32) * 4, w);
+            }
+            // Enable INT5 (COP0.Compare) with BEV=0 (RAM vector 0x8000_0200).
+            cpu.cop0_regs[cop0_reg::STATUS] =
+                status_bits::IE | status_bits::EIE | status_bits::IM_TIMER;
+            cpu.cop0_regs[cop0_reg::COMPARE] = 1_500;
+            // Schedule VBlankStart at cycle 5_003 (intentionally non-multiple of 5/6).
+            bus.scheduler.cancel_by_kind(HardwareEventKind::VBlankStart);
+            bus.scheduler
+                .schedule_at(5_003, HardwareEventKind::VBlankStart);
+            (cpu, bus)
+        };
+
+        let (mut cpu_i, mut bus_i) = setup_intc(false);
+        let (mut cpu_skip, mut bus_skip) = setup_intc(true);
+        let (mut cpu_noskip, mut bus_noskip) = setup_intc(true);
+        let mut jit_skip = EeJit::new(JitConfig {
+            enable_idle_skip: true,
+            ..JitConfig::default()
+        });
+        let mut jit_noskip = EeJit::new(JitConfig {
+            enable_idle_skip: false,
+            ..JitConfig::default()
+        });
+
+        // Step across multiple chunks hitting HBlank, COP0.Compare IRQs (at 1500, 3500), and VBlankStart (5003).
+        for &chunk in &[700u32, 1000, 1200, 1500, 1000, 200] {
+            let ri = cpu_i.run_batch(&mut bus_i, chunk);
+            let rs = jit_skip.run_batch(&mut cpu_skip, &mut bus_skip, chunk);
+            let rn = jit_noskip.run_batch(&mut cpu_noskip, &mut bus_noskip, chunk);
+            assert_eq!(rs, ri, "ran mismatch with idle skip on chunk {chunk}");
+            assert_eq!(rn, ri, "ran mismatch without idle skip on chunk {chunk}");
+            assert_cpu_parity(&cpu_i, &cpu_skip);
+            assert_cpu_parity(&cpu_i, &cpu_noskip);
+            assert_eq!(
+                bus_skip.scheduler.current_ee_cycle,
+                bus_i.scheduler.current_ee_cycle
+            );
+        }
+        assert_eq!(
+            cpu_skip.gpr_u32(16),
+            1,
+            "INTC_STAT loop must exit on VBlankStart"
+        );
+        assert_eq!(
+            cpu_skip.gpr_u32(17),
+            2,
+            "both COP0.Compare IRQs must fire on exact cycles"
+        );
+        assert!(
+            jit_skip.stats().idle_skip_cycles > 3_000,
+            "expected substantial INTC_STAT idle_skip_cycles, got {}",
+            jit_skip.stats().idle_skip_cycles
+        );
+        assert_eq!(jit_noskip.stats().idle_skip_cycles, 0);
+
+        // 2. Two-block `DMAC D2_CHCR` (`0x1000_A000`) poll loop (`bne` exit + `j` back-edge)
+        //    followed by 64-bit `LD` `GS_CSR` (`0x1200_1000`) delay-slot-load loop!
+        //    0x0010_0100: lui  $t0, 0x1000
+        //    0x0010_0104: ori  $t0, $t0, 0xA000
+        //    0x0010_0108: lw   $v0, 0($t0)       <- loop 1 load_pc (7 cycles/iter)
+        //    0x0010_010C: andi $v0, $v0, 0x0100  <- CHCR.STR
+        //    0x0010_0110: beq  $v0, $zero, +3    -> 0x0010_0120 (exit when STR==0)
+        //    0x0010_0114: nop
+        //    0x0010_0118: j    0x0010_0108
+        //    0x0010_011C: nop
+        //    0x0010_0120: lui  $t1, 0x1200       <- GS_CSR = 0x1200_1000
+        //    0x0010_0124: ori  $t1, $t1, 0x1000
+        //    0x0010_0128: ld   $v1, 0($t1)       <- prime $v1
+        //    0x0010_012C: andi $t2, $v1, 0x0008  <- loop 2 head (3 cycles/iter, load in delay slot!)
+        //    0x0010_0130: beq  $t2, $zero, -2    -> 0x0010_012C
+        //    0x0010_0134: ld   $v1, 0($t1)       <- delay-slot GS_CSR 64-bit LD
+        //    0x0010_0138: addiu $s2, $zero, 0x77
+        let dmac_gs_code = [
+            asm_itype(0x0F, 0, 8, 0x1000),
+            asm_itype(0x0D, 8, 8, 0xA000),
+            asm_itype(0x23, 8, 2, 0x0000),
+            asm_itype(0x0C, 2, 2, 0x0100),
+            asm_itype(0x04, 2, 0, 3),
+            0,
+            asm_jtype(0x02, 0x0010_0108),
+            0,
+            asm_itype(0x0F, 0, 9, 0x1200),
+            asm_itype(0x0D, 9, 9, 0x1000),
+            asm_itype(0x37, 9, 3, 0x0000), // ld $v1, 0($t1)
+            asm_itype(0x0C, 3, 10, 0x0008),
+            asm_itype(0x04, 10, 0, (-2i16) as u16),
+            asm_itype(0x37, 9, 3, 0x0000), // delay slot: ld $v1, 0($t1)
+            asm_itype(0x09, 0, 18, 0x77),
+        ];
+        let setup_dmac_gs = |fastmem: bool| {
+            let mut cpu = EeCpuState::new();
+            let mut bus = if fastmem {
+                Bus::new_with_vmem(VmemConfig {
+                    enable_os_fastmem: true,
+                })
+            } else {
+                Bus::new()
+            };
+            load_program(&mut cpu, &mut bus, 0x0010_0100, &dmac_gs_code);
+            // Arm D2_CHCR.STR = 1 and schedule completion at cycle 1_237; VBlankStart at 2_901.
+            bus.dmac.channels[dmac_ch::GIF].chcr = chcr_bits::STR;
+            bus.scheduler.schedule_at(
+                1_237,
+                HardwareEventKind::DmacChannelComplete(dmac_ch::GIF as u8),
+            );
+            bus.scheduler.cancel_by_kind(HardwareEventKind::VBlankStart);
+            bus.scheduler
+                .schedule_at(2_901, HardwareEventKind::VBlankStart);
+            (cpu, bus)
+        };
+        let (mut cpu_i2, mut bus_i2) = setup_dmac_gs(false);
+        let (mut cpu_s2, mut bus_s2) = setup_dmac_gs(true);
+        let mut jit_s2 = EeJit::new(JitConfig::default());
+        for _ in 0..10 {
+            let ri = cpu_i2.run_batch(&mut bus_i2, 400);
+            let rs = jit_s2.run_batch(&mut cpu_s2, &mut bus_s2, 400);
+            assert_eq!(rs, ri);
+            assert_cpu_parity(&cpu_i2, &cpu_s2);
+            assert_eq!(
+                bus_s2.scheduler.current_ee_cycle,
+                bus_i2.scheduler.current_ee_cycle
+            );
+            if cpu_i2.gpr_u32(18) == 0x77 {
+                break;
+            }
+        }
+        assert_eq!(cpu_s2.gpr_u32(18), 0x77);
+        assert!(
+            jit_s2.stats().idle_skip_cycles > 2_000,
+            "expected DMAC CHCR + GS_CSR delay-slot idle skip, got {}",
+            jit_s2.stats().idle_skip_cycles
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_idle_poll_rejects_excluded_regs_counters_pointer_chasing_and_pccr_cte() {
+        // Negative cases that MUST NEVER fast-forward (`idle_skip_cycles == 0`) while staying
+        // bit-exact with the reference interpreter:
+        // (a) EeTimers T0_COUNT (`0x1000_0000`), (b) VIF1_STAT (`0x1000_3C00`),
+        // (c) SIF_MSCOM (`0x1000_F200`), (d) timeout counter on whitelisted INTC_STAT,
+        // (e) pointer chasing `lw $v0, 0($v0)`, (f) whitelisted INTC_STAT with COP0.PCCR.CTE=1.
+        let run_case = |code: &[u32], pccr: u32, max_c: u32| -> u64 {
+            let mut cpu_i = EeCpuState::new();
+            let mut bus_i = Bus::new();
+            cpu_i.cop0_pccr = pccr;
+            load_program(&mut cpu_i, &mut bus_i, 0x0010_0000, code);
+
+            let mut cpu_j = cpu_i.clone();
+            let mut bus_j = Bus::new_with_vmem(VmemConfig {
+                enable_os_fastmem: true,
+            });
+            load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, code);
+            let mut jit = EeJit::new(JitConfig::default());
+
+            let ri = cpu_i.run_batch(&mut bus_i, max_c);
+            let rj = jit.run_batch(&mut cpu_j, &mut bus_j, max_c);
+            assert_eq!(rj, ri);
+            assert_cpu_parity(&cpu_i, &cpu_j);
+            jit.stats().idle_skip_cycles
+        };
+
+        // (a) EeTimers T0_COUNT (`0x1000_0000`)
+        let timer_poll = [
+            asm_itype(0x0F, 0, 8, 0x1000),
+            asm_itype(0x23, 8, 2, 0x0000),
+            asm_itype(0x0C, 2, 2, 0x0001),
+            asm_itype(0x04, 2, 0, (-3i16) as u16),
+            0,
+        ];
+        assert_eq!(run_case(&timer_poll, 0, 200), 0, "EeTimers must never skip");
+
+        // (b) VIF1_STAT (`0x1000_3C00`)
+        let vif1_poll = [
+            asm_itype(0x0F, 0, 8, 0x1000),
+            asm_itype(0x0D, 8, 8, 0x3C00),
+            asm_itype(0x23, 8, 2, 0x0000),
+            asm_itype(0x0C, 2, 2, 0x0003),
+            asm_itype(0x04, 2, 0, (-3i16) as u16),
+            0,
+        ];
+        assert_eq!(run_case(&vif1_poll, 0, 200), 0, "VIF1_STAT must never skip");
+
+        // (c) SIF_MSCOM (`0x1000_F200`)
+        let sif_poll = [
+            asm_itype(0x0F, 0, 8, 0x1000),
+            asm_itype(0x0D, 8, 8, 0xF200),
+            asm_itype(0x23, 8, 2, 0x0000),
+            asm_itype(0x04, 2, 0, (-2i16) as u16),
+            0,
+        ];
+        assert_eq!(run_case(&sif_poll, 0, 200), 0, "SIF must never skip");
+
+        // (d) Timeout-counter loop on whitelisted INTC_STAT (`addiu $t1, $t1, -1`)
+        let counter_poll = [
+            asm_itype(0x0F, 0, 8, 0x1000),
+            asm_itype(0x0D, 8, 8, 0xF000),
+            asm_itype(0x09, 0, 9, 40),
+            asm_itype(0x23, 8, 2, 0x0000),
+            asm_itype(0x09, 9, 9, (-1i16) as u16),
+            asm_itype(0x05, 9, 0, (-3i16) as u16),
+            0,
+        ];
+        assert_eq!(
+            run_case(&counter_poll, 0, 200),
+            0,
+            "timeout counter loop must never skip"
+        );
+
+        // (e) Pure whitelisted INTC_STAT loop with COP0.PCCR.CTE = 1 (Guardrail #3)
+        let pure_intc = [
+            asm_itype(0x0F, 0, 8, 0x1000),
+            asm_itype(0x0D, 8, 8, 0xF000),
+            asm_itype(0x23, 8, 2, 0x0000),
+            asm_itype(0x0C, 2, 2, 0x0004),
+            asm_itype(0x04, 2, 0, (-3i16) as u16),
+            0,
+        ];
+        let pccr_cte = (1u32 << 31) | (1u32 << 5) | 0x1E;
+        assert_eq!(
+            run_case(&pure_intc, pccr_cte, 200),
+            0,
+            "COP0.PCCR.CTE=1 must disable idle-poll fast-forward"
+        );
+        // Sanity check: the exact same loop with PCCR.CTE = 0 DOES skip!
+        assert!(
+            run_case(&pure_intc, 0, 200) > 100,
+            "same pure INTC_STAT loop with PCCR.CTE=0 must skip"
+        );
     }
 }

@@ -298,6 +298,22 @@ impl EeCpuState {
         self.raise_level1_exception(code, false);
     }
 
+    /// Return `true` if any enabled hardware interrupt (`INT0`, `INT1`, `INT5`) is currently
+    /// pending and deliverable (`IE && EIE && !EXL && !ERL && (Status & Cause & INT_MASK_ALL) != 0`),
+    /// without modifying CPU state (`ps2tek` `#eecop0`).
+    #[inline]
+    pub fn has_pending_deliverable_interrupt(&self, bus: &Bus) -> bool {
+        let status = self.cop0_regs[cop0_reg::STATUS];
+        let ie_enabled =
+            (status & (status_bits::IE | status_bits::EIE)) == (status_bits::IE | status_bits::EIE);
+        let not_in_exception = (status & (status_bits::EXL | status_bits::ERL)) == 0;
+        if !ie_enabled || !not_in_exception {
+            return false;
+        }
+        let cause = self.read_cop0(cop0_reg::CAUSE, bus);
+        (status & cause & status_bits::INT_MASK_ALL) != 0
+    }
+
     /// Check if any enabled hardware interrupt (`INT0`, `INT1`, `INT5`) is pending and deliverable,
     /// and if so, enter the Level 1 Interrupt vector (`0x8000_0200` / `0xBFC0_0400`, `ps2tek` `#eecop0`).
     #[inline]

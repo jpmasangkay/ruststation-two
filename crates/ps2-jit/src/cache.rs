@@ -131,6 +131,8 @@ pub struct JitStats {
     pub bytes_emitted: u64,
     pub links_patched: u64,
     pub links_unlinked: u64,
+    /// EE cycles fast-forwarded across statically verified pure event-driven MMIO poll loops.
+    pub idle_skip_cycles: u64,
     /// Cumulative host wall time spent in `compile_block` (populated only when `profile_compile_time` is enabled).
     pub compile_ns: u64,
 }

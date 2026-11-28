@@ -34,7 +34,7 @@ use ps2_jit::{
 use similar::TextDiff;
 
 /// Emotion Engine execution backend selected via `--jit`, `--diff-jit`, `--mtvu`, `--diff-mtvu`,
-/// `--mtgs`, `--diff-mtgs`, `--vulkan`, `--no-fastmem`, and `--jit-fast-fpu`.
+/// `--mtgs`, `--diff-mtgs`, `--vulkan`, `--no-fastmem`, `--no-idle-skip`, and `--jit-fast-fpu`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EeExecMode {
     /// Reference Step 5c EE interpreter (optional `--mtvu` and/or `--mtgs` worker threads).
@@ -47,6 +47,7 @@ pub enum EeExecMode {
     /// `ps2-jit` x86-64 dynamic recompiler (optional `--mtvu` Thread-2 and `--mtgs` Thread-3).
     Jit {
         fastmem: bool,
+        idle_skip: bool,
         fpu_mode: JitFpuMode,
         mtvu: bool,
         mtgs: bool,
@@ -54,14 +55,19 @@ pub enum EeExecMode {
         vulkan_exact_blend: bool,
     },
     /// Differential oracle: run both Step 5c interpreter and synchronous `ps2-jit` (`Exact` FPU) and verify exact parity.
-    DiffJit { fastmem: bool },
+    DiffJit { fastmem: bool, idle_skip: bool },
     /// Differential MTVU oracle: run synchronous `ps2-jit` vs async `ps2-jit --mtvu` and verify
     /// observable output parity (byte-exact stdout, GS register writes, and PCRTC display pixels).
-    DiffMtvu { fastmem: bool, fpu_mode: JitFpuMode },
+    DiffMtvu {
+        fastmem: bool,
+        idle_skip: bool,
+        fpu_mode: JitFpuMode,
+    },
     /// Differential MTGS oracle: run synchronous GS vs async Thread-3 `--mtgs` (SW or `--vulkan`)
     /// and verify stdout, `gs_writes`, `SIGLBLID`, and VRAM / PCRTC parity.
     DiffMtgs {
         fastmem: bool,
+        idle_skip: bool,
         fpu_mode: JitFpuMode,
         mtvu: bool,
         vulkan: bool,
@@ -79,6 +85,7 @@ impl EeExecMode {
         mtvu: bool,
         mtgs: bool,
         no_fastmem: bool,
+        no_idle_skip: bool,
         jit_fast_fpu: bool,
         vulkan: bool,
         vulkan_exact_blend: bool,
@@ -100,6 +107,7 @@ impl EeExecMode {
             return Err("--diff-mtvu cannot be combined with --diff-mtgs or --vulkan");
         }
         let fastmem = !no_fastmem;
+        let idle_skip = !no_idle_skip;
         let fpu_mode = if jit_fast_fpu {
             JitFpuMode::FastHostClamp
         } else {
@@ -109,18 +117,24 @@ impl EeExecMode {
         if diff_mtgs {
             Ok(Self::DiffMtgs {
                 fastmem,
+                idle_skip,
                 fpu_mode,
                 mtvu,
                 vulkan,
                 vulkan_exact_blend,
             })
         } else if diff_mtvu {
-            Ok(Self::DiffMtvu { fastmem, fpu_mode })
+            Ok(Self::DiffMtvu {
+                fastmem,
+                idle_skip,
+                fpu_mode,
+            })
         } else if diff_jit {
-            Ok(Self::DiffJit { fastmem })
+            Ok(Self::DiffJit { fastmem, idle_skip })
         } else if jit {
             Ok(Self::Jit {
                 fastmem,
+                idle_skip,
                 fpu_mode,
                 mtvu,
                 mtgs: eff_mtgs,
@@ -313,23 +327,27 @@ impl EeExecMode {
                 vulkan_exact_blend: true,
                 ..
             } => "JIT+MTVU+MTGS-Vulkan (ExactFeedback)",
-            Self::DiffJit { fastmem: true } => "DIFF-JIT (fastmem=on)",
-            Self::DiffJit { fastmem: false } => "DIFF-JIT (fastmem=off)",
+            Self::DiffJit { fastmem: true, .. } => "DIFF-JIT (fastmem=on)",
+            Self::DiffJit { fastmem: false, .. } => "DIFF-JIT (fastmem=off)",
             Self::DiffMtvu {
                 fastmem: true,
                 fpu_mode: JitFpuMode::Exact,
+                ..
             } => "DIFF-MTVU (fastmem=on, fpu=exact)",
             Self::DiffMtvu {
                 fastmem: false,
                 fpu_mode: JitFpuMode::Exact,
+                ..
             } => "DIFF-MTVU (fastmem=off, fpu=exact)",
             Self::DiffMtvu {
                 fastmem: true,
                 fpu_mode: JitFpuMode::FastHostClamp,
+                ..
             } => "DIFF-MTVU (fastmem=on, fpu=fast-clamp)",
             Self::DiffMtvu {
                 fastmem: false,
                 fpu_mode: JitFpuMode::FastHostClamp,
+                ..
             } => "DIFF-MTVU (fastmem=off, fpu=fast-clamp)",
             Self::DiffMtgs {
                 fastmem: true,
@@ -451,6 +469,10 @@ struct Args {
     /// Disable the 4 GiB OS virtual-memory fastmem arena (forces `ps2-jit` through software `vtlb` slow paths).
     #[arg(long)]
     no_fastmem: bool,
+
+    /// Disable cycle-exact idle-poll fast-forward on whitelisted event-driven MMIO poll loops (`INTC_STAT`, `DMAC CHCR`, `GS_CSR`).
+    #[arg(long)]
+    no_idle_skip: bool,
 
     /// Opt-in compile-time COP1 fast host SSE clamping mode (`JitFpuMode::FastHostClamp`; cannot be combined with `--diff-jit`).
     #[arg(long)]
@@ -887,6 +909,7 @@ fn run_elf_bytes_detailed(
     max_cycles: u64,
     use_jit: bool,
     fastmem: bool,
+    idle_skip: bool,
     fpu_mode: JitFpuMode,
     use_mtvu: bool,
     use_mtgs: bool,
@@ -898,6 +921,7 @@ fn run_elf_bytes_detailed(
         max_cycles,
         use_jit,
         fastmem,
+        idle_skip,
         fpu_mode,
         use_mtvu,
         use_mtgs,
@@ -922,6 +946,7 @@ fn run_elf_bytes_detailed_with_record(
     max_cycles: u64,
     use_jit: bool,
     fastmem: bool,
+    idle_skip: bool,
     fpu_mode: JitFpuMode,
     use_mtvu: bool,
     use_mtgs: bool,
@@ -943,6 +968,7 @@ fn run_elf_bytes_detailed_with_record(
             enable_fastmem: fastmem,
             fpu_mode,
             feature_clamp: None,
+            enable_idle_skip: idle_skip,
         }))
     } else {
         None
@@ -1418,6 +1444,7 @@ fn diagnose_first_jit_divergence(elf_bytes: &[u8], max_cycles: u64, fastmem: boo
         enable_fastmem: fastmem,
         fpu_mode: JitFpuMode::Exact,
         feature_clamp: None,
+        enable_idle_skip: false,
     });
 
     if load_elf32(elf_bytes, &mut cpu_i, &mut bus_i).is_err()
@@ -1467,6 +1494,7 @@ pub fn run_elf_bytes(elf_bytes: &[u8], max_cycles: u64) -> Result<ElfRunReport, 
     run_elf_bytes_detailed(
         elf_bytes,
         max_cycles,
+        false,
         false,
         false,
         JitFpuMode::Exact,
@@ -1602,6 +1630,7 @@ fn run_single_elf_file(
                     max_cycles,
                     false,
                     false,
+                    false,
                     JitFpuMode::Exact,
                     mtvu,
                     mtgs,
@@ -1658,6 +1687,7 @@ fn run_single_elf_file(
             }
             EeExecMode::Jit {
                 fastmem,
+                idle_skip,
                 fpu_mode,
                 mtvu,
                 mtgs,
@@ -1669,6 +1699,7 @@ fn run_single_elf_file(
                     max_cycles,
                     true,
                     fastmem,
+                    idle_skip,
                     fpu_mode,
                     mtvu,
                     mtgs,
@@ -1758,10 +1789,11 @@ fn run_single_elf_file(
                     },
                 )
             }
-            EeExecMode::DiffJit { fastmem } => {
+            EeExecMode::DiffJit { fastmem, idle_skip } => {
                 let interp = match run_elf_bytes_detailed(
                     &elf_bytes,
                     max_cycles,
+                    false,
                     false,
                     false,
                     JitFpuMode::Exact,
@@ -1781,6 +1813,7 @@ fn run_single_elf_file(
                     max_cycles,
                     true,
                     fastmem,
+                    idle_skip,
                     JitFpuMode::Exact,
                     false,
                     false,
@@ -1795,7 +1828,7 @@ fn run_single_elf_file(
                 };
                 if let Some(st) = jit.jit_stats {
                     jit_stats_line = Some(format!(
-                        "=== JIT ({}): compiled={}, executed={}, links={}/{}, smc_inv={}, icache_inv={}, tlb_inv={}, bytes={} ===",
+                        "=== JIT ({}): compiled={}, executed={}, links={}/{}, smc_inv={}, icache_inv={}, tlb_inv={}, idle_skip={}, bytes={} ===",
                         mode.label(),
                         st.blocks_compiled,
                         st.blocks_executed,
@@ -1804,6 +1837,7 @@ fn run_single_elf_file(
                         st.smc_invalidations,
                         st.icache_invalidations,
                         st.tlb_invalidations,
+                        st.idle_skip_cycles,
                         st.bytes_emitted
                     ));
                 }
@@ -1822,9 +1856,14 @@ fn run_single_elf_file(
                     "EE-DIFF-JIT",
                 )
             }
-            EeExecMode::DiffMtvu { fastmem, fpu_mode } => {
+            EeExecMode::DiffMtvu {
+                fastmem,
+                idle_skip,
+                fpu_mode,
+            } => {
                 let sync_run = match run_elf_bytes_detailed(
-                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, false, false, false, false,
+                    &elf_bytes, max_cycles, true, fastmem, idle_skip, fpu_mode, false, false,
+                    false, false,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -1833,7 +1872,8 @@ fn run_single_elf_file(
                     }
                 };
                 let mtvu_run = match run_elf_bytes_detailed(
-                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, true, false, false, false,
+                    &elf_bytes, max_cycles, true, fastmem, idle_skip, fpu_mode, true, false, false,
+                    false,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -1855,13 +1895,15 @@ fn run_single_elf_file(
             }
             EeExecMode::DiffMtgs {
                 fastmem,
+                idle_skip,
                 fpu_mode,
                 mtvu,
                 vulkan,
                 vulkan_exact_blend,
             } => {
                 let sync_run = match run_elf_bytes_detailed(
-                    &elf_bytes, max_cycles, true, fastmem, fpu_mode, mtvu, false, false, false,
+                    &elf_bytes, max_cycles, true, fastmem, idle_skip, fpu_mode, mtvu, false, false,
+                    false,
                 ) {
                     Ok(rep) => rep,
                     Err(err) => {
@@ -1874,6 +1916,7 @@ fn run_single_elf_file(
                     max_cycles,
                     true,
                     fastmem,
+                    idle_skip,
                     fpu_mode,
                     mtvu,
                     true,
@@ -2203,6 +2246,7 @@ fn execute_suite_bytes(
                         max_cycles,
                         false,
                         false,
+                        false,
                         JitFpuMode::Exact,
                         mtvu,
                         mtgs,
@@ -2239,6 +2283,7 @@ fn execute_suite_bytes(
                 }
                 EeExecMode::Jit {
                     fastmem,
+                    idle_skip,
                     fpu_mode,
                     mtvu,
                     mtgs,
@@ -2258,6 +2303,7 @@ fn execute_suite_bytes(
                         max_cycles,
                         true,
                         fastmem,
+                        idle_skip,
                         fpu_mode,
                         mtvu,
                         mtgs,
@@ -2285,10 +2331,11 @@ fn execute_suite_bytes(
                         }
                     }
                 }
-                EeExecMode::DiffJit { fastmem } => {
+                EeExecMode::DiffJit { fastmem, idle_skip } => {
                     let interp = match run_elf_bytes_detailed(
                         bin_bytes,
                         max_cycles,
+                        false,
                         false,
                         false,
                         JitFpuMode::Exact,
@@ -2315,6 +2362,7 @@ fn execute_suite_bytes(
                         max_cycles,
                         true,
                         fastmem,
+                        idle_skip,
                         JitFpuMode::Exact,
                         false,
                         false,
@@ -2344,9 +2392,14 @@ fn execute_suite_bytes(
                         "EE-DIF",
                     )
                 }
-                EeExecMode::DiffMtvu { fastmem, fpu_mode } => {
+                EeExecMode::DiffMtvu {
+                    fastmem,
+                    idle_skip,
+                    fpu_mode,
+                } => {
                     let sync_run = match run_elf_bytes_detailed(
-                        bin_bytes, max_cycles, true, fastmem, fpu_mode, false, false, false, false,
+                        bin_bytes, max_cycles, true, fastmem, idle_skip, fpu_mode, false, false,
+                        false, false,
                     ) {
                         Ok(d) => d,
                         Err(err) => {
@@ -2362,7 +2415,8 @@ fn execute_suite_bytes(
                         }
                     };
                     let mtvu_run = match run_elf_bytes_detailed(
-                        bin_bytes, max_cycles, true, fastmem, fpu_mode, true, false, false, false,
+                        bin_bytes, max_cycles, true, fastmem, idle_skip, fpu_mode, true, false,
+                        false, false,
                     ) {
                         Ok(d) => d,
                         Err(err) => {
@@ -2389,13 +2443,15 @@ fn execute_suite_bytes(
                 }
                 EeExecMode::DiffMtgs {
                     fastmem,
+                    idle_skip,
                     fpu_mode,
                     mtvu,
                     vulkan,
                     vulkan_exact_blend,
                 } => {
                     let sync_run = match run_elf_bytes_detailed(
-                        bin_bytes, max_cycles, true, fastmem, fpu_mode, mtvu, false, false, false,
+                        bin_bytes, max_cycles, true, fastmem, idle_skip, fpu_mode, mtvu, false,
+                        false, false,
                     ) {
                         Ok(d) => d,
                         Err(err) => {
@@ -2415,6 +2471,7 @@ fn execute_suite_bytes(
                         max_cycles,
                         true,
                         fastmem,
+                        idle_skip,
                         fpu_mode,
                         mtvu,
                         true,
@@ -3258,6 +3315,7 @@ struct SteadyStateDelta {
     ee_tlb_inv: u64,
     ee_veh_promote_inv: u64,
     ee_cache_full_inv: u64,
+    ee_idle_skip_cycles: u64,
     ee_top_inv_pages: [(u32, u64); 8],
     ee_exec_ns: u64,
     iop_exec_ns: u64,
@@ -3296,6 +3354,7 @@ struct BiosBootReport {
     ee_cycles: u64,
     iop_cycles: u64,
     ee_pc: u32,
+    ee_cop0_count: u32,
     iop_pc: u32,
     pcrtc_active_vblanks: u64,
     guest_boot_detected: bool,
@@ -3386,7 +3445,7 @@ fn run_bios_boot_with_options(
 ) -> Result<BiosBootReport, String> {
     let mut ee = EeCpuState::new();
     let mut iop = IopCpuState::new();
-    let (use_jit, fastmem, fpu_mode, use_mtvu, use_mtgs, use_vulkan, vulkan_exact_blend) =
+    let (use_jit, fastmem, idle_skip, fpu_mode, use_mtvu, use_mtgs, use_vulkan, vulkan_exact_blend) =
         match mode {
             EeExecMode::Interpreter {
                 mtvu,
@@ -3394,6 +3453,7 @@ fn run_bios_boot_with_options(
                 vulkan,
                 vulkan_exact_blend,
             } => (
+                false,
                 false,
                 false,
                 JitFpuMode::Exact,
@@ -3404,6 +3464,7 @@ fn run_bios_boot_with_options(
             ),
             EeExecMode::Jit {
                 fastmem,
+                idle_skip,
                 fpu_mode,
                 mtvu,
                 mtgs,
@@ -3412,20 +3473,33 @@ fn run_bios_boot_with_options(
             } => (
                 true,
                 fastmem,
+                idle_skip,
                 fpu_mode,
                 mtvu,
                 mtgs,
                 vulkan,
                 vulkan_exact_blend,
             ),
-            EeExecMode::DiffJit { fastmem } => {
-                (true, fastmem, JitFpuMode::Exact, false, false, false, false)
-            }
-            EeExecMode::DiffMtvu { fastmem, fpu_mode } => {
-                (true, fastmem, fpu_mode, true, false, false, false)
-            }
+            EeExecMode::DiffJit { fastmem, idle_skip } => (
+                true,
+                fastmem,
+                idle_skip,
+                JitFpuMode::Exact,
+                false,
+                false,
+                false,
+                false,
+            ),
+            EeExecMode::DiffMtvu {
+                fastmem,
+                idle_skip,
+                fpu_mode,
+            } => (
+                true, fastmem, idle_skip, fpu_mode, true, false, false, false,
+            ),
             EeExecMode::DiffMtgs {
                 fastmem,
+                idle_skip,
                 fpu_mode,
                 mtvu,
                 vulkan,
@@ -3433,6 +3507,7 @@ fn run_bios_boot_with_options(
             } => (
                 true,
                 fastmem,
+                idle_skip,
                 fpu_mode,
                 mtvu,
                 true,
@@ -3452,6 +3527,7 @@ fn run_bios_boot_with_options(
             enable_fastmem: fastmem,
             fpu_mode,
             feature_clamp: None,
+            enable_idle_skip: idle_skip,
         }))
     } else {
         None
@@ -3848,6 +3924,7 @@ fn run_bios_boot_with_options(
             ee_tlb_inv,
             ee_veh_promote_inv,
             ee_cache_full_inv,
+            ee_idle_skip_cycles,
         ) = match (snap.ee_jit_stats, jit_stats) {
             (Some(j0), Some(j1)) => (
                 j1.smc_fastmem_inv.saturating_sub(j0.smc_fastmem_inv),
@@ -3857,8 +3934,9 @@ fn run_bios_boot_with_options(
                 j1.tlb_invalidations.saturating_sub(j0.tlb_invalidations),
                 j1.veh_promote_inv.saturating_sub(j0.veh_promote_inv),
                 j1.cache_resets.saturating_sub(j0.cache_resets),
+                j1.idle_skip_cycles.saturating_sub(j0.idle_skip_cycles),
             ),
-            _ => (0, 0, 0, 0, 0, 0),
+            _ => (0, 0, 0, 0, 0, 0, 0),
         };
         let ee_compile_ns = jit_stats
             .map_or(0, |s| s.compile_ns)
@@ -3890,6 +3968,7 @@ fn run_bios_boot_with_options(
             ee_tlb_inv,
             ee_veh_promote_inv,
             ee_cache_full_inv,
+            ee_idle_skip_cycles,
             ee_top_inv_pages: steady_top_inv_pages,
             ee_exec_ns,
             iop_exec_ns,
@@ -3929,6 +4008,7 @@ fn run_bios_boot_with_options(
         ee_cycles,
         iop_cycles,
         ee_pc: ee.pc,
+        ee_cop0_count: ee.cop0_regs[ps2_core::ee::cop0_reg::COUNT],
         iop_pc: iop.pc,
         pcrtc_active_vblanks,
         guest_boot_detected,
@@ -4124,7 +4204,7 @@ fn run_bench_browser(
         top8_str.push_str("none");
     }
     println!(
-        "BENCH-BROWSER-DIAG | rp={} rt_copy={} | tex_rt[{}]=[fmt={}, subpage={}, diff_fbp={}, bw={}, dim={}, partial={}] | ee_inv=[smc_fm={}, smc_bus={}, icache={}, tlb={}, veh={}, full={}] | top8_4k=[{top8_str}]",
+        "BENCH-BROWSER-DIAG | rp={} rt_copy={} | tex_rt[{}]=[fmt={}, subpage={}, diff_fbp={}, bw={}, dim={}, partial={}] | ee_inv=[smc_fm={}, smc_bus={}, icache={}, tlb={}, veh={}, full={}] | idle_skip={} | top8_4k=[{top8_str}]",
         ss.render_passes,
         ss.rt_fast_copies,
         tr.total(),
@@ -4139,7 +4219,8 @@ fn run_bench_browser(
         ss.ee_icache_inv,
         ss.ee_tlb_inv,
         ss.ee_veh_promote_inv,
-        ss.ee_cache_full_inv
+        ss.ee_cache_full_inv,
+        ss.ee_idle_skip_cycles
     );
     if ss.vk_submits > 0 {
         let submits_per_f = if frames > 0 {
@@ -4312,10 +4393,15 @@ fn run_bios_boot(
 
     let mut diff_sync_report: Option<(&'static str, BiosBootReport, f64)> = None;
     let diff_sync_mode = match mode {
-        EeExecMode::DiffMtvu { fastmem, fpu_mode } => Some((
+        EeExecMode::DiffMtvu {
+            fastmem,
+            idle_skip,
+            fpu_mode,
+        } => Some((
             "DIFF-MTVU",
             EeExecMode::Jit {
                 fastmem,
+                idle_skip,
                 fpu_mode,
                 mtvu: false,
                 mtgs: false,
@@ -4325,6 +4411,7 @@ fn run_bios_boot(
         )),
         EeExecMode::DiffMtgs {
             fastmem,
+            idle_skip,
             fpu_mode,
             mtvu,
             vulkan,
@@ -4338,6 +4425,7 @@ fn run_bios_boot(
             },
             EeExecMode::Jit {
                 fastmem,
+                idle_skip,
                 fpu_mode,
                 mtvu: false,
                 mtgs: false,
@@ -4487,12 +4575,12 @@ fn run_bios_boot(
     );
     println!("Stop reason: {}", report.stop_reason);
     println!(
-        "Progress: ee_cycles = {}, iop_cycles = {} (current EE PC = 0x{:08X}, IOP PC = 0x{:08X})",
-        report.ee_cycles, report.iop_cycles, report.ee_pc, report.iop_pc
+        "Progress: ee_cycles = {}, iop_cycles = {} (current EE PC = 0x{:08X}, COP0.Count = {}, IOP PC = 0x{:08X})",
+        report.ee_cycles, report.iop_cycles, report.ee_pc, report.ee_cop0_count, report.iop_pc
     );
     if let Some(st) = report.jit_stats {
         println!(
-            "JIT: mode={} | compiled={} | dispatches={} | links={}/{} | smc_inv={} | icache_inv={} | tlb_inv={} | fastmem_active={} | divergent_tlb_pages={}",
+            "JIT: mode={} | compiled={} | dispatches={} | links={}/{} | smc_inv={} | icache_inv={} | tlb_inv={} | idle_skip={} | fastmem_active={} | divergent_tlb_pages={}",
             mode.label(),
             st.blocks_compiled,
             st.blocks_executed,
@@ -4501,6 +4589,7 @@ fn run_bios_boot(
             st.smc_invalidations,
             st.icache_invalidations,
             st.tlb_invalidations,
+            st.idle_skip_cycles,
             report.fastmem_active,
             report.bus.vtlb.fastmem_divergent_pages()
         );
@@ -5241,6 +5330,7 @@ fn execute_mtvu_bench_once(
         enable_fastmem: fastmem,
         fpu_mode,
         feature_clamp: None,
+        enable_idle_skip: true,
     });
 
     load_elf32(elf, &mut cpu, &mut bus).map_err(|e| format!("ELF load error: {e}"))?;
@@ -5744,6 +5834,7 @@ fn execute_mtgs_bench_once(
         enable_fastmem: fastmem,
         fpu_mode,
         feature_clamp: None,
+        enable_idle_skip: true,
     });
 
     load_elf32(elf, &mut cpu, &mut bus).map_err(|e| format!("ELF load error: {e}"))?;
@@ -5986,6 +6077,7 @@ fn main() -> ExitCode {
         args.mtvu,
         args.mtgs,
         args.no_fastmem,
+        args.no_idle_skip,
         args.jit_fast_fpu,
         use_vulkan,
         vulkan_exact_blend,
@@ -6529,12 +6621,14 @@ mod tests {
                 flag_bios.mtvu,
                 flag_bios.mtgs,
                 flag_bios.no_fastmem,
+                flag_bios.no_idle_skip,
                 flag_bios.jit_fast_fpu,
                 false,
                 false,
             ),
             Ok(EeExecMode::Jit {
                 fastmem: false,
+                idle_skip: true,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: false,
                 mtgs: false,
@@ -6543,9 +6637,11 @@ mod tests {
             })
         );
 
-        let diff_parsed = Args::try_parse_from(["ps2-autotest", "--gate", "--diff-jit"])
-            .expect("--gate --diff-jit should parse");
+        let diff_parsed =
+            Args::try_parse_from(["ps2-autotest", "--gate", "--diff-jit", "--no-idle-skip"])
+                .expect("--gate --diff-jit --no-idle-skip should parse");
         assert!(diff_parsed.diff_jit);
+        assert!(diff_parsed.no_idle_skip);
         assert_eq!(
             EeExecMode::from_flags(
                 diff_parsed.jit,
@@ -6555,11 +6651,15 @@ mod tests {
                 diff_parsed.mtvu,
                 diff_parsed.mtgs,
                 diff_parsed.no_fastmem,
+                diff_parsed.no_idle_skip,
                 diff_parsed.jit_fast_fpu,
                 false,
                 false,
             ),
-            Ok(EeExecMode::DiffJit { fastmem: true })
+            Ok(EeExecMode::DiffJit {
+                fastmem: true,
+                idle_skip: false,
+            })
         );
 
         // Decision #2: --jit-fast-fpu is opt-in for --jit and rejected when paired with --diff-jit.
@@ -6574,12 +6674,14 @@ mod tests {
                 fast_fpu.mtvu,
                 fast_fpu.mtgs,
                 fast_fpu.no_fastmem,
+                fast_fpu.no_idle_skip,
                 fast_fpu.jit_fast_fpu,
                 false,
                 false,
             ),
             Ok(EeExecMode::Jit {
                 fastmem: true,
+                idle_skip: true,
                 fpu_mode: JitFpuMode::FastHostClamp,
                 mtvu: false,
                 mtgs: false,
@@ -6588,7 +6690,7 @@ mod tests {
             })
         );
         assert!(EeExecMode::from_flags(
-            false, true, false, false, false, false, false, true, false, false
+            false, true, false, false, false, false, false, false, true, false, false
         )
         .is_err());
 
@@ -6607,12 +6709,14 @@ mod tests {
                 mtvu_parsed.mtvu,
                 mtvu_parsed.mtgs,
                 mtvu_parsed.no_fastmem,
+                mtvu_parsed.no_idle_skip,
                 mtvu_parsed.jit_fast_fpu,
                 false,
                 false,
             ),
             Ok(EeExecMode::Jit {
                 fastmem: true,
+                idle_skip: true,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: true,
                 mtgs: true,
@@ -6632,12 +6736,14 @@ mod tests {
                 diff_mtvu_parsed.mtvu,
                 diff_mtvu_parsed.mtgs,
                 diff_mtvu_parsed.no_fastmem,
+                diff_mtvu_parsed.no_idle_skip,
                 diff_mtvu_parsed.jit_fast_fpu,
                 false,
                 false,
             ),
             Ok(EeExecMode::DiffMtvu {
                 fastmem: true,
+                idle_skip: true,
                 fpu_mode: JitFpuMode::Exact,
             })
         );
@@ -6653,12 +6759,14 @@ mod tests {
                 diff_mtgs_parsed.mtvu,
                 diff_mtgs_parsed.mtgs,
                 diff_mtgs_parsed.no_fastmem,
+                diff_mtgs_parsed.no_idle_skip,
                 diff_mtgs_parsed.jit_fast_fpu,
                 false,
                 false,
             ),
             Ok(EeExecMode::DiffMtgs {
                 fastmem: true,
+                idle_skip: true,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: false,
                 vulkan: false,
@@ -6666,27 +6774,28 @@ mod tests {
             })
         );
         assert!(EeExecMode::from_flags(
-            false, true, false, false, true, false, false, false, false, false
+            false, true, false, false, true, false, false, false, false, false, false
         )
         .is_err());
         assert!(EeExecMode::from_flags(
-            false, true, false, false, false, true, false, false, false, false
+            false, true, false, false, false, true, false, false, false, false, false
         )
         .is_err());
         assert!(EeExecMode::from_flags(
-            false, false, true, true, false, false, false, false, false, false
+            false, false, true, true, false, false, false, false, false, false, false
         )
         .is_err());
         assert!(EeExecMode::from_flags(
-            true, false, false, false, false, true, false, false, false, true
+            true, false, false, false, false, true, false, false, false, false, true
         )
         .is_err());
         assert_eq!(
             EeExecMode::from_flags(
-                true, false, false, false, true, false, false, false, true, false
+                true, false, false, false, true, false, false, false, false, true, false
             ),
             Ok(EeExecMode::Jit {
                 fastmem: true,
+                idle_skip: true,
                 fpu_mode: JitFpuMode::Exact,
                 mtvu: true,
                 mtgs: true,
@@ -6754,6 +6863,7 @@ mod tests {
             1_000,
             false,
             false,
+            false,
             JitFpuMode::Exact,
             false,
             false,
@@ -6764,6 +6874,7 @@ mod tests {
         let jit_fast = run_elf_bytes_detailed(
             &elf,
             1_000,
+            true,
             true,
             true,
             JitFpuMode::Exact,
@@ -6778,6 +6889,7 @@ mod tests {
             1_000,
             true,
             false,
+            true,
             JitFpuMode::Exact,
             false,
             false,
@@ -6790,6 +6902,7 @@ mod tests {
             1_000,
             true,
             true,
+            true,
             JitFpuMode::Exact,
             true,
             false,
@@ -6800,6 +6913,7 @@ mod tests {
         let jit_3thr = run_elf_bytes_detailed(
             &elf,
             1_000,
+            true,
             true,
             true,
             JitFpuMode::Exact,
@@ -7021,5 +7135,70 @@ mod tests {
             Some(Path::new("local/test_homebrew.iso"))
         );
         assert_eq!(emit.synthetic_boot_name, "SLUS_000.01");
+    }
+
+    #[test]
+    #[ignore = "30-VBlank retail scph10000 BIOS parity (run with --release -- --ignored)"]
+    fn scph10000_idle_poll_skip_matches_no_idle_skip_if_local_bios_present() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/bios/scph10000.bin");
+        let Ok(bios_bytes) = fs::read(&path) else {
+            return;
+        };
+        let companions = load_bios_companions(&path).ok();
+        let run_one = |idle_skip: bool| {
+            run_bios_boot_with_options(
+                &bios_bytes,
+                companions.as_ref(),
+                None,
+                Some(30),
+                600_000_000,
+                EeExecMode::Jit {
+                    fastmem: true,
+                    idle_skip,
+                    fpu_mode: JitFpuMode::Exact,
+                    mtvu: false,
+                    mtgs: false,
+                    vulkan: false,
+                    vulkan_exact_blend: false,
+                },
+                BiosBootExtra::default(),
+            )
+            .expect("scph10000 30-VBlank boot should succeed")
+        };
+
+        let with_skip = run_one(true);
+        let without_skip = run_one(false);
+
+        assert_eq!(with_skip.stop_reason, without_skip.stop_reason);
+        assert_eq!(with_skip.ee_cycles, without_skip.ee_cycles);
+        assert_eq!(with_skip.iop_cycles, without_skip.iop_cycles);
+        assert_eq!(with_skip.ee_pc, without_skip.ee_pc);
+        assert_eq!(with_skip.ee_cop0_count, without_skip.ee_cop0_count);
+        assert_eq!(with_skip.iop_pc, without_skip.iop_pc);
+        assert_eq!(
+            with_skip.bus.gs.internal_write_count,
+            without_skip.bus.gs.internal_write_count
+        );
+        let skip_frame = with_skip.final_pcrtc_frame.as_ref().expect("skip frame");
+        let noskip_frame = without_skip
+            .final_pcrtc_frame
+            .as_ref()
+            .expect("no-skip frame");
+        assert_eq!(
+            (skip_frame.width, skip_frame.height),
+            (noskip_frame.width, noskip_frame.height)
+        );
+        assert_eq!(
+            fnv1a_bytes_u32(&skip_frame.rgb),
+            fnv1a_bytes_u32(&noskip_frame.rgb),
+            "scph10000 PCRTC framebuffer hash must be bit-identical with vs without idle skip"
+        );
+        let skip_cycles = with_skip.jit_stats.map_or(0, |s| s.idle_skip_cycles);
+        let noskip_cycles = without_skip.jit_stats.map_or(0, |s| s.idle_skip_cycles);
+        assert_eq!(noskip_cycles, 0);
+        assert!(
+            skip_cycles > 0,
+            "expected scph10000 idle-poll fast-forward to trigger (got idle_skip_cycles=0)"
+        );
     }
 }

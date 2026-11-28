@@ -9,14 +9,86 @@ use std::cell::Cell;
 use ps2_common::ps2float;
 use ps2_core::bus::Bus;
 use ps2_core::ee::{EeCpuState, Level1ExceptionCode};
-use ps2_core::mmu::VtlbTarget;
+use ps2_core::mmu::{TranslatedAddr, VtlbTarget};
 use ps2_core::vu::VuInterpreterRunner;
 
 use crate::vu::VuJit;
 
+/// Pure whitelisted MMIO load observed by [`jit_slow_read`] during the active JIT sub-batch.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MmioPollLoadEvent {
+    pub instr_pc: u32,
+    pub post_pc: u32,
+    pub paddr: u32,
+    pub val: u64,
+    pub kind: u8,
+}
+
 thread_local! {
     /// Non-reentrant thread-local pointer to the active [`VuJit`] while native EE blocks execute.
     static ACTIVE_VU_JIT: Cell<*mut VuJit> = const { Cell::new(std::ptr::null_mut()) };
+    /// Last whitelisted event-driven MMIO load executed via [`jit_slow_read`] in the current sub-batch.
+    static LAST_MMIO_POLL_LOAD: Cell<Option<MmioPollLoadEvent>> = const { Cell::new(None) };
+    /// Set if any side-effecting helper (`jit_exec_fallback`, `jit_slow_write`, `jit_smc_hit`,
+    /// `jit_raise_overflow`, or non-whitelisted `jit_slow_read`) ran in the current sub-batch.
+    static POLL_SUB_BATCH_DISRUPTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Strict physical-address whitelist for cycle-exact idle-poll fast-forward.
+///
+/// Whitelists ONLY event-driven MMIO status registers whose values can change solely on scheduled
+/// `HardwareEvent`s (`VBlank`, `HBlank`, `DmacChannelComplete`, `DmacTick`, `GifTick`,
+/// `IopTimeslice`, `EeTimer`, etc.):
+/// - `INTC_STAT` (`0x1000_F000`, 8/16/32-bit loads)
+/// - `DMAC CHCR` (`0x1000_8000..=0x1000_D400` channel control regs, 8/16/32-bit loads)
+/// - `GS_CSR` (`0x1200_1000..=0x1200_1007`, 8/16/32/64-bit loads)
+///
+/// Explicitly excludes time-derived registers (`EeTimers`, `COP0.Count`), async `VIF1_STAT` /
+/// `SIF` / `MTVU` (`VPU_STAT`), `GIF_STAT`, `IPU` FIFOs, `CDVD`, and all other MMIO/RAM.
+#[inline]
+pub const fn is_whitelisted_idle_poll_paddr(paddr: u32, kind: u8) -> bool {
+    if kind > 6 {
+        return false;
+    }
+    if kind == 6 {
+        return paddr == 0x1200_1000;
+    }
+    let aligned32 = paddr & !3;
+    matches!(
+        aligned32,
+        0x1000_F000
+            | 0x1000_8000
+            | 0x1000_9000
+            | 0x1000_A000
+            | 0x1000_B000
+            | 0x1000_B400
+            | 0x1000_C000
+            | 0x1000_C400
+            | 0x1000_C800
+            | 0x1000_D000
+            | 0x1000_D400
+            | 0x1200_1000
+            | 0x1200_1004
+    )
+}
+
+#[inline(always)]
+pub(crate) fn reset_mmio_poll_outcome() {
+    LAST_MMIO_POLL_LOAD.with(|c| c.set(None));
+    POLL_SUB_BATCH_DISRUPTED.with(|c| c.set(false));
+}
+
+#[inline(always)]
+pub(crate) fn mark_mmio_poll_disrupted() {
+    LAST_MMIO_POLL_LOAD.with(|c| c.set(None));
+    POLL_SUB_BATCH_DISRUPTED.with(|c| c.set(true));
+}
+
+#[inline(always)]
+pub(crate) fn take_mmio_poll_outcome() -> (Option<MmioPollLoadEvent>, bool) {
+    let ev = LAST_MMIO_POLL_LOAD.with(|c| c.replace(None));
+    let disrupted = POLL_SUB_BATCH_DISRUPTED.with(|c| c.replace(false));
+    (ev, disrupted)
 }
 
 /// Scoped non-reentrant RAII guard arming a raw `*mut VuJit` for cold-path EE JIT helpers
@@ -142,6 +214,7 @@ pub unsafe extern "C" fn jit_exec_fallback(
     let was_in_delay_slot = ((instr_and_meta >> 48) & 1) != 0;
 
     cpu.cycle_countdown -= i32::from(insns_before);
+    mark_mmio_poll_disrupted();
     // SAFETY: Called synchronously inside `trampoline.run_l1_loop` while `ActiveVuJitGuard` holds
     // exclusive non-reentrant ownership of the armed `VuJit` (if any).
     let broke = unsafe {
@@ -217,6 +290,7 @@ pub unsafe extern "C" fn jit_slow_read(
         _ => 0,         // LB, LBU, LQ (LQ masks low 4 bits)
     };
     if (vaddr & align_mask) != 0 {
+        mark_mmio_poll_disrupted();
         cpu.cycle_countdown -= i32::from(insns_before);
         cpu.pc = instr_pc;
         cpu.next_pc = default_after;
@@ -283,6 +357,22 @@ pub unsafe extern "C" fn jit_slow_read(
     if bus.pending_ee_mmio_error.is_some() || bus.dmac.unimplemented_transfer.is_some() {
         cpu.last_error_pc = instr_pc;
         cpu.request_batch_break();
+        mark_mmio_poll_disrupted();
+    } else if is_io {
+        let TranslatedAddr { target, offset } = bus.vtlb.translate(vaddr);
+        if target == VtlbTarget::Mmio && is_whitelisted_idle_poll_paddr(offset, kind) {
+            LAST_MMIO_POLL_LOAD.with(|c| {
+                c.set(Some(MmioPollLoadEvent {
+                    instr_pc,
+                    post_pc: default_after,
+                    paddr: offset,
+                    val: cpu.gpr_u64(rt),
+                    kind,
+                }));
+            });
+        } else {
+            mark_mmio_poll_disrupted();
+        }
     }
 
     if is_io || cpu.batch_break_requested() {
@@ -321,6 +411,7 @@ pub unsafe extern "C" fn jit_slow_write(
     let cpu = unsafe { &mut *cpu };
     // SAFETY: Same exclusive ownership guarantee for `Bus`.
     let bus = unsafe { &mut *bus };
+    mark_mmio_poll_disrupted();
 
     let vaddr = vaddr_and_meta as u32;
     let rt = ((vaddr_and_meta >> 32) & 0x1F) as usize;
@@ -417,6 +508,7 @@ pub unsafe extern "C" fn jit_smc_hit(
 ) {
     // SAFETY: Caller holds exclusive `&mut EeCpuState`.
     let cpu = unsafe { &mut *cpu };
+    mark_mmio_poll_disrupted();
 
     let insns_completed = (granule_and_insns >> 32) as u16;
     let next_pc = default_after as u32;
@@ -444,6 +536,7 @@ pub unsafe extern "C" fn jit_raise_overflow(
 ) {
     // SAFETY: Caller holds exclusive `&mut EeCpuState`.
     let cpu = unsafe { &mut *cpu };
+    mark_mmio_poll_disrupted();
     let instr_pc = pc_and_meta as u32;
     let insns_before = ((pc_and_meta >> 32) & 0xFFFF) as u16;
     let was_in_delay_slot = ((pc_and_meta >> 48) & 1) != 0;

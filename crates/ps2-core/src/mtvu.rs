@@ -1227,6 +1227,11 @@ impl MtvuHandle {
     }
 
     #[inline(always)]
+    pub fn is_vif1_irq_pending(&self) -> bool {
+        self.shared.vif1_irq_pending.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
     pub fn take_vif1_irq(&self) -> bool {
         if !self.shared.vif1_irq_pending.load(Ordering::Acquire) {
             return false;

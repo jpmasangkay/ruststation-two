@@ -1238,6 +1238,19 @@ impl Bus {
         self.mtvu.is_some()
     }
 
+    /// Return `true` when `MTVU` (Thread 2) is either detached or provably idle with zero
+    /// unacknowledged in-flight commands, zero unread `MtvuGifRing` events, zero pending `VIF1`
+    /// IRQs, and no active `PATH1`/`PATH2` GIF burst awaiting flush.
+    #[inline]
+    pub fn is_mtvu_idle(&mut self) -> bool {
+        let Some(ref mut mtvu) = self.mtvu else {
+            return true;
+        };
+        !mtvu.has_inflight_work()
+            && !mtvu.is_vif1_irq_pending()
+            && !self.gif.is_path1_or_path2_busy()
+    }
+
     #[cfg(test)]
     pub(crate) fn mtvu_ref(&self) -> Option<&MtvuHandle> {
         self.mtvu.as_ref()

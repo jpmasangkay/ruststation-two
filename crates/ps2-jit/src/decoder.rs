@@ -473,3 +473,398 @@ pub fn analyze_block(block: &DecodedBlock) -> BlockAnalysis {
     }
     analysis
 }
+
+/// Hard upper bound on instructions inside a statically proven pure MMIO idle-poll loop.
+pub const MAX_IDLE_POLL_INSNS: usize = 16;
+
+/// Statically verified pure, side-effect-free, iteration-idempotent MMIO poll loop anchored at its
+/// sole whitelisted MMIO load `load_pc` (which exits `jit_slow_read` at `post_pc`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IdlePollLoopInfo {
+    /// Guest virtual PC of the sole whitelisted MMIO load instruction.
+    pub load_pc: u32,
+    /// Guest virtual PC immediately after `load_pc` (`load_pc + 4`, or branch target if `load_pc`
+    /// occupies the backward branch's delay slot).
+    pub post_pc: u32,
+    /// Inclusive minimum guest virtual PC in the stay-in-loop instruction sequence.
+    pub min_pc: u32,
+    /// Inclusive maximum guest virtual PC in the stay-in-loop instruction sequence.
+    pub max_pc: u32,
+    /// Exact interpreter-equivalent EE cycles executed per complete stay-in-loop iteration
+    /// (including `load_pc`, branches, and executed delay slots — zero invented MMIO penalty).
+    pub loop_cycles: u16,
+}
+
+#[derive(Copy, Clone)]
+struct PureBranchInfo {
+    target_pc: u32,
+    src_mask: u32,
+    is_likely: bool,
+    is_unconditional: bool,
+}
+
+#[inline(always)]
+const fn gpr_bit(reg: usize) -> u32 {
+    if reg == 0 || reg >= 32 {
+        0
+    } else {
+        1u32 << reg
+    }
+}
+
+#[inline]
+const fn pure_scalar_load_io(raw: u32) -> Option<(usize, usize)> {
+    let opcode = raw >> 26;
+    let rs = ((raw >> 21) & 0x1F) as usize;
+    let rt = ((raw >> 16) & 0x1F) as usize;
+    match opcode {
+        0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27 | 0x37 => Some((rs, rt)),
+        _ => None,
+    }
+}
+
+/// Classify a pure, non-trapping, non-memory, non-branch R5900 instruction into `(src_mask, dst)`.
+#[inline]
+const fn pure_non_branch_op_io(raw: u32) -> Option<(u32, usize)> {
+    if raw == 0 {
+        return Some((0, 0));
+    }
+    let opcode = raw >> 26;
+    let rs = ((raw >> 21) & 0x1F) as usize;
+    let rt = ((raw >> 16) & 0x1F) as usize;
+    let rd = ((raw >> 11) & 0x1F) as usize;
+    let funct = raw & 0x3F;
+
+    match opcode {
+        // SPECIAL
+        0x00 => match funct {
+            // SYNC (pure 1-cycle ordering NOP on EE)
+            0x0F => Some((0, 0)),
+            // Shift immediate (32-bit & 64-bit)
+            0x00 | 0x02 | 0x03 | 0x38 | 0x3A | 0x3B | 0x3C | 0x3E | 0x3F => Some((gpr_bit(rt), rd)),
+            // Non-trapping register-register ALU & variable shifts
+            0x04 | 0x06 | 0x07 | 0x14 | 0x16 | 0x17 | 0x21 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27
+            | 0x2A | 0x2B | 0x2D | 0x2F => Some((gpr_bit(rs) | gpr_bit(rt), rd)),
+            // Conditional moves preserve `rd` when condition is false, so `rd` is also an input.
+            0x0A | 0x0B => Some((gpr_bit(rs) | gpr_bit(rt) | gpr_bit(rd), rd)),
+            _ => None,
+        },
+        // Non-trapping immediate ALU
+        0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x0E | 0x19 => Some((gpr_bit(rs), rt)),
+        // LUI
+        0x0F => Some((0, rt)),
+        // PREF (pure cache hint NOP)
+        0x33 => Some((0, 0)),
+        _ => None,
+    }
+}
+
+/// Classify a pure branch or `J` instruction (excluding `*AL`/`JAL`/`JR`/`JALR` and traps).
+#[inline]
+const fn pure_branch_info(pc: u32, raw: u32) -> Option<PureBranchInfo> {
+    let opcode = raw >> 26;
+    let rs = ((raw >> 21) & 0x1F) as usize;
+    let rt = ((raw >> 16) & 0x1F) as usize;
+    let simm16 = ((raw & 0xFFFF) as i16) as i32;
+    let rel_target = pc.wrapping_add(4).wrapping_add((simm16 << 2) as u32);
+
+    match opcode {
+        // J
+        0x02 => {
+            let target_pc = (pc.wrapping_add(4) & 0xF000_0000) | ((raw & 0x03FF_FFFF) << 2);
+            Some(PureBranchInfo {
+                target_pc,
+                src_mask: 0,
+                is_likely: false,
+                is_unconditional: true,
+            })
+        }
+        // REGIMM: BLTZ / BGEZ / BLTZL / BGEZL (no *AL link ops)
+        0x01 => match rt {
+            0x00 => Some(PureBranchInfo {
+                target_pc: rel_target,
+                src_mask: gpr_bit(rs),
+                is_likely: false,
+                is_unconditional: false,
+            }),
+            0x01 => Some(PureBranchInfo {
+                target_pc: rel_target,
+                src_mask: gpr_bit(rs),
+                is_likely: false,
+                is_unconditional: rs == 0,
+            }),
+            0x02 => Some(PureBranchInfo {
+                target_pc: rel_target,
+                src_mask: gpr_bit(rs),
+                is_likely: true,
+                is_unconditional: false,
+            }),
+            0x03 => Some(PureBranchInfo {
+                target_pc: rel_target,
+                src_mask: gpr_bit(rs),
+                is_likely: true,
+                is_unconditional: rs == 0,
+            }),
+            _ => None,
+        },
+        // BEQ / BNE / BLEZ / BGTZ
+        0x04 => Some(PureBranchInfo {
+            target_pc: rel_target,
+            src_mask: gpr_bit(rs) | gpr_bit(rt),
+            is_likely: false,
+            is_unconditional: rs == rt,
+        }),
+        0x05 => Some(PureBranchInfo {
+            target_pc: rel_target,
+            src_mask: gpr_bit(rs) | gpr_bit(rt),
+            is_likely: false,
+            is_unconditional: false,
+        }),
+        0x06 => Some(PureBranchInfo {
+            target_pc: rel_target,
+            src_mask: gpr_bit(rs),
+            is_likely: false,
+            is_unconditional: rs == 0,
+        }),
+        0x07 => Some(PureBranchInfo {
+            target_pc: rel_target,
+            src_mask: gpr_bit(rs),
+            is_likely: false,
+            is_unconditional: false,
+        }),
+        // BEQL / BNEL / BLEZL / BGTZL
+        0x14 => Some(PureBranchInfo {
+            target_pc: rel_target,
+            src_mask: gpr_bit(rs) | gpr_bit(rt),
+            is_likely: true,
+            is_unconditional: rs == rt,
+        }),
+        0x15 => Some(PureBranchInfo {
+            target_pc: rel_target,
+            src_mask: gpr_bit(rs) | gpr_bit(rt),
+            is_likely: true,
+            is_unconditional: false,
+        }),
+        0x16 => Some(PureBranchInfo {
+            target_pc: rel_target,
+            src_mask: gpr_bit(rs),
+            is_likely: true,
+            is_unconditional: rs == 0,
+        }),
+        0x17 => Some(PureBranchInfo {
+            target_pc: rel_target,
+            src_mask: gpr_bit(rs),
+            is_likely: true,
+            is_unconditional: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Statically prove that a whitelisted MMIO load at `load_pc` (exiting to `post_pc`) belongs to a
+/// pure, side-effect-free, iteration-idempotent single-page poll loop of constant length
+/// `loop_cycles <= MAX_IDLE_POLL_INSNS`.
+///
+/// Handles:
+/// - Single-block loops ending in a conditional backward branch + delay slot,
+/// - Loops whose sole MMIO load sits inside the backward branch's delay slot,
+/// - Two-block loops containing up to 2 non-taken conditional exit branches before a backward
+///   branch/`J` back-edge.
+///
+/// Rejects any loop with stores, extra loads, traps/overflow-trapping ops, `HI`/`LO`/`COP0`/
+/// `COP1`/`COP2`/`MMI`/`SYSCALL`/`BREAK`, loop counters or accumulators (`live_in & written != 0`),
+/// or pointer chasing (`load_rs` dependent on loaded `load_rt`).
+pub fn analyze_idle_poll_loop(bus: &Bus, load_pc: u32, post_pc: u32) -> Option<IdlePollLoopInfo> {
+    if (load_pc & 3) != 0 || (post_pc & 3) != 0 {
+        return None;
+    }
+    let load_page = load_pc >> GUEST_PAGE_SHIFT;
+    if (post_pc >> GUEST_PAGE_SHIFT) != load_page {
+        return None;
+    }
+    let (load_raw, _) = peek_executable_word(bus, load_pc)?;
+    let (load_rs, load_rt) = pure_scalar_load_io(load_raw)?;
+
+    // Ordered `(src_mask, dst_reg)` for every instruction executed strictly between `post_pc` and
+    // `load_pc` along one complete stay-in-loop iteration.
+    let mut op_io = [(0u32, 0usize); MAX_IDLE_POLL_INSNS];
+    let mut op_len = 0usize;
+    let mut exit_targets = [0u32; 2];
+    let mut exit_count = 0usize;
+
+    let mut min_pc = load_pc;
+    let mut max_pc = load_pc;
+    let mut took_back_edge = false;
+    let mut cur_pc = post_pc;
+
+    let load_in_delay_slot = post_pc <= load_pc;
+    let delay_slot_branch_pc = if load_in_delay_slot {
+        let bpc = load_pc.checked_sub(4)?;
+        if (bpc >> GUEST_PAGE_SHIFT) != load_page {
+            return None;
+        }
+        let (braw, _) = peek_executable_word(bus, bpc)?;
+        let binfo = pure_branch_info(bpc, braw)?;
+        if binfo.target_pc != post_pc {
+            return None;
+        }
+        Some(bpc)
+    } else {
+        if post_pc != load_pc.wrapping_add(4) {
+            return None;
+        }
+        None
+    };
+
+    let mut steps = 0usize;
+    while steps < MAX_IDLE_POLL_INSNS {
+        steps += 1;
+        if (cur_pc >> GUEST_PAGE_SHIFT) != load_page {
+            return None;
+        }
+        if cur_pc == load_pc {
+            if !took_back_edge {
+                return None;
+            }
+            break;
+        }
+
+        let (raw, _) = peek_executable_word(bus, cur_pc)?;
+        min_pc = min_pc.min(cur_pc);
+        max_pc = max_pc.max(cur_pc);
+
+        if let Some(br) = pure_branch_info(cur_pc, raw) {
+            if Some(cur_pc) == delay_slot_branch_pc {
+                // Closing the delay-slot-load loop: `branch` executes, followed immediately by
+                // `load_pc` in its delay slot.
+                if op_len + 1 >= MAX_IDLE_POLL_INSNS {
+                    return None;
+                }
+                op_io[op_len] = (br.src_mask, 0);
+                op_len += 1;
+                took_back_edge = true;
+                cur_pc = load_pc;
+                continue;
+            }
+
+            let delay_pc = cur_pc.wrapping_add(4);
+            if (delay_pc >> GUEST_PAGE_SHIFT) != load_page {
+                return None;
+            }
+
+            if !took_back_edge
+                && br.target_pc <= load_pc
+                && (br.target_pc >> GUEST_PAGE_SHIFT) == load_page
+            {
+                // Taken backward branch / jump closing the loop back toward `load_pc`.
+                let (delay_raw, _) = peek_executable_word(bus, delay_pc)?;
+                let delay_io = pure_non_branch_op_io(delay_raw)?;
+                if op_len + 2 >= MAX_IDLE_POLL_INSNS {
+                    return None;
+                }
+                op_io[op_len] = (br.src_mask, 0);
+                op_io[op_len + 1] = delay_io;
+                op_len += 2;
+                max_pc = max_pc.max(delay_pc);
+                took_back_edge = true;
+                cur_pc = br.target_pc;
+            } else if !took_back_edge && !br.is_unconditional && exit_count < exit_targets.len() {
+                // Non-taken conditional exit branch along the stay-in-loop path.
+                exit_targets[exit_count] = br.target_pc;
+                exit_count += 1;
+                if br.is_likely {
+                    // Branch Likely not taken nullifies the delay slot in 1 cycle total.
+                    if op_len + 1 >= MAX_IDLE_POLL_INSNS {
+                        return None;
+                    }
+                    op_io[op_len] = (br.src_mask, 0);
+                    op_len += 1;
+                } else {
+                    let (delay_raw, _) = peek_executable_word(bus, delay_pc)?;
+                    let delay_io = pure_non_branch_op_io(delay_raw)?;
+                    if op_len + 2 >= MAX_IDLE_POLL_INSNS {
+                        return None;
+                    }
+                    op_io[op_len] = (br.src_mask, 0);
+                    op_io[op_len + 1] = delay_io;
+                    op_len += 2;
+                    max_pc = max_pc.max(delay_pc);
+                }
+                cur_pc = cur_pc.wrapping_add(8);
+            } else {
+                return None;
+            }
+        } else {
+            let io = pure_non_branch_op_io(raw)?;
+            if op_len + 1 >= MAX_IDLE_POLL_INSNS {
+                return None;
+            }
+            op_io[op_len] = io;
+            op_len += 1;
+            cur_pc = cur_pc.wrapping_add(4);
+        }
+    }
+
+    if !took_back_edge || cur_pc != load_pc {
+        return None;
+    }
+
+    // Total cycles = all non-load executed instructions + the sole MMIO load itself.
+    let loop_cycles = (op_len + 1) as u16;
+    if loop_cycles < 2 || usize::from(loop_cycles) > MAX_IDLE_POLL_INSNS {
+        return None;
+    }
+
+    // Ensure every conditional exit branch genuinely leaves `[min_pc..=max_pc]` (no internal
+    // variable-length diamond branches inside the loop).
+    for &target in &exit_targets[..exit_count] {
+        if target >= min_pc && target <= max_pc {
+            return None;
+        }
+    }
+
+    // Formal 2-mask iteration-idempotency proof over `[op_io[0..op_len], load_pc]`:
+    // 1. At `post_pc`, `$zero` is constant and `load_rt` was freshly written by `load_pc`.
+    // 2. Every live-in GPR read before being defined in this rotated iteration must NEVER be
+    //    overwritten anywhere in the loop (`(live_in_mask & written_mask) == 0`), forbidding all
+    //    timeout counters, accumulators, and address-incrementing loops.
+    // 3. `load_rs` at `load_pc` must NOT depend on `load_rt` from `post_pc` (`val_dep_mask`),
+    //    forbidding pointer chasing (`lw $v0, 0($v0)`) while still allowing base rematerialization
+    //    (`lui $v0, 0x1000; lw $v0, -0x1000($v0)`).
+    let mut defined_mask = 1u32 | gpr_bit(load_rt);
+    let mut live_in_mask = 0u32;
+    let mut written_mask = gpr_bit(load_rt);
+    let mut val_dep_mask = gpr_bit(load_rt);
+
+    for &(src_mask, dst) in &op_io[..op_len] {
+        live_in_mask |= src_mask & !defined_mask;
+        if dst != 0 {
+            let bit = gpr_bit(dst);
+            defined_mask |= bit;
+            written_mask |= bit;
+            if (src_mask & val_dep_mask) != 0 {
+                val_dep_mask |= bit;
+            } else {
+                val_dep_mask &= !bit;
+            }
+        }
+    }
+
+    let load_rs_bit = gpr_bit(load_rs);
+    if (val_dep_mask & load_rs_bit) != 0 {
+        return None;
+    }
+    live_in_mask |= load_rs_bit & !defined_mask;
+
+    if (live_in_mask & written_mask) != 0 {
+        return None;
+    }
+
+    Some(IdlePollLoopInfo {
+        load_pc,
+        post_pc,
+        min_pc,
+        max_pc,
+        loop_cycles,
+    })
+}
