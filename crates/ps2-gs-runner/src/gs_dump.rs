@@ -14,15 +14,18 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, ErrorKind, Read, Write};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Instant;
 
-use ps2_gs::vram::VRAM_SIZE_BYTES;
+use ps2_gs::vram::{PixelFormat, VRAM_SIZE_BYTES};
 use ps2_gs::{
-    GifStreamDecoder, GsBackend, GsState, GspCommand, GspSurfaceHint, PcrtFrame, Reg128,
-    VsyncField, PRIVILEGED_REGS_SNAPSHOT_BYTES,
+    gs_reg, GifStreamDecoder, GsBackend, GsBackendTelemetry, GsState, GspCommand, GspSurfaceHint,
+    PcrtFrame, Reg128, VsyncField, PRIVILEGED_REGS_SNAPSHOT_BYTES,
 };
 use thiserror::Error;
 
-use crate::elf_emit::{normalize_gsp_to_priv_and_qwcs, ElfEmitError, NormalizedGspStream};
+use crate::elf_emit::{
+    normalize_gsp_to_priv_and_qwcs, DisplaySetupRegs, ElfEmitError, NormalizedGspStream,
+};
 
 /// RFC 8878 Zstandard frame magic bytes (`0xFD2FB528` little-endian).
 pub const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -598,6 +601,717 @@ pub fn encode_gsp_to_gs_zst_bytes(
     Ok(compressed)
 }
 
+/// Default frame count for `--emit-bench-gs` (`120` frames -> `104` measured after `16` warmup -> real `P50` & `P99`).
+pub const DEFAULT_BENCH_FRAMES: usize = 120;
+/// Default draws per frame for `--emit-bench-gs`.
+pub const DEFAULT_BENCH_DRAWS_PER_FRAME: usize = 512;
+/// Default deterministic PRNG seed for `--emit-bench-gs` (`"PS2BENCH"`).
+pub const DEFAULT_BENCH_SEED: u64 = 0x5053_3242_454E_4348;
+/// Explicit upper bound on `--frames` for `--emit-bench-gs`.
+pub const MAX_BENCH_FRAMES: usize = 10_000;
+/// Explicit upper bound on `--draws-per-frame` for `--emit-bench-gs`.
+pub const MAX_BENCH_DRAWS_PER_FRAME: usize = 8_192;
+
+/// Configuration for clean-room BIOS-free synthetic `.gs` / `.gs.zst` benchmark dump emission.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BenchGsConfig {
+    pub frames: usize,
+    pub draws_per_frame: usize,
+    pub seed: u64,
+}
+
+impl Default for BenchGsConfig {
+    fn default() -> Self {
+        Self {
+            frames: DEFAULT_BENCH_FRAMES,
+            draws_per_frame: DEFAULT_BENCH_DRAWS_PER_FRAME,
+            seed: DEFAULT_BENCH_SEED,
+        }
+    }
+}
+
+/// Summary returned by [`emit_synthetic_bench_gs`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BenchEmitStats {
+    pub crc: u32,
+    pub frames: usize,
+    pub draws_per_frame: usize,
+    pub total_draws: usize,
+    pub total_qwcs: usize,
+}
+
+/// Deterministic xorshift64* PRNG (clean-room, zero external dependencies).
+#[derive(Copy, Clone, Debug)]
+struct BenchRng(u64);
+
+impl BenchRng {
+    fn new(seed: u64) -> Self {
+        let s = if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        };
+        Self(s)
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[inline]
+    fn range_u32(&mut self, bound: u32) -> u32 {
+        debug_assert!(bound > 0);
+        (self.next_u64() % u64::from(bound)) as u32
+    }
+}
+
+#[inline]
+fn pack_xyz2(x_px: u32, y_px: u32, z: u32) -> u64 {
+    let x16 = ((x_px & 0x0FFF) << 4) as u64;
+    let y16 = ((y_px & 0x0FFF) << 4) as u64;
+    x16 | (y16 << 16) | (u64::from(z) << 32)
+}
+
+#[inline]
+fn pack_rgbaq(r: u8, g: u8, b: u8, a: u8, q: f32) -> u64 {
+    u64::from(r)
+        | (u64::from(g) << 8)
+        | (u64::from(b) << 16)
+        | (u64::from(a) << 24)
+        | (u64::from(q.to_bits()) << 32)
+}
+
+#[inline]
+fn pack_uv(u_px: u32, v_px: u32) -> u64 {
+    let u14 = ((u_px << 4) + 8) & 0x3FFF;
+    let v14 = ((v_px << 4) + 8) & 0x3FFF;
+    u64::from(u14) | (u64::from(v14) << 16)
+}
+
+#[inline]
+fn pack_st(s: f32, t: f32) -> u64 {
+    u64::from(s.to_bits()) | (u64::from(t.to_bits()) << 32)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn pack_tex0(
+    tbp0: u32,
+    tbw: u32,
+    psm: u8,
+    tw: u32,
+    th: u32,
+    tcc: bool,
+    tfx: u8,
+    cbp: u32,
+    cpsm: u8,
+    cld: u8,
+) -> u64 {
+    u64::from(tbp0 & 0x3FFF)
+        | (u64::from(tbw & 0x3F) << 14)
+        | (u64::from(psm & 0x3F) << 20)
+        | (u64::from(tw & 0xF) << 26)
+        | (u64::from(th & 0xF) << 30)
+        | (u64::from(tcc) << 34)
+        | (u64::from(tfx & 0x3) << 35)
+        | (u64::from(cbp & 0x3FFF) << 37)
+        | (u64::from(cpsm & 0xF) << 51)
+        | (u64::from(cld & 0x7) << 61)
+}
+
+fn push_ad_chunked(qwcs: &mut Vec<[u64; 2]>, pairs: &[[u64; 2]]) {
+    const MAX_NLOOP: usize = 16_384;
+    for chunk in pairs.chunks(MAX_NLOOP) {
+        let tag_lo = (chunk.len() as u64) | (1u64 << 15) | (1u64 << 60);
+        qwcs.push([tag_lo, 0x0Eu64]);
+        qwcs.extend_from_slice(chunk);
+    }
+}
+
+/// Emit a deterministic, BIOS-free Blueprint §7 `.gs` stream exercising opaque Gouraud triangles,
+/// `DualSrc` alpha blending, `ExactFeedback` (`c_ad`) layers, bounds-proven `PSMCT32` RT
+/// self-sampling (`rt_copy`), mipmapped bilinear textures, and GPU `ChannelShuffle` (`PSMT8H`).
+pub fn emit_synthetic_bench_gs<W: Write>(
+    writer: &mut W,
+    cfg: BenchGsConfig,
+) -> Result<BenchEmitStats, GsDumpError> {
+    assert!(
+        cfg.frames >= 1 && cfg.frames <= MAX_BENCH_FRAMES,
+        "bench frames must be in 1..={MAX_BENCH_FRAMES}"
+    );
+    assert!(
+        cfg.draws_per_frame >= 1 && cfg.draws_per_frame <= MAX_BENCH_DRAWS_PER_FRAME,
+        "bench draws_per_frame must be in 1..={MAX_BENCH_DRAWS_PER_FRAME}"
+    );
+
+    const WIDTH: u32 = 640;
+    const HEIGHT: u32 = 448;
+    const FBW: u32 = 10; // 640 px
+    const FBP_A: u32 = 0; // pages 0..140
+    const FBP_B: u32 = 140; // pages 140..280
+    const ZBP: u32 = 280; // pages 280..420
+    const MIP0_TBP: u32 = 420 * 32; // 64x64 PSMCT32 (pages 420..422)
+    const MIP1_TBP: u32 = 422 * 32; // 32x32 PSMCT32 (page 422)
+    const MIP2_TBP: u32 = 423 * 32; // 16x16 PSMCT32 (page 423)
+    const CLUT_CBP: u32 = 424 * 32; // 256-entry PSMCT32 CLUT (page 424)
+
+    let mut rng = BenchRng::new(cfg.seed);
+    let mut initial_gs = GsState::new();
+
+    // Populate deterministic 3-level mipmap pyramid (`64x64`, `32x32`, `16x16`) in initial VRAM.
+    for (tbp, dim, tint) in [
+        (MIP0_TBP, 64u32, 0x20u32),
+        (MIP1_TBP, 32u32, 0x60u32),
+        (MIP2_TBP, 16u32, 0xA0u32),
+    ] {
+        for y in 0..dim {
+            for x in 0..dim {
+                let checker = ((x >> 2) ^ (y >> 2)) & 1;
+                let r = (((x * 255) / dim) + if checker != 0 { 40 } else { 0 }).min(255);
+                let g = (((y * 255) / dim) + tint).min(255);
+                let b = ((rng.next_u64() & 0x3F) as u32 + 96).min(255);
+                let px = r | (g << 8) | (b << 16) | (0x80u32 << 24);
+                initial_gs
+                    .vram
+                    .write_pixel_raw(PixelFormat::Psmct32, tbp, 1, x, y, px);
+            }
+        }
+    }
+
+    // Populate deterministic 256-entry PSMCT32 CLUT (`16x16` CSM1) for `PSMT8H` ChannelShuffle.
+    for idx in 0..256u32 {
+        let block = idx / 32;
+        let in_block = idx % 32;
+        let sub_row = match in_block / 8 {
+            0 => 0,
+            1 => 2,
+            2 => 1,
+            _ => 3,
+        };
+        let x = (in_block & 7) + ((block & 1) * 8);
+        let y = (block / 2) * 4 + sub_row;
+        let r = idx.wrapping_mul(3) & 0xFF;
+        let g = idx.wrapping_mul(5).wrapping_add(40) & 0xFF;
+        let b = (255 - idx) & 0xFF;
+        let px = r | (g << 8) | (b << 16) | (0x80u32 << 24);
+        initial_gs
+            .vram
+            .write_pixel_raw(PixelFormat::Psmct32, CLUT_CBP, 1, x, y, px);
+    }
+
+    let make_disp_gs = |fbp: u32| -> GsState {
+        let mut g = GsState::new();
+        let hint = GspSurfaceHint {
+            bp_blocks: fbp * 32,
+            bw: FBW,
+            format: PixelFormat::Psmct32,
+            width: WIDTH,
+            height: HEIGHT,
+        };
+        DisplaySetupRegs::from_surface(&hint).apply_to_gs(&mut g);
+        g
+    };
+    let disp_a = make_disp_gs(FBP_A);
+    let disp_b = make_disp_gs(FBP_B);
+    initial_gs.regs.priv_display = disp_a.regs.priv_display;
+
+    let crc = (cfg.seed as u32) ^ ((cfg.seed >> 32) as u32) ^ 0xB3C4_0001;
+    write_gs_header(writer, crc, &initial_gs)?;
+
+    // Partition `draws_per_frame` across the 6 PS2 GS workload classes.
+    let d = cfg.draws_per_frame;
+    let (n_opaque, n_mipmap, n_dualsrc, n_rt_copy, n_shuffle, n_feedback) = if d >= 6 {
+        let n_shuffle = (d * 2 / 100).max(1);
+        let n_mipmap = (d * 8 / 100).max(1);
+        let n_rt_copy = (d * 10 / 100).max(1);
+        let n_feedback = (d * 15 / 100).max(1);
+        let n_dualsrc = (d * 25 / 100).max(1);
+        let used = n_shuffle + n_mipmap + n_rt_copy + n_feedback + n_dualsrc;
+        let n_opaque = d.saturating_sub(used).max(1);
+        let total = n_opaque + used;
+        let adj_opaque = if total > d {
+            n_opaque.saturating_sub(total - d)
+        } else {
+            n_opaque + (d - total)
+        };
+        (
+            adj_opaque, n_mipmap, n_dualsrc, n_rt_copy, n_shuffle, n_feedback,
+        )
+    } else {
+        (d, 0, 0, 0, 0, 0)
+    };
+
+    let scissor_val = (u64::from(WIDTH - 1) << 16) | (u64::from(HEIGHT - 1) << 48);
+    let ztest_always = (1u64 << 16) | (1u64 << 17); // ZTE=1, ZTST=1 (ALWAYS)
+    let ztest_gequal = (1u64 << 16) | (2u64 << 17); // ZTE=1, ZTST=2 (GEQUAL)
+    let alpha_dualsrc = 0x44u64; // (Cs - Cd) * As + Cd
+    let alpha_cad_feedback = 0x54u64; // (Cs - Cd) * Ad + Cd -> ExactFeedback c_ad
+    let miptbp1_val =
+        u64::from(MIP1_TBP) | (1u64 << 14) | (u64::from(MIP2_TBP) << 20) | (1u64 << 34);
+    let tex0_mip = pack_tex0(MIP0_TBP, 1, 0, 6, 6, true, 0, 0, 0, 0);
+    // LCM=0, MXL=2, MMAG=1 (LINEAR), MMIN=5 (LINEAR_MIPMAP_LINEAR), MTBA=0
+    let tex1_mip = (2u64 << 2) | (1u64 << 5) | (5u64 << 6);
+    let tex1_bilinear = (1u64 << 5) | (1u64 << 6); // MXL=0, MMAG=1, MMIN=1
+
+    let mut pairs: Vec<[u64; 2]> = Vec::with_capacity(d * 8 + 64);
+    let mut qwcs: Vec<[u64; 2]> = Vec::with_capacity(d * 8 + 96);
+    let mut total_qwcs = 0usize;
+
+    for frame_idx in 0..cfg.frames {
+        pairs.clear();
+        qwcs.clear();
+        let fbp = if (frame_idx & 1) == 0 { FBP_A } else { FBP_B };
+        let frame_reg = u64::from(fbp) | (u64::from(FBW) << 16);
+        let zbuf_reg = u64::from(ZBP);
+
+        // 0. Frame setup + full-screen clear (`0..640 x 0..448`, `Z=0`, deterministic bg color).
+        pairs.push([1, u64::from(gs_reg::PRMODECONT)]);
+        pairs.push([1, u64::from(gs_reg::COLCLAMP)]);
+        pairs.push([0, u64::from(gs_reg::DTHE)]);
+        pairs.push([0, u64::from(gs_reg::PABE)]);
+        pairs.push([0, u64::from(gs_reg::FBA_1)]);
+        pairs.push([0, u64::from(gs_reg::SCANMSK)]);
+        pairs.push([0, u64::from(gs_reg::XYOFFSET_1)]);
+        pairs.push([scissor_val, u64::from(gs_reg::SCISSOR_1)]);
+        pairs.push([frame_reg, u64::from(gs_reg::FRAME_1)]);
+        pairs.push([zbuf_reg, u64::from(gs_reg::ZBUF_1)]);
+        pairs.push([ztest_always, u64::from(gs_reg::TEST_1)]);
+        pairs.push([6, u64::from(gs_reg::PRIM)]); // Opaque Sprite
+        let bg_r = (16 + ((frame_idx * 3) & 0x1F)) as u8;
+        let bg_g = (24 + ((frame_idx * 5) & 0x1F)) as u8;
+        let bg_b = (48 + ((frame_idx * 7) & 0x3F)) as u8;
+        pairs.push([
+            pack_rgbaq(bg_r, bg_g, bg_b, 0x40, 1.0),
+            u64::from(gs_reg::RGBAQ),
+        ]);
+        pairs.push([pack_xyz2(0, 0, 0), u64::from(gs_reg::XYZ2)]);
+        pairs.push([pack_xyz2(WIDTH, HEIGHT, 0), u64::from(gs_reg::XYZ2)]);
+
+        // 1. Opaque Gouraud triangles (`ZTE=1, ZTST=GEQUAL`).
+        if n_opaque > 0 {
+            pairs.push([ztest_gequal, u64::from(gs_reg::TEST_1)]);
+            pairs.push([3 | (1 << 3), u64::from(gs_reg::PRIM)]); // Triangle | IIP
+            for _ in 0..n_opaque {
+                let cx = 24 + rng.range_u32(WIDTH - 48);
+                let cy = 24 + rng.range_u32(HEIGHT - 48);
+                let dx = 12 + rng.range_u32(48);
+                let dy = 12 + rng.range_u32(48);
+                let z = 0x0010_0000 + rng.range_u32(0x00EF_0000);
+                let c0 = rng.next_u64();
+                let c1 = rng.next_u64();
+                let c2 = rng.next_u64();
+                pairs.push([
+                    pack_rgbaq(c0 as u8, (c0 >> 8) as u8, (c0 >> 16) as u8, 0x60, 1.0),
+                    u64::from(gs_reg::RGBAQ),
+                ]);
+                pairs.push([
+                    pack_xyz2(cx, cy.saturating_sub(dy / 2), z),
+                    u64::from(gs_reg::XYZ2),
+                ]);
+                pairs.push([
+                    pack_rgbaq(c1 as u8, (c1 >> 8) as u8, (c1 >> 16) as u8, 0x70, 1.0),
+                    u64::from(gs_reg::RGBAQ),
+                ]);
+                pairs.push([
+                    pack_xyz2(cx.saturating_sub(dx / 2), (cy + dy / 2).min(HEIGHT - 1), z),
+                    u64::from(gs_reg::XYZ2),
+                ]);
+                pairs.push([
+                    pack_rgbaq(c2 as u8, (c2 >> 8) as u8, (c2 >> 16) as u8, 0x80, 1.0),
+                    u64::from(gs_reg::RGBAQ),
+                ]);
+                pairs.push([
+                    pack_xyz2(
+                        (cx + dx / 2).min(WIDTH - 1),
+                        (cy + dy / 2).min(HEIGHT - 1),
+                        z,
+                    ),
+                    u64::from(gs_reg::XYZ2),
+                ]);
+            }
+        }
+
+        // 2. Mipmapped bilinear textured quads (`STQ`, 3-level pyramid at `MIP0_TBP..MIP2_TBP`).
+        if n_mipmap > 0 {
+            pairs.push([tex0_mip, u64::from(gs_reg::TEX0_1)]);
+            pairs.push([tex1_mip, u64::from(gs_reg::TEX1_1)]);
+            pairs.push([miptbp1_val, u64::from(gs_reg::MIPTBP1_1)]);
+            pairs.push([0, u64::from(gs_reg::CLAMP_1)]); // REPEAT
+            pairs.push([6 | (1 << 4), u64::from(gs_reg::PRIM)]); // Sprite | TME (STQ)
+            for i in 0..n_mipmap {
+                let x0 = rng.range_u32(WIDTH - 40);
+                let y0 = rng.range_u32(HEIGHT - 40);
+                let w = 16 + rng.range_u32(24);
+                let h = 16 + rng.range_u32(24);
+                let z = 0x0080_0000 + rng.range_u32(0x0060_0000);
+                // Vary `Q` across 1.0 / 0.5 / 0.25 to exercise mip levels 0, 1, and 2.
+                let q = match i % 3 {
+                    0 => 1.0f32,
+                    1 => 0.5f32,
+                    _ => 0.25f32,
+                };
+                pairs.push([
+                    pack_rgbaq(0x80, 0x80, 0x80, 0x80, q),
+                    u64::from(gs_reg::RGBAQ),
+                ]);
+                pairs.push([pack_st(0.0, 0.0), u64::from(gs_reg::ST)]);
+                pairs.push([pack_xyz2(x0, y0, z), u64::from(gs_reg::XYZ2)]);
+                pairs.push([
+                    pack_rgbaq(0x80, 0x80, 0x80, 0x80, q),
+                    u64::from(gs_reg::RGBAQ),
+                ]);
+                pairs.push([pack_st(q, q), u64::from(gs_reg::ST)]);
+                pairs.push([pack_xyz2(x0 + w, y0 + h, z), u64::from(gs_reg::XYZ2)]);
+            }
+        }
+
+        // 3. `DualSrc` alpha-blended Gouraud triangles (`As <= 0x80`, `(Cs - Cd) * As + Cd`).
+        if n_dualsrc > 0 {
+            pairs.push([alpha_dualsrc, u64::from(gs_reg::ALPHA_1)]);
+            pairs.push([3 | (1 << 3) | (1 << 6), u64::from(gs_reg::PRIM)]); // Triangle | IIP | ABE
+            for _ in 0..n_dualsrc {
+                let x0 = 16 + rng.range_u32(WIDTH - 64);
+                let y0 = 16 + rng.range_u32(HEIGHT - 64);
+                let w = 16 + rng.range_u32(40);
+                let h = 16 + rng.range_u32(40);
+                let z = 0x0090_0000 + rng.range_u32(0x0050_0000);
+                let c = rng.next_u64();
+                let a = (0x18 + (rng.next_u64() & 0x67)) as u8; // 0x18..=0x7F <= 0x80
+                pairs.push([
+                    pack_rgbaq(c as u8, (c >> 8) as u8, (c >> 16) as u8, a, 1.0),
+                    u64::from(gs_reg::RGBAQ),
+                ]);
+                pairs.push([pack_xyz2(x0, y0, z), u64::from(gs_reg::XYZ2)]);
+                pairs.push([pack_xyz2(x0 + w, y0, z), u64::from(gs_reg::XYZ2)]);
+                pairs.push([pack_xyz2(x0 + w / 2, y0 + h, z), u64::from(gs_reg::XYZ2)]);
+            }
+        }
+
+        // 4. Bounds-proven `PSMCT32` RT self-sampling (`rt_copy`, 0 CPU readbacks!).
+        if n_rt_copy > 0 {
+            let tex0_rt = pack_tex0(fbp * 32, FBW, 0, 10, 9, true, 1, 0, 0, 0); // 1024x512 CLAMP
+            pairs.push([tex0_rt, u64::from(gs_reg::TEX0_1)]);
+            pairs.push([tex1_bilinear, u64::from(gs_reg::TEX1_1)]);
+            pairs.push([0x5, u64::from(gs_reg::CLAMP_1)]); // WMS=CLAMP, WMT=CLAMP
+            pairs.push([ztest_always, u64::from(gs_reg::TEST_1)]);
+            pairs.push([6 | (1 << 4) | (1 << 8), u64::from(gs_reg::PRIM)]); // Sprite | TME | FST
+            for _ in 0..n_rt_copy {
+                let u0 = 4 + rng.range_u32(WIDTH - 72);
+                let v0 = 4 + rng.range_u32(HEIGHT - 72);
+                let x0 = rng.range_u32(WIDTH - 64);
+                let y0 = rng.range_u32(HEIGHT - 64);
+                pairs.push([
+                    pack_rgbaq(0x80, 0x80, 0x80, 0x80, 1.0),
+                    u64::from(gs_reg::RGBAQ),
+                ]);
+                pairs.push([pack_uv(u0, v0), u64::from(gs_reg::UV)]);
+                pairs.push([pack_xyz2(x0, y0, 0x00F0_0000), u64::from(gs_reg::XYZ2)]);
+                pairs.push([pack_uv(u0 + 60, v0 + 60), u64::from(gs_reg::UV)]);
+                pairs.push([
+                    pack_xyz2(x0 + 60, y0 + 60, 0x00F0_0000),
+                    u64::from(gs_reg::XYZ2),
+                ]);
+            }
+        }
+
+        // 5. GPU Shader-Folded `ChannelShuffle` (`PSMT8H` reading alpha of `fbp` via `CLUT_CBP`).
+        if n_shuffle > 0 {
+            let tex0_shuf = pack_tex0(fbp * 32, FBW, 0x1B, 9, 8, true, 1, CLUT_CBP, 0, 1);
+            pairs.push([tex0_shuf, u64::from(gs_reg::TEX0_1)]);
+            pairs.push([0, u64::from(gs_reg::TEX1_1)]); // NEAREST, MXL=0
+            pairs.push([0x5, u64::from(gs_reg::CLAMP_1)]); // CLAMP
+            pairs.push([6 | (1 << 4) | (1 << 8), u64::from(gs_reg::PRIM)]); // Sprite | TME | FST
+            for _ in 0..n_shuffle {
+                let u0 = rng.range_u32(440);
+                let v0 = rng.range_u32(190);
+                let x0 = rng.range_u32(WIDTH - 64);
+                let y0 = rng.range_u32(HEIGHT - 64);
+                pairs.push([
+                    pack_rgbaq(0x80, 0x80, 0x80, 0x80, 1.0),
+                    u64::from(gs_reg::RGBAQ),
+                ]);
+                pairs.push([pack_uv(u0, v0), u64::from(gs_reg::UV)]);
+                pairs.push([pack_xyz2(x0, y0, 0x00F8_0000), u64::from(gs_reg::XYZ2)]);
+                pairs.push([pack_uv(u0 + 64, v0 + 64), u64::from(gs_reg::UV)]);
+                pairs.push([
+                    pack_xyz2(x0 + 64, y0 + 64, 0x00F8_0000),
+                    u64::from(gs_reg::XYZ2),
+                ]);
+            }
+        }
+
+        // 6. `ExactFeedback` (`c_ad`) destination-alpha blended sprites.
+        if n_feedback > 0 {
+            pairs.push([alpha_cad_feedback, u64::from(gs_reg::ALPHA_1)]);
+            pairs.push([6 | (1 << 6), u64::from(gs_reg::PRIM)]); // Sprite | ABE
+            for _ in 0..n_feedback {
+                let x0 = rng.range_u32(WIDTH - 48);
+                let y0 = rng.range_u32(HEIGHT - 48);
+                let c = rng.next_u64();
+                pairs.push([
+                    pack_rgbaq(c as u8, (c >> 8) as u8, (c >> 16) as u8, 0x50, 1.0),
+                    u64::from(gs_reg::RGBAQ),
+                ]);
+                pairs.push([pack_xyz2(x0, y0, 0x00FC_0000), u64::from(gs_reg::XYZ2)]);
+                pairs.push([
+                    pack_xyz2(x0 + 48, y0 + 48, 0x00FC_0000),
+                    u64::from(gs_reg::XYZ2),
+                ]);
+            }
+        }
+
+        push_ad_chunked(&mut qwcs, &pairs);
+        total_qwcs += qwcs.len();
+        write_gs_transfer(writer, 2, &qwcs)?;
+        write_gs_registers(
+            writer,
+            if (frame_idx & 1) == 0 {
+                &disp_a
+            } else {
+                &disp_b
+            },
+        )?;
+        let field = if (frame_idx & 1) == 0 {
+            VsyncField::Even
+        } else {
+            VsyncField::Odd
+        };
+        write_gs_vsync(writer, field)?;
+    }
+
+    Ok(BenchEmitStats {
+        crc,
+        frames: cfg.frames,
+        draws_per_frame: cfg.draws_per_frame,
+        total_draws: cfg.frames.saturating_mul(cfg.draws_per_frame),
+        total_qwcs,
+    })
+}
+
+/// Summary metrics from [`bench_replay_gs_reader`], reporting CPU submit wall time separately
+/// from hardware GPU timestamp execution time (`VkQueryPool`).
+#[derive(Clone, Debug)]
+pub struct GsBenchReplayStats {
+    pub crc: u32,
+    pub compressed_zstd: bool,
+    pub total_frames: usize,
+    pub warmup_frames: usize,
+    pub measured_frames: usize,
+    pub cpu_frame_ms: Vec<f64>,
+    pub gpu_frame_ms: Option<Vec<f64>>,
+    pub total_wall_ms: f64,
+    pub telemetry_after: GsBackendTelemetry,
+    pub telemetry_warmup: GsBackendTelemetry,
+}
+
+/// Nearest-rank percentile (`p` in `0.0..=1.0`); returns `None` when `samples.len() < min_samples`.
+pub fn percentile_ms(sorted: &[f64], p: f64, min_samples: usize) -> Option<f64> {
+    if sorted.len() < min_samples || sorted.is_empty() {
+        return None;
+    }
+    let idx = ((sorted.len() as f64) * p).ceil() as usize;
+    let clamped = idx.saturating_sub(1).min(sorted.len() - 1);
+    Some(sorted[clamped])
+}
+
+/// Replay a `.gs` / `.gs.zst` dump in benchmark mode (`--bench-replay`), recording per-frame CPU
+/// submit wall time separately from Vulkan hardware GPU timestamp time (when supported).
+pub fn bench_replay_gs_reader<R: Read>(
+    mut reader: R,
+    backend: &mut GsBackend,
+    warmup_frames: usize,
+) -> Result<GsBenchReplayStats, GsDumpError> {
+    let mut magic = [0u8; 4];
+    read_exact_or_eof(&mut reader, &mut magic, "stream header magic/crc")?;
+    let combined = Cursor::new(magic).chain(reader);
+
+    if magic == ZSTD_FRAME_MAGIC {
+        let decoder = zstd::stream::read::Decoder::new(combined)?;
+        let mut bounded = decoder.take(MAX_GS_DUMP_BYTES.saturating_add(1));
+        bench_replay_uncompressed_gs_stream(&mut bounded, backend, warmup_frames, true)
+    } else {
+        let mut bounded = combined.take(MAX_GS_DUMP_BYTES.saturating_add(1));
+        bench_replay_uncompressed_gs_stream(&mut bounded, backend, warmup_frames, false)
+    }
+}
+
+fn bench_replay_uncompressed_gs_stream<R: Read>(
+    reader: &mut std::io::Take<R>,
+    backend: &mut GsBackend,
+    warmup_frames: usize,
+    compressed_zstd: bool,
+) -> Result<GsBenchReplayStats, GsDumpError> {
+    let crc = read_u32_or_eof(reader, "header crc")?;
+    if crc == GS_DUMP_EXTENDED_MAGIC {
+        return Err(GsDumpError::UnsupportedExtendedHeader);
+    }
+    let state_size = read_u32_or_eof(reader, "header state_size")?;
+    let state_version = read_u32_or_eof(reader, "header state_version")?;
+    if state_version != BLUEPRINT_GS_STATE_VERSION_V1 || state_size != BLUEPRINT_STATE_SIZE_V1 {
+        return Err(GsDumpError::UnsupportedStateSchema {
+            state_version,
+            state_size,
+        });
+    }
+
+    let mut raw_regs_bytes = [0u8; GS_INTERNAL_REGS_BYTES];
+    read_exact_or_eof(reader, &mut raw_regs_bytes, "header internal GS registers")?;
+    let mut raw_regs = [0u64; 128];
+    for (dst, chunk) in raw_regs.iter_mut().zip(raw_regs_bytes.as_chunks::<8>().0) {
+        *dst = u64::from_le_bytes(*chunk);
+    }
+
+    let mut vram_bytes = vec![0u8; VRAM_SIZE_BYTES];
+    read_exact_or_eof(reader, &mut vram_bytes, "header 4 MB eDRAM snapshot")?;
+
+    let mut priv_bytes = vec![0u8; PRIVILEGED_REGS_SNAPSHOT_BYTES];
+    read_exact_or_eof(
+        reader,
+        &mut priv_bytes,
+        "header 8 KB privileged register snapshot",
+    )?;
+
+    backend.reset();
+    backend.set_profile_timing(true);
+    if !backend.load_vram_bytes(&vram_bytes) {
+        return Err(GsDumpError::UnexpectedEof("4 MB eDRAM snapshot"));
+    }
+    backend.hydrate_internal_regs_from_raw(&raw_regs);
+    if !backend.load_privileged_snapshot(&priv_bytes) {
+        return Err(GsDumpError::InvalidPrivSnapshotLen(priv_bytes.len()));
+    }
+
+    let gpu_ts_supported = backend.telemetry().gpu_timestamps_supported;
+    let mut decoders = [
+        GifStreamDecoder::new(),
+        GifStreamDecoder::new(),
+        GifStreamDecoder::new(),
+    ];
+    let mut transfer_buf: Vec<u8> = Vec::new();
+    let mut opcodes_seen = 0usize;
+    let mut vsync_count = 0usize;
+
+    let mut cpu_frame_ms: Vec<f64> = Vec::new();
+    let mut gpu_frame_ms: Option<Vec<f64>> = gpu_ts_supported.then(Vec::new);
+    let mut warmup_telem = backend.telemetry();
+
+    let bench_start = Instant::now();
+    let mut frame_start = bench_start;
+    let mut prev_gpu_ts_ns = backend.telemetry().gpu_timestamp_ns;
+
+    loop {
+        let mut op_byte = [0u8; 1];
+        match reader.read(&mut op_byte)? {
+            0 => break,
+            _ => {
+                if reader.limit() == 0 {
+                    return Err(GsDumpError::StreamLimitExceeded);
+                }
+            }
+        }
+        opcodes_seen += 1;
+        if opcodes_seen > MAX_GS_DUMP_OPCODES {
+            return Err(GsDumpError::OpcodeLimitExceeded);
+        }
+
+        match op_byte[0] {
+            gs_opcode::TRANSFER => {
+                let path = read_u8_or_eof(reader, "Transfer path")?;
+                if path > 2 {
+                    return Err(GsDumpError::InvalidTransferPath(path));
+                }
+                let size_bytes = read_u32_or_eof(reader, "Transfer size_in_bytes")?;
+                if size_bytes > MAX_TRANSFER_BYTES || (size_bytes & 15) != 0 {
+                    return Err(GsDumpError::InvalidTransferSize(size_bytes));
+                }
+                transfer_buf.resize(size_bytes as usize, 0);
+                read_exact_or_eof(reader, &mut transfer_buf, "Transfer GIF payload")?;
+                if reader.limit() == 0 {
+                    return Err(GsDumpError::StreamLimitExceeded);
+                }
+                let decoder = &mut decoders[usize::from(path)];
+                for chunk in transfer_buf.as_chunks::<16>().0 {
+                    let lo = u64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]);
+                    let hi = u64::from_le_bytes([
+                        chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                        chunk[15],
+                    ]);
+                    let _ = decoder.feed_qwc_backend(backend, Reg128::from_u64_pair(lo, hi));
+                }
+            }
+            gs_opcode::VSYNC => {
+                let _field_raw = read_u8_or_eof(reader, "VSync field")?;
+                backend.flush();
+                backend.on_frame_end();
+
+                let now = Instant::now();
+                let telem_now = backend.telemetry();
+                let cpu_ms = now.duration_since(frame_start).as_secs_f64() * 1000.0;
+                let gpu_delta_ns = telem_now.gpu_timestamp_ns.saturating_sub(prev_gpu_ts_ns);
+                prev_gpu_ts_ns = telem_now.gpu_timestamp_ns;
+                frame_start = now;
+
+                if vsync_count >= warmup_frames {
+                    cpu_frame_ms.push(cpu_ms);
+                    if let Some(ref mut gvec) = gpu_frame_ms {
+                        gvec.push((gpu_delta_ns as f64) / 1_000_000.0);
+                    }
+                } else if vsync_count + 1 == warmup_frames {
+                    warmup_telem = telem_now;
+                }
+                vsync_count += 1;
+            }
+            gs_opcode::READ_FIFO2 => {
+                let qwc_count = read_u32_or_eof(reader, "ReadFIFO2 size_in_qwords")?;
+                if qwc_count > MAX_READFIFO2_QWC {
+                    return Err(GsDumpError::ReadFifo2TooLarge(qwc_count));
+                }
+                for _ in 0..qwc_count {
+                    if backend.read_local_to_host_qwc().is_none() {
+                        break;
+                    }
+                }
+            }
+            gs_opcode::REGISTERS => {
+                read_exact_or_eof(reader, &mut priv_bytes, "Registers 8 KB snapshot")?;
+                if reader.limit() == 0 {
+                    return Err(GsDumpError::StreamLimitExceeded);
+                }
+                if !backend.load_privileged_snapshot(&priv_bytes) {
+                    return Err(GsDumpError::InvalidPrivSnapshotLen(priv_bytes.len()));
+                }
+            }
+            other => return Err(GsDumpError::UnknownOpcode(other)),
+        }
+    }
+
+    backend.flush();
+    let total_wall_ms = bench_start.elapsed().as_secs_f64() * 1000.0;
+    let measured_frames = cpu_frame_ms.len();
+    let actual_warmup = warmup_frames.min(vsync_count);
+    Ok(GsBenchReplayStats {
+        crc,
+        compressed_zstd,
+        total_frames: vsync_count,
+        warmup_frames: actual_warmup,
+        measured_frames,
+        cpu_frame_ms,
+        gpu_frame_ms,
+        total_wall_ms,
+        telemetry_after: backend.telemetry(),
+        telemetry_warmup: warmup_telem,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,6 +1711,79 @@ mod tests {
                 "Vulkan replay of 20_tex_blend_fog_combo ({label}) must match SW bit-for-bit"
             );
             assert!(vk.telemetry().frames_counted >= 1);
+        }
+    }
+
+    #[test]
+    fn synthetic_bench_gs_is_seed_deterministic_and_exercises_vulkan_paths_matching_sw() {
+        let cfg = BenchGsConfig {
+            frames: 3,
+            draws_per_frame: 24,
+            seed: 0x1234_5678_9ABC_DEF0,
+        };
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let stats_a = emit_synthetic_bench_gs(&mut a, cfg).expect("emit A");
+        let stats_b = emit_synthetic_bench_gs(&mut b, cfg).expect("emit B");
+        assert_eq!(a, b, "same seed must emit bit-identical .gs stream");
+        assert_eq!(stats_a, stats_b);
+        assert_eq!(stats_a.frames, 3);
+        assert_eq!(stats_a.total_draws, 72);
+
+        // Verify different seed produces different stream.
+        let mut c = Vec::new();
+        let _ = emit_synthetic_bench_gs(
+            &mut c,
+            BenchGsConfig {
+                seed: cfg.seed ^ 1,
+                ..cfg
+            },
+        )
+        .expect("emit C");
+        assert_ne!(a, c);
+
+        // Replay frame 0 on SW and check `--bench-replay` stats on SW (`gpu_frame_ms == None`).
+        let mut sw = GsBackend::new_sw();
+        let sw_bench = bench_replay_gs_reader(Cursor::new(&a), &mut sw, 1).expect("sw bench");
+        assert_eq!(sw_bench.total_frames, 3);
+        assert_eq!(sw_bench.warmup_frames, 1);
+        assert_eq!(sw_bench.measured_frames, 2);
+        assert!(sw_bench.gpu_frame_ms.is_none());
+
+        #[cfg(feature = "vulkan")]
+        if let Ok(mut vk) = GsBackend::new_vulkan() {
+            let vk_bench = bench_replay_gs_reader(Cursor::new(&a), &mut vk, 1).expect("vk bench");
+            assert_eq!(vk_bench.total_frames, 3);
+            assert_eq!(vk_bench.measured_frames, 2);
+            let t = vk_bench.telemetry_after;
+            assert!(t.dual_src_draws_total > 0, "expected DualSrc draws");
+            assert!(
+                t.exact_feedback_draws_total > 0,
+                "expected ExactFeedback draws"
+            );
+            assert!(
+                t.rt_fast_copies > 0,
+                "expected bounds-proven RT fast copies"
+            );
+            assert!(
+                t.channel_shuffles_folded > 0,
+                "expected GPU ChannelShuffles"
+            );
+            assert_eq!(
+                t.cpu_rt_readbacks, 0,
+                "synthetic bench must stay 0 CPU readbacks (got {t:?})"
+            );
+            if t.gpu_timestamps_supported {
+                let g = vk_bench
+                    .gpu_frame_ms
+                    .as_ref()
+                    .expect("gpu timestamps vec present");
+                assert_eq!(g.len(), 2);
+                assert!(
+                    t.gpu_timestamp_ns > 0,
+                    "expected non-zero GPU timestamp ns when supported"
+                );
+            }
         }
     }
 }

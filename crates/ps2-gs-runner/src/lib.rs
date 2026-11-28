@@ -21,7 +21,12 @@ use ps2_gs::{
 use thiserror::Error;
 
 use crate::elf_emit::{build_elf_from_gsp, disassemble_stub, ElfEmitError};
-use crate::gs_dump::{replay_gs_reader_with_backend, FrameRange, GsDumpError};
+use crate::gs_dump::{
+    bench_replay_gs_reader, create_gs_dump_file_writer, emit_synthetic_bench_gs, percentile_ms,
+    replay_gs_reader_with_backend, BenchGsConfig, FrameRange, GsDumpError,
+    DEFAULT_BENCH_DRAWS_PER_FRAME, DEFAULT_BENCH_FRAMES, DEFAULT_BENCH_SEED,
+    MAX_BENCH_DRAWS_PER_FRAME, MAX_BENCH_FRAMES,
+};
 use crate::png_diff::{
     compare_rgb_images_with_limit, decode_png_rgb, write_rgb_png, PngDiffError, RgbImage,
     DEFAULT_MAX_MISMATCHES,
@@ -102,8 +107,32 @@ pub struct Cli {
     #[arg(long, value_name = "RANGE")]
     pub frame_range: Option<FrameRange>,
 
-    /// One or more `.gsp` packet-stream script paths (omit when using `--replay-gs`).
-    #[arg(required_unless_present = "replay_gs")]
+    /// Emit a deterministic BIOS-free synthetic `.gs` / `.gs.zst` GPU benchmark dump.
+    #[arg(long, value_name = "OUT_GS")]
+    pub emit_bench_gs: Option<PathBuf>,
+
+    /// Number of VSync frames emitted by `--emit-bench-gs` (`1..=10000`).
+    #[arg(long, default_value_t = DEFAULT_BENCH_FRAMES, value_parser = parse_bench_frames, value_name = "N")]
+    pub frames: usize,
+
+    /// Number of GS draws per frame emitted by `--emit-bench-gs` (`1..=8192`).
+    #[arg(long, default_value_t = DEFAULT_BENCH_DRAWS_PER_FRAME, value_parser = parse_bench_draws, value_name = "N")]
+    pub draws_per_frame: usize,
+
+    /// Deterministic PRNG seed (`u64`, decimal or `0x` hex) for `--emit-bench-gs`.
+    #[arg(long, default_value_t = DEFAULT_BENCH_SEED, value_parser = parse_u64_lit, value_name = "U64")]
+    pub seed: u64,
+
+    /// Benchmark replaying a `.gs` / `.gs.zst` dump reporting CPU submit and GPU timestamp percentiles.
+    #[arg(long, value_name = "GS_FILE")]
+    pub bench_replay: Option<PathBuf>,
+
+    /// Warmup VSync frames excluded from `--bench-replay` percentile statistics.
+    #[arg(long, default_value_t = 16, value_name = "N")]
+    pub warmup_frames: usize,
+
+    /// One or more `.gsp` packet-stream script paths (omit when using `--replay-gs`, `--emit-bench-gs`, or `--bench-replay`).
+    #[arg(required_unless_present_any = ["replay_gs", "emit_bench_gs", "bench_replay"])]
     pub inputs: Vec<PathBuf>,
 }
 
@@ -188,7 +217,7 @@ pub enum RunnerError {
     CompareWithMultipleInputs,
     #[error("`--emit-elf` requires exactly one input `.gsp` script")]
     EmitWithMultipleInputs,
-    #[error("`--emit-elf`, `--compare-png`, and `--replay-gs` cannot be combined")]
+    #[error("`--emit-elf`, `--compare-png`, `--replay-gs`, `--emit-bench-gs`, and `--bench-replay` cannot be combined")]
     ConflictingModes,
     #[error("`--out` cannot be combined with multiple exported frames ({0} frames)")]
     OutWithMultipleFrames(usize),
@@ -248,6 +277,37 @@ fn parse_u32_lit(token: &str) -> Result<u32, String> {
         clean.parse::<u32>()
     };
     res.map_err(|e| format!("'{token}': {e}"))
+}
+
+fn parse_u64_lit(token: &str) -> Result<u64, String> {
+    let clean = token.replace('_', "");
+    let res = if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+    } else {
+        clean.parse::<u64>()
+    };
+    res.map_err(|e| format!("'{token}': {e}"))
+}
+
+fn parse_bench_frames(token: &str) -> Result<usize, String> {
+    let n = parse_u32_lit(token)? as usize;
+    if n == 0 || n > MAX_BENCH_FRAMES {
+        return Err(format!("frames must be in 1..={MAX_BENCH_FRAMES}"));
+    }
+    Ok(n)
+}
+
+fn parse_bench_draws(token: &str) -> Result<usize, String> {
+    let n = parse_u32_lit(token)? as usize;
+    if n == 0 || n > MAX_BENCH_DRAWS_PER_FRAME {
+        return Err(format!(
+            "draws-per-frame must be in 1..={MAX_BENCH_DRAWS_PER_FRAME}"
+        ));
+    }
+    Ok(n)
 }
 
 fn parse_psm(token: &str) -> Result<PixelFormat, String> {
@@ -1210,16 +1270,147 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
     Ok(())
 }
 
-/// Dispatch CLI execution in render, `--diff-sw`, `--emit-elf`, `--compare-png`, or `--replay-gs` mode.
+fn format_pct_opt(opt: Option<f64>) -> String {
+    match opt {
+        Some(v) => format!("{v:.3}ms"),
+        None => "n/a".to_string(),
+    }
+}
+
+fn run_emit_bench_gs(cli: &Cli, out_path: &std::path::Path) -> Result<(), RunnerError> {
+    let cfg = BenchGsConfig {
+        frames: cli.frames,
+        draws_per_frame: cli.draws_per_frame,
+        seed: cli.seed,
+    };
+    let mut writer =
+        create_gs_dump_file_writer(out_path).map_err(|source| RunnerError::WriteIo {
+            path: out_path.display().to_string(),
+            source,
+        })?;
+    let stats = emit_synthetic_bench_gs(&mut writer, cfg)?;
+    writer.flush().map_err(|source| RunnerError::WriteIo {
+        path: out_path.display().to_string(),
+        source,
+    })?;
+    drop(writer);
+    let size_bytes = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "wrote {} ({size_bytes}B, crc=0x{:08X}, frames={}, draws_per_frame={}, total_draws={}, qwcs={}, seed=0x{:016X})",
+        out_path.display(),
+        stats.crc,
+        stats.frames,
+        stats.draws_per_frame,
+        stats.total_draws,
+        stats.total_qwcs,
+        cli.seed,
+    );
+    Ok(())
+}
+
+fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError> {
+    let path_str = gs_path.display().to_string();
+    let backend_label = match cli.backend {
+        BackendArg::Sw => "sw",
+        BackendArg::Vulkan => "vulkan",
+    };
+    let mut backend = create_backend(cli.backend)?;
+    let file = File::open(gs_path).map_err(|source| RunnerError::ReadFile {
+        path: path_str.clone(),
+        source,
+    })?;
+    let stats = bench_replay_gs_reader(BufReader::new(file), &mut backend, cli.warmup_frames)?;
+
+    let mut cpu_sorted = stats.cpu_frame_ms.clone();
+    cpu_sorted.sort_by(|a, b| a.total_cmp(b));
+    let cpu_p50 = format_pct_opt(percentile_ms(&cpu_sorted, 0.50, 1));
+    let cpu_p99 = format_pct_opt(percentile_ms(&cpu_sorted, 0.99, 100));
+    let cpu_p999 = format_pct_opt(percentile_ms(&cpu_sorted, 0.999, 1000));
+
+    let (gpu_p50, gpu_p99, gpu_p999) = if let Some(ref gvec) = stats.gpu_frame_ms {
+        let mut gpu_sorted = gvec.clone();
+        gpu_sorted.sort_by(|a, b| a.total_cmp(b));
+        (
+            format_pct_opt(percentile_ms(&gpu_sorted, 0.50, 1)),
+            format_pct_opt(percentile_ms(&gpu_sorted, 0.99, 100)),
+            format_pct_opt(percentile_ms(&gpu_sorted, 0.999, 1000)),
+        )
+    } else {
+        ("n/a".to_string(), "n/a".to_string(), "n/a".to_string())
+    };
+
+    println!(
+        "BENCH-REPLAY | path={} | backend={backend_label} | crc=0x{:08X} | zstd={} | frames={} (warmup={}, total={}) | wall={:.1}ms | cpu_submit: P50={cpu_p50} P99={cpu_p99} P99.9={cpu_p999} | gpu_ts: P50={gpu_p50} P99={gpu_p99} P99.9={gpu_p999}",
+        gs_path.display(),
+        stats.crc,
+        stats.compressed_zstd,
+        stats.measured_frames,
+        stats.warmup_frames,
+        stats.total_frames,
+        stats.total_wall_ms,
+    );
+
+    if matches!(cli.backend, BackendArg::Vulkan) {
+        let t = stats.telemetry_after;
+        let w = stats.telemetry_warmup;
+        let dual_src = t
+            .dual_src_draws_total
+            .saturating_sub(w.dual_src_draws_total);
+        let one_one = t
+            .one_one_blend_draws_total
+            .saturating_sub(w.one_one_blend_draws_total);
+        let exact_fb = t
+            .exact_feedback_draws_total
+            .saturating_sub(w.exact_feedback_draws_total);
+        let c_ad = t
+            .exact_feedback_reasons
+            .c_ad
+            .saturating_sub(w.exact_feedback_reasons.c_ad);
+        let shuffles = t
+            .channel_shuffles_folded
+            .saturating_sub(w.channel_shuffles_folded);
+        let rt_copy = t.rt_fast_copies.saturating_sub(w.rt_fast_copies);
+        let rp = t.render_passes_total.saturating_sub(w.render_passes_total);
+        let cpu_rb = t.cpu_rt_readbacks.saturating_sub(w.cpu_rt_readbacks);
+        let tex_rt = t
+            .cpu_rb_reasons
+            .tex_in_rt
+            .saturating_sub(w.cpu_rb_reasons.tex_in_rt);
+        println!(
+            "BENCH-REPLAY-VK | measured_deltas: dual_src={dual_src} one_one={one_one} exact_feedback={exact_fb} [c_ad={c_ad}] shuffles={shuffles} rt_copy={rt_copy} rp={rp} cpu_rb={cpu_rb} [tex_rt={tex_rt}] | pipelines={} disk_cache_hit={} ({}B) | gpu_ts_supported={}",
+            t.pipelines_compiled,
+            t.pipeline_cache_loaded_from_disk,
+            t.pipeline_cache_loaded_bytes,
+            t.gpu_timestamps_supported,
+        );
+    }
+
+    Ok(())
+}
+
+/// Dispatch CLI execution in render, `--diff-sw`, `--emit-elf`, `--compare-png`, `--replay-gs`,
+/// `--emit-bench-gs`, or `--bench-replay` mode.
 pub fn run_cli(cli: Cli) -> Result<(), RunnerError> {
     let primary_modes = usize::from(cli.emit_elf)
         + usize::from(cli.compare_png.is_some())
-        + usize::from(cli.replay_gs.is_some());
-    let diff_conflict = cli.diff_sw && (cli.emit_elf || cli.compare_png.is_some());
-    if primary_modes > 1 || diff_conflict || (cli.replay_gs.is_some() && !cli.inputs.is_empty()) {
+        + usize::from(cli.replay_gs.is_some())
+        + usize::from(cli.emit_bench_gs.is_some())
+        + usize::from(cli.bench_replay.is_some());
+    let diff_conflict = cli.diff_sw
+        && (cli.emit_elf
+            || cli.compare_png.is_some()
+            || cli.emit_bench_gs.is_some()
+            || cli.bench_replay.is_some());
+    let standalone_mode =
+        cli.replay_gs.is_some() || cli.emit_bench_gs.is_some() || cli.bench_replay.is_some();
+    if primary_modes > 1 || diff_conflict || (standalone_mode && !cli.inputs.is_empty()) {
         return Err(RunnerError::ConflictingModes);
     }
-    if let Some(gs_path) = &cli.replay_gs {
+    if let Some(out_path) = &cli.emit_bench_gs {
+        run_emit_bench_gs(&cli, out_path)
+    } else if let Some(gs_path) = &cli.bench_replay {
+        run_bench_replay(&cli, gs_path)
+    } else if let Some(gs_path) = &cli.replay_gs {
         run_replay_gs(&cli, gs_path)
     } else if cli.emit_elf {
         run_emit_elf(&cli)
@@ -1415,5 +1606,42 @@ mod tests {
             })
         );
         assert!(parsed_gs.inputs.is_empty());
+
+        let parsed_emit = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--emit-bench-gs",
+            "local/bench.gs.zst",
+            "--frames",
+            "120",
+            "--draws-per-frame",
+            "512",
+            "--seed",
+            "0xDEAD_BEEF",
+        ])
+        .expect("emit-bench-gs cli");
+        assert_eq!(
+            parsed_emit.emit_bench_gs,
+            Some(PathBuf::from("local/bench.gs.zst"))
+        );
+        assert_eq!(parsed_emit.frames, 120);
+        assert_eq!(parsed_emit.draws_per_frame, 512);
+        assert_eq!(parsed_emit.seed, 0xDEAD_BEEF);
+
+        let parsed_bench = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--bench-replay",
+            "local/bench.gs.zst",
+            "--backend",
+            "vulkan",
+            "--warmup-frames",
+            "16",
+        ])
+        .expect("bench-replay cli");
+        assert_eq!(
+            parsed_bench.bench_replay,
+            Some(PathBuf::from("local/bench.gs.zst"))
+        );
+        assert_eq!(parsed_bench.backend, BackendArg::Vulkan);
+        assert_eq!(parsed_bench.warmup_frames, 16);
     }
 }

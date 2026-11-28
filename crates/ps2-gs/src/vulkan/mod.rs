@@ -183,10 +183,11 @@ impl VulkanGsBackend {
         })
     }
 
-    /// Enable or disable opt-in coarse GPU submission/readback wall-time profiling.
+    /// Enable or disable opt-in coarse GPU submission/readback wall-time + hardware GPU timestamp profiling.
     #[inline]
     pub fn set_profile_timing(&mut self, enable: bool) {
         self.profile_timing = enable;
+        self.ctx.set_profile_gpu_timestamps(enable);
     }
 
     #[inline]
@@ -278,6 +279,8 @@ impl VulkanGsBackend {
             pipeline_cache_saved_bytes: self.pipelines.saved_bytes,
             frames_counted: self.frames_counted,
             gpu_work_ns: self.gpu_work_ns,
+            gpu_timestamps_supported: self.ctx.supports_gpu_timestamps(),
+            gpu_timestamp_ns: self.ctx.gpu_timestamp_ns(),
         }
     }
 
@@ -359,6 +362,8 @@ impl VulkanGsBackend {
         self.exact_feedback_draws_last_frame = 0;
         self.exact_feedback_draws_max_frame = 0;
         self.frames_counted = 0;
+        self.gpu_work_ns = 0;
+        self.ctx.reset_gpu_timestamp_ns();
         self.tex_cache.reset(&mut self.ctx);
         self.clut_pool.reset(&mut self.ctx);
         self.destroy_all_targets();

@@ -1,5 +1,7 @@
 //! Headless Vulkan 1.1 instance, device, graphics queue, command pool, fence, and TLSF allocator.
 
+use std::cell::Cell;
+
 use ash::vk;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use gpu_allocator::{AllocationSizes, AllocatorDebugSettings};
@@ -18,6 +20,9 @@ pub struct VulkanContext {
     pub command_pool: vk::CommandPool,
     pub command_buffer: vk::CommandBuffer,
     pub fence: vk::Fence,
+    timestamp_pool: Option<vk::QueryPool>,
+    profile_gpu_timestamps: Cell<bool>,
+    gpu_timestamp_ns: Cell<u64>,
     /// Dropped strictly before `device` in [`Drop::drop`].
     allocator: Option<Allocator>,
 }
@@ -105,6 +110,8 @@ impl VulkanContext {
             max_sampled_imgs = caps.max_per_stage_descriptor_sampled_images,
             subpixel_bits = caps.sub_pixel_precision_bits,
             vram_mib = caps.device_local_vram_bytes / (1024 * 1024),
+            timestamp_valid_bits = caps.timestamp_valid_bits,
+            timestamp_period_ns = caps.timestamp_period_ns,
             "Initialized headless Vulkan 1.1 GS physical device"
         );
 
@@ -174,6 +181,16 @@ impl VulkanContext {
             }
         };
 
+        let timestamp_pool = if caps.supports_gpu_timestamps() {
+            let qp_info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2);
+            // SAFETY: `device` is valid and `caps.supports_gpu_timestamps()` verified support.
+            unsafe { device.create_query_pool(&qp_info, None) }.ok()
+        } else {
+            None
+        };
+
         let allocator = match Allocator::new(&AllocatorCreateDesc {
             instance: instance.clone(),
             device: device.clone(),
@@ -188,6 +205,9 @@ impl VulkanContext {
             Err(err) => {
                 // SAFETY: Clean up created Vulkan handles on allocator failure.
                 unsafe {
+                    if let Some(qp) = timestamp_pool {
+                        device.destroy_query_pool(qp, None);
+                    }
                     device.destroy_fence(fence, None);
                     device.destroy_command_pool(command_pool, None);
                     device.destroy_device(None);
@@ -206,8 +226,31 @@ impl VulkanContext {
             command_pool,
             command_buffer,
             fence,
+            timestamp_pool,
+            profile_gpu_timestamps: Cell::new(false),
+            gpu_timestamp_ns: Cell::new(0),
             allocator: Some(allocator),
         })
+    }
+
+    #[inline]
+    pub fn set_profile_gpu_timestamps(&self, enable: bool) {
+        self.profile_gpu_timestamps.set(enable);
+    }
+
+    #[inline]
+    pub fn gpu_timestamp_ns(&self) -> u64 {
+        self.gpu_timestamp_ns.get()
+    }
+
+    #[inline]
+    pub fn reset_gpu_timestamp_ns(&self) {
+        self.gpu_timestamp_ns.set(0);
+    }
+
+    #[inline]
+    pub fn supports_gpu_timestamps(&self) -> bool {
+        self.timestamp_pool.is_some() && self.caps.supports_gpu_timestamps()
     }
 
     #[inline]
@@ -223,8 +266,14 @@ impl VulkanContext {
     where
         F: FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), VulkanGsError>,
     {
-        // SAFETY: Single-threaded ownership of `VulkanContext` ensures `command_buffer` and `fence`
-        // are not in use by the GPU when `submit_and_wait` starts (every call waits before returning).
+        let ts_pool = if self.profile_gpu_timestamps.get() {
+            self.timestamp_pool
+        } else {
+            None
+        };
+
+        // SAFETY: Single-threaded ownership of `VulkanContext` ensures `command_buffer`, `fence`,
+        // and `timestamp_pool` are not in use by the GPU when `submit_and_wait` starts.
         unsafe {
             self.device
                 .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
@@ -238,12 +287,32 @@ impl VulkanContext {
             self.device
                 .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|err| VulkanGsError::VkCall("vkBeginCommandBuffer", err))?;
+
+            if let Some(pool) = ts_pool {
+                self.device
+                    .cmd_reset_query_pool(self.command_buffer, pool, 0, 2);
+                self.device.cmd_write_timestamp(
+                    self.command_buffer,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    pool,
+                    0,
+                );
+            }
         }
 
         record(&self.device, self.command_buffer)?;
 
         // SAFETY: `command_buffer` is in the recording state and `fence` was reset above.
         unsafe {
+            if let Some(pool) = ts_pool {
+                self.device.cmd_write_timestamp(
+                    self.command_buffer,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    pool,
+                    1,
+                );
+            }
+
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|err| VulkanGsError::VkCall("vkEndCommandBuffer", err))?;
@@ -257,6 +326,33 @@ impl VulkanContext {
             self.device
                 .wait_for_fences(&[self.fence], true, u64::MAX)
                 .map_err(|err| VulkanGsError::VkCall("vkWaitForFences", err))?;
+
+            if let Some(pool) = ts_pool {
+                let mut stamps = [0u64; 2];
+                if self
+                    .device
+                    .get_query_pool_results(
+                        pool,
+                        0,
+                        &mut stamps,
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                    )
+                    .is_ok()
+                {
+                    let bits = self.caps.timestamp_valid_bits.min(64);
+                    let mask = if bits == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << bits) - 1
+                    };
+                    let delta_ticks = stamps[1].wrapping_sub(stamps[0]) & mask;
+                    let elapsed_ns = ((delta_ticks as f64)
+                        * f64::from(self.caps.timestamp_period_ns))
+                    .round() as u64;
+                    self.gpu_timestamp_ns
+                        .set(self.gpu_timestamp_ns.get().saturating_add(elapsed_ns));
+                }
+            }
         }
 
         Ok(())
@@ -266,10 +362,14 @@ impl VulkanContext {
 impl Drop for VulkanContext {
     fn drop(&mut self) {
         // SAFETY: Wait for all GPU work to idle, drop `gpu-allocator` first (freeing device memory
-        // blocks while `device` is still alive), then destroy fence, command pool, device, instance.
+        // blocks while `device` is still alive), then destroy query pool, fence, command pool,
+        // device, and instance.
         unsafe {
             let _ = self.device.device_wait_idle();
             drop(self.allocator.take());
+            if let Some(qp) = self.timestamp_pool.take() {
+                self.device.destroy_query_pool(qp, None);
+            }
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);

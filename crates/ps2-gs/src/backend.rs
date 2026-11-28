@@ -224,8 +224,13 @@ pub struct GsBackendTelemetry {
     pub pipeline_cache_saved_bytes: usize,
     pub frames_counted: u64,
     /// Cumulative coarse GPU submission/readback wall time on the backend thread (populated only
-    /// when opt-in `set_profile_timing(true)` is enabled, e.g. `--bench-browser`).
+    /// when opt-in `set_profile_timing(true)` is enabled, e.g. `--bench-browser` / `--bench-replay`).
     pub gpu_work_ns: u64,
+    /// `true` when the active GPU queue supports hardware timestamp queries (`timestampValidBits > 0`).
+    pub gpu_timestamps_supported: bool,
+    /// Cumulative hardware GPU execution time measured via Vulkan `TIMESTAMP` queries (populated
+    /// when `set_profile_timing(true)` and `gpu_timestamps_supported == true`).
+    pub gpu_timestamp_ns: u64,
 }
 
 /// Errors produced when creating or reading back from a hardware [`GsBackend`].

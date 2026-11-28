@@ -33,9 +33,17 @@ pub struct VulkanCaps {
     pub sub_pixel_precision_bits: u32,
     pub max_memory_allocation_count: u32,
     pub device_local_vram_bytes: u64,
+    pub timestamp_valid_bits: u32,
+    pub timestamp_period_ns: f32,
 }
 
 impl VulkanCaps {
+    /// Return `true` when the selected graphics queue supports hardware GPU timestamp queries.
+    #[inline]
+    pub fn supports_gpu_timestamps(&self) -> bool {
+        self.timestamp_valid_bits > 0 && self.timestamp_period_ns > 0.0
+    }
+
     /// Format Vulkan `api_version` as `(major, minor, patch)`.
     #[inline]
     pub const fn api_version_tuple(&self) -> (u32, u32, u32) {
@@ -83,6 +91,7 @@ pub fn probe_physical_device(
         .enumerate()
         .find(|(_, q)| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
         .map(|(idx, _)| idx as u32)?;
+    let timestamp_valid_bits = queue_families[graphics_queue_family as usize].timestamp_valid_bits;
 
     // SAFETY: `instance` and `physical_device` are valid Vulkan handles.
     let exts = unsafe {
@@ -150,5 +159,7 @@ pub fn probe_physical_device(
         sub_pixel_precision_bits: props.limits.sub_pixel_precision_bits,
         max_memory_allocation_count: props.limits.max_memory_allocation_count,
         device_local_vram_bytes,
+        timestamp_valid_bits,
+        timestamp_period_ns: props.limits.timestamp_period,
     })
 }
