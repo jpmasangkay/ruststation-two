@@ -1376,12 +1376,53 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
             .cpu_rb_reasons
             .tex_in_rt
             .saturating_sub(w.cpu_rb_reasons.tex_in_rt);
+        let submits = t.vk_submits_total.saturating_sub(w.vk_submits_total);
+        let sub_reasons = t.vk_submit_reasons.saturating_sub(w.vk_submit_reasons);
+        let sub_ns = t.vk_queue_submit_ns.saturating_sub(w.vk_queue_submit_ns);
+        let wait_ns = t.vk_fence_wait_ns.saturating_sub(w.vk_fence_wait_ns);
+        let sub_hist = t.vk_submit_hist.saturating_sub(w.vk_submit_hist);
+        let submits_per_f = if stats.measured_frames > 0 {
+            (submits as f64) / (stats.measured_frames as f64)
+        } else {
+            0.0
+        };
+        let sub_ms_per_f = if stats.measured_frames > 0 {
+            (sub_ns as f64) / ((stats.measured_frames as f64) * 1_000_000.0)
+        } else {
+            0.0
+        };
+        let wait_ms_per_f = if stats.measured_frames > 0 {
+            (wait_ns as f64) / ((stats.measured_frames as f64) * 1_000_000.0)
+        } else {
+            0.0
+        };
+        let avg_sub_us = if submits > 0 {
+            (sub_ns as f64) / ((submits as f64) * 1000.0)
+        } else {
+            0.0
+        };
+        let avg_wait_us = if submits > 0 {
+            (wait_ns as f64) / ((submits as f64) * 1000.0)
+        } else {
+            0.0
+        };
         println!(
             "BENCH-REPLAY-VK | measured_deltas: dual_src={dual_src} one_one={one_one} exact_feedback={exact_fb} [c_ad={c_ad}] shuffles={shuffles} rt_copy={rt_copy} rp={rp} cpu_rb={cpu_rb} [tex_rt={tex_rt}] | pipelines={} disk_cache_hit={} ({}B) | gpu_ts_supported={}",
             t.pipelines_compiled,
             t.pipeline_cache_loaded_from_disk,
             t.pipeline_cache_loaded_bytes,
             t.gpu_timestamps_supported,
+        );
+        println!(
+            "BENCH-REPLAY-SUBMIT | vk_submits={submits} ({submits_per_f:.2}/f) | vkQueueSubmit={:.2}ms ({sub_ms_per_f:.3}ms/f, {avg_sub_us:.1}us/sub) | vkWaitForFences={:.2}ms ({wait_ms_per_f:.3}ms/f, {avg_wait_us:.1}us/sub) | reasons=[readback={}, feedback_copy={}, upload={}, frame_end={}, flush={}] | hist=[{}]",
+            (sub_ns as f64) / 1_000_000.0,
+            (wait_ns as f64) / 1_000_000.0,
+            sub_reasons.readback,
+            sub_reasons.feedback_copy,
+            sub_reasons.upload,
+            sub_reasons.frame_end,
+            sub_reasons.flush,
+            sub_hist.format_compact(),
         );
     }
 

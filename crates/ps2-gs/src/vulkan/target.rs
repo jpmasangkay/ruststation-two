@@ -8,6 +8,7 @@ use ash::vk;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 use gpu_allocator::MemoryLocation;
 
+use crate::backend::VkSubmitReason;
 use crate::vram::{PageMask, PixelFormat};
 
 use super::context::VulkanContext;
@@ -509,7 +510,7 @@ impl ColorTarget {
         let clear = vk::ClearColorValue {
             float32: [0.0, 0.0, 0.0, 0.0],
         };
-        ctx.submit_and_wait(|device, cmd| {
+        ctx.submit_and_wait_with_reason(VkSubmitReason::Upload, |device, cmd| {
             cmd_image_barrier(
                 device,
                 cmd,
@@ -552,7 +553,7 @@ impl ColorTarget {
     pub fn copy_into(&self, ctx: &VulkanContext, dst: &ColorTarget) -> Result<(), VulkanGsError> {
         let copy_w = self.width.min(dst.width);
         let copy_h = self.height.min(dst.height);
-        ctx.submit_and_wait(|device, cmd| {
+        ctx.submit_and_wait_with_reason(VkSubmitReason::Upload, |device, cmd| {
             cmd_image_barrier(
                 device,
                 cmd,
@@ -738,7 +739,7 @@ impl DepthTarget {
             depth: 0.0,
             stencil: 0,
         };
-        ctx.submit_and_wait(|device, cmd| {
+        ctx.submit_and_wait_with_reason(VkSubmitReason::Upload, |device, cmd| {
             cmd_image_barrier(
                 device,
                 cmd,
@@ -783,7 +784,7 @@ impl DepthTarget {
     pub fn copy_into(&self, ctx: &VulkanContext, dst: &DepthTarget) -> Result<(), VulkanGsError> {
         let copy_w = self.width.min(dst.width);
         let copy_h = self.height.min(dst.height);
-        ctx.submit_and_wait(|device, cmd| {
+        ctx.submit_and_wait_with_reason(VkSubmitReason::Upload, |device, cmd| {
             cmd_image_barrier(
                 device,
                 cmd,

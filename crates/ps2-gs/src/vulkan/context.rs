@@ -1,13 +1,26 @@
 //! Headless Vulkan 1.1 instance, device, graphics queue, command pool, fence, and TLSF allocator.
 
 use std::cell::Cell;
+use std::time::Instant;
 
 use ash::vk;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use gpu_allocator::{AllocationSizes, AllocatorDebugSettings};
 
+use crate::backend::{VkSubmitBreakdown, VkSubmitHistogram, VkSubmitReason};
+
 use super::caps::{probe_physical_device, VulkanCaps, MIN_VULKAN_API_VERSION};
 use super::VulkanGsError;
+
+/// Internal `Copy` telemetry snapshot tracked inside [`VulkanContext`].
+#[derive(Copy, Clone, Debug, Default)]
+pub struct VkSubmitTelemetry {
+    pub submits_total: u64,
+    pub reasons: VkSubmitBreakdown,
+    pub queue_submit_ns: u64,
+    pub fence_wait_ns: u64,
+    pub hist: VkSubmitHistogram,
+}
 
 /// Headless Vulkan 1.1 execution context (no `VK_KHR_surface` / windowing extensions required).
 pub struct VulkanContext {
@@ -23,6 +36,7 @@ pub struct VulkanContext {
     timestamp_pool: Option<vk::QueryPool>,
     profile_gpu_timestamps: Cell<bool>,
     gpu_timestamp_ns: Cell<u64>,
+    submit_telemetry: Cell<VkSubmitTelemetry>,
     /// Dropped strictly before `device` in [`Drop::drop`].
     allocator: Option<Allocator>,
 }
@@ -229,6 +243,7 @@ impl VulkanContext {
             timestamp_pool,
             profile_gpu_timestamps: Cell::new(false),
             gpu_timestamp_ns: Cell::new(0),
+            submit_telemetry: Cell::new(VkSubmitTelemetry::default()),
             allocator: Some(allocator),
         })
     }
@@ -244,8 +259,14 @@ impl VulkanContext {
     }
 
     #[inline]
-    pub fn reset_gpu_timestamp_ns(&self) {
+    pub fn submit_telemetry(&self) -> VkSubmitTelemetry {
+        self.submit_telemetry.get()
+    }
+
+    #[inline]
+    pub fn reset_profiling_counters(&self) {
         self.gpu_timestamp_ns.set(0);
+        self.submit_telemetry.set(VkSubmitTelemetry::default());
     }
 
     #[inline]
@@ -261,16 +282,26 @@ impl VulkanContext {
     }
 
     /// Record commands into the primary command buffer, submit to the graphics queue, and wait
-    /// synchronously for completion via the context fence.
+    /// synchronously for completion via the context fence (default [`VkSubmitReason::Flush`]).
     pub fn submit_and_wait<F>(&self, record: F) -> Result<(), VulkanGsError>
     where
         F: FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), VulkanGsError>,
     {
-        let ts_pool = if self.profile_gpu_timestamps.get() {
-            self.timestamp_pool
-        } else {
-            None
-        };
+        self.submit_and_wait_with_reason(VkSubmitReason::Flush, record)
+    }
+
+    /// Record commands into the primary command buffer, submit to the graphics queue, wait
+    /// synchronously for completion via the context fence, and attribute the submit to `reason`.
+    pub fn submit_and_wait_with_reason<F>(
+        &self,
+        reason: VkSubmitReason,
+        record: F,
+    ) -> Result<(), VulkanGsError>
+    where
+        F: FnOnce(&ash::Device, vk::CommandBuffer) -> Result<(), VulkanGsError>,
+    {
+        let profile = self.profile_gpu_timestamps.get();
+        let ts_pool = if profile { self.timestamp_pool } else { None };
 
         // SAFETY: Single-threaded ownership of `VulkanContext` ensures `command_buffer`, `fence`,
         // and `timestamp_pool` are not in use by the GPU when `submit_and_wait` starts.
@@ -303,7 +334,7 @@ impl VulkanContext {
         record(&self.device, self.command_buffer)?;
 
         // SAFETY: `command_buffer` is in the recording state and `fence` was reset above.
-        unsafe {
+        let (submit_ns, wait_ns) = unsafe {
             if let Some(pool) = ts_pool {
                 self.device.cmd_write_timestamp(
                     self.command_buffer,
@@ -319,13 +350,18 @@ impl VulkanContext {
 
             let cmd_bufs = [self.command_buffer];
             let submits = [vk::SubmitInfo::default().command_buffers(&cmd_bufs)];
+
+            let t_sub = profile.then(Instant::now);
             self.device
                 .queue_submit(self.queue, &submits, self.fence)
                 .map_err(|err| VulkanGsError::VkCall("vkQueueSubmit", err))?;
+            let sub_ns = t_sub.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
+            let t_wait = profile.then(Instant::now);
             self.device
                 .wait_for_fences(&[self.fence], true, u64::MAX)
                 .map_err(|err| VulkanGsError::VkCall("vkWaitForFences", err))?;
+            let fence_ns = t_wait.map_or(0, |t| t.elapsed().as_nanos() as u64);
 
             if let Some(pool) = ts_pool {
                 let mut stamps = [0u64; 2];
@@ -353,7 +389,18 @@ impl VulkanContext {
                         .set(self.gpu_timestamp_ns.get().saturating_add(elapsed_ns));
                 }
             }
+            (sub_ns, fence_ns)
+        };
+
+        let mut st = self.submit_telemetry.get();
+        st.submits_total = st.submits_total.saturating_add(1);
+        st.reasons.record(reason);
+        if profile {
+            st.queue_submit_ns = st.queue_submit_ns.saturating_add(submit_ns);
+            st.fence_wait_ns = st.fence_wait_ns.saturating_add(wait_ns);
+            st.hist.record_ns(submit_ns.saturating_add(wait_ns));
         }
+        self.submit_telemetry.set(st);
 
         Ok(())
     }

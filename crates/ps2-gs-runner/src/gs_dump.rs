@@ -434,7 +434,7 @@ fn replay_uncompressed_gs_stream_with_backend<R: Read>(
                     None => true,
                     Some(r) => r.contains(frame_index),
                 };
-                backend.flush();
+                backend.flush_frame_end();
                 if want_frame {
                     if let Some(frame) = backend.readout_pcrtc_frame(field) {
                         frames.push(GsReplayFrame {
@@ -1250,7 +1250,7 @@ fn bench_replay_uncompressed_gs_stream<R: Read>(
             }
             gs_opcode::VSYNC => {
                 let _field_raw = read_u8_or_eof(reader, "VSync field")?;
-                backend.flush();
+                backend.flush_frame_end();
                 backend.on_frame_end();
 
                 let now = Instant::now();
@@ -1772,6 +1772,21 @@ mod tests {
             assert_eq!(
                 t.cpu_rt_readbacks, 0,
                 "synthetic bench must stay 0 CPU readbacks (got {t:?})"
+            );
+            assert!(t.vk_submits_total > 0, "expected non-zero vk_submits_total");
+            assert_eq!(
+                t.vk_submits_total,
+                t.vk_submit_reasons.total(),
+                "vk_submit_reasons must sum to vk_submits_total"
+            );
+            assert_eq!(
+                t.vk_submit_hist.total(),
+                t.vk_submits_total,
+                "vk_submit_hist must record every profiled submit"
+            );
+            assert!(
+                t.vk_submit_reasons.frame_end > 0,
+                "expected frame_end submits on VSYNC"
             );
             if t.gpu_timestamps_supported {
                 let g = vk_bench

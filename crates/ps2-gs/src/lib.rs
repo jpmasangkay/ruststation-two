@@ -36,6 +36,7 @@ pub mod vulkan;
 pub use backend::{
     readout_sw_surface_rgba8, CpuReadbackBreakdown, CpuReadbackReason, ExactFeedbackBreakdown,
     GsBackend, GsBackendError, GsBackendKind, GsBackendTelemetry, TexInRtBreakdown, TexInRtReason,
+    VkSubmitBreakdown, VkSubmitHistogram, VkSubmitReason,
 };
 pub use coverage::{
     is_pixel_covered, is_pixel_covered_active, CoverageConvention, CoveragePrimitive,

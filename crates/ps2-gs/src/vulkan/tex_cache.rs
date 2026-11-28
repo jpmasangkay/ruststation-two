@@ -8,7 +8,9 @@ use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 use gpu_allocator::MemoryLocation;
 use rustc_hash::FxHashMap;
 
-use crate::backend::{CpuReadbackBreakdown, ExactFeedbackBreakdown, TexInRtBreakdown};
+use crate::backend::{
+    CpuReadbackBreakdown, ExactFeedbackBreakdown, TexInRtBreakdown, VkSubmitReason,
+};
 use crate::regs::{Tex0Reg, TexAReg, TexClutReg};
 use crate::texture::{expand_rgb24_with_texa, expand_rgb5551_with_texa, ClutCache};
 use crate::vram::{compute_page_mask, GsVram, PageMask, PixelFormat, VRAM_PAGES};
@@ -602,7 +604,7 @@ impl GsTextureCache {
         let clear = vk::ClearColorValue {
             float32: [0.0, 0.0, 0.0, 0.0],
         };
-        ctx.submit_and_wait(|device, cmd| {
+        ctx.submit_and_wait_with_reason(VkSubmitReason::Upload, |device, cmd| {
             cmd_image_barrier(
                 device,
                 cmd,

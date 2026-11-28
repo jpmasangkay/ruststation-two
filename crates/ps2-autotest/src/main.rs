@@ -3278,6 +3278,13 @@ struct SteadyStateDelta {
     cpu_rb: u64,
     cpu_rb_reasons: ps2_gs::CpuReadbackBreakdown,
     tex_in_rt_reasons: ps2_gs::TexInRtBreakdown,
+    vk_submits: u64,
+    vk_submit_reasons: ps2_gs::VkSubmitBreakdown,
+    vk_queue_submit_ns: u64,
+    vk_fence_wait_ns: u64,
+    vk_submit_hist: ps2_gs::VkSubmitHistogram,
+    vk_gpu_ts_supported: bool,
+    vk_gpu_ts_ns: u64,
     pipelines_compiled: u64,
     frame_percentiles: Option<FramePercentiles>,
 }
@@ -3733,6 +3740,13 @@ fn run_bios_boot_with_options(
             cpu_rb,
             cpu_rb_reasons,
             tex_in_rt_reasons,
+            vk_submits,
+            vk_submit_reasons,
+            vk_queue_submit_ns,
+            vk_fence_wait_ns,
+            vk_submit_hist,
+            vk_gpu_ts_supported,
+            vk_gpu_ts_ns,
             pipelines_compiled,
         ) = match (snap.mtgs_stats, steady_end_mtgs.or(mtgs_stats)) {
             (Some(g0), Some(g1)) => {
@@ -3792,6 +3806,13 @@ fn run_bios_boot_with_options(
                         dim_exceeds_rt: tr1.dim_exceeds_rt.saturating_sub(tr0.dim_exceeds_rt),
                         partial_owner: tr1.partial_owner.saturating_sub(tr0.partial_owner),
                     },
+                    t1.vk_submits_total.saturating_sub(t0.vk_submits_total),
+                    t1.vk_submit_reasons.saturating_sub(t0.vk_submit_reasons),
+                    t1.vk_queue_submit_ns.saturating_sub(t0.vk_queue_submit_ns),
+                    t1.vk_fence_wait_ns.saturating_sub(t0.vk_fence_wait_ns),
+                    t1.vk_submit_hist.saturating_sub(t0.vk_submit_hist),
+                    t1.gpu_timestamps_supported,
+                    t1.gpu_timestamp_ns.saturating_sub(t0.gpu_timestamp_ns),
                     t1.pipelines_compiled.saturating_sub(t0.pipelines_compiled),
                 )
             }
@@ -3810,6 +3831,13 @@ fn run_bios_boot_with_options(
                 0,
                 ps2_gs::CpuReadbackBreakdown::default(),
                 ps2_gs::TexInRtBreakdown::default(),
+                0,
+                ps2_gs::VkSubmitBreakdown::default(),
+                0,
+                0,
+                ps2_gs::VkSubmitHistogram::default(),
+                false,
+                0,
                 0,
             ),
         };
@@ -3882,6 +3910,13 @@ fn run_bios_boot_with_options(
             cpu_rb,
             cpu_rb_reasons,
             tex_in_rt_reasons,
+            vk_submits,
+            vk_submit_reasons,
+            vk_queue_submit_ns,
+            vk_fence_wait_ns,
+            vk_submit_hist,
+            vk_gpu_ts_supported,
+            vk_gpu_ts_ns,
             pipelines_compiled,
             frame_percentiles: compute_frame_percentiles_ms(&steady_frame_times_ms),
         }
@@ -4106,6 +4141,51 @@ fn run_bench_browser(
         ss.ee_veh_promote_inv,
         ss.ee_cache_full_inv
     );
+    if ss.vk_submits > 0 {
+        let submits_per_f = if frames > 0 {
+            (ss.vk_submits as f64) / (frames as f64)
+        } else {
+            0.0
+        };
+        let sub_ms_per_f = if frames > 0 {
+            ns_to_ms(ss.vk_queue_submit_ns) / (frames as f64)
+        } else {
+            0.0
+        };
+        let wait_ms_per_f = if frames > 0 {
+            ns_to_ms(ss.vk_fence_wait_ns) / (frames as f64)
+        } else {
+            0.0
+        };
+        let avg_sub_us = (ss.vk_queue_submit_ns as f64) / ((ss.vk_submits as f64) * 1000.0);
+        let avg_wait_us = (ss.vk_fence_wait_ns as f64) / ((ss.vk_submits as f64) * 1000.0);
+        let gpu_ts_str = if ss.vk_gpu_ts_supported {
+            format!(
+                "{:.2}ms ({:.3}ms/f)",
+                ns_to_ms(ss.vk_gpu_ts_ns),
+                if frames > 0 {
+                    ns_to_ms(ss.vk_gpu_ts_ns) / (frames as f64)
+                } else {
+                    0.0
+                }
+            )
+        } else {
+            "n/a".to_string()
+        };
+        let sr = ss.vk_submit_reasons;
+        println!(
+            "BENCH-BROWSER-SUBMIT | vk_submits={} ({submits_per_f:.2}/f) | vkQueueSubmit={:.2}ms ({sub_ms_per_f:.3}ms/f, {avg_sub_us:.1}us/sub) | vkWaitForFences={:.2}ms ({wait_ms_per_f:.3}ms/f, {avg_wait_us:.1}us/sub) | gpu_ts={gpu_ts_str} | reasons=[readback={}, feedback_copy={}, upload={}, frame_end={}, flush={}] | hist=[{}]",
+            ss.vk_submits,
+            ns_to_ms(ss.vk_queue_submit_ns),
+            ns_to_ms(ss.vk_fence_wait_ns),
+            sr.readback,
+            sr.feedback_copy,
+            sr.upload,
+            sr.frame_end,
+            sr.flush,
+            ss.vk_submit_hist.format_compact(),
+        );
+    }
     ExitCode::SUCCESS
 }
 

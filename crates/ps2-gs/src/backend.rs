@@ -200,6 +200,145 @@ impl CpuReadbackBreakdown {
     }
 }
 
+/// Mutually-exclusive cause of a Vulkan `vkQueueSubmit` (+ `vkWaitForFences`) submission.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VkSubmitReason {
+    /// GPU -> CPU staging readback (`resolve_color_target_to_edram` or PCRTC/surface readout).
+    Readback,
+    /// Mid-frame draw-batch flush containing at least one `ExactFeedback` / self-shuffle snapshot copy.
+    FeedbackCopy,
+    /// CPU -> GPU upload, target zero-clear, or target resize copy.
+    Upload,
+    /// Explicit end-of-frame / VSync / PCRTC boundary draw flush.
+    FrameEnd,
+    /// Mid-frame draw-batch flush without a feedback snapshot (e.g. `tex_rt` hazard, `TRXDIR`, batch cap).
+    Flush,
+}
+
+/// Per-reason Vulkan submission counts summing to `GsBackendTelemetry::vk_submits_total`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VkSubmitBreakdown {
+    pub readback: u64,
+    pub feedback_copy: u64,
+    pub upload: u64,
+    pub frame_end: u64,
+    pub flush: u64,
+}
+
+impl VkSubmitBreakdown {
+    #[inline]
+    pub fn record(&mut self, reason: VkSubmitReason) {
+        match reason {
+            VkSubmitReason::Readback => self.readback = self.readback.saturating_add(1),
+            VkSubmitReason::FeedbackCopy => {
+                self.feedback_copy = self.feedback_copy.saturating_add(1)
+            }
+            VkSubmitReason::Upload => self.upload = self.upload.saturating_add(1),
+            VkSubmitReason::FrameEnd => self.frame_end = self.frame_end.saturating_add(1),
+            VkSubmitReason::Flush => self.flush = self.flush.saturating_add(1),
+        }
+    }
+
+    #[inline]
+    pub const fn total(self) -> u64 {
+        self.readback + self.feedback_copy + self.upload + self.frame_end + self.flush
+    }
+
+    #[inline]
+    pub const fn saturating_sub(self, earlier: Self) -> Self {
+        Self {
+            readback: self.readback.saturating_sub(earlier.readback),
+            feedback_copy: self.feedback_copy.saturating_sub(earlier.feedback_copy),
+            upload: self.upload.saturating_sub(earlier.upload),
+            frame_end: self.frame_end.saturating_sub(earlier.frame_end),
+            flush: self.flush.saturating_sub(earlier.flush),
+        }
+    }
+}
+
+/// Fixed 8-bucket log-scale histogram of per-submit `vkQueueSubmit + vkWaitForFences` wall time.
+///
+/// Buckets: `<25us`, `25-100us`, `100-250us`, `250-500us`, `0.5-1ms`, `1-2ms`, `2-5ms`, `>=5ms`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VkSubmitHistogram {
+    pub buckets: [u64; 8],
+}
+
+impl VkSubmitHistogram {
+    pub const LABELS: [&'static str; 8] = [
+        "<25us",
+        "25-100us",
+        "100-250us",
+        "250-500us",
+        "0.5-1ms",
+        "1-2ms",
+        "2-5ms",
+        ">=5ms",
+    ];
+
+    #[inline]
+    pub fn record_ns(&mut self, elapsed_ns: u64) {
+        let idx = if elapsed_ns < 25_000 {
+            0
+        } else if elapsed_ns < 100_000 {
+            1
+        } else if elapsed_ns < 250_000 {
+            2
+        } else if elapsed_ns < 500_000 {
+            3
+        } else if elapsed_ns < 1_000_000 {
+            4
+        } else if elapsed_ns < 2_000_000 {
+            5
+        } else if elapsed_ns < 5_000_000 {
+            6
+        } else {
+            7
+        };
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+    }
+
+    #[inline]
+    pub const fn total(self) -> u64 {
+        self.buckets[0]
+            + self.buckets[1]
+            + self.buckets[2]
+            + self.buckets[3]
+            + self.buckets[4]
+            + self.buckets[5]
+            + self.buckets[6]
+            + self.buckets[7]
+    }
+
+    #[inline]
+    pub const fn saturating_sub(self, earlier: Self) -> Self {
+        Self {
+            buckets: [
+                self.buckets[0].saturating_sub(earlier.buckets[0]),
+                self.buckets[1].saturating_sub(earlier.buckets[1]),
+                self.buckets[2].saturating_sub(earlier.buckets[2]),
+                self.buckets[3].saturating_sub(earlier.buckets[3]),
+                self.buckets[4].saturating_sub(earlier.buckets[4]),
+                self.buckets[5].saturating_sub(earlier.buckets[5]),
+                self.buckets[6].saturating_sub(earlier.buckets[6]),
+                self.buckets[7].saturating_sub(earlier.buckets[7]),
+            ],
+        }
+    }
+
+    pub fn format_compact(self) -> String {
+        use core::fmt::Write as _;
+        let mut s = String::new();
+        for (i, label) in Self::LABELS.iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            let _ = write!(s, "{label}={}", self.buckets[i]);
+        }
+        s
+    }
+}
+
 /// Live hardware/software GS telemetry counters exposed across `MTGS` and CLI benchmarks.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GsBackendTelemetry {
@@ -231,6 +370,16 @@ pub struct GsBackendTelemetry {
     /// Cumulative hardware GPU execution time measured via Vulkan `TIMESTAMP` queries (populated
     /// when `set_profile_timing(true)` and `gpu_timestamps_supported == true`).
     pub gpu_timestamp_ns: u64,
+    /// Total Vulkan `vkQueueSubmit` (+ `vkWaitForFences`) calls issued.
+    pub vk_submits_total: u64,
+    /// Mutually-exclusive per-reason Vulkan submission counts summing to `vk_submits_total`.
+    pub vk_submit_reasons: VkSubmitBreakdown,
+    /// Cumulative host wall time spent inside `vkQueueSubmit` (when `set_profile_timing(true)`).
+    pub vk_queue_submit_ns: u64,
+    /// Cumulative host wall time spent inside `vkWaitForFences` (when `set_profile_timing(true)`).
+    pub vk_fence_wait_ns: u64,
+    /// Per-submit `vkQueueSubmit + vkWaitForFences` duration histogram (when `set_profile_timing(true)`).
+    pub vk_submit_hist: VkSubmitHistogram,
 }
 
 /// Errors produced when creating or reading back from a hardware [`GsBackend`].
@@ -360,6 +509,20 @@ impl GsBackend {
             Self::Vulkan(vk) => {
                 if let Err(err) = vk.flush() {
                     tracing::error!(error = %err, "Vulkan GS flush failed");
+                }
+            }
+        }
+    }
+
+    /// Flush any batched GPU geometry draws at an explicit frame / VSync boundary (identical to
+    /// [`Self::flush`], attributing any resulting Vulkan submit to [`VkSubmitReason::FrameEnd`]).
+    pub fn flush_frame_end(&mut self) {
+        match self {
+            Self::Sw(_) => {}
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => {
+                if let Err(err) = vk.flush_frame_end() {
+                    tracing::error!(error = %err, "Vulkan GS frame-end flush failed");
                 }
             }
         }
@@ -567,4 +730,48 @@ pub fn readout_vram_surface_rgba8(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_submit_breakdown_and_histogram_deltas_are_exact() {
+        let mut b0 = VkSubmitBreakdown::default();
+        b0.record(VkSubmitReason::Upload);
+        b0.record(VkSubmitReason::FrameEnd);
+        assert_eq!(b0.total(), 2);
+
+        let mut b1 = b0;
+        b1.record(VkSubmitReason::Readback);
+        b1.record(VkSubmitReason::FeedbackCopy);
+        b1.record(VkSubmitReason::Flush);
+        b1.record(VkSubmitReason::FrameEnd);
+        assert_eq!(b1.total(), 6);
+
+        let delta = b1.saturating_sub(b0);
+        assert_eq!(delta.readback, 1);
+        assert_eq!(delta.feedback_copy, 1);
+        assert_eq!(delta.upload, 0);
+        assert_eq!(delta.frame_end, 1);
+        assert_eq!(delta.flush, 1);
+        assert_eq!(delta.total(), 4);
+
+        let mut h0 = VkSubmitHistogram::default();
+        h0.record_ns(10_000); // <25us
+        h0.record_ns(50_000); // 25-100us
+
+        let mut h1 = h0;
+        for ns in [
+            0, 24_999, 25_000, 100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000,
+        ] {
+            h1.record_ns(ns);
+        }
+        let hd = h1.saturating_sub(h0);
+        assert_eq!(hd.buckets, [2, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(hd.total(), 9);
+        assert!(hd.format_compact().contains("<25us=2"));
+        assert!(hd.format_compact().contains(">=5ms=1"));
+    }
 }

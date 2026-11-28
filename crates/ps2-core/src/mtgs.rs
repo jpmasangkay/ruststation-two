@@ -779,7 +779,7 @@ fn mtgs_worker_loop(
                 completed_seq.store(work_seq, Ordering::Release);
             }
             MtgsCmd::FrameBoundary { work_seq } => {
-                backend.flush();
+                backend.flush_frame_end();
                 backend.on_frame_end();
                 completed_seq.store(work_seq, Ordering::Release);
             }
@@ -823,7 +823,7 @@ fn mtgs_worker_loop(
                 );
             }
             MtgsCmd::PresentFrame { field, work_seq } => {
-                backend.flush();
+                backend.flush_frame_end();
                 let frame = backend.readout_pcrtc_frame(field);
                 let telemetry = backend.telemetry();
                 completed_seq.store(work_seq, Ordering::Release);

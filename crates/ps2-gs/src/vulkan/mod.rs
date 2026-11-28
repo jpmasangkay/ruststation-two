@@ -24,6 +24,7 @@ use thiserror::Error;
 
 use crate::backend::{
     readout_vram_surface_rgba8, CpuReadbackReason, GsBackendTelemetry, TexInRtReason,
+    VkSubmitReason,
 };
 use crate::geometry::{
     bbox_union, bboxes_overlap, BlendAccuracy, ChannelShuffleMode, GsGeometryAssembler,
@@ -52,6 +53,31 @@ pub use tex_cache::{GsTextureCache, TexCacheKey, TexCacheStats, VramPageTable};
 
 /// Explicit upper bound on cached color/depth offscreen targets.
 const MAX_OFFSCREEN_TARGETS: usize = 64;
+
+/// Cold diagnostic metadata captured only when `profile_timing` is enabled and
+/// `tracing` `DEBUG` is active for target `ps2_gs::tex_rt`.
+#[derive(Copy, Clone, Debug)]
+struct TexRtDiagInfo {
+    tex_fmt: PixelFormat,
+    tbp: u32,
+    tbw: u32,
+    dst_fbp: u32,
+    prim_type: crate::regs::PrimitiveType,
+    fst: bool,
+    active_mxl: u8,
+    lvl: u8,
+    bilinear: bool,
+    mip_w: u32,
+    mip_h: u32,
+    wms: u8,
+    wmt: u8,
+    minu: u16,
+    maxu: u16,
+    minv: u16,
+    maxv: u16,
+    uv_bounds: Option<((i32, i32), (i32, i32))>,
+    level_mask: PageMask,
+}
 
 /// Errors produced by the Vulkan 1.1 hardware GS backend.
 #[derive(Debug, Error)]
@@ -259,6 +285,8 @@ impl VulkanGsBackend {
             self.tex_cache.tex_in_rt_reasons.total(),
             self.tex_cache.cpu_rb_reasons.tex_in_rt
         );
+        let sub = self.ctx.submit_telemetry();
+        debug_assert_eq!(sub.submits_total, sub.reasons.total());
         GsBackendTelemetry {
             dual_src_draws_total: self.tex_cache.dual_src_draws,
             one_one_blend_draws_total: self.tex_cache.one_one_blend_draws,
@@ -281,6 +309,11 @@ impl VulkanGsBackend {
             gpu_work_ns: self.gpu_work_ns,
             gpu_timestamps_supported: self.ctx.supports_gpu_timestamps(),
             gpu_timestamp_ns: self.ctx.gpu_timestamp_ns(),
+            vk_submits_total: sub.submits_total,
+            vk_submit_reasons: sub.reasons,
+            vk_queue_submit_ns: sub.queue_submit_ns,
+            vk_fence_wait_ns: sub.fence_wait_ns,
+            vk_submit_hist: sub.hist,
         }
     }
 
@@ -363,7 +396,7 @@ impl VulkanGsBackend {
         self.exact_feedback_draws_max_frame = 0;
         self.frames_counted = 0;
         self.gpu_work_ns = 0;
-        self.ctx.reset_gpu_timestamp_ns();
+        self.ctx.reset_profiling_counters();
         self.tex_cache.reset(&mut self.ctx);
         self.clut_pool.reset(&mut self.ctx);
         self.destroy_all_targets();
@@ -426,7 +459,7 @@ impl VulkanGsBackend {
 
     pub fn readout_pcrtc_frame(&mut self, field: VsyncField) -> Option<PcrtFrame> {
         self.finalize_pending_host_to_local();
-        let _ = self.flush();
+        let _ = self.flush_frame_end();
 
         let priv_display = self.regs.priv_display;
         let layout = pcrtc::resolve_display_layout(&priv_display)?;
@@ -1088,12 +1121,13 @@ impl VulkanGsBackend {
             .ok_or_else(|| VulkanGsError::Allocation("rt upload buffer missing".to_owned()))?
             .buffer;
         let target = &self.color_targets[&fbp];
-        self.ctx.submit_and_wait(|device, cmd| {
-            for &(offset, x, y, w, h) in &rects {
-                target.cmd_upload_rect_from_buffer(device, cmd, src_buf, offset, x, y, w, h);
-            }
-            Ok(())
-        })?;
+        self.ctx
+            .submit_and_wait_with_reason(VkSubmitReason::Upload, |device, cmd| {
+                for &(offset, x, y, w, h) in &rects {
+                    target.cmd_upload_rect_from_buffer(device, cmd, src_buf, offset, x, y, w, h);
+                }
+                Ok(())
+            })?;
         if let Some(target) = self.color_targets.get_mut(&fbp) {
             target.bump_write_gen();
         }
@@ -1386,10 +1420,51 @@ impl VulkanGsBackend {
                         edram_mask = copy_mask;
                     }
                     RtCopyPlan::FallbackEdram(tex_rt_reason) => {
+                        let diag = (self.profile_timing
+                            && tracing::enabled!(target: "ps2_gs::tex_rt", tracing::Level::DEBUG))
+                        .then(|| {
+                            let clamp = ctx_regs.clamp;
+                            let bilinear = if lvl == 0 {
+                                tex1.mmag() != 0 || matches!(tex1.mmin(), 1 | 4 | 5)
+                            } else {
+                                matches!(tex1.mmin(), 4 | 5)
+                            };
+                            let uv_bounds = compute_level_texel_bounds(
+                                prim_type,
+                                eff_prim,
+                                &ctx_regs,
+                                prim_verts,
+                                u32::from(lvl),
+                                mip.width,
+                                mip.height,
+                            );
+                            TexRtDiagInfo {
+                                tex_fmt,
+                                tbp: mip.tbp,
+                                tbw: mip.tbw,
+                                dst_fbp,
+                                prim_type,
+                                fst: eff_prim.fst(),
+                                active_mxl,
+                                lvl,
+                                bilinear,
+                                mip_w: mip.width,
+                                mip_h: mip.height,
+                                wms: clamp.wms(),
+                                wmt: clamp.wmt(),
+                                minu: clamp.minu(),
+                                maxu: clamp.maxu(),
+                                minv: clamp.minv(),
+                                maxv: clamp.maxv(),
+                                uv_bounds,
+                                level_mask,
+                            }
+                        });
                         self.resolve_gpu_dirty_pages_to_edram_with_tex_reason(
                             level_mask,
                             CpuReadbackReason::TexInRtCrossFmt,
                             Some(tex_rt_reason),
+                            diag,
                         )?;
                     }
                 }
@@ -1427,7 +1502,7 @@ impl VulkanGsBackend {
         mask: PageMask,
         reason: CpuReadbackReason,
     ) -> Result<(), VulkanGsError> {
-        self.resolve_gpu_dirty_pages_to_edram_with_tex_reason(mask, reason, None)
+        self.resolve_gpu_dirty_pages_to_edram_with_tex_reason(mask, reason, None, None)
     }
 
     fn resolve_gpu_dirty_pages_to_edram_with_tex_reason(
@@ -1435,6 +1510,7 @@ impl VulkanGsBackend {
         mask: PageMask,
         reason: CpuReadbackReason,
         tex_rt_reason: Option<TexInRtReason>,
+        diag: Option<TexRtDiagInfo>,
     ) -> Result<(), VulkanGsError> {
         let (owners, len) = self.page_table.gpu_dirty_owners(mask);
         for &owner in &owners[..len] {
@@ -1442,6 +1518,7 @@ impl VulkanGsBackend {
                 u32::from(owner),
                 reason,
                 tex_rt_reason,
+                diag,
             )?;
         }
         Ok(())
@@ -1454,7 +1531,7 @@ impl VulkanGsBackend {
         fbp: u32,
         reason: CpuReadbackReason,
     ) -> Result<(), VulkanGsError> {
-        self.resolve_color_target_to_edram_with_tex_reason(fbp, reason, None)
+        self.resolve_color_target_to_edram_with_tex_reason(fbp, reason, None, None)
     }
 
     fn resolve_color_target_to_edram_with_tex_reason(
@@ -1462,13 +1539,14 @@ impl VulkanGsBackend {
         fbp: u32,
         reason: CpuReadbackReason,
         tex_rt_reason: Option<TexInRtReason>,
+        diag: Option<TexRtDiagInfo>,
     ) -> Result<(), VulkanGsError> {
         if !self.profile_timing || self.in_timed_gpu_op {
-            return self.resolve_color_target_to_edram_inner(fbp, reason, tex_rt_reason);
+            return self.resolve_color_target_to_edram_inner(fbp, reason, tex_rt_reason, diag);
         }
         self.in_timed_gpu_op = true;
         let t0 = std::time::Instant::now();
-        let res = self.resolve_color_target_to_edram_inner(fbp, reason, tex_rt_reason);
+        let res = self.resolve_color_target_to_edram_inner(fbp, reason, tex_rt_reason, diag);
         self.gpu_work_ns = self
             .gpu_work_ns
             .saturating_add(t0.elapsed().as_nanos() as u64);
@@ -1481,6 +1559,7 @@ impl VulkanGsBackend {
         fbp: u32,
         reason: CpuReadbackReason,
         tex_rt_reason: Option<TexInRtReason>,
+        diag: Option<TexRtDiagInfo>,
     ) -> Result<(), VulkanGsError> {
         let Some((src_image, width, height, fbw, fb_psm, has_32bit_alpha, dirty_pages)) =
             self.color_targets.get(&fbp).map(|t| {
@@ -1505,6 +1584,42 @@ impl VulkanGsBackend {
         self.tex_cache.cpu_rb_reasons.record(reason);
         if let Some(tr) = tex_rt_reason {
             self.tex_cache.tex_in_rt_reasons.record(tr);
+            if let Some(d) = diag {
+                let all_gpu_owned = self.page_table.all_pages_gpu_owned_by(d.level_mask, fbp);
+                let all_gpu_or_virgin = self
+                    .page_table
+                    .all_pages_gpu_owned_or_virgin_by(d.level_mask, fbp);
+                tracing::debug!(
+                    target: "ps2_gs::tex_rt",
+                    reason = ?tr,
+                    fb_psm = ?fb_psm,
+                    tex_fmt = ?d.tex_fmt,
+                    fbp,
+                    tbp = d.tbp,
+                    fbw,
+                    tbw = d.tbw,
+                    dst_fbp = d.dst_fbp,
+                    prim = ?d.prim_type,
+                    fst = d.fst,
+                    mxl = d.active_mxl,
+                    lvl = d.lvl,
+                    bilinear = d.bilinear,
+                    rt_w = width,
+                    rt_h = height,
+                    mip_w = d.mip_w,
+                    mip_h = d.mip_h,
+                    wms = d.wms,
+                    wmt = d.wmt,
+                    minu = d.minu,
+                    maxu = d.maxu,
+                    minv = d.minv,
+                    maxv = d.maxv,
+                    uv_bounds = ?d.uv_bounds,
+                    all_gpu_owned,
+                    all_gpu_or_virgin,
+                    "tex_rt fallback readback"
+                );
+            }
         }
         let staging_bytes = u64::from(width) * u64::from(height) * 4;
         self.ensure_readback_buffer(staging_bytes)?;
@@ -1514,54 +1629,56 @@ impl VulkanGsBackend {
             .ok_or_else(|| VulkanGsError::Allocation("readback buffer missing".to_owned()))?
             .buffer;
 
-        self.ctx.submit_and_wait(|device, cmd| {
-            cmd_image_barrier(
-                device,
-                cmd,
-                src_image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::TRANSFER,
-            );
-            let region = vk::BufferImageCopy::default()
-                .buffer_offset(0)
-                .buffer_row_length(width)
-                .buffer_image_height(height)
-                .image_subresource(color_subresource_layers())
-                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                .image_extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                });
-            // SAFETY: `src_image` is in `TRANSFER_SRC_OPTIMAL` and `dst_buf` fits `staging_bytes`.
-            unsafe {
-                device.cmd_copy_image_to_buffer(
+        self.ctx
+            .submit_and_wait_with_reason(VkSubmitReason::Readback, |device, cmd| {
+                cmd_image_barrier(
+                    device,
                     cmd,
                     src_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    dst_buf,
-                    &[region],
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
                 );
-            }
-            cmd_image_barrier(
-                device,
-                cmd,
-                src_image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            );
-            Ok(())
-        })?;
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(width)
+                    .buffer_image_height(height)
+                    .image_subresource(color_subresource_layers())
+                    .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    });
+                // SAFETY: `src_image` is in `TRANSFER_SRC_OPTIMAL` and `dst_buf` fits `staging_bytes`.
+                unsafe {
+                    device.cmd_copy_image_to_buffer(
+                        cmd,
+                        src_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dst_buf,
+                        &[region],
+                    );
+                }
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    src_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                );
+                Ok(())
+            })?;
 
         let raw = self
             .readback_buf
@@ -1640,12 +1757,22 @@ impl VulkanGsBackend {
     /// Submit all batched texture uploads, CLUT uploads, Tex-in-RT copies, feedback snapshots,
     /// Channel Shuffles, and geometry/textured draws to Vulkan in ONE command buffer.
     pub fn flush(&mut self) -> Result<(), VulkanGsError> {
+        self.flush_with_base_reason(VkSubmitReason::Flush)
+    }
+
+    /// Identical to [`Self::flush`], attributing any resulting Vulkan submit to
+    /// [`VkSubmitReason::FrameEnd`].
+    pub fn flush_frame_end(&mut self) -> Result<(), VulkanGsError> {
+        self.flush_with_base_reason(VkSubmitReason::FrameEnd)
+    }
+
+    fn flush_with_base_reason(&mut self, base_reason: VkSubmitReason) -> Result<(), VulkanGsError> {
         if !self.profile_timing || self.in_timed_gpu_op {
-            return self.flush_inner();
+            return self.flush_inner(base_reason);
         }
         self.in_timed_gpu_op = true;
         let t0 = std::time::Instant::now();
-        let res = self.flush_inner();
+        let res = self.flush_inner(base_reason);
         self.gpu_work_ns = self
             .gpu_work_ns
             .saturating_add(t0.elapsed().as_nanos() as u64);
@@ -1653,7 +1780,7 @@ impl VulkanGsBackend {
         res
     }
 
-    fn flush_inner(&mut self) -> Result<(), VulkanGsError> {
+    fn flush_inner(&mut self, base_reason: VkSubmitReason) -> Result<(), VulkanGsError> {
         if self.assembler.is_batch_empty()
             && !self.tex_cache.has_pending_transfers()
             && !self.clut_pool.has_pending_uploads()
@@ -1882,181 +2009,198 @@ impl VulkanGsBackend {
         let tex_cache = &self.tex_cache;
         let clut_pool = &self.clut_pool;
 
-        self.ctx.submit_and_wait(|device, cmd| {
-            // Phase A: staging texture uploads, zero-readback PSMCT32 RT copies, & 256x1 CLUT uploads.
-            tex_cache.record_pending_transfers(device, cmd);
-            clut_pool.record_pending_uploads(device, cmd);
+        let submit_reason = if base_reason == VkSubmitReason::FrameEnd {
+            VkSubmitReason::FrameEnd
+        } else if runs.iter().any(|r| r.snap_bbox.is_some()) {
+            VkSubmitReason::FeedbackCopy
+        } else if runs.is_empty() {
+            VkSubmitReason::Upload
+        } else {
+            VkSubmitReason::Flush
+        };
 
-            // Phase B: segmented render passes with snapshot copies & Guardrail #3 shuffle barriers.
-            if let Some(vb) = vb_handle {
-                for run in &runs {
-                    // 1) Snapshot `ColorTarget -> feedback_copy` outside render pass when needed.
-                    if let Some(snap_bbox) = run.snap_bbox {
-                        if let Some(ct) = color_targets.get_mut(&run.fbp) {
-                            ct.cmd_copy_bbox_to_feedback(device, cmd, snap_bbox);
-                        }
-                    }
+        self.ctx
+            .submit_and_wait_with_reason(submit_reason, |device, cmd| {
+                // Phase A: staging texture uploads, zero-readback PSMCT32 RT copies, & 256x1 CLUT uploads.
+                tex_cache.record_pending_transfers(device, cmd);
+                clut_pool.record_pending_uploads(device, cmd);
 
-                    // 2) Guardrail #3: transition external `src_fbp != dst_fbp` shuffle sources to
-                    //    `SHADER_READ_ONLY_OPTIMAL` outside the render pass.
-                    for &src_fbp in &run.shuffle_srcs {
-                        if let Some(src_ct) = color_targets.get(&src_fbp) {
-                            src_ct.cmd_transition_to_shader_read(device, cmd);
-                        }
-                    }
-
-                    let color = &color_targets[&run.fbp];
-                    let depth = &depth_targets[&run.zbp];
-                    let rt_w = color.width.min(depth.width);
-                    let rt_h = color.height.min(depth.height);
-                    let fb_key = (
-                        vk::Handle::as_raw(color.view),
-                        vk::Handle::as_raw(depth.view),
-                        rt_w,
-                        rt_h,
-                    );
-                    let fb = framebuffers[&fb_key];
-
-                    let rp_begin = vk::RenderPassBeginInfo::default()
-                        .render_pass(render_pass)
-                        .framebuffer(fb)
-                        .render_area(vk::Rect2D {
-                            offset: vk::Offset2D { x: 0, y: 0 },
-                            extent: vk::Extent2D {
-                                width: rt_w,
-                                height: rt_h,
-                            },
-                        });
-                    let viewport = vk::Viewport {
-                        x: 0.0,
-                        y: 0.0,
-                        width: rt_w as f32,
-                        height: rt_h as f32,
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    };
-
-                    // SAFETY: `cmd` is recording; `render_pass`, `fb`, and `vb` are live and
-                    // synchronized by `submit_and_wait`.
-                    unsafe {
-                        device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
-                        device.cmd_set_viewport(cmd, 0, &[viewport]);
-                        device.cmd_bind_vertex_buffers(cmd, 0, &[vb], &[0]);
-                    }
-
-                    let mut active_pipe = None;
-                    let mut active_desc: Option<vk::DescriptorSet> = None;
-                    let mut last_pc: Option<[u8; core::mem::size_of::<GsPushConstants>()]> = None;
-
-                    for idx in run.start..run.end {
-                        let draw = draws[idx];
-                        if active_pipe != Some(draw.pipeline) {
-                            let pipe = pipelines.get_or_create(device, draw.pipeline)?;
-                            // SAFETY: `pipe` was created for `render_pass` and `pipeline_layout`.
-                            unsafe {
-                                device.cmd_bind_pipeline(
-                                    cmd,
-                                    vk::PipelineBindPoint::GRAPHICS,
-                                    pipe,
-                                );
+                // Phase B: segmented render passes with snapshot copies & Guardrail #3 shuffle barriers.
+                if let Some(vb) = vb_handle {
+                    for run in &runs {
+                        // 1) Snapshot `ColorTarget -> feedback_copy` outside render pass when needed.
+                        if let Some(snap_bbox) = run.snap_bbox {
+                            if let Some(ct) = color_targets.get_mut(&run.fbp) {
+                                ct.cmd_copy_bbox_to_feedback(device, cmd, snap_bbox);
                             }
-                            active_pipe = Some(draw.pipeline);
                         }
 
-                        if let Some(desc_set) = draw_desc_sets[idx] {
-                            if active_desc != Some(desc_set) {
-                                // SAFETY: `desc_set` was allocated for `pipeline_layout` set 0.
+                        // 2) Guardrail #3: transition external `src_fbp != dst_fbp` shuffle sources to
+                        //    `SHADER_READ_ONLY_OPTIMAL` outside the render pass.
+                        for &src_fbp in &run.shuffle_srcs {
+                            if let Some(src_ct) = color_targets.get(&src_fbp) {
+                                src_ct.cmd_transition_to_shader_read(device, cmd);
+                            }
+                        }
+
+                        let color = &color_targets[&run.fbp];
+                        let depth = &depth_targets[&run.zbp];
+                        let rt_w = color.width.min(depth.width);
+                        let rt_h = color.height.min(depth.height);
+                        let fb_key = (
+                            vk::Handle::as_raw(color.view),
+                            vk::Handle::as_raw(depth.view),
+                            rt_w,
+                            rt_h,
+                        );
+                        let fb = framebuffers[&fb_key];
+
+                        let rp_begin = vk::RenderPassBeginInfo::default()
+                            .render_pass(render_pass)
+                            .framebuffer(fb)
+                            .render_area(vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent: vk::Extent2D {
+                                    width: rt_w,
+                                    height: rt_h,
+                                },
+                            });
+                        let viewport = vk::Viewport {
+                            x: 0.0,
+                            y: 0.0,
+                            width: rt_w as f32,
+                            height: rt_h as f32,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        };
+
+                        // SAFETY: `cmd` is recording; `render_pass`, `fb`, and `vb` are live and
+                        // synchronized by `submit_and_wait`.
+                        unsafe {
+                            device.cmd_begin_render_pass(
+                                cmd,
+                                &rp_begin,
+                                vk::SubpassContents::INLINE,
+                            );
+                            device.cmd_set_viewport(cmd, 0, &[viewport]);
+                            device.cmd_bind_vertex_buffers(cmd, 0, &[vb], &[0]);
+                        }
+
+                        let mut active_pipe = None;
+                        let mut active_desc: Option<vk::DescriptorSet> = None;
+                        let mut last_pc: Option<[u8; core::mem::size_of::<GsPushConstants>()]> =
+                            None;
+
+                        for idx in run.start..run.end {
+                            let draw = draws[idx];
+                            if active_pipe != Some(draw.pipeline) {
+                                let pipe = pipelines.get_or_create(device, draw.pipeline)?;
+                                // SAFETY: `pipe` was created for `render_pass` and `pipeline_layout`.
                                 unsafe {
-                                    device.cmd_bind_descriptor_sets(
+                                    device.cmd_bind_pipeline(
                                         cmd,
                                         vk::PipelineBindPoint::GRAPHICS,
-                                        pipeline_layout,
-                                        0,
-                                        &[desc_set],
-                                        &[],
+                                        pipe,
                                     );
                                 }
-                                active_desc = Some(desc_set);
+                                active_pipe = Some(draw.pipeline);
                             }
-                        }
 
-                        let pc = if let Some(tex) = draw.tex_state {
-                            GsPushConstants::textured(
-                                rt_w,
-                                rt_h,
-                                tex,
-                                draw.frag_state,
-                                draw.shuffle_state,
-                            )
-                        } else {
-                            GsPushConstants::non_textured(rt_w, rt_h, draw.frag_state)
-                        };
-                        let bytes: [u8; core::mem::size_of::<GsPushConstants>()] =
-                            *bytemuck::bytes_of(&pc)
-                                .as_chunks::<72>()
-                                .0
-                                .first()
-                                .unwrap_or(&[0u8; 72]);
-                        if last_pc != Some(bytes) {
-                            // SAFETY: `pipeline_layout` declares 72-byte `VERTEX|FRAGMENT` push constants.
-                            unsafe {
-                                device.cmd_push_constants(
-                                    cmd,
-                                    pipeline_layout,
-                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                                    0,
-                                    &bytes,
-                                );
+                            if let Some(desc_set) = draw_desc_sets[idx] {
+                                if active_desc != Some(desc_set) {
+                                    // SAFETY: `desc_set` was allocated for `pipeline_layout` set 0.
+                                    unsafe {
+                                        device.cmd_bind_descriptor_sets(
+                                            cmd,
+                                            vk::PipelineBindPoint::GRAPHICS,
+                                            pipeline_layout,
+                                            0,
+                                            &[desc_set],
+                                            &[],
+                                        );
+                                    }
+                                    active_desc = Some(desc_set);
+                                }
                             }
-                            last_pc = Some(bytes);
-                        }
 
-                        let sc_x = draw.scissor.x.max(0) as u32;
-                        let sc_y = draw.scissor.y.max(0) as u32;
-                        if sc_x < rt_w && sc_y < rt_h {
-                            let sc_w = draw.scissor.width.min(rt_w - sc_x);
-                            let sc_h = draw.scissor.height.min(rt_h - sc_y);
-                            if sc_w > 0 && sc_h > 0 {
-                                let scissor = vk::Rect2D {
-                                    offset: vk::Offset2D {
-                                        x: sc_x as i32,
-                                        y: sc_y as i32,
-                                    },
-                                    extent: vk::Extent2D {
-                                        width: sc_w,
-                                        height: sc_h,
-                                    },
-                                };
-                                // SAFETY: `scissor` is within `rt_w x rt_h` and vertex range fits `vb`.
+                            let pc = if let Some(tex) = draw.tex_state {
+                                GsPushConstants::textured(
+                                    rt_w,
+                                    rt_h,
+                                    tex,
+                                    draw.frag_state,
+                                    draw.shuffle_state,
+                                )
+                            } else {
+                                GsPushConstants::non_textured(rt_w, rt_h, draw.frag_state)
+                            };
+                            let bytes: [u8; core::mem::size_of::<GsPushConstants>()] =
+                                *bytemuck::bytes_of(&pc)
+                                    .as_chunks::<72>()
+                                    .0
+                                    .first()
+                                    .unwrap_or(&[0u8; 72]);
+                            if last_pc != Some(bytes) {
+                                // SAFETY: `pipeline_layout` declares 72-byte `VERTEX|FRAGMENT` push constants.
                                 unsafe {
-                                    device.cmd_set_scissor(cmd, 0, &[scissor]);
-                                    device.cmd_draw(
+                                    device.cmd_push_constants(
                                         cmd,
-                                        draw.vertex_count,
-                                        1,
-                                        draw.first_vertex,
+                                        pipeline_layout,
+                                        vk::ShaderStageFlags::VERTEX
+                                            | vk::ShaderStageFlags::FRAGMENT,
                                         0,
+                                        &bytes,
                                     );
+                                }
+                                last_pc = Some(bytes);
+                            }
+
+                            let sc_x = draw.scissor.x.max(0) as u32;
+                            let sc_y = draw.scissor.y.max(0) as u32;
+                            if sc_x < rt_w && sc_y < rt_h {
+                                let sc_w = draw.scissor.width.min(rt_w - sc_x);
+                                let sc_h = draw.scissor.height.min(rt_h - sc_y);
+                                if sc_w > 0 && sc_h > 0 {
+                                    let scissor = vk::Rect2D {
+                                        offset: vk::Offset2D {
+                                            x: sc_x as i32,
+                                            y: sc_y as i32,
+                                        },
+                                        extent: vk::Extent2D {
+                                            width: sc_w,
+                                            height: sc_h,
+                                        },
+                                    };
+                                    // SAFETY: `scissor` is within `rt_w x rt_h` and vertex range fits `vb`.
+                                    unsafe {
+                                        device.cmd_set_scissor(cmd, 0, &[scissor]);
+                                        device.cmd_draw(
+                                            cmd,
+                                            draw.vertex_count,
+                                            1,
+                                            draw.first_vertex,
+                                            0,
+                                        );
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    // SAFETY: Matches `cmd_begin_render_pass` above.
-                    unsafe {
-                        device.cmd_end_render_pass(cmd);
-                    }
+                        // SAFETY: Matches `cmd_begin_render_pass` above.
+                        unsafe {
+                            device.cmd_end_render_pass(cmd);
+                        }
 
-                    // 3) Guardrail #3: restore external shuffle sources back to `COLOR_ATTACHMENT_OPTIMAL`.
-                    for &src_fbp in &run.shuffle_srcs {
-                        if let Some(src_ct) = color_targets.get(&src_fbp) {
-                            src_ct.cmd_transition_from_shader_read(device, cmd);
+                        // 3) Guardrail #3: restore external shuffle sources back to `COLOR_ATTACHMENT_OPTIMAL`.
+                        for &src_fbp in &run.shuffle_srcs {
+                            if let Some(src_ct) = color_targets.get(&src_fbp) {
+                                src_ct.cmd_transition_from_shader_read(device, cmd);
+                            }
                         }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
 
         // 5. Mark rendered target page footprints GPU-dirty and update blend/feedback telemetry.
         self.tex_cache.render_passes_total = self
@@ -2229,59 +2373,61 @@ impl VulkanGsBackend {
             .ok_or_else(|| VulkanGsError::Allocation("readback buffer missing".to_owned()))?
             .buffer;
 
-        self.ctx.submit_and_wait(|device, cmd| {
-            cmd_image_barrier(
-                device,
-                cmd,
-                src_image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::TRANSFER,
-            );
-            let region = vk::BufferImageCopy::default()
-                .buffer_offset(0)
-                .buffer_row_length(copy_w)
-                .buffer_image_height(copy_h)
-                .image_subresource(color_subresource_layers())
-                .image_offset(vk::Offset3D {
-                    x: offset_x as i32,
-                    y: offset_y as i32,
-                    z: 0,
-                })
-                .image_extent(vk::Extent3D {
-                    width: copy_w,
-                    height: copy_h,
-                    depth: 1,
-                });
-            // SAFETY: `src_image` is in `TRANSFER_SRC_OPTIMAL`, offset+extent is in bounds,
-            // and `dst_buf` fits `staging_bytes`.
-            unsafe {
-                device.cmd_copy_image_to_buffer(
+        self.ctx
+            .submit_and_wait_with_reason(VkSubmitReason::Readback, |device, cmd| {
+                cmd_image_barrier(
+                    device,
                     cmd,
                     src_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    dst_buf,
-                    &[region],
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
                 );
-            }
-            cmd_image_barrier(
-                device,
-                cmd,
-                src_image,
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            );
-            Ok(())
-        })?;
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(copy_w)
+                    .buffer_image_height(copy_h)
+                    .image_subresource(color_subresource_layers())
+                    .image_offset(vk::Offset3D {
+                        x: offset_x as i32,
+                        y: offset_y as i32,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: copy_w,
+                        height: copy_h,
+                        depth: 1,
+                    });
+                // SAFETY: `src_image` is in `TRANSFER_SRC_OPTIMAL`, offset+extent is in bounds,
+                // and `dst_buf` fits `staging_bytes`.
+                unsafe {
+                    device.cmd_copy_image_to_buffer(
+                        cmd,
+                        src_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dst_buf,
+                        &[region],
+                    );
+                }
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    src_image,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                );
+                Ok(())
+            })?;
 
         let raw = self
             .readback_buf
@@ -4479,5 +4625,38 @@ mod tests {
             vk_b, sw_b,
             "REPEAT wrap edram fallback must match SW GS 0 diff px"
         );
+    }
+
+    #[test]
+    fn vk_submit_telemetry_counts_reasons_and_histogram_match() {
+        let mut vk = GsBackend::new_vulkan().expect("Vulkan 1.1 device");
+        vk.set_profile_timing(true);
+        let t0 = vk.telemetry();
+
+        vk.write_internal_reg(gs_reg::PRMODECONT, 1);
+        vk.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+        vk.write_internal_reg(gs_reg::ZBUF_1, (1u64 << 32) | 0x20);
+        vk.write_internal_reg(gs_reg::SCISSOR_1, (63u64 << 16) | (31u64 << 48));
+        vk.write_internal_reg(gs_reg::TEST_1, 0x0003_0000);
+        vk.write_internal_reg(gs_reg::PRIM, 6);
+        vk.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8011_2233);
+        vk.write_internal_reg(gs_reg::XYZ2, 0);
+        vk.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+        vk.flush_frame_end();
+        vk.on_frame_end();
+        let _ = vk
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("readout");
+
+        let t1 = vk.telemetry();
+        let d_submits = t1.vk_submits_total.saturating_sub(t0.vk_submits_total);
+        let d_reasons = t1.vk_submit_reasons.saturating_sub(t0.vk_submit_reasons);
+        let d_hist = t1.vk_submit_hist.saturating_sub(t0.vk_submit_hist);
+
+        assert_eq!(d_submits, d_reasons.total());
+        assert_eq!(d_submits, d_hist.total());
+        assert_eq!(d_reasons.frame_end, 1);
+        assert!(d_reasons.readback >= 1);
+        assert!(d_reasons.upload >= 1);
     }
 }

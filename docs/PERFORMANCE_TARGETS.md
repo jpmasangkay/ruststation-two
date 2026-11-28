@@ -1,6 +1,6 @@
 # Performance Targets & Reference Devices (`docs/PERFORMANCE_TARGETS.md`)
 
-> **Current Phase Scope (Phase 4 IN PROGRESS — Steps 1–4a complete; Steps 4b–4d remaining):** All of Phase 3a/3b (`EE`/`IOP`/`VU0`/`VU1` x86-64 JITs + 4 GiB OS Fastmem + Thread-2 `MTVU`) and **Phase 4 Steps 1–4a (Thread-3 `MTGS` over `#[repr(align(64))]` SPSC rings, full Vulkan 1.1 `ash` HW GS with `8 KiB` epoch-tagged `GsTextureCache`, verified Dual-Source Blending + bbox-tracked destination feedback, zero-readback GPU Channel Shuffles, Vulkan PCRTC scanout, `.gs[.zst]` dump recording & Vulkan replay, per-frame `P50`/`P99`/`P99.9` telemetry, and header-validated atomic `VkPipelineCache` disk persistence)** are complete and boot all 4 retail BIOS families through 30 PCRTC VBlanks into `OSDSYS` at `2.29–2.76 s` (`2.54x–3.19x` faster than SW sync, `99.96%–99.98%` exact pixel parity). Phase 4 Steps 4b–4d (`--boot-disc`, `GameDb`/TOML + EE cycle-rate scaler, Bidirectional Depth Emulation, and manual Tier A `GTX 1050 Ti` Vulkan verification), Phase 5 (desktop window/swapchain, `1x–4x` resolution scaling, audio/input), and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench`, `--bench-mtvu`, `--bench-mtgs` (SW & `--vulkan` with `P50`/`P99`/`P99.9`), and 4-BIOS Vulkan `OSDSYS`**.
+> **Current Phase Scope (Phase 4 IN PROGRESS — Steps 1–4b.4 complete; Step 4b.5 + Steps 4c–4d remaining before `phase4-done`):** All of Phase 3a/3b (`EE`/`IOP`/`VU0`/`VU1` x86-64 JITs + 4 GiB OS Fastmem + Thread-2 `MTVU`) and **Phase 4 Steps 1–4b.4 (Thread-3 `MTGS` over `#[repr(align(64))]` SPSC rings with `loom 0.7` Dekker model checks, full Vulkan 1.1 `ash` HW GS with `8 KiB` epoch-tagged `GsTextureCache` + bounds-proven `rt_copy`, verified Dual-Source Blending + bbox-tracked destination feedback, zero-readback GPU Channel Shuffles, Vulkan PCRTC scanout, `.gs[.zst]` dump recording & `--bench-replay` with hardware GPU timestamp + separate `vkQueueSubmit`/`vkWaitForFences` telemetry, opt-in `--fast-boot`, unified 256-byte SMC granules, and header-validated atomic `VkPipelineCache` disk persistence)** are complete. Phase 4 Step 4b.5 (submit batching, remaining `tex_rt` readbacks, idle-poll fast-forward, exact-range SMC), Steps 4c–4d (`GameDb`/TOML + EE cycle-rate scaler, Bidirectional Depth Emulation, and BIOS-free Tier A `GTX 1050 Ti` `bench_synth` verification), Phase 5 (desktop window/swapchain, `1x–4x` resolution scaling, audio/input), and Phase 6 (`ARM64` JITs) are upcoming. Measurements below cover **headless `ps2-autotest --bench`, `--bench-mtvu`, `--bench-mtgs`, `--bench-browser`, `ps2-gs-runner --bench-replay`, and 4-BIOS Vulkan `OSDSYS`**.
 
 ---
 
@@ -32,6 +32,45 @@
 - **GPU API support to verify (do not assume):**
   - When Phase 4 (**Vulkan 1.1 (`ash`) primary HW GS + SW GS fallback** behind a static backend enum; raw Metal / D3D11.1 / D3D12 left as optional future phases) is built, **verify actual Vulkan 1.1 device/driver feature support** on the target Windows GTX 1050 Ti driver (`4 GB` VRAM) rather than assuming feature availability — specifically `dualSrcBlend`, runtime-probed interlock/barrier extensions (`VK_EXT_fragment_shader_interlock`, never assuming ROV/interlock speed on Pascal/Tier A) for recursive blending/`DATE`/`FBMASK`/`COLCLIP`, and VRAM footprint inside `4 GB`.
 - **Memory headroom (`8 GB` DDR4):** Track host memory consumption across fastmem backing, texture cache staging, shader pipelines, and Windows OS overhead.
+
+---
+
+## Measured Milestone M8 — Developer Machine (Phase 4 Step 4b.4 `ae52f9a..486f815` + Submit/GPU-Timestamp Telemetry)
+
+Measured after **Phase 4 Step 4b.4** (`ae52f9a` unified 256 B SMC across `Bus`/`DMAC`/`EeJit`, `a592e05` bounds-proven `tex_rt` `rt_copy` keyed by `write_gen` + `rp` counter, `7c26008` `loom 0.7` Dekker checks, `486f815` Vulkan GPU timestamp queries + `--emit-bench-gs` + `--bench-replay`, plus Step 4b.4 closure separate `vkQueueSubmit`/`vkWaitForFences`/per-reason/histogram telemetry) on the developer machine (`Ryzen 9 8945HX`, `NVIDIA GeForce RTX 5070 Laptop GPU`, Vulkan `1.4.357`, warm `VkPipelineCache` `1,182,330 B`, tracing OFF):
+
+### M8.1 — 4-BIOS `--bench-browser` Before (4b.3 M7) vs After (4b.4) (`VBlank 400 -> 640`, `240` frames, `--jit --mtvu --mtgs --vulkan`)
+
+- **Command:** `.\target\release\ps2-autotest.exe --bench-browser --boot-bios <BIOS> --jit --mtvu --mtgs --vulkan`
+- **Percentile rule:** `N = 240` frames (`>= 100` -> `P50` & `P99` reported; `< 1000` -> `P99.9 = n/a`).
+
+| BIOS (`ROMVER`, Mode) | Before Wall / RT (4b.3) | After Wall / RT (4b.4) | `P50` / `P99` (After) | `T1` `ee_exec` | `T1` `mtgs_wait` | `T3` `vulkan` | `cpu_rb` (`fmt`/`dim`) | `rt_copy` / `rp` | `vk_submits` (`/f`) | `vkQueueSubmit` / `vkWaitForFences` | `gpu_ts` (`/f`) | `ee_inv` (`smc_fm`/`bus`) | `jit_new` (`EE`/`IOP`) |
+|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `scph10000` (`0100JC20000117`, NTSC) | `12.858 s` (`0.31x`) | `12.501 s` (**`0.32x`**) | `52.280` / `55.297 ms` | `11,640.4 ms` (`93.1%`) | `0.2 ms` (`0.0%`) | `3,687.7 ms` | `2,520` (`1,560`/`960`) | `1,200` / `8,152` | `6,832` (`28.47/f`) | `138.21` / `698.83 ms` | `187.88 ms` (`0.783 ms/f`) | `958` / `2` | `2,659` / `88` |
+| `SCPH-39001` (`0160AC20020207`, NTSC) | `8.596 s` (`0.47x`) | `6.521 s` (**`0.61x`**) | `24.136` / `39.889 ms` | `1,854.3 ms` (`28.4%`) | `3,861.3 ms` (`59.2%`) | `3,623.5 ms` | `2,520` (`1,560`/`960`) | `1,200` / `7,440` | `6,120` (`25.50/f`) | `124.77` / `657.21 ms` | `182.85 ms` (`0.762 ms/f`) | `952` / `16` | `4,395` / `98` |
+| `SCPH-70004` (`0200EC20040614`, PAL) | `8.896 s` (`0.54x`) | `6.871 s` (**`0.70x`**) | `25.329` / `36.565 ms` | `2,076.7 ms` (`30.2%`) | `3,851.5 ms` (`56.1%`) | `3,939.7 ms` | `2,520` (`1,560`/`960`) | `1,200` / `7,440` | `6,120` (`25.50/f`) | `122.83` / `673.67 ms` | `201.40 ms` (`0.839 ms/f`) | `947` / `21` | `4,629` / `102` |
+| `SCPH-70012` (`0200AC20040614`, NTSC) | `8.605 s` (`0.47x`) | `6.539 s` (**`0.61x`**) | `24.721` / `36.801 ms` | `1,940.4 ms` (`29.7%`) | `3,757.5 ms` (`57.5%`) | `3,620.6 ms` | `2,520` (`1,560`/`960`) | `1,200` / `7,440` | `6,120` (`25.50/f`) | `129.61` / `659.83 ms` | `183.70 ms` (`0.765 ms/f`) | `948` / `20` | `4,495` / `89` |
+
+- **Per-reason submit breakdown (`SCPH-39001` / `70004` / `70012`):** `reasons=[readback=2520, feedback_copy=0, upload=0, frame_end=240, flush=3360]` (`25.50` submits/f; `SCPH-39001` `hist=[<25us=0, 25-100us=2376, 100-250us=3612, 250-500us=121, 0.5-1ms=5, 1-2ms=5, 2-5ms=1, >=5ms=0]`); `scph10000`: `reasons=[readback=2520, feedback_copy=0, upload=0, frame_end=240, flush=4072]` (`28.47` submits/f).
+- **Net Step 4b.4 Gains (vs M7):**
+  - OSD2 wall time dropped **`-22.8%` to `-24.1%`** (`0.47x–0.54x -> 0.61x–0.70x` RT; `~0.63x` avg across OSD2), `cpu_rb` dropped **`-32.3%`** (`3,720 -> 2,520` via `1,200` bounds-proven GPU `rt_copy` promotions), and `jit_new` EE compilations dropped **`-51.4%` to `-78.2%`** (`9,042–21,197 -> 4,395–4,629`) thanks to unified 256-byte Bus/DMAC SMC granules.
+
+### M8.2 — Offline Vulkan Replay GPU Timestamp & Submit Baselines (`ps2-gs-runner --bench-replay --backend vulkan`)
+
+| Dump (Origin) | Frames (`warmup/meas`) | `cpu_submit` `P50` / `P99` | `gpu_ts` `P50` / `P99` | `vk_submits` (`/f`) | `vkQueueSubmit` (`/f`, `/sub`) | `vkWaitForFences` (`/f`, `/sub`) | Submit Reasons (`rb`/`fb`/`up`/`fe`/`fl`) | Key Telemetry Deltas |
+|:---|---:|---:|---:|---:|---:|---:|---:|:---|
+| `local/bench_synth.gs.zst` (**BIOS-free synthetic**, `crc=0xB3C4002B`, `300` draws/f) | `120` (`16` / `104`) | **`4.211`** / **`6.141 ms`** | **`0.656`** / **`0.689 ms`** | **`6,053`** (`58.20/f`) | `74.05 ms` (`0.712 ms/f`, `12.2 us`) | `288.27 ms` (`2.772 ms/f`, `47.6 us`) | `0` / `579` / `0` / `104` / `5,370` | `cpu_rb=0`, `rt_copy=5,304`, `shuffles=706`, `exact_fb=2,450`, `rp=8,529` |
+| `local/osdsys_39001.gs.zst` (**dev-machine-only BIOS-derived**, `crc=0x0730527F`) | `73` (`16` / `57`) | **`15.494 ms`** / `n/a` | **`0.139 ms`** / `n/a` | **`572`** (`10.04/f`) | `12.77 ms` (`0.224 ms/f`, `22.3 us`) | `88.63 ms` (`1.555 ms/f`, `154.9 us`) | `227` / `252` / `5` / `30` / `58` | `cpu_rb=227` (`tex_rt=227`), `exact_fb=3,262`, `rt_copy=140`, `rp=3,632` |
+
+- **Per-submit duration histograms (`vkQueueSubmit + vkWaitForFences`):**
+  - `bench_synth.gs.zst`: `[<25us=0, 25-100us=5631, 100-250us=395, 250-500us=21, 0.5-1ms=0, 1-2ms=6, 2-5ms=0, >=5ms=0]`
+  - `osdsys_39001.gs.zst`: `[<25us=0, 25-100us=127, 100-250us=369, 250-500us=73, 0.5-1ms=2, 1-2ms=0, 2-5ms=0, >=5ms=1]`
+- **Disambiguated Root Causes & WDDM Hypothesis Status:**
+  - **Working hypothesis (`"WDDM-bound"`):** Attributing host submit/wait latency specifically to Windows WDDM kernel scheduling remains a **hypothesis until a Tier A laptop run (`i7-8750H` + `GTX 1050 Ti`) is recorded using strictly BIOS-free `ps2-gs-runner --bench-replay` on synthetic `bench_synth.gs.zst`** (BIOS-derived `osdsys_39001.gs.zst` stays strictly on the developer machine).
+  - **What the separate `vkQueueSubmit`/`vkWaitForFences` telemetry proves on the dev machine:**
+    1. On **zero-readback `bench_synth.gs.zst`** (`58.20` submits/f), `vkQueueSubmit` (`0.712 ms/f`) + `vkWaitForFences` (`2.772 ms/f`) = **`3.484 ms/f`** (`82.7%` of `4.211 ms` `P50`) vs `gpu_ts = 0.656 ms/f` — confirming per-submit round-trip churn (`5,370` mid-frame `flush` submits from `rt_copy`/`shuffle` self-sampling) dominates `bench_synth`.
+    2. On **Browser (`SCPH-39001`, `25.50` submits/f)** and **`osdsys_39001.gs.zst` (`10.04` submits/f)**, `vkQueueSubmit + vkWaitForFences` is **`782.0 ms` (`21.6%` of `3,623.5 ms` `T3_vulkan`)** and **`101.4 ms` (`13.1%` of `771.4 ms` wall)** respectively — the remaining `78%–87%` is **CPU eDRAM swizzle writeback + `1024×256` CPU texture decode** triggered by the `10.5/frame` remaining `tex_rt` readbacks (`1,560` `Psmct32 -> Psmct24` + `960` `DimExceedsRt` exact-edge `640×224` bilinear sprites; see `docs/HARDWARE_NOTES.md` §34).
+    3. On **`scph10000` (`0.32x` RT)**, `T1` `ee_exec = 11.64 s` (`93.1%`) is dominated by `OSDSYS`'s tight event-driven MMIO poll loop at `0x0061_BBDC..=0x0061_BBE4`, while `0x0008_1F70..=0x0008_1FB4` IRQ stack pushes cause `947–958` (`99%+`) of remaining `smc_fm` invalidations on all 4 BIOSes by sharing a 256 B granule with the kernel trampoline at `0x0008_1FE0..=0x0008_1FF8`.
 
 ---
 
