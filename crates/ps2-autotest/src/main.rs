@@ -473,6 +473,11 @@ struct Args {
     #[arg(long, value_name = "NAME", default_value = "TEST.ELF")]
     synthetic_boot_name: String,
 
+    /// Enable opt-in `--fast-boot` (`EELOAD` `rom0:OSDSYS` -> `SYSTEM.CNF` `BOOT2` argument
+    /// substitution; default OFF so `--boot-disc` runs unmodified LLE `OSDSYS`).
+    #[arg(long)]
+    fast_boot: bool,
+
     /// Enable the opt-in bounded CDVD + IOP DMA Ch 3 chronological trace log during `--boot-bios` / `--boot-disc`.
     #[arg(long)]
     trace_cdvd: bool,
@@ -553,6 +558,8 @@ pub enum RunStopReason {
     UnimplementedEeRegister(UnimplementedEeRegister),
     /// Accessed an unimplemented IOP hardware register.
     UnimplementedIopRegister(UnimplementedIopRegister),
+    /// Opt-in `--fast-boot` failed strict `EELOAD` CRT0 verification at runtime (no silent fallback).
+    FastBootError(String),
 }
 
 impl std::fmt::Display for RunStopReason {
@@ -601,6 +608,7 @@ impl std::fmt::Display for RunStopReason {
                 "UnimplementedIopRegister(paddr=0x{:08X}, width={}, is_write={}, value=0x{:08X})",
                 reg.paddr, reg.width, reg.is_write, reg.value
             ),
+            Self::FastBootError(msg) => write!(f, "FastBootError({msg})"),
         }
     }
 }
@@ -3277,11 +3285,12 @@ struct BiosBootReport {
 struct BiosBootExtra<'a> {
     trace_cdvd: bool,
     expected_guest_entry_pc: Option<u32>,
-    expected_guest_elf_lba: Option<u32>,
+    expected_guest_elf_lba_range: Option<(u32, u32)>,
     stop_after_guest_vblanks: Option<u64>,
     steady_start_vblank: Option<u64>,
     gs_dump_crc_override: Option<u32>,
     record_gs: Option<&'a Path>,
+    fast_boot_target: Option<(&'a str, &'a str, u32, u32, u32)>,
 }
 
 fn format_disc_metadata_line(meta: &DiscBootMetadata) -> String {
@@ -3423,6 +3432,12 @@ fn run_bios_boot_with_options(
     if let Some(img) = disc {
         bus.cdvd.attach_disc(img);
     }
+    if let Some((lba, sectors)) = extra.expected_guest_elf_lba_range {
+        bus.cdvd.watch_lsn_range(lba, sectors);
+    }
+    if let Some((target, romver, args_addr, main_pc, slot_addr)) = extra.fast_boot_target {
+        bus.enable_fast_boot(target, romver, args_addr, main_pc, slot_addr)?;
+    }
     if extra.trace_cdvd {
         bus.cdvd.enable_trace();
     }
@@ -3449,7 +3464,7 @@ fn run_bios_boot_with_options(
     let mut last_iop_sync_ee_cycle = bus.scheduler.current_ee_cycle;
     let mut last_vblank_count = bus.gs.vblank_count;
     let mut pcrtc_active_vblanks = 0u64;
-    let mut guest_elf_sector_read = extra.expected_guest_elf_lba.is_none();
+    let mut guest_elf_sector_read = extra.expected_guest_elf_lba_range.is_none();
     let mut guest_boot_detected = false;
     let mut guest_vblanks = 0u64;
     let mut steady_snap: Option<SteadyStateSnapshot> = None;
@@ -3481,12 +3496,11 @@ fn run_bios_boot_with_options(
                 RunStopReason::UnimplementedDmaTransfer(dma_err),
             );
         }
-        if !guest_elf_sector_read {
-            if let Some(elf_lba) = extra.expected_guest_elf_lba {
-                if bus.cdvd.current_lsn() > elf_lba {
-                    guest_elf_sector_read = true;
-                }
-            }
+        if let Some(fb_err) = bus.pending_fast_boot_error.take() {
+            break 'outer ("EE", ee.last_error_pc, RunStopReason::FastBootError(fb_err));
+        }
+        if !guest_elf_sector_read && bus.cdvd.watched_lsn_hit() {
+            guest_elf_sector_read = true;
         }
         if !guest_boot_detected && guest_elf_sector_read {
             if let Some(entry_pc) = extra.expected_guest_entry_pc {
@@ -3770,6 +3784,7 @@ fn write_rgb_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(),
 fn run_bios_boot(
     bios_path: &Path,
     disc_path: Option<&Path>,
+    fast_boot: bool,
     no_companions: bool,
     trace_cdvd: bool,
     stop_on_guest_boot: bool,
@@ -3832,10 +3847,59 @@ fn run_bios_boot(
     let eff_guest_vblanks =
         stop_after_guest_vblanks.or(if stop_on_guest_boot { Some(1) } else { None });
     let expected_guest_entry_pc = disc_meta.as_ref().and_then(|m| m.boot_elf_entry_pc);
-    let expected_guest_elf_lba = disc_meta
-        .as_ref()
-        .and_then(|m| m.boot_elf_entry.as_ref().map(|e| e.lba));
+    let expected_guest_elf_lba_range = disc_meta.as_ref().and_then(|m| {
+        m.boot_elf_entry
+            .as_ref()
+            .map(|e| (e.lba, e.size.div_ceil(2048).max(1)))
+    });
     let gs_dump_crc_override = disc_meta.as_ref().and_then(|m| m.boot_elf_crc32);
+
+    let fast_boot_validated: Option<(String, String, u32, u32, u32)> = if fast_boot {
+        if disc_path.is_none() {
+            eprintln!("ERROR: --fast-boot requires --boot-disc <DISC_PATH>");
+            return ExitCode::FAILURE;
+        }
+        let Some(boot2_path) = disc_meta
+            .as_ref()
+            .and_then(|m| m.system_cnf.as_ref())
+            .and_then(|c| c.boot2.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            eprintln!(
+                "ERROR: --fast-boot requires a disc with a valid SYSTEM.CNF BOOT2 entry (none found)"
+            );
+            return ExitCode::FAILURE;
+        };
+        let validated = match ps2_core::bus::validate_bios_for_fast_boot(&bios_bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("ERROR: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        Some((
+            boot2_path.to_owned(),
+            validated.bios_info.romver_str(),
+            validated.args_base,
+            validated.main_pc,
+            validated.osdsys_slot_addr,
+        ))
+    } else {
+        None
+    };
+    let fast_boot_target =
+        fast_boot_validated
+            .as_ref()
+            .map(|(boot2, romver, args_addr, main_pc, slot_addr)| {
+                (
+                    boot2.as_str(),
+                    romver.as_str(),
+                    *args_addr,
+                    *main_pc,
+                    *slot_addr,
+                )
+            });
 
     let mut diff_sync_report: Option<(&'static str, BiosBootReport, f64)> = None;
     let diff_sync_mode = match mode {
@@ -3896,11 +3960,12 @@ fn run_bios_boot(
             BiosBootExtra {
                 trace_cdvd: false,
                 expected_guest_entry_pc,
-                expected_guest_elf_lba,
+                expected_guest_elf_lba_range,
                 stop_after_guest_vblanks: eff_guest_vblanks,
                 steady_start_vblank: None,
                 gs_dump_crc_override,
                 record_gs: None,
+                fast_boot_target,
             },
         ) {
             Ok(r) => r,
@@ -3923,11 +3988,12 @@ fn run_bios_boot(
         BiosBootExtra {
             trace_cdvd,
             expected_guest_entry_pc,
-            expected_guest_elf_lba,
+            expected_guest_elf_lba_range,
             stop_after_guest_vblanks: eff_guest_vblanks,
             steady_start_vblank,
             gs_dump_crc_override,
             record_gs,
+            fast_boot_target,
         },
     ) {
         Ok(r) => r,
@@ -3989,6 +4055,20 @@ fn run_bios_boot(
     );
     if let Some(ref ds) = disc_summary {
         println!("Disc: {ds}");
+    }
+    if let Some(ref fb) = report.bus.fast_boot {
+        println!(
+            "Fast-Boot: ENABLED (target={}, romver={}, triggered={}, _args={}, slot={}, main={})",
+            fb.target_path,
+            fb.bios_romver,
+            fb.triggered,
+            fb.patched_args_addr
+                .map_or_else(|| "<unpatched>".to_owned(), |a| format!("0x{a:08X}")),
+            fb.patched_slot_addr
+                .map_or_else(|| "<unpatched>".to_owned(), |a| format!("0x{a:08X}")),
+            fb.patched_main_pc
+                .map_or_else(|| "<unpatched>".to_owned(), |a| format!("0x{a:08X}")),
+        );
     }
     println!(
         "Stopped on: {} at PC = 0x{:08X}",
@@ -4368,6 +4448,10 @@ fn run_bios_boot(
             eprintln!("{diff_tag} BIOS MISMATCH:\n  {}", diffs.join("\n  "));
             return ExitCode::FAILURE;
         }
+    }
+
+    if matches!(report.stop_reason, RunStopReason::FastBootError(_)) {
+        return ExitCode::FAILURE;
     }
 
     ExitCode::SUCCESS
@@ -5566,12 +5650,17 @@ fn main() -> ExitCode {
         eprintln!("ERROR: --boot-disc requires --boot-bios <BIOS_PATH>");
         return ExitCode::FAILURE;
     }
+    if args.fast_boot && args.boot_disc.is_none() {
+        eprintln!("ERROR: --fast-boot requires --boot-disc <DISC_PATH>");
+        return ExitCode::FAILURE;
+    }
 
     if let Some(ref boot_arg) = args.boot_bios {
         let target_bios = boot_arg.as_deref().unwrap_or(args.bios.as_path());
         return run_bios_boot(
             target_bios,
             args.boot_disc.as_deref(),
+            args.fast_boot,
             args.no_companions,
             args.trace_cdvd,
             args.stop_on_guest_boot,
@@ -6420,6 +6509,21 @@ mod tests {
         assert!(parsed.stop_on_guest_boot);
         assert_eq!(parsed.stop_after_guest_vblanks, Some(3));
         assert_eq!(parsed.steady_start_vblank, Some(60));
+        assert!(!parsed.fast_boot, "--fast-boot must default OFF");
+
+        let fb_parsed = Args::try_parse_from([
+            "ps2-autotest",
+            "--boot-bios",
+            "local/bios/SCPH-39001.BIN",
+            "--boot-disc",
+            "local/test_homebrew.iso",
+            "--fast-boot",
+        ])
+        .expect("parse --fast-boot");
+        assert!(fb_parsed.fast_boot);
+
+        // `validate_bios_for_fast_boot` must fail fast on non-PS2/truncated ROM images.
+        assert!(ps2_core::bus::validate_bios_for_fast_boot(&[0u8; 64]).is_err());
 
         // Legacy `--disc` alias remains accepted.
         let alias = Args::try_parse_from([

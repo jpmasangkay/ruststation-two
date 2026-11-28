@@ -459,6 +459,7 @@ impl EeJit {
                         || bus.sif_wakeup_iop
                         || bus.pending_ee_mmio_error.is_some()
                         || bus.dmac.unimplemented_transfer.is_some()
+                        || bus.pending_fast_boot_error.is_some()
                         || bus.gs.vblank_count != start_vblank_count
                     {
                         break;
@@ -479,6 +480,7 @@ impl EeJit {
                     || bus.sif_wakeup_iop
                     || bus.pending_ee_mmio_error.is_some()
                     || bus.dmac.unimplemented_transfer.is_some()
+                    || bus.pending_fast_boot_error.is_some()
                     || bus.gs.vblank_count != start_vblank_count
                 {
                     break;
@@ -1399,5 +1401,119 @@ mod tests {
         cpu_cu_i.run_batch(&mut bus_cu_i, 1);
         jit_cu.run_batch(&mut cpu_cu_j, &mut bus_cu_j, 1);
         assert_cpu_parity(&cpu_cu_i, &cpu_cu_j);
+    }
+
+    #[test]
+    fn jit_eeload_fast_boot_matches_interpreter_instr_pc_and_sif0_exec_at_0x00100000() {
+        // Part A: Verify `--fast-boot` `EELOAD` `SYSCALL 0x3D` hook fires identically on
+        // `instr_pc == 0x0008_2080` under both interpreter and `EeJit` (`fastmem=true`),
+        // including when `0x0008_2080` is reached mid-block after `0x0008_207C`!
+        let setup_eeload = |cpu: &mut EeCpuState, bus: &mut Bus| {
+            bus.write32(0x0008_2040, 0x3C07_0009);
+            bus.write32(0x0008_2054, 0x24E7_3280);
+            let crt0 = [
+                0x2403_003D, // 0x0008_207C: addiu $v1, $zero, 0x3D
+                0x0000_000C, // 0x0008_2080: syscall (SetupHeap)
+                0x0C02_0E28, // 0x0008_2084: jal FlushCache
+                0x0000_202D, // 0x0008_2088: daddu $a0, $zero, $zero
+                0x4200_0038, // 0x0008_208C: ei
+                0x3C02_0009, // 0x0008_2090: lui $v0, 0x0009
+                0x2442_3280, // 0x0008_2094: addiu $v0, $v0, 0x3280
+                0x8C44_0000, // 0x0008_2098: lw $a0, 0($v0)
+                0x0C02_08E2, // 0x0008_209C: jal 0x0008_2388
+                0x2445_0004, // 0x0008_20A0: addiu $a1, $v0, 4
+            ];
+            load_program(cpu, bus, 0x0008_207C, &crt0);
+            bus.write32(0x0008_2388, 0x3C14_0009); // lui $s4, 0x0009
+            bus.write32(0x0008_238C, 0x2694_FF88); // addiu $s4, $s4, -120 (0x0008_FF88)
+            for (i, &b) in b"rom0:OSDSYS\0".iter().enumerate() {
+                bus.write8(0x0009_0780 + i as u32, b);
+            }
+            bus.write32(0x0008_FF8C, 0x0009_0780); // s4[1] -> "rom0:OSDSYS"
+            bus.write32(0x0009_3280, 0);
+            bus.enable_fast_boot(
+                "cdrom0:\\TEST.ELF;1",
+                "",
+                0x0009_3280,
+                0x0008_2388,
+                0x0008_FF8C,
+            )
+            .expect("enable fast_boot");
+        };
+
+        let mut cpu_i = EeCpuState::new();
+        let mut bus_i = Bus::new();
+        setup_eeload(&mut cpu_i, &mut bus_i);
+
+        let mut cpu_j = EeCpuState::new();
+        let mut bus_j = Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        });
+        setup_eeload(&mut cpu_j, &mut bus_j);
+        let mut jit = EeJit::new(JitConfig::default());
+
+        let ran_i = cpu_i.run_batch(&mut bus_i, 2);
+        let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, 2);
+        assert_eq!(ran_i, ran_j);
+        assert_cpu_parity(&cpu_i, &cpu_j);
+        assert_eq!(bus_i.fast_boot, bus_j.fast_boot);
+        assert!(bus_j.fast_boot.as_ref().unwrap().triggered);
+        assert_eq!(bus_j.read32(0x0009_3280), 0);
+        assert_eq!(bus_j.read32(0x0008_FF8C), 0x0009_32C4);
+        for off in 0..32u32 {
+            assert_eq!(
+                bus_i.read8(0x0009_32C4 + off),
+                bus_j.read8(0x0009_32C4 + off),
+                "EELOAD fast-boot target mismatch at +0x{off:X}"
+            );
+        }
+
+        // Part B: Verify `EeJit` executes freshly `SIF0` DMA-loaded guest code at `0x0010_0000`
+        // cleanly (both via `EeDmac` RDRAM dirty bitmap AND after `CACHE 0x07` `FlushCache`).
+        let old_code = [
+            asm_itype(0x09, 0, 8, 0x0011), // addiu $t0, $zero, 0x11
+            asm_itype(0x09, 0, 9, 0x0022), // addiu $t1, $zero, 0x22
+            0x0000_0000,                   // nop
+            0x0000_0000,                   // nop
+        ];
+        load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &old_code);
+        jit.run_batch(&mut cpu_j, &mut bus_j, 2);
+        assert_eq!(cpu_j.gpr_u32(8), 0x11);
+        assert_eq!(cpu_j.gpr_u32(9), 0x22);
+
+        // Overwrite `0x0010_0000` with 1 QWC (4 new instructions) via real EE DMAC Ch 5 (`SIF0`).
+        let new_code = [
+            asm_itype(0x09, 0, 8, 0x00AA), // addiu $t0, $zero, 0xAA
+            asm_itype(0x09, 0, 9, 0x00BB), // addiu $t1, $zero, 0xBB
+            0x0000_0000,                   // nop
+            0x0000_0000,                   // nop
+        ];
+        for &w in &new_code {
+            assert!(bus_j.sif.sif0_push_word(w));
+        }
+        // Enable DMAC (`D_CTRL = 1`), configure `D5_MADR = 0x0010_0000`, `D5_QWC = 1`, `D5_CHCR = 0x100` (Normal, STR=1).
+        bus_j.write32(0x1000_E000, 1);
+        bus_j.write32(0x1000_C010, 0x0010_0000);
+        bus_j.write32(0x1000_C020, 1);
+        bus_j.write32(0x1000_C000, 0x0000_0100);
+        // Step scheduler enough cycles for BUSCLK `DmacTick` to transfer the QWC from `sif0_fifo` to RDRAM.
+        bus_j.step_timers(16);
+        assert!(
+            bus_j.has_smc_dirty_pages(),
+            "SIF0 DMA write to 0x0010_0000 must mark DMAC SMC dirty bitmap"
+        );
+        assert_eq!(bus_j.read32(0x0010_0000), new_code[0]);
+
+        // Jump straight back to `0x0010_0000` (even BEFORE explicit FlushCache, DMAC SMC must invalidate!).
+        cpu_j.pc = 0x0010_0000;
+        cpu_j.next_pc = 0x0010_0004;
+        cpu_j.in_delay_slot = false;
+        jit.run_batch(&mut cpu_j, &mut bus_j, 2);
+        assert_eq!(
+            cpu_j.gpr_u32(8),
+            0xAA,
+            "EeJit must execute freshly SIF0-loaded code at 0x0010_0000"
+        );
+        assert_eq!(cpu_j.gpr_u32(9), 0xBB);
     }
 }

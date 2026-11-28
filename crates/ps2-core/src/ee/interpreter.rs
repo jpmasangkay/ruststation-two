@@ -303,7 +303,10 @@ impl EeCpuState {
         self.in_delay_slot = was_in_delay_slot;
         let outcome =
             self.execute_instruction_with_vu(instr, instr_pc, was_in_delay_slot, bus, vu_runner);
-        if bus.pending_ee_mmio_error.is_some() || bus.dmac.unimplemented_transfer.is_some() {
+        if bus.pending_ee_mmio_error.is_some()
+            || bus.dmac.unimplemented_transfer.is_some()
+            || bus.pending_fast_boot_error.is_some()
+        {
             self.last_error_pc = instr_pc;
             self.batch_break = true;
         }
@@ -377,6 +380,7 @@ impl EeCpuState {
                     || bus.sif_wakeup_iop
                     || bus.pending_ee_mmio_error.is_some()
                     || bus.dmac.unimplemented_transfer.is_some()
+                    || bus.pending_fast_boot_error.is_some()
                     || bus.gs.vblank_count != start_vblank_count
                 {
                     break;
@@ -404,7 +408,9 @@ impl EeCpuState {
                 let was_in_delay_slot = self.in_delay_slot;
                 let instr = bus.read32(instr_pc);
                 let outcome = self.execute_instruction(instr, instr_pc, was_in_delay_slot, bus);
-                if bus.pending_ee_mmio_error.is_some() || bus.dmac.unimplemented_transfer.is_some()
+                if bus.pending_ee_mmio_error.is_some()
+                    || bus.dmac.unimplemented_transfer.is_some()
+                    || bus.pending_fast_boot_error.is_some()
                 {
                     self.last_error_pc = instr_pc;
                     self.batch_break = true;
@@ -433,6 +439,7 @@ impl EeCpuState {
                 || bus.sif_wakeup_iop
                 || bus.pending_ee_mmio_error.is_some()
                 || bus.dmac.unimplemented_transfer.is_some()
+                || bus.pending_fast_boot_error.is_some()
                 || bus.gs.vblank_count != start_vblank_count
             {
                 break;
@@ -727,7 +734,7 @@ impl EeCpuState {
 
         match opcode {
             // SPECIAL (0x00)
-            0x00 => self.execute_special(instr, instr_pc, rs, rt, rd, shamt, funct),
+            0x00 => self.execute_special(instr, instr_pc, rs, rt, rd, shamt, funct, bus),
 
             // REGIMM (0x01)
             0x01 => self.execute_regimm(instr_pc, rs, rt, simm16),
@@ -1233,6 +1240,138 @@ impl EeCpuState {
         }
     }
 
+    /// Apply opt-in `--fast-boot` (`EELOAD` cold-boot `rom0:OSDSYS` -> `BOOT2` substitution)
+    /// strictly on the exact `SYSCALL 0x3D` (`SetupHeap`) instruction at `0x0008_2080`.
+    ///
+    /// Uses `instr_pc` (verified equal to `self.pc` across both interpreter and `EeJit` fallback),
+    /// validates the exact retail `EELOAD` CRT0 opcode signature, keeps `argc < 2` intact so
+    /// `EELOAD` executes its genuine retail cold-boot `WaitIopBootEnd` + `SifInitRpc(0)` +
+    /// `FlushCache(0)` sequence, writes the NUL-terminated `BOOT2` path into the unused `_args`
+    /// payload (`_args + 0x44`), and repoints the single verified `$s4[0..=1]` `"rom0:OSDSYS"`
+    /// pointer slot to it. Any unrecognized layout latches `bus.pending_fast_boot_error` (no
+    /// silent fallback).
+    #[cold]
+    fn try_apply_eeload_fast_boot(&mut self, instr_pc: u32, bus: &mut Bus) {
+        use crate::bus::{
+            decode_eeload_s4_table_addr, validate_eeload_crt0_words, EELOAD_ARGS_PAYLOAD_OFFSET,
+            EELOAD_BASE_VADDR, EELOAD_SETUP_HEAP_SYSCALL_PC,
+        };
+
+        debug_assert_eq!(self.pc, instr_pc);
+        if instr_pc != EELOAD_SETUP_HEAP_SYSCALL_PC || self.gpr_u32(3) != 0x3D {
+            return;
+        }
+        let Some(ref fb) = bus.fast_boot else {
+            return;
+        };
+        if fb.triggered {
+            return;
+        }
+        let expected_args_addr = fb.expected_args_addr;
+        let expected_main_pc = fb.expected_main_pc;
+        let expected_osdsys_slot_addr = fb.expected_osdsys_slot_addr;
+        let bios_romver = fb.bios_romver.clone();
+        let target_path = fb.target_path.clone();
+
+        let setup_a3 = (bus.read32(0x0008_2040), bus.read32(0x0008_2054));
+        let mut crt0 = [0u32; 10];
+        for (i, slot) in crt0.iter_mut().enumerate() {
+            *slot = bus.read32(0x0008_207C + (i as u32) * 4);
+        }
+        let (args_base, main_pc) = match validate_eeload_crt0_words(setup_a3, &crt0) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(ref mut fb_mut) = bus.fast_boot {
+                    fb_mut.triggered = true;
+                }
+                bus.pending_fast_boot_error = Some(format!(
+                    "--fast-boot runtime check failed (ROMVER={bios_romver}): {err}"
+                ));
+                self.batch_break = true;
+                return;
+            }
+        };
+
+        // Decode `EELOAD` `main`'s `$s4` cold-boot pointer table and find the `"rom0:OSDSYS\0"` slot.
+        let mut main_prologue = [0u32; 16];
+        for (i, slot) in main_prologue.iter_mut().enumerate() {
+            *slot = bus.read32(main_pc.wrapping_add((i as u32) * 4));
+        }
+        let s4_table_addr = match decode_eeload_s4_table_addr(&main_prologue) {
+            Ok(addr) => addr,
+            Err(err) => {
+                if let Some(ref mut fb_mut) = bus.fast_boot {
+                    fb_mut.triggered = true;
+                }
+                bus.pending_fast_boot_error = Some(format!(
+                    "--fast-boot runtime check failed (ROMVER={bios_romver}): {err}"
+                ));
+                self.batch_break = true;
+                return;
+            }
+        };
+        let mut osdsys_slot_addr: Option<u32> = None;
+        for idx in 0..2u32 {
+            let slot_addr = s4_table_addr.wrapping_add(idx * 4);
+            let ptr = bus.read32(slot_addr);
+            if (EELOAD_BASE_VADDR..0x01FF_FFE0).contains(&ptr) {
+                let mut raw = [0u8; 12];
+                for (b_idx, slot) in raw.iter_mut().enumerate() {
+                    *slot = bus.read8(ptr.wrapping_add(b_idx as u32));
+                }
+                if &raw == b"rom0:OSDSYS\0" {
+                    osdsys_slot_addr = Some(slot_addr);
+                    break;
+                }
+            }
+        }
+        let Some(osdsys_slot_addr) = osdsys_slot_addr else {
+            if let Some(ref mut fb_mut) = bus.fast_boot {
+                fb_mut.triggered = true;
+            }
+            bus.pending_fast_boot_error = Some(format!(
+                "--fast-boot runtime check failed (ROMVER={bios_romver}): no \"rom0:OSDSYS\" pointer in EELOAD $s4 table @ 0x{s4_table_addr:08X}"
+            ));
+            self.batch_break = true;
+            return;
+        };
+
+        if (expected_args_addr != 0 && args_base != expected_args_addr)
+            || (expected_main_pc != 0 && main_pc != expected_main_pc)
+            || (expected_osdsys_slot_addr != 0 && osdsys_slot_addr != expected_osdsys_slot_addr)
+        {
+            if let Some(ref mut fb_mut) = bus.fast_boot {
+                fb_mut.triggered = true;
+            }
+            bus.pending_fast_boot_error = Some(format!(
+                "--fast-boot runtime EELOAD mismatch (ROMVER={bios_romver}): decoded (_args=0x{args_base:08X}, main=0x{main_pc:08X}, slot=0x{osdsys_slot_addr:08X}) != validated ROM (_args=0x{expected_args_addr:08X}, main=0x{expected_main_pc:08X}, slot=0x{expected_osdsys_slot_addr:08X})"
+            ));
+            self.batch_break = true;
+            return;
+        }
+
+        // Only patch cold-boot invocations (`argc < 2`): `EELOAD` will then run its retail
+        // `WaitIopBootEnd` -> `SifInitRpc(0)` -> `FlushCache(0)` -> `LoadElf(*osdsys_slot_addr)`
+        // -> `ExecPS2(entry, gp, 1, osdsys_slot_addr)` sequence natively.
+        if bus.read32(args_base) >= 2 {
+            return;
+        }
+
+        let str_addr = args_base.wrapping_add(EELOAD_ARGS_PAYLOAD_OFFSET);
+        for (i, &b) in target_path.as_bytes().iter().enumerate() {
+            bus.write8(str_addr.wrapping_add(i as u32), b);
+        }
+        bus.write8(str_addr.wrapping_add(target_path.len() as u32), 0);
+        bus.write32(osdsys_slot_addr, str_addr);
+
+        if let Some(ref mut fb_mut) = bus.fast_boot {
+            fb_mut.triggered = true;
+            fb_mut.patched_args_addr = Some(args_base);
+            fb_mut.patched_main_pc = Some(main_pc);
+            fb_mut.patched_slot_addr = Some(osdsys_slot_addr);
+        }
+    }
+
     /// Execute a `SPECIAL` (`opcode == 0x00`) instruction decoded by `funct` (`ps2tek` `#eeinstructions`).
     #[allow(clippy::too_many_arguments)]
     fn execute_special(
@@ -1244,6 +1383,7 @@ impl EeCpuState {
         rd: usize,
         shamt: u32,
         funct: u32,
+        bus: &mut Bus,
     ) -> StepOutcome {
         match funct {
             // SLL (0x00)
@@ -1326,6 +1466,9 @@ impl EeCpuState {
 
             // SYSCALL (0x0C)
             0x0C => {
+                if bus.fast_boot.is_some() {
+                    self.try_apply_eeload_fast_boot(instr_pc, bus);
+                }
                 self.raise_level1_exception(Level1ExceptionCode::Syscall, false);
                 StepOutcome::ExceptionOrEret
             }
@@ -2583,5 +2726,115 @@ mod tests {
         assert_eq!(ran2, 2);
         assert_eq!(cpu.pc, 0x8000_0200);
         assert_eq!(cpu.cop0_regs[cop0_reg::EPC], 0x0010_0104);
+    }
+
+    #[test]
+    fn eeload_fast_boot_patches_argv_table_once_and_rejects_bad_crt0() {
+        let install_eeload_crt0 =
+            |bus: &mut Bus, args_lo: u16, main_pc: u32, s4_lo: u16, slot_idx: u32| {
+                // SetupThread $a3 pair (0x0008_2040 / 0x0008_2054).
+                bus.write32(0x0008_2040, 0x3C07_0009);
+                bus.write32(0x0008_2054, 0x24E7_0000 | u32::from(args_lo));
+                let crt0 = [
+                    0x2403_003D,                                  // 0x7C: addiu $v1, $zero, 0x3D
+                    0x0000_000C,                                  // 0x80: syscall (SetupHeap)
+                    0x0C02_0E28,                                  // 0x84: jal FlushCache
+                    0x0000_202D,                                  // 0x88: daddu $a0, $zero, $zero
+                    0x4200_0038,                                  // 0x8C: ei
+                    0x3C02_0009,                                  // 0x90: lui $v0, 0x0009
+                    0x2442_0000 | u32::from(args_lo),             // 0x94: addiu $v0, $v0, args_lo
+                    0x8C44_0000,                                  // 0x98: lw $a0, 0($v0)
+                    0x0C00_0000 | ((main_pc >> 2) & 0x03FF_FFFF), // 0x9C: jal main
+                    0x2445_0004,                                  // 0xA0: addiu $a1, $v0, 4
+                ];
+                for (i, &w) in crt0.iter().enumerate() {
+                    bus.write32(0x0008_207C + (i as u32) * 4, w);
+                }
+                bus.write32(main_pc, 0x3C14_0009);
+                bus.write32(main_pc + 4, 0x2694_0000 | u32::from(s4_lo));
+                let s4_addr = 0x0009_0000u32.wrapping_add(((s4_lo as i16) as i32) as u32);
+                let osdsys_str = s4_addr + 0x80;
+                for (i, &b) in b"rom0:OSDSYS\0".iter().enumerate() {
+                    bus.write8(osdsys_str + i as u32, b);
+                }
+                bus.write32(s4_addr + slot_idx * 4, osdsys_str);
+                s4_addr + slot_idx * 4
+            };
+
+        let read_cstr = |b: &mut Bus, addr: u32| -> String {
+            let mut out = Vec::new();
+            for off in 0..64u32 {
+                let c = b.read8(addr + off);
+                if c == 0 {
+                    break;
+                }
+                out.push(c);
+            }
+            String::from_utf8(out).expect("ascii")
+        };
+
+        // 1. Valid CRT0 with negative signed addiu offsets (`scph10000`: _args=0x0008_BE00, s4[0]=0x0008_9500).
+        let mut cpu = EeCpuState::new();
+        let mut bus = Bus::new();
+        let slot_addr = install_eeload_crt0(&mut bus, 0xBE00, 0x0008_2220, 0x9500, 0);
+        bus.write32(0x0008_BE00, 0); // cold-boot argc = 0 (kept unchanged!)
+        bus.enable_fast_boot(
+            "cdrom0:\\TEST.ELF;1",
+            "",
+            0x0008_BE00,
+            0x0008_2220,
+            slot_addr,
+        )
+        .expect("enable fast_boot");
+        cpu.pc = 0x0008_207C;
+        cpu.next_pc = 0x0008_2080;
+        cpu.run_batch(&mut bus, 2);
+        assert!(bus.pending_fast_boot_error.is_none());
+        let fb = bus.fast_boot.as_ref().expect("fast_boot state");
+        assert!(fb.triggered);
+        assert_eq!(fb.patched_args_addr, Some(0x0008_BE00));
+        assert_eq!(fb.patched_main_pc, Some(0x0008_2220));
+        assert_eq!(fb.patched_slot_addr, Some(slot_addr));
+        assert_eq!(
+            bus.read32(0x0008_BE00),
+            0,
+            "argc stays 0 for retail cold boot"
+        );
+        let patched_ptr = bus.read32(slot_addr);
+        assert_eq!(patched_ptr, 0x0008_BE44);
+        assert_eq!(read_cstr(&mut bus, patched_ptr), "cdrom0:\\TEST.ELF;1");
+
+        // 2. Warm `LoadExecPS2` invocation (`argc >= 2`) leaves `$s4` untouched.
+        let mut cpu2 = EeCpuState::new();
+        let mut bus2 = Bus::new();
+        let slot2 = install_eeload_crt0(&mut bus2, 0x3280, 0x0008_2388, 0xFF88, 1);
+        let orig_ptr = bus2.read32(slot2);
+        bus2.write32(0x0009_3280, 2);
+        bus2.enable_fast_boot("cdrom0:\\TEST.ELF;1", "", 0x0009_3280, 0x0008_2388, slot2)
+            .expect("enable fast_boot");
+        cpu2.pc = 0x0008_207C;
+        cpu2.next_pc = 0x0008_2080;
+        cpu2.run_batch(&mut bus2, 2);
+        assert!(bus2.pending_fast_boot_error.is_none());
+        assert!(!bus2.fast_boot.as_ref().unwrap().triggered);
+        assert_eq!(bus2.read32(slot2), orig_ptr);
+
+        // 3. Corrupted CRT0 opcode triggers explicit pending_fast_boot_error (no silent fallback).
+        let mut cpu3 = EeCpuState::new();
+        let mut bus3 = Bus::new();
+        let _ = install_eeload_crt0(&mut bus3, 0x3280, 0x0008_2388, 0xFF88, 1);
+        bus3.write32(0x0008_2098, 0x0000_0000); // break `lw $a0, 0($v0)`
+        bus3.enable_fast_boot("cdrom0:\\TEST.ELF;1", "", 0, 0, 0)
+            .expect("enable fast_boot");
+        cpu3.pc = 0x0008_207C;
+        cpu3.next_pc = 0x0008_2080;
+        cpu3.run_batch(&mut bus3, 2);
+        assert!(
+            bus3.pending_fast_boot_error
+                .as_deref()
+                .is_some_and(|e| e.contains("0x00082098")),
+            "expected explicit CRT0 mismatch error, got {:?}",
+            bus3.pending_fast_boot_error
+        );
     }
 }

@@ -530,6 +530,12 @@ pub struct CdvdController {
     disc: Option<Box<dyn DiscImage>>,
     /// Opt-in boxed trace log (`None` by default -> zero struct bloat & zero allocations).
     trace: Option<Box<CdvdTraceLog>>,
+    /// Optional exact LSN watchpoint `[start, end)` used by callers to verify that a specific
+    /// file extent (such as the guest `BOOT2` ELF) was actually read over CDVD, avoiding
+    /// false-positives from coarse `current_lsn() > elf_lba` comparisons.
+    watched_lsn_range: Option<(u32, u32)>,
+    /// Set to `true` once any sector inside `watched_lsn_range` is staged by `ReadCd`/`ReadDvd`.
+    watched_lsn_hit: bool,
 }
 
 impl Default for CdvdController {
@@ -573,6 +579,8 @@ impl CdvdController {
             rtc: Box::new(FixedRtcClock::default()),
             disc: None,
             trace: None,
+            watched_lsn_range: None,
+            watched_lsn_hit: false,
         }
     }
 
@@ -651,13 +659,29 @@ impl CdvdController {
         self.disc_type = disc.disc_type();
         self.disc = Some(disc);
         self.current_lsn = 0;
+        self.watched_lsn_hit = false;
         self.set_drive_status(drive_stat::PAUSE);
+    }
+
+    /// Arm an exact `[start_lsn, start_lsn + sector_count)` read watchpoint and clear its hit latch.
+    pub fn watch_lsn_range(&mut self, start_lsn: u32, sector_count: u32) {
+        let count = sector_count.max(1);
+        self.watched_lsn_range = Some((start_lsn, start_lsn.saturating_add(count)));
+        self.watched_lsn_hit = false;
+    }
+
+    /// Return `true` once a `ReadCd` or `ReadDvd` command has staged at least one sector within
+    /// the armed [`Self::watch_lsn_range`].
+    #[inline(always)]
+    pub const fn watched_lsn_hit(&self) -> bool {
+        self.watched_lsn_hit
     }
 
     /// Eject the currently mounted disc image (if any).
     pub fn eject_disc(&mut self) {
         self.disc = None;
         self.disc_type = DiscType::NoDisc;
+        self.watched_lsn_hit = false;
         self.clear_staged_sectors();
         self.set_drive_status(drive_stat::STOP);
     }
@@ -1184,6 +1208,11 @@ impl CdvdController {
                 }
                 self.sector_buffer.extend_from_slice(&framed);
                 self.current_lsn = cur.saturating_add(1);
+                if let Some((w_start, w_end)) = self.watched_lsn_range {
+                    if cur >= w_start && cur < w_end {
+                        self.watched_lsn_hit = true;
+                    }
+                }
             }
         } else {
             let mut user = [0u8; USER_SECTOR_SIZE];
@@ -1213,6 +1242,11 @@ impl CdvdController {
                     return false;
                 }
                 self.current_lsn = cur.saturating_add(1);
+                if let Some((w_start, w_end)) = self.watched_lsn_range {
+                    if cur >= w_start && cur < w_end {
+                        self.watched_lsn_hit = true;
+                    }
+                }
             }
         }
 
@@ -2101,5 +2135,50 @@ mod tests {
             assert_eq!(decoded_num, serial);
             assert_eq!(key[14] & 0x07, 0x04);
         }
+    }
+
+    #[test]
+    fn watched_lsn_range_distinguishes_exact_boot_elf_sector_from_higher_lsn() {
+        let mut raw = vec![0u8; 272 * 2048];
+        raw[260 * 2048] = 0x7F; // SLUS_000.01;1 at LSN 260
+        raw[261 * 2048] = b'B'; // SYSTEM.CNF;1 at LSN 261
+        let img = IsoImage::from_reader(Cursor::new(raw)).expect("iso");
+        let mut ctrl = CdvdController::new();
+        ctrl.attach_disc(Box::new(img));
+        ctrl.watch_lsn_range(260, 1);
+        assert!(!ctrl.watched_lsn_hit());
+
+        // Read SYSTEM.CNF at LSN 261 (higher than watched LSN 260): current_lsn becomes 262,
+        // but watched_lsn_hit MUST remain false (fixing the H-CDVD-08 SLUS_000.01 false-positive).
+        for &b in &261u32.to_le_bytes() {
+            ctrl.write_reg(0x05, b).unwrap();
+        }
+        for &b in &1u32.to_le_bytes() {
+            ctrl.write_reg(0x05, b).unwrap();
+        }
+        ctrl.write_reg(0x05, 0).unwrap();
+        ctrl.write_reg(0x05, 0).unwrap();
+        ctrl.write_reg(0x05, 0).unwrap();
+        let _ = ctrl.write_reg(0x04, 0x06).unwrap();
+        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.current_lsn(), 262);
+        assert!(
+            !ctrl.watched_lsn_hit(),
+            "reading LSN 261 must NOT trigger watchpoint [260..261)"
+        );
+
+        // Now read LSN 260 itself -> watched_lsn_hit MUST flip true.
+        for &b in &260u32.to_le_bytes() {
+            ctrl.write_reg(0x05, b).unwrap();
+        }
+        for &b in &1u32.to_le_bytes() {
+            ctrl.write_reg(0x05, b).unwrap();
+        }
+        ctrl.write_reg(0x05, 0).unwrap();
+        ctrl.write_reg(0x05, 0).unwrap();
+        ctrl.write_reg(0x05, 0).unwrap();
+        let _ = ctrl.write_reg(0x04, 0x06).unwrap();
+        assert!(ctrl.complete_pending_ncmd());
+        assert!(ctrl.watched_lsn_hit());
     }
 }

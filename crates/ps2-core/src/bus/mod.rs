@@ -648,6 +648,273 @@ pub struct Bus {
     pub pending_ee_mmio_error: Option<UnimplementedEeRegister>,
     /// Diagnostic error set if the IOP reads or writes an unimplemented IOP MMIO register.
     pub pending_iop_mmio_error: Option<UnimplementedIopRegister>,
+    /// Optional opt-in `--fast-boot` config (`EELOAD` `rom0:OSDSYS` -> `BOOT2` substitution).
+    /// Default is `None` (OFF), preserving 100% unmodified retail LLE `OSDSYS` boot.
+    pub fast_boot: Option<FastBootConfig>,
+    /// Fail-fast diagnostic error latched if `--fast-boot` encounters an unrecognized `EELOAD`
+    /// CRT0 layout at runtime (no silent fallback).
+    pub pending_fast_boot_error: Option<String>,
+}
+
+/// Virtual load address of retail `rom0:EELOAD` in EE `KUSEG` user memory.
+pub const EELOAD_BASE_VADDR: u32 = 0x0008_2000;
+/// Exact `SYSCALL 0x3D` (`SetupHeap`) PC in retail `EELOAD` CRT0 across all 3 PS2 BIOS families.
+pub const EELOAD_SETUP_HEAP_SYSCALL_PC: u32 = 0x0008_2080;
+/// Offset from `_args` base to the NUL-terminated string payload buffer (`argc: u32` + `argv[16]`).
+pub const EELOAD_ARGS_PAYLOAD_OFFSET: u32 = 0x44;
+/// Maximum accepted ASCII byte length for a `SYSTEM.CNF` `BOOT2` target path in `--fast-boot`.
+pub const EELOAD_ARGS_MAX_TARGET_BYTES: usize = 240;
+
+/// Validated retail BIOS `EELOAD` metadata produced by [`validate_bios_for_fast_boot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedFastBootBios {
+    /// Parsed `ROMVER` identity.
+    pub bios_info: ps2_cdvd::BiosInfo,
+    /// Decoded `EELOAD` `_args` base address (`0x0008_BE00` / `0x0009_3280` / `0x0009_3200`).
+    pub args_base: u32,
+    /// Decoded `EELOAD` `main` virtual PC (`0x0008_2220` / `0x0008_2388`).
+    pub main_pc: u32,
+    /// Virtual address of the `u32` pointer slot in `EELOAD`'s `$s4` table pointing to `"rom0:OSDSYS\0"`.
+    pub osdsys_slot_addr: u32,
+}
+
+/// Opt-in `--fast-boot` state (`EELOAD` cold-boot `rom0:OSDSYS` -> `BOOT2` substitution, default OFF).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastBootConfig {
+    /// Target `BOOT2` path from `SYSTEM.CNF` (e.g., `"cdrom0:\\TEST.ELF;1"`).
+    pub target_path: String,
+    /// Validated BIOS `ROMVER` string from `parse_bios_info`.
+    pub bios_romver: String,
+    /// Expected `_args` base address decoded from BIOS `ROMDIR/EELOAD` at startup (`0` skips
+    /// startup address pinning in synthetic unit tests).
+    pub expected_args_addr: u32,
+    /// Expected `EELOAD` `main` PC decoded from BIOS `ROMDIR/EELOAD` at startup (`0` skips
+    /// startup PC pinning in synthetic unit tests).
+    pub expected_main_pc: u32,
+    /// Expected `$s4` `rom0:OSDSYS` pointer slot address decoded at startup (`0` skips pinning).
+    pub expected_osdsys_slot_addr: u32,
+    /// Strictly one-shot latch: `true` after `EELOAD`'s cold-boot target slot has been patched once.
+    pub triggered: bool,
+    /// Dynamically decoded `_args` base address holding the written `BOOT2` string (`+0x44`).
+    pub patched_args_addr: Option<u32>,
+    /// Dynamically decoded `EELOAD` `main` target PC observed during the one-shot patch.
+    pub patched_main_pc: Option<u32>,
+    /// Dynamically decoded `$s4` pointer slot patched from `"rom0:OSDSYS"` to `BOOT2`.
+    pub patched_slot_addr: Option<u32>,
+}
+
+/// Validate the exact retail `EELOAD` CRT0 instruction signature (`0x0008_2040`/`0x0008_2054`
+/// `SetupThread` `$a3 = _args` and `0x0008_207C..=0x0008_20A0` `SetupHeap` -> `FlushCache` ->
+/// `EI` -> `lui/addiu $v0, _args` -> `lw $a0, 0($v0)` -> `jal main` -> `addiu $a1, $v0, 4`).
+///
+/// Returns `Ok((args_base, main_pc))` on exact match or a clear error naming the first mismatch
+/// (zero silent fallback).
+pub fn validate_eeload_crt0_words(
+    setup_thread_a3_pair: (u32, u32),
+    crt0_7c_to_a0: &[u32; 10],
+) -> Result<(u32, u32), String> {
+    let checks: [(usize, u32, u32, &str); 10] = [
+        (
+            0,
+            0xFFFF_FFFF,
+            0x2403_003D,
+            "0x0008207C addiu $v1, $zero, 0x3D",
+        ),
+        (
+            1,
+            0xFFFF_FFFF,
+            0x0000_000C,
+            "0x00082080 syscall (SetupHeap)",
+        ),
+        (2, 0xFC00_0000, 0x0C00_0000, "0x00082084 jal FlushCache"),
+        (
+            3,
+            0xFFFF_FFFF,
+            0x0000_202D,
+            "0x00082088 daddu $a0, $zero, $zero",
+        ),
+        (4, 0xFFFF_FFFF, 0x4200_0038, "0x0008208C ei"),
+        (5, 0xFFFF_0000, 0x3C02_0000, "0x00082090 lui $v0, hi(_args)"),
+        (
+            6,
+            0xFFFF_0000,
+            0x2442_0000,
+            "0x00082094 addiu $v0, $v0, lo(_args)",
+        ),
+        (7, 0xFFFF_FFFF, 0x8C44_0000, "0x00082098 lw $a0, 0($v0)"),
+        (8, 0xFC00_0000, 0x0C00_0000, "0x0008209C jal main"),
+        (9, 0xFFFF_FFFF, 0x2445_0004, "0x000820A0 addiu $a1, $v0, 4"),
+    ];
+    for (idx, mask, expected, desc) in checks {
+        let word = crt0_7c_to_a0[idx];
+        if (word & mask) != expected {
+            return Err(format!(
+                "unrecognized EELOAD CRT0 layout: expected {desc}, got 0x{word:08X}"
+            ));
+        }
+    }
+    let (w40, w54) = setup_thread_a3_pair;
+    if (w40 & 0xFFFF_0000) != 0x3C07_0000 || (w54 & 0xFFFF_0000) != 0x24E7_0000 {
+        return Err(format!(
+            "unrecognized EELOAD SetupThread $a3 pair at 0x00082040/0x00082054: got (0x{w40:08X}, 0x{w54:08X})"
+        ));
+    }
+
+    let decode_lui_addiu = |lui_w: u32, addiu_w: u32| -> u32 {
+        let hi = (lui_w & 0xFFFF) << 16;
+        let lo = ((addiu_w & 0xFFFF) as i16) as i32 as u32;
+        hi.wrapping_add(lo)
+    };
+    let args_base = decode_lui_addiu(crt0_7c_to_a0[5], crt0_7c_to_a0[6]);
+    let setup_thread_args = decode_lui_addiu(w40, w54);
+    if args_base != setup_thread_args {
+        return Err(format!(
+            "EELOAD _args mismatch between SetupThread $a3 (0x{setup_thread_args:08X}) and main caller (0x{args_base:08X})"
+        ));
+    }
+    if (args_base & 3) != 0 || !(EELOAD_BASE_VADDR..0x01FF_FE00).contains(&args_base) {
+        return Err(format!(
+            "decoded EELOAD _args address 0x{args_base:08X} is misaligned or outside user RDRAM"
+        ));
+    }
+    let main_pc = (crt0_7c_to_a0[8] & 0x03FF_FFFF) << 2;
+    if !(0x0008_20A4..0x000A_0000).contains(&main_pc) {
+        return Err(format!(
+            "decoded EELOAD main PC 0x{main_pc:08X} is outside expected EELOAD code window"
+        ));
+    }
+    Ok((args_base, main_pc))
+}
+
+/// Locate the `$s4` default-boot pointer table address (`lui $s4, hi; addiu $s4, $s4, lo`)
+/// inside `EELOAD` `main`'s first 16 instructions (`main_prologue`).
+pub fn decode_eeload_s4_table_addr(main_prologue: &[u32; 16]) -> Result<u32, String> {
+    let mut hi_opt: Option<u32> = None;
+    for &w in main_prologue {
+        if (w & 0xFFFF_0000) == 0x3C14_0000 {
+            hi_opt = Some((w & 0xFFFF) << 16);
+        } else if (w & 0xFFFF_0000) == 0x2694_0000 {
+            if let Some(hi) = hi_opt {
+                let lo = ((w & 0xFFFF) as i16) as i32 as u32;
+                let addr = hi.wrapping_add(lo);
+                if (addr & 3) == 0 && (EELOAD_BASE_VADDR..0x01FF_FFE0).contains(&addr) {
+                    return Ok(addr);
+                }
+                return Err(format!(
+                    "decoded EELOAD $s4 boot table address 0x{addr:08X} is misaligned or out of range"
+                ));
+            }
+        }
+    }
+    Err(
+        "could not locate lui/addiu $s4 default-boot pointer table in EELOAD main prologue"
+            .to_owned(),
+    )
+}
+
+/// Validate a 4 MiB PS2 BIOS ROM image for `--fast-boot` at startup before executing any cycles:
+/// confirms valid `ROMVER` identity (non-unknown region), extracts `ROMDIR/EELOAD`, verifies the
+/// exact CRT0 opcode signature, verifies `EELOAD` `main`'s `argc < 2` / `char** argv` prologue,
+/// and locates the exact `$s4[0..=1]` pointer slot referencing `"rom0:OSDSYS\0"`.
+pub fn validate_bios_for_fast_boot(bios_bytes: &[u8]) -> Result<ValidatedFastBootBios, String> {
+    let info = ps2_cdvd::parse_bios_info(bios_bytes)
+        .map_err(|e| format!("--fast-boot BIOS ROMVER validation failed: {e}"))?;
+    if matches!(info.region, ps2_cdvd::BiosRegion::Unknown(_)) {
+        return Err(format!(
+            "--fast-boot rejected unrecognized BIOS ROMVER region in {:?}",
+            info.romver_str()
+        ));
+    }
+    let eeload_entry = ps2_cdvd::find_romdir_file(bios_bytes, "EELOAD")
+        .map_err(|e| format!("--fast-boot could not locate ROMDIR/EELOAD: {e}"))?;
+    let eeload_end = eeload_entry
+        .offset
+        .checked_add(eeload_entry.file_size as usize)
+        .ok_or_else(|| "--fast-boot EELOAD ROMDIR range overflow".to_owned())?;
+    if eeload_end > bios_bytes.len() || (eeload_entry.file_size as usize) < 0xA4 {
+        return Err(format!(
+            "--fast-boot EELOAD payload truncated (size={} B)",
+            eeload_entry.file_size
+        ));
+    }
+    let eeload = &bios_bytes[eeload_entry.offset..eeload_end];
+    let read_le_u32 = |off: usize| -> Result<u32, String> {
+        let slice = eeload
+            .get(off..off + 4)
+            .ok_or_else(|| format!("--fast-boot EELOAD out-of-bounds read at +0x{off:X}"))?;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let setup_a3 = (read_le_u32(0x40)?, read_le_u32(0x54)?);
+    let mut crt0 = [0u32; 10];
+    for (i, slot) in crt0.iter_mut().enumerate() {
+        *slot = read_le_u32(0x7C + i * 4)?;
+    }
+    let (args_base, main_pc) = validate_eeload_crt0_words(setup_a3, &crt0)
+        .map_err(|e| format!("--fast-boot (ROMVER={}): {e}", info.romver_str()))?;
+
+    // Verify `EELOAD` `main` checks `argc < 2` (`slti $v0, $s2, 2`) and advances `argv` by 4 bytes
+    // (`addiu $s1, $s1, 4`) within its first 32 instructions, confirming the `char* argv[]` table.
+    let main_off = (main_pc - EELOAD_BASE_VADDR) as usize;
+    let mut main_prologue = [0u32; 16];
+    let mut saw_argc_lt_2 = false;
+    let mut saw_argv_advance = false;
+    for (i, slot) in main_prologue.iter_mut().enumerate() {
+        if let Ok(w) = read_le_u32(main_off + i * 4) {
+            *slot = w;
+            if w == 0x2A42_0002 {
+                saw_argc_lt_2 = true;
+            }
+            if w == 0x2631_0004 {
+                saw_argv_advance = true;
+            }
+        }
+    }
+    for i in 16..32usize {
+        if let Ok(w) = read_le_u32(main_off + i * 4) {
+            if w == 0x2A42_0002 {
+                saw_argc_lt_2 = true;
+            }
+            if w == 0x2631_0004 {
+                saw_argv_advance = true;
+            }
+        }
+    }
+    if !saw_argc_lt_2 || !saw_argv_advance {
+        return Err(format!(
+            "--fast-boot (ROMVER={}): EELOAD main at 0x{main_pc:08X} does not match expected argc<2 / char** argv prologue (saw_argc_lt_2={saw_argc_lt_2}, saw_argv_advance={saw_argv_advance})",
+            info.romver_str()
+        ));
+    }
+
+    let s4_table_addr = decode_eeload_s4_table_addr(&main_prologue)
+        .map_err(|e| format!("--fast-boot (ROMVER={}): {e}", info.romver_str()))?;
+    let s4_off = (s4_table_addr - EELOAD_BASE_VADDR) as usize;
+    let mut osdsys_slot_addr: Option<u32> = None;
+    for idx in 0..2usize {
+        let ptr = read_le_u32(s4_off + idx * 4)?;
+        if ptr >= EELOAD_BASE_VADDR {
+            let str_off = (ptr - EELOAD_BASE_VADDR) as usize;
+            if let Some(bytes) = eeload.get(str_off..str_off + 12) {
+                if bytes == b"rom0:OSDSYS\0" {
+                    osdsys_slot_addr = Some(s4_table_addr.wrapping_add((idx as u32) * 4));
+                    break;
+                }
+            }
+        }
+    }
+    let osdsys_slot_addr = osdsys_slot_addr.ok_or_else(|| {
+        format!(
+            "--fast-boot (ROMVER={}): EELOAD $s4 table at 0x{s4_table_addr:08X} did not contain a \"rom0:OSDSYS\" pointer in slots [0..=1]",
+            info.romver_str()
+        )
+    })?;
+
+    Ok(ValidatedFastBootBios {
+        bios_info: info,
+        args_base,
+        main_pc,
+        osdsys_slot_addr,
+    })
 }
 
 impl Default for Bus {
@@ -765,7 +1032,68 @@ impl Bus {
             stdout_buffer: Vec::new(),
             pending_ee_mmio_error: None,
             pending_iop_mmio_error: None,
+            fast_boot: None,
+            pending_fast_boot_error: None,
         }
+    }
+
+    /// Arm opt-in `--fast-boot` (`EELOAD` `rom0:OSDSYS` -> `BOOT2` substitution, strictly one-shot).
+    ///
+    /// Validates `target_path` (non-empty printable ASCII `<= 240` bytes starting with `cdrom0:`)
+    /// and confirms loaded BIOS `ROMVER` identity when `expected_romver` is non-empty.
+    pub fn enable_fast_boot(
+        &mut self,
+        target_path: &str,
+        expected_romver: &str,
+        expected_args_addr: u32,
+        expected_main_pc: u32,
+        expected_osdsys_slot_addr: u32,
+    ) -> Result<(), String> {
+        let trimmed = target_path.trim();
+        if trimmed.is_empty() || trimmed.len() > EELOAD_ARGS_MAX_TARGET_BYTES {
+            return Err(format!(
+                "--fast-boot invalid BOOT2 path length {} (expected 1..={EELOAD_ARGS_MAX_TARGET_BYTES})",
+                trimmed.len()
+            ));
+        }
+        if !trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            return Err(format!(
+                "--fast-boot BOOT2 path contains non-ASCII or control bytes: {trimmed:?}"
+            ));
+        }
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("cdrom0:"))
+        {
+            return Err(format!(
+                "--fast-boot requires a cdrom0: BOOT2 path, got {trimmed:?}"
+            ));
+        }
+        if !expected_romver.is_empty() {
+            let loaded_romver = self
+                .bios_info
+                .as_ref()
+                .map(ps2_cdvd::BiosInfo::romver_str)
+                .unwrap_or_default();
+            if loaded_romver != expected_romver {
+                return Err(format!(
+                    "--fast-boot BIOS ROMVER mismatch: validated {expected_romver:?}, loaded {loaded_romver:?}"
+                ));
+            }
+        }
+        self.pending_fast_boot_error = None;
+        self.fast_boot = Some(FastBootConfig {
+            target_path: trimmed.to_owned(),
+            bios_romver: expected_romver.to_owned(),
+            expected_args_addr,
+            expected_main_pc,
+            expected_osdsys_slot_addr,
+            triggered: false,
+            patched_args_addr: None,
+            patched_main_pc: None,
+            patched_slot_addr: None,
+        });
+        Ok(())
     }
 
     /// Return the 4 GiB fastmem arena base pointer when the arena is active and no `KUSEG`
