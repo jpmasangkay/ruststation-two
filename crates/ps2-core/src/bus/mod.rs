@@ -49,7 +49,7 @@ use crate::vu::{
 };
 
 pub use dev9::{Dev9Controller, EarlyDveI2c};
-pub use dmac::{DmaChannel, EeDmac, UnimplementedDmaTransfer};
+pub use dmac::{DmaChannel, EeDmac, GifTteTagRecord, UnimplementedDmaTransfer};
 pub use gs_stub::GsPrivilegedStub;
 pub use intc::{EeIntc, IntcFlags, IopIntc, IopIrqFlags};
 pub use iop_timers::IopTimers;

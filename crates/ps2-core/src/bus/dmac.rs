@@ -356,6 +356,23 @@ enum SourceChainTagStep {
     },
 }
 
+/// Maximum number of `D2` (`GIF`) Source-Chain `TTE = 1` tags retained inline for diagnostics
+/// (zero heap allocations in the DMAC hot path).
+pub const MAX_RECORDED_GIF_TTE_TAGS: usize = 32;
+
+/// Observed `D2` (`GIF`) Source-Chain `TTE = 1` DMAtag metadata (`H-DMAC-GIF-TTE-01`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GifTteTagRecord {
+    /// Physical/scratchpad tag address (`D2_TADR`) where the tag was read.
+    pub tadr: u32,
+    /// 3-bit Source Chain tag ID (`bits 28..=30`).
+    pub tag_id: u8,
+    /// Tag quadword count (`bits 0..=15`).
+    pub qwc: u16,
+    /// Ignored upper 64 bits (`bits 64..=127`) of the DMAtag (`tte_lo | (tte_hi << 32)`).
+    pub upper64: u64,
+}
+
 /// Emotion Engine 10-Channel DMA Controller (`DMAC`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EeDmac {
@@ -395,6 +412,10 @@ pub struct EeDmac {
     pub ram_write_dirty_bitmap: [u64; 128],
     /// Fast summary flag indicating whether any bit in [`Self::ram_write_dirty_bitmap`] is set.
     pub ram_write_dirty_any: bool,
+    /// Bounded diagnostic log of `D2` (`GIF`) Source-Chain `TTE = 1` tags (`H-DMAC-GIF-TTE-01`).
+    gif_tte_tags: [GifTteTagRecord; MAX_RECORDED_GIF_TTE_TAGS],
+    gif_tte_tags_len: usize,
+    gif_tte_tags_total: u64,
 }
 
 impl Default for EeDmac {
@@ -435,7 +456,27 @@ impl EeDmac {
             }; DMAC_CHANNEL_COUNT],
             ram_write_dirty_bitmap: [0; 128],
             ram_write_dirty_any: false,
+            gif_tte_tags: [GifTteTagRecord {
+                tadr: 0,
+                tag_id: 0,
+                qwc: 0,
+                upper64: 0,
+            }; MAX_RECORDED_GIF_TTE_TAGS],
+            gif_tte_tags_len: 0,
+            gif_tte_tags_total: 0,
         }
+    }
+
+    /// Return the bounded inline slice of observed `D2` (`GIF`) Source-Chain `TTE = 1` tags.
+    #[inline]
+    pub fn gif_tte_tags(&self) -> &[GifTteTagRecord] {
+        &self.gif_tte_tags[..self.gif_tte_tags_len]
+    }
+
+    /// Return the total count of `D2` (`GIF`) Source-Chain `TTE = 1` tags observed.
+    #[inline(always)]
+    pub const fn gif_tte_tags_total(&self) -> u64 {
+        self.gif_tte_tags_total
     }
 
     /// Record a DMA write into EE Main RDRAM at physical byte offset `ram_off` for JIT SMC tracking.
@@ -825,7 +866,9 @@ impl EeDmac {
         if (ch.chcr & chcr_bits::STR) == 0 {
             return false;
         }
-        if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 || ch.tte() {
+        // `H-DMAC-GIF-TTE-01` (`GUESS`; matches `Play!` `GIF.cpp` L494–498): `D2` allows `TTE = 1`
+        // in Source Chain mode and ignores DMAtag bits `64..127` (`GifUnit::supports_tte() == false`).
+        if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 {
             return false;
         }
         self.fifo_channel_can_step_inner(dmac_ch::GIF, gif)
@@ -1201,7 +1244,9 @@ impl EeDmac {
             self.fifo_dma[dmac_ch::GIF] = FifoDmaState::default();
             return false;
         }
-        if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 || ch.tte() {
+        // `H-DMAC-GIF-TTE-01` (`GUESS`; matches `Play!` `GIF.cpp` L494–498): `D2` allows `TTE = 1`
+        // in Source Chain mode and ignores DMAtag bits `64..127` (`GifUnit::supports_tte() == false`).
+        if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 {
             return false;
         }
         gif.on_path3_dma_start();
@@ -1237,6 +1282,7 @@ impl EeDmac {
         match self.fifo_dma[ch_idx].phase {
             FifoDmaPhase::Idle => false,
             FifoDmaPhase::ReadTag => {
+                let tag_tadr = self.channels[ch_idx].tadr;
                 match self.step_source_chain_tag(ch_idx, true, ram, scratchpad) {
                     SourceChainTagStep::Stalled => {
                         self.fifo_dma[ch_idx].stalled = true;
@@ -1263,6 +1309,27 @@ impl EeDmac {
                                 };
                             }
                         } else {
+                            if ch_idx == dmac_ch::GIF && self.channels[ch_idx].tte() {
+                                let tag_id = ((self.channels[ch_idx].chcr >> 28) & 0x7) as u8;
+                                let upper64 = u64::from(tte_lo) | (u64::from(tte_hi) << 32);
+                                tracing::debug!(
+                                    tadr = format_args!("0x{tag_tadr:08X}"),
+                                    tag_id,
+                                    qwc,
+                                    upper64 = format_args!("0x{upper64:016X}"),
+                                    "DMAC D2 (GIF) Source Chain TTE=1 tag ignored upper 64 bits (H-DMAC-GIF-TTE-01)"
+                                );
+                                self.gif_tte_tags_total = self.gif_tte_tags_total.saturating_add(1);
+                                if self.gif_tte_tags_len < MAX_RECORDED_GIF_TTE_TAGS {
+                                    self.gif_tte_tags[self.gif_tte_tags_len] = GifTteTagRecord {
+                                        tadr: tag_tadr,
+                                        tag_id,
+                                        qwc: qwc as u16,
+                                        upper64,
+                                    };
+                                    self.gif_tte_tags_len += 1;
+                                }
+                            }
                             self.finish_or_advance_after_tag(ch_idx, qwc, end_chain);
                         }
                         true
@@ -1400,7 +1467,10 @@ impl EeDmac {
                 let ch = &self.channels[ch_idx];
                 // On real PS2 hardware, `D2` (`GIF`) is unidirectional `EE -> GS` (`ps2tek` `#dmacio`:
                 // `CHCR.DIR` is only effective for `VIF1` and `SIF2`; `GS -> EE` VRAM readback uses `D1`).
-                if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 || ch.tte() {
+                // `H-DMAC-GIF-TTE-01` (`GUESS`; matches `Play!` `GIF.cpp` L494–498): `TTE = 1` in
+                // Source Chain mode (`chcr = 0x0000_0145`, issued by retail `PS2LOGO`) is permitted
+                // and ignores DMAtag bits `64..127` while logging them for verification.
+                if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 {
                     self.fifo_dma[ch_idx] = FifoDmaState::default();
                     self.unimplemented_transfer = Some(UnimplementedDmaTransfer {
                         channel: ch_idx as u8,
@@ -2563,5 +2633,79 @@ mod tests {
         assert!(dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr)); // TransferData 1 QWC
         assert!(dmac.step_vif_channel(dmac_ch::VIF1, &mut vif1, &mut gs, &mut ram, &mut spr)); // ReadTag END (qwc=0) -> complete
         assert!(!dmac.is_channel_active(dmac_ch::VIF1));
+    }
+
+    #[test]
+    fn dmac_gif_chain_tte1_ignores_upper64_and_records_tag() {
+        use crate::bus::intc::EeIntc;
+
+        let mut dmac = EeDmac::new();
+        let mut ram = vec![0u8; EE_RAM_SIZE];
+        let mut spr = vec![0u8; SCRATCHPAD_SIZE];
+        let mut sched = Scheduler::new();
+        let mut gif = GifUnit::new();
+        let mut gs = GsPrivilegedStub::new();
+        let mut intc = EeIntc::new();
+
+        // Tag 0 at 0x2000: CNT (id=1, qwc=2) with non-zero upper64 sentinel 0xDEAD_BEEF_CAFE_BABE.
+        ram[0x2000..0x2008].copy_from_slice(&0x0000_0000_1000_0002u64.to_le_bytes());
+        ram[0x2008..0x2010].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+        // 2 QWCs: GIFtag(NLOOP=1, EOP=0, PACKED, NREG=1, A+D) + FOGCOL = 0x112233.
+        ram[0x2010..0x2018].copy_from_slice(&(1u64 | (1u64 << 60)).to_le_bytes());
+        ram[0x2018..0x2020].copy_from_slice(&0xEu64.to_le_bytes());
+        ram[0x2020..0x2028].copy_from_slice(&0x0011_2233u64.to_le_bytes());
+        ram[0x2028..0x2030].copy_from_slice(&0x3Du64.to_le_bytes()); // FOGCOL
+
+        // Tag 1 at 0x2030: END (id=7, qwc=2) with non-zero upper64 sentinel 0x1122_3344_5566_7788.
+        ram[0x2030..0x2038].copy_from_slice(&0x0000_0000_7000_0002u64.to_le_bytes());
+        ram[0x2038..0x2040].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        // 2 QWCs: GIFtag(NLOOP=1, EOP=1, PACKED, NREG=1, A+D) + LABEL = 0x0000_00FF_0000_00A5.
+        ram[0x2040..0x2048].copy_from_slice(&(1u64 | (1u64 << 15) | (1u64 << 60)).to_le_bytes());
+        ram[0x2048..0x2050].copy_from_slice(&0xEu64.to_le_bytes());
+        ram[0x2050..0x2058].copy_from_slice(&0x0000_00FF_0000_00A5u64.to_le_bytes());
+        ram[0x2058..0x2060].copy_from_slice(&0x62u64.to_le_bytes()); // LABEL
+
+        // Kick D2 with chcr = 0x0000_0145 (DIR=1, MOD=1 [Chain], TTE=1, STR=1).
+        dmac.write32(0x1000_A020, 0, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_A030, 0x2000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_A000, 0x0000_0145, &mut ram, &mut spr, &mut sched);
+
+        assert!(dmac.unimplemented_transfer.is_none());
+        assert!(dmac.gif_channel_can_step(&gif));
+
+        for _ in 0..16 {
+            if !dmac.is_channel_active(dmac_ch::GIF) {
+                break;
+            }
+            assert!(dmac.step_gif_channel(&mut gif, &ram, &spr));
+        }
+        assert!(!dmac.is_channel_active(dmac_ch::GIF));
+        assert_ne!(dmac.d_stat & (1 << dmac_ch::GIF), 0);
+
+        for _ in 0..16 {
+            let _ = gif.step(&mut gs, &mut intc);
+        }
+        assert_eq!(gs.internal_write_count, 2);
+        assert_eq!(gs.core.internal_reg(0x3D), 0x0011_2233);
+        assert_eq!(gs.siglblid >> 32, 0xA5);
+
+        assert_eq!(dmac.gif_tte_tags_total(), 2);
+        assert_eq!(
+            dmac.gif_tte_tags(),
+            &[
+                GifTteTagRecord {
+                    tadr: 0x2000,
+                    tag_id: 1,
+                    qwc: 2,
+                    upper64: 0xDEAD_BEEF_CAFE_BABE,
+                },
+                GifTteTagRecord {
+                    tadr: 0x2030,
+                    tag_id: 7,
+                    qwc: 2,
+                    upper64: 0x1122_3344_5566_7788,
+                },
+            ]
+        );
     }
 }

@@ -631,4 +631,164 @@ mod tests {
             assert!(cycles > 0, "{name} executed zero cycles");
         }
     }
+
+    #[test]
+    fn dmac_d2_gif_chain_tte1_elf_regression_matches_prediction() {
+        // Standalone no-syscall R5900 program exercising the pre-registered `H-DMAC-GIF-TTE-01`
+        // `D2_CHCR = 0x0000_0145` (`DIR=1, MOD=1 [Chain], TTE=1, STR=1`) 2-tag source chain with
+        // non-zero upper-64-bit sentinels (`0xDEAD_BEEF_CAFE_BABE`, `0x1122_3344_5566_7788`).
+        let mut cpu = EeCpuState::new();
+        let mut bus = Bus::new();
+        let mut hle = EeHleState::new();
+
+        let code_base = 0x0010_0000u32;
+        let chain_base = 0x0010_1000u32;
+
+        // Helper to write a 128-bit QWC `(lo, hi)` into RDRAM at `addr`.
+        let write_qwc = |bus: &mut Bus, addr: u32, lo: u64, hi: u64| {
+            bus.write64(addr, lo);
+            bus.write64(addr + 8, hi);
+        };
+
+        // Tag 0 (`CNT`, id=1, qwc=4) with non-zero upper 64 bits `0xDEAD_BEEF_CAFE_BABE`.
+        write_qwc(
+            &mut bus,
+            chain_base,
+            0x0000_0000_1000_0004,
+            0xDEAD_BEEF_CAFE_BABE,
+        );
+        // 4 QWCs: GIFtag(NLOOP=3, EOP=0, FLG=PACKED, NREG=1, REGS=A+D) + FRAME_1, XYOFFSET_1, SCISSOR_1.
+        write_qwc(&mut bus, chain_base + 0x10, 3u64 | (1u64 << 60), 0xEu64);
+        write_qwc(&mut bus, chain_base + 0x20, 0x0000_0000_0005_0000, 0x4C); // FRAME_1 FBP=0, FBW=5, PSMCT32
+        write_qwc(&mut bus, chain_base + 0x30, 0x8000_0000_8000, 0x18); // XYOFFSET_1 (2048.0, 2048.0)
+        write_qwc(&mut bus, chain_base + 0x40, 0x00EF_0000_013F_0000, 0x40); // SCISSOR_1 [0..319, 0..239]
+
+        // Tag 1 (`END`, id=7, qwc=9) with non-zero upper 64 bits `0x1122_3344_5566_7788`.
+        let tag1 = chain_base + 0x50;
+        write_qwc(&mut bus, tag1, 0x0000_0000_7000_0009, 0x1122_3344_5566_7788);
+        // 9 QWCs: GIFtag(NLOOP=8, EOP=1, FLG=PACKED, NREG=1, REGS=A+D) + clear + green sprite [100..220, 80..160).
+        write_qwc(
+            &mut bus,
+            tag1 + 0x10,
+            8u64 | (1u64 << 15) | (1u64 << 60),
+            0xEu64,
+        );
+        write_qwc(&mut bus, tag1 + 0x20, 1, 0x1A); // PRMODECONT = 1
+        write_qwc(&mut bus, tag1 + 0x30, 0x0003_0000, 0x47); // TEST_1 ZTE=1, ZTST=ALWAYS
+        write_qwc(&mut bus, tag1 + 0x40, 0x0000_0001_0000_0096, 0x4E); // ZBUF_1 ZMSK=1
+        write_qwc(&mut bus, tag1 + 0x50, 6, 0x00); // PRIM = Sprite
+                                                   // Background sprite [0..320, 0..240), RGBA = #102030, A = 0x80 -> 0x8030_2010
+        write_qwc(&mut bus, tag1 + 0x60, 0x3F80_0000_8030_2010, 0x01); // RGBAQ
+        write_qwc(&mut bus, tag1 + 0x70, (0x8000u64) | (0x8000u64 << 16), 0x05); // XYZ2 (0,0)
+        write_qwc(
+            &mut bus,
+            tag1 + 0x80,
+            (0x8000u64 + (320u64 << 4)) | ((0x8000u64 + (240u64 << 4)) << 16),
+            0x05,
+        ); // XYZ2 (320,240)
+           // Wait: draw second sprite in a 2nd GIFtag? Actually pack into 1 more tag (Tag 1 = CNT qwc=9, Tag 2 = END qwc=4)!
+           // Update Tag 1 to CNT (id=1, qwc=9, EOP=0) and place Tag 2 (END, id=7, qwc=4) with the sprite.
+        write_qwc(&mut bus, tag1, 0x0000_0000_1000_0009, 0x1122_3344_5566_7788);
+        write_qwc(&mut bus, tag1 + 0x10, 8u64 | (1u64 << 60), 0xEu64);
+        write_qwc(&mut bus, tag1 + 0x90, 0, 0x0F); // NOP (8th A+D write)
+
+        let tag2 = tag1 + 0xA0;
+        write_qwc(&mut bus, tag2, 0x0000_0000_7000_0004, 0xAAAA_5555_0123_4567);
+        write_qwc(
+            &mut bus,
+            tag2 + 0x10,
+            3u64 | (1u64 << 15) | (1u64 << 60),
+            0xEu64,
+        );
+        write_qwc(&mut bus, tag2 + 0x20, 0x3F80_0000_8040_E020, 0x01); // RGBAQ #20E040, A=0x80
+        write_qwc(
+            &mut bus,
+            tag2 + 0x30,
+            (0x8000u64 + (100u64 << 4)) | ((0x8000u64 + (80u64 << 4)) << 16),
+            0x05,
+        ); // XYZ2 (100,80)
+        write_qwc(
+            &mut bus,
+            tag2 + 0x40,
+            (0x8000u64 + (220u64 << 4)) | ((0x8000u64 + (160u64 << 4)) << 16),
+            0x05,
+        ); // XYZ2 (220,160)
+
+        // R5900 code at 0x0010_0000:
+        //   lui $t0, 0x1000
+        //   ori $t4, $t0, 0xE000   # D_CTRL addr
+        //   ori $t1, $zero, 1      # DMAE
+        //   sw  $t1, 0($t4)
+        //   ori $t5, $t0, 0xA000   # D2 base
+        //   sw  $zero, 0x20($t5)   # D2_QWC = 0
+        //   lui $t2, 0x0010
+        //   ori $t2, $t2, 0x1000   # chain_base = 0x0010_1000
+        //   sw  $t2, 0x30($t5)     # D2_TADR
+        //   ori $t3, $zero, 0x0145 # DIR=1, MOD=1 (Chain), TTE=1, STR=1
+        //   sw  $t3, 0x00($t5)     # D2_CHCR = 0x0000_0145
+        //   beq $zero, $zero, .    # R5900_SPIN_BEQ
+        //   nop
+        let program: [u32; 13] = [
+            0x3C08_1000,
+            0x350C_E000,
+            0x3409_0001,
+            0xAD89_0000,
+            0x350D_A000,
+            0xADA0_0020,
+            0x3C0A_0010,
+            0x354A_1000,
+            0xADAA_0030,
+            0x340B_0145,
+            0xADAB_0000,
+            R5900_SPIN_BEQ,
+            0x0000_0000,
+        ];
+        for (idx, &word) in program.iter().enumerate() {
+            bus.write32(code_base + (idx as u32) * 4, word);
+        }
+        cpu.pc = code_base;
+        cpu.next_pc = code_base + 4;
+
+        let mut drained = false;
+        for _ in 0..50_000 {
+            let res = cpu.step_hle(&mut bus, &mut hle);
+            assert!(
+                matches!(res, HleStepResult::Continue),
+                "D2 TTE=1 ELF regression failed: {res:?}"
+            );
+            assert!(bus.pending_ee_mmio_error.is_none());
+            assert!(bus.dmac.unimplemented_transfer.is_none());
+            let at_spin = cpu.pc >= code_base && bus.read32(cpu.pc) == R5900_SPIN_BEQ;
+            let gif_drained = !bus
+                .dmac
+                .is_channel_active(ps2_core::bus::dmac::dmac_ch::GIF)
+                && bus.gif.path3_fifo_len() == 0
+                && !bus.gif.can_step(&bus.gs)
+                && !bus.gif.is_any_path_busy();
+            if at_spin && gif_drained {
+                drained = true;
+                break;
+            }
+        }
+        assert!(drained, "D2 TTE=1 regression ELF did not drain cleanly");
+
+        // Verify all 4 frozen pixel predictions from docs/GS_GUESSES.md (`H-DMAC-GIF-TTE-01`).
+        let px = |x: u32, y: u32| {
+            bus.gs
+                .core
+                .vram
+                .read_pixel_raw(ps2_gs::PixelFormat::Psmct32, 0, 5, x, y)
+        };
+        assert_eq!(px(10, 10), 0x8030_2010, "background (10,10)");
+        assert_eq!(px(160, 120), 0x8040_E020, "sprite interior (160,120)");
+        assert_eq!(px(99, 120), 0x8030_2010, "1 px left of sprite (99,120)");
+        assert_eq!(px(220, 120), 0x8030_2010, "1 px right of sprite (220,120)");
+
+        // Verify all 3 non-zero upper-64-bit tag sentinels were logged and ignored.
+        assert_eq!(bus.dmac.gif_tte_tags_total(), 3);
+        let tags = bus.dmac.gif_tte_tags();
+        assert_eq!(tags[0].upper64, 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(tags[1].upper64, 0x1122_3344_5566_7788);
+        assert_eq!(tags[2].upper64, 0xAAAA_5555_0123_4567);
+    }
 }

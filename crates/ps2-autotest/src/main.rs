@@ -4211,6 +4211,21 @@ fn run_bios_boot(
         report.bus.sif.sif0_len(),
         report.bus.sif.sif1_len()
     );
+    let gif_tte_total = report.bus.dmac.gif_tte_tags_total();
+    if gif_tte_total > 0 {
+        let recorded = report.bus.dmac.gif_tte_tags();
+        println!(
+            "DMAC D2 (GIF) TTE=1 tags observed: total={} (showing {}, H-DMAC-GIF-TTE-01 ignored upper64):",
+            gif_tte_total,
+            recorded.len()
+        );
+        for (idx, tag) in recorded.iter().enumerate() {
+            println!(
+                "  [D2_TTE #{idx}] tadr=0x{:08X} id={} qwc={} upper64=0x{:016X}",
+                tag.tadr, tag.tag_id, tag.qwc, tag.upper64
+            );
+        }
+    }
     if report.stop_cpu == "EE" || report.stop_cpu == "EE/IOP" {
         println!("EE Disassembly around 0x{:08X}:", report.stop_pc);
         print_disasm_window(&report.bus, false, report.stop_pc);
