@@ -29,6 +29,7 @@ pub struct IopJit {
     #[cfg(target_arch = "x86_64")]
     trampoline: Option<x64::IopTrampoline>,
     last_hle_mode: bool,
+    profile_compile_time: bool,
 }
 
 impl Default for IopJit {
@@ -55,7 +56,14 @@ impl IopJit {
             #[cfg(target_arch = "x86_64")]
             trampoline,
             last_hle_mode: false,
+            profile_compile_time: false,
         }
+    }
+
+    /// Enable or disable opt-in wall-time profiling around cold `compile_block` invocations.
+    #[inline]
+    pub fn set_profile_compile_time(&mut self, enable: bool) {
+        self.profile_compile_time = enable;
     }
 
     #[inline]
@@ -94,6 +102,25 @@ impl IopJit {
 
     #[cfg(target_arch = "x86_64")]
     fn compile_block(&mut self, bus: &Bus, pc: u32, hle_mode: bool) -> Option<CompiledIopBlock> {
+        let t0 = self.profile_compile_time.then(std::time::Instant::now);
+        let res = self.compile_block_inner(bus, pc, hle_mode);
+        if let Some(start) = t0 {
+            self.cache.stats.compile_ns = self
+                .cache
+                .stats
+                .compile_ns
+                .saturating_add(start.elapsed().as_nanos() as u64);
+        }
+        res
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn compile_block_inner(
+        &mut self,
+        bus: &Bus,
+        pc: u32,
+        hle_mode: bool,
+    ) -> Option<CompiledIopBlock> {
         let decoded = decoder::decode_iop_block(bus, pc, hle_mode)?;
         let emitted = match x64::emit::emit_iop_block(&decoded, hle_mode) {
             Ok(e) => e,

@@ -106,6 +106,8 @@ pub struct MtgsStats {
     pub sync_vblank_present: u64,
     pub sync_explicit: u64,
     pub sync_wait_ns: u64,
+    /// Cumulative Thread-1 backpressure stall wait on a full `MtgsCmdRing` (populated when `profile_timing` is enabled).
+    pub backpressure_wait_ns: u64,
     pub readback_qwcs_pulled: u64,
     pub frames_presented: u64,
     pub gs_telemetry: GsBackendTelemetry,
@@ -155,6 +157,7 @@ enum MtgsCmd {
     Detach {
         work_seq: u64,
     },
+    SetProfileTiming(bool),
     Shutdown,
 }
 
@@ -208,6 +211,7 @@ pub struct MtgsHandle {
     cmd_wake: Arc<ThreadWakeSignal>,
     ack_wake: Arc<ThreadWakeSignal>,
     recycled_reply: Option<Box<MtgsReadbackReply>>,
+    profile_timing: bool,
     pub stats: MtgsStats,
     worker: Option<JoinHandle<()>>,
 }
@@ -294,12 +298,20 @@ impl MtgsHandle {
             cmd_wake,
             ack_wake,
             recycled_reply: Some(Box::new(MtgsReadbackReply::default())),
+            profile_timing: false,
             stats: MtgsStats {
                 backend_kind_is_vulkan: is_vulkan,
                 ..MtgsStats::default()
             },
             worker: Some(worker),
         })
+    }
+
+    /// Enable or disable opt-in coarse GPU work & full-ring backpressure wall-time profiling.
+    pub fn set_profile_timing(&mut self, enable: bool) {
+        self.profile_timing = enable;
+        self.flush_batch();
+        self.push_cmd(MtgsCmd::SetProfileTiming(enable));
     }
 
     /// Return `true` if Thread 1 has buffered or in-flight commands not yet retired by Thread 3.
@@ -590,6 +602,7 @@ impl MtgsHandle {
     #[inline]
     fn push_cmd(&mut self, mut cmd: MtgsCmd) {
         let mut spins = 0u32;
+        let mut stall_start: Option<Instant> = None;
         loop {
             match self.cmd_tx.try_push(cmd) {
                 Ok(_was_empty_hint) => {
@@ -597,10 +610,19 @@ impl MtgsHandle {
                     // never gate on `try_push`'s cached `was_empty` hint, which can be stale when
                     // Thread 3 drained the ring and parked before `cached_tail` refreshed.
                     self.cmd_wake.wake_if_parked();
+                    if let Some(t0) = stall_start {
+                        self.stats.backpressure_wait_ns = self
+                            .stats
+                            .backpressure_wait_ns
+                            .saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
                     return;
                 }
                 Err(PushError::Full(returned)) => {
                     cmd = returned;
+                    if self.profile_timing && stall_start.is_none() {
+                        stall_start = Some(Instant::now());
+                    }
                     if self.disconnected.load(Ordering::Acquire) {
                         return;
                     }
@@ -834,6 +856,9 @@ fn mtgs_worker_loop(
                     &ack_wake,
                 );
                 return;
+            }
+            MtgsCmd::SetProfileTiming(enable) => {
+                backend.set_profile_timing(enable);
             }
             MtgsCmd::Shutdown => {
                 backend.flush();

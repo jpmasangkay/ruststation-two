@@ -96,6 +96,7 @@ pub struct EeJit {
     last_icache_epoch: u64,
     last_tlb_epoch: u64,
     last_hle_mode: bool,
+    profile_compile_time: bool,
 }
 
 impl Default for EeJit {
@@ -150,7 +151,15 @@ impl EeJit {
             last_icache_epoch: 0,
             last_tlb_epoch: 0,
             last_hle_mode: false,
+            profile_compile_time: false,
         }
+    }
+
+    /// Enable or disable opt-in wall-time profiling around cold `compile_block` invocations
+    /// (`false` by default so hot paths incur zero `Instant::now()` overhead).
+    #[inline]
+    pub fn set_profile_compile_time(&mut self, enable: bool) {
+        self.profile_compile_time = enable;
     }
 
     /// Return the runtime-detected host CPU SIMD feature set.
@@ -252,6 +261,20 @@ impl EeJit {
     /// compiled (unaligned, non-executable region, HLE sentinel/SYSCALL, or slab I/O error).
     #[cfg(target_arch = "x86_64")]
     fn compile_block(&mut self, bus: &Bus, pc: u32, hle_mode: bool) -> Option<CompiledBlock> {
+        let t0 = self.profile_compile_time.then(std::time::Instant::now);
+        let res = self.compile_block_inner(bus, pc, hle_mode);
+        if let Some(start) = t0 {
+            self.cache.stats.compile_ns = self
+                .cache
+                .stats
+                .compile_ns
+                .saturating_add(start.elapsed().as_nanos() as u64);
+        }
+        res
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn compile_block_inner(&mut self, bus: &Bus, pc: u32, hle_mode: bool) -> Option<CompiledBlock> {
         let decoded = decoder::decode_block(bus, pc, hle_mode)?;
         let emitted = match x64::emit::emit_block(
             &decoded,

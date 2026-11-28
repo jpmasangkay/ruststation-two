@@ -434,6 +434,10 @@ struct Args {
     #[arg(long)]
     bench_mtgs: bool,
 
+    /// Run a settled idle PS2 Browser benchmark (`VBlank 400 -> 640`, 240 frames, tracing off) with coarse wall-time attribution and `P50`/`P99`/`P99.9` frame-time percentiles.
+    #[arg(long)]
+    bench_browser: bool,
+
     /// Use the headless Vulkan 1.1 hardware GS backend on Thread 3 (`MTGS`); auto-enables `--mtgs`.
     #[cfg(feature = "vulkan")]
     #[arg(long)]
@@ -3231,6 +3235,8 @@ struct SteadyStateSnapshot {
     gs_writes: u64,
     ee_blocks_compiled: u64,
     iop_blocks_compiled: u64,
+    ee_compile_ns: u64,
+    iop_compile_ns: u64,
     mtvu_stats: Option<MtvuStats>,
     mtgs_stats: Option<MtgsStats>,
 }
@@ -3245,7 +3251,12 @@ struct SteadyStateDelta {
     gs_writes: u64,
     ee_blocks_compiled: u64,
     iop_blocks_compiled: u64,
+    ee_exec_ns: u64,
+    iop_exec_ns: u64,
+    jit_compile_ns: u64,
+    vk_gpu_ns: u64,
     mtvu_syncs: u64,
+    mtvu_syncs_skipped: u64,
     mtvu_wait_ns: u64,
     mtgs_syncs: u64,
     mtgs_wait_ns: u64,
@@ -3257,6 +3268,7 @@ struct SteadyStateDelta {
     cpu_rb: u64,
     cpu_rb_reasons: ps2_gs::CpuReadbackBreakdown,
     pipelines_compiled: u64,
+    frame_percentiles: Option<FramePercentiles>,
 }
 
 struct BiosBootReport {
@@ -3285,6 +3297,7 @@ struct BiosBootReport {
 #[derive(Copy, Clone, Debug, Default)]
 struct BiosBootExtra<'a> {
     trace_cdvd: bool,
+    profile_wall: bool,
     expected_guest_entry_pc: Option<u32>,
     expected_guest_elf_lba_range: Option<(u32, u32)>,
     stop_after_guest_vblanks: Option<u64>,
@@ -3469,6 +3482,11 @@ fn run_bios_boot_with_options(
     let mut guest_boot_detected = false;
     let mut guest_vblanks = 0u64;
     let mut steady_snap: Option<SteadyStateSnapshot> = None;
+    let mut steady_ee_batch_ns = 0u64;
+    let mut steady_iop_batch_ns = 0u64;
+    let mut steady_frame_times_ms: Vec<f64> = Vec::new();
+    let mut last_steady_frame_t: Option<Instant> = None;
+    const MAX_STEADY_FRAME_SAMPLES: usize = 4096;
 
     let (stop_cpu, stop_pc, stop_reason) = 'outer: loop {
         if ee_cycles >= max_ee_cycles {
@@ -3476,11 +3494,15 @@ fn run_bios_boot_with_options(
         }
 
         let remaining_ee = (max_ee_cycles - ee_cycles).min(65_536) as u32;
+        let ee_t0 = (extra.profile_wall && steady_snap.is_some()).then(Instant::now);
         let ran_ee = if let Some(ref mut recompiler) = jit {
             recompiler.run_batch(&mut ee, &mut bus, remaining_ee)
         } else {
             ee.run_batch(&mut bus, remaining_ee)
         };
+        if let Some(t0) = ee_t0 {
+            steady_ee_batch_ns = steady_ee_batch_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
         ee_cycles += u64::from(ran_ee);
 
         if let Some(reg_err) = bus.pending_ee_mmio_error.take() {
@@ -3531,26 +3553,44 @@ fn run_bios_boot_with_options(
             }
             if bus.gs.is_pcrtc_active() {
                 pcrtc_active_vblanks += 1;
-                if steady_snap.is_none() {
-                    if let Some(steady_start) = extra.steady_start_vblank {
-                        if pcrtc_active_vblanks >= steady_start.max(1) {
-                            bus.sync_mtgs();
-                            steady_snap = Some(SteadyStateSnapshot {
-                                start_vblank: pcrtc_active_vblanks,
-                                start_time: Instant::now(),
-                                ee_cycles,
-                                iop_cycles,
-                                gs_writes: bus.gs.internal_write_count,
-                                ee_blocks_compiled: jit
-                                    .as_ref()
-                                    .map_or(0, |j| j.stats().blocks_compiled),
-                                iop_blocks_compiled: iop_jit
-                                    .as_ref()
-                                    .map_or(0, |j| j.stats().blocks_compiled),
-                                mtvu_stats: bus.mtvu_stats(),
-                                mtgs_stats: bus.mtgs_stats(),
-                            });
+                if steady_snap.is_some() {
+                    if let Some(prev_t) = last_steady_frame_t {
+                        if steady_frame_times_ms.len() < MAX_STEADY_FRAME_SAMPLES {
+                            steady_frame_times_ms.push(prev_t.elapsed().as_secs_f64() * 1000.0);
                         }
+                        last_steady_frame_t = Some(Instant::now());
+                    }
+                } else if let Some(steady_start) = extra.steady_start_vblank {
+                    if pcrtc_active_vblanks >= steady_start.max(1) {
+                        if extra.profile_wall {
+                            if let Some(ref mut j) = jit {
+                                j.set_profile_compile_time(true);
+                            }
+                            if let Some(ref mut ij) = iop_jit {
+                                ij.set_profile_compile_time(true);
+                            }
+                            bus.set_gs_profile_timing(true);
+                        }
+                        bus.sync_mtgs();
+                        let now = Instant::now();
+                        last_steady_frame_t = Some(now);
+                        steady_snap = Some(SteadyStateSnapshot {
+                            start_vblank: pcrtc_active_vblanks,
+                            start_time: now,
+                            ee_cycles,
+                            iop_cycles,
+                            gs_writes: bus.gs.internal_write_count,
+                            ee_blocks_compiled: jit
+                                .as_ref()
+                                .map_or(0, |j| j.stats().blocks_compiled),
+                            iop_blocks_compiled: iop_jit
+                                .as_ref()
+                                .map_or(0, |j| j.stats().blocks_compiled),
+                            ee_compile_ns: jit.as_ref().map_or(0, |j| j.stats().compile_ns),
+                            iop_compile_ns: iop_jit.as_ref().map_or(0, |j| j.stats().compile_ns),
+                            mtvu_stats: bus.mtvu_stats(),
+                            mtgs_stats: bus.mtgs_stats(),
+                        });
                     }
                 }
                 if let Some(target_vblanks) = stop_after_pcrtc_vblanks {
@@ -3577,11 +3617,16 @@ fn run_bios_boot_with_options(
                 .saturating_sub(last_iop_sync_ee_cycle);
             let due_iop = (elapsed_ee / 8) as u32;
             if due_iop > 0 {
+                let iop_t0 = (extra.profile_wall && steady_snap.is_some()).then(Instant::now);
                 let (ran_iop, err_pc, iop_res) = if let Some(ref mut ijit) = iop_jit {
                     ijit.run_batch_coupled(&mut iop, &mut bus, due_iop)
                 } else {
                     iop.run_batch_coupled(&mut bus, due_iop)
                 };
+                if let Some(t0) = iop_t0 {
+                    steady_iop_batch_ns =
+                        steady_iop_batch_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                }
                 iop_cycles += u64::from(ran_iop);
                 last_iop_sync_ee_cycle =
                     last_iop_sync_ee_cycle.saturating_add(u64::from(ran_iop) * 8);
@@ -3613,6 +3658,19 @@ fn run_bios_boot_with_options(
         }
     };
 
+    let mtgs_pre_final_sync_ns = bus
+        .mtgs_stats()
+        .map_or(0, |g| g.sync_wait_ns.saturating_add(g.backpressure_wait_ns));
+    let mtvu_pre_final_sync_ns = bus.mtvu_stats().map_or(0, |m| m.sync_wait_ns);
+    if steady_snap.is_some() {
+        // Drain pending MTVU + MTGS work for the final settled frame before stopping the clock,
+        // excluding final PCRTC readout and worker thread join from the steady-state window.
+        bus.sync_mtgs();
+    }
+    let steady_end_time = Instant::now();
+    let steady_end_mtvu = bus.mtvu_stats();
+    let steady_end_mtgs = bus.mtgs_stats();
+
     let mtvu_stats = bus.detach_mtvu();
     // H6: Capture the final PCRTC frame BEFORE `bus.detach_mtgs()` drops a Vulkan backend!
     let final_field = ps2_gs::VsyncField::from_raw(((bus.gs.csr >> 13) & 1) as u8);
@@ -3623,7 +3681,6 @@ fn run_bios_boot_with_options(
         None => None,
     };
     let mtgs_stats = bus.detach_mtgs();
-    let steady_end_time = Instant::now();
     let jit_stats = jit.as_ref().map(EeJit::stats);
     let iop_jit_stats = iop_jit.as_ref().map(IopJit::stats);
     let vu_jit_stats = jit.as_ref().map(EeJit::vu_stats);
@@ -3633,16 +3690,21 @@ fn run_bios_boot_with_options(
         let wall_secs = steady_end_time
             .saturating_duration_since(snap.start_time)
             .as_secs_f64();
-        let (mtvu_syncs, mtvu_wait_ns) = match (snap.mtvu_stats, mtvu_stats) {
-            (Some(s0), Some(s1)) => (
-                s1.sync_total.saturating_sub(s0.sync_total),
-                s1.sync_wait_ns.saturating_sub(s0.sync_wait_ns),
-            ),
-            _ => (0, 0),
-        };
+        let (mtvu_syncs, mtvu_syncs_skipped, mtvu_wait_ns, mtvu_wait_in_ee_ns) =
+            match (snap.mtvu_stats, steady_end_mtvu.or(mtvu_stats)) {
+                (Some(s0), Some(s1)) => (
+                    s1.sync_total.saturating_sub(s0.sync_total),
+                    s1.syncs_skipped_idle.saturating_sub(s0.syncs_skipped_idle),
+                    s1.sync_wait_ns.saturating_sub(s0.sync_wait_ns),
+                    mtvu_pre_final_sync_ns.saturating_sub(s0.sync_wait_ns),
+                ),
+                _ => (0, 0, 0, 0),
+            };
         let (
             mtgs_syncs,
             mtgs_wait_ns,
+            mtgs_wait_in_ee_ns,
+            vk_gpu_ns,
             dual_src_draws,
             one_one_draws,
             exact_feedback_draws,
@@ -3651,7 +3713,7 @@ fn run_bios_boot_with_options(
             cpu_rb,
             cpu_rb_reasons,
             pipelines_compiled,
-        ) = match (snap.mtgs_stats, mtgs_stats) {
+        ) = match (snap.mtgs_stats, steady_end_mtgs.or(mtgs_stats)) {
             (Some(g0), Some(g1)) => {
                 let t0 = g0.gs_telemetry;
                 let t1 = g1.gs_telemetry;
@@ -3659,9 +3721,13 @@ fn run_bios_boot_with_options(
                 let f1 = t1.exact_feedback_reasons;
                 let r0 = t0.cpu_rb_reasons;
                 let r1 = t1.cpu_rb_reasons;
+                let g0_wait = g0.sync_wait_ns.saturating_add(g0.backpressure_wait_ns);
+                let g1_wait = g1.sync_wait_ns.saturating_add(g1.backpressure_wait_ns);
                 (
                     g1.sync_total.saturating_sub(g0.sync_total),
-                    g1.sync_wait_ns.saturating_sub(g0.sync_wait_ns),
+                    g1_wait.saturating_sub(g0_wait),
+                    mtgs_pre_final_sync_ns.saturating_sub(g0_wait),
+                    t1.gpu_work_ns.saturating_sub(t0.gpu_work_ns),
                     t1.dual_src_draws_total
                         .saturating_sub(t0.dual_src_draws_total),
                     t1.one_one_blend_draws_total
@@ -3701,6 +3767,8 @@ fn run_bios_boot_with_options(
                 0,
                 0,
                 0,
+                0,
+                0,
                 ps2_gs::ExactFeedbackBreakdown::default(),
                 0,
                 0,
@@ -3708,6 +3776,17 @@ fn run_bios_boot_with_options(
                 0,
             ),
         };
+        let ee_compile_ns = jit_stats
+            .map_or(0, |s| s.compile_ns)
+            .saturating_sub(snap.ee_compile_ns);
+        let iop_compile_ns = iop_jit_stats
+            .map_or(0, |s| s.compile_ns)
+            .saturating_sub(snap.iop_compile_ns);
+        let ee_exec_ns = steady_ee_batch_ns
+            .saturating_sub(ee_compile_ns)
+            .saturating_sub(mtvu_wait_in_ee_ns)
+            .saturating_sub(mtgs_wait_in_ee_ns);
+        let iop_exec_ns = steady_iop_batch_ns.saturating_sub(iop_compile_ns);
         SteadyStateDelta {
             start_vblank: snap.start_vblank,
             end_vblank: pcrtc_active_vblanks,
@@ -3721,7 +3800,12 @@ fn run_bios_boot_with_options(
             iop_blocks_compiled: iop_jit_stats
                 .map_or(0, |s| s.blocks_compiled)
                 .saturating_sub(snap.iop_blocks_compiled),
+            ee_exec_ns,
+            iop_exec_ns,
+            jit_compile_ns: ee_compile_ns.saturating_add(iop_compile_ns),
+            vk_gpu_ns,
             mtvu_syncs,
+            mtvu_syncs_skipped,
             mtvu_wait_ns,
             mtgs_syncs,
             mtgs_wait_ns,
@@ -3733,6 +3817,7 @@ fn run_bios_boot_with_options(
             cpu_rb,
             cpu_rb_reasons,
             pipelines_compiled,
+            frame_percentiles: compute_frame_percentiles_ms(&steady_frame_times_ms),
         }
     });
 
@@ -3779,6 +3864,150 @@ fn write_rgb_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(),
         .write_image_data(rgb)
         .map_err(|e| format!("failed to write PNG pixels {}: {e}", path.display()))?;
     Ok(())
+}
+
+fn run_bench_browser(
+    bios_path: &Path,
+    no_companions: bool,
+    steady_start_vblank: u64,
+    stop_after_pcrtc_vblanks: u64,
+    max_ee_cycles: u64,
+    mode: EeExecMode,
+) -> ExitCode {
+    let resolved_path = if bios_path.is_dir() {
+        bios_path.join("scph10000.bin")
+    } else {
+        bios_path.to_path_buf()
+    };
+    let bios_bytes = match fs::read(&resolved_path) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!(
+                "ERROR: failed to read BIOS image at {}: {err}",
+                resolved_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let companions = if no_companions {
+        None
+    } else {
+        match load_bios_companions(&resolved_path) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                eprintln!(
+                    "ERROR: failed to load BIOS companion files next to {}: {err}",
+                    resolved_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let report = match run_bios_boot_with_options(
+        &bios_bytes,
+        companions.as_ref(),
+        None,
+        Some(stop_after_pcrtc_vblanks),
+        max_ee_cycles,
+        mode,
+        BiosBootExtra {
+            trace_cdvd: false,
+            profile_wall: true,
+            steady_start_vblank: Some(steady_start_vblank),
+            ..BiosBootExtra::default()
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("ERROR: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(ref ss) = report.steady_state else {
+        eprintln!(
+            "ERROR: --bench-browser stopped before steady-state window VBlank {steady_start_vblank} -> {stop_after_pcrtc_vblanks} (stop={:?}, pcrtc_vblanks={})",
+            report.stop_reason, report.pcrtc_active_vblanks
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let romver = report
+        .bus
+        .bios_info
+        .as_ref()
+        .map_or_else(|| "<unknown>".to_owned(), |i| i.romver_str());
+    let vmode = report
+        .bus
+        .bios_info
+        .as_ref()
+        .map_or("?", |i| i.video_mode.as_str());
+    let frames = ss.end_vblank.saturating_sub(ss.start_vblank).max(1);
+    let mcps = mcycles_per_sec(ss.ee_cycles, ss.wall_secs);
+    let rt = mcps / EE_CLOCK_MHZ;
+    let (p50_str, p99_str, p99_9_str) = match ss.frame_percentiles {
+        Some(fp) => (
+            format!("{:.3}ms", fp.p50_ms),
+            fp.p99_ms
+                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.3}ms")),
+            fp.p99_9_ms
+                .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.3}ms")),
+        ),
+        None => ("n/a".to_owned(), "n/a".to_owned(), "n/a".to_owned()),
+    };
+
+    let wall_ms = ss.wall_secs * 1000.0;
+    let ns_to_ms = |ns: u64| (ns as f64) / 1_000_000.0;
+    let pct = |ns: u64| {
+        if wall_ms > 0.0 {
+            (ns_to_ms(ns) / wall_ms) * 100.0
+        } else {
+            0.0
+        }
+    };
+    let wall_ns = (ss.wall_secs * 1_000_000_000.0) as u64;
+    let t1_sum_ns = ss
+        .ee_exec_ns
+        .saturating_add(ss.iop_exec_ns)
+        .saturating_add(ss.jit_compile_ns)
+        .saturating_add(ss.mtvu_wait_ns)
+        .saturating_add(ss.mtgs_wait_ns);
+    let other_ns = wall_ns.saturating_sub(t1_sum_ns);
+
+    println!(
+        "BENCH-BROWSER | bios={romver} | mode={vmode} | vb={}..{} ({frames}f) | wall={:.3}s | ee_mhz={mcps:.2} | rt={rt:.2}x | P50={p50_str} P99={p99_str} P99.9={p99_9_str} | mtvu={:.2}ms(sync={},skip={}) | mtgs={:.2}ms(sync={}) | vk_fb={} | cpu_rb={}(tex_rt={}) | jit_new=(ee={},iop={})",
+        ss.start_vblank,
+        ss.end_vblank,
+        ss.wall_secs,
+        ns_to_ms(ss.mtvu_wait_ns),
+        ss.mtvu_syncs,
+        ss.mtvu_syncs_skipped,
+        ns_to_ms(ss.mtgs_wait_ns),
+        ss.mtgs_syncs,
+        ss.exact_feedback_draws,
+        ss.cpu_rb,
+        ss.cpu_rb_reasons.tex_in_rt,
+        ss.ee_blocks_compiled,
+        ss.iop_blocks_compiled
+    );
+    println!(
+        "BENCH-BROWSER-WALL | T1(wall={wall_ms:.1}ms): ee_exec={:.1}ms({:.1}%) iop={:.1}ms({:.1}%) jit_compile={:.1}ms({:.1}%) mtvu_wait={:.1}ms({:.1}%) mtgs_wait={:.1}ms({:.1}%) other={:.1}ms({:.1}%) | T3_vulkan={:.1}ms",
+        ns_to_ms(ss.ee_exec_ns),
+        pct(ss.ee_exec_ns),
+        ns_to_ms(ss.iop_exec_ns),
+        pct(ss.iop_exec_ns),
+        ns_to_ms(ss.jit_compile_ns),
+        pct(ss.jit_compile_ns),
+        ns_to_ms(ss.mtvu_wait_ns),
+        pct(ss.mtvu_wait_ns),
+        ns_to_ms(ss.mtgs_wait_ns),
+        pct(ss.mtgs_wait_ns),
+        ns_to_ms(other_ns),
+        pct(other_ns),
+        ns_to_ms(ss.vk_gpu_ns)
+    );
+    ExitCode::SUCCESS
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3960,6 +4189,7 @@ fn run_bios_boot(
             sync_mode,
             BiosBootExtra {
                 trace_cdvd: false,
+                profile_wall: false,
                 expected_guest_entry_pc,
                 expected_guest_elf_lba_range,
                 stop_after_guest_vblanks: eff_guest_vblanks,
@@ -3988,6 +4218,7 @@ fn run_bios_boot(
         mode,
         BiosBootExtra {
             trace_cdvd,
+            profile_wall: false,
             expected_guest_entry_pc,
             expected_guest_elf_lba_range,
             stop_after_guest_vblanks: eff_guest_vblanks,
@@ -5671,6 +5902,33 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if args.bench_browser {
+        let target_bios = args
+            .boot_bios
+            .as_ref()
+            .and_then(|opt| opt.as_deref())
+            .unwrap_or(args.bios.as_path());
+        let start_vb = args.steady_start_vblank.unwrap_or(400);
+        let end_vb = args
+            .stop_after_pcrtc_vblanks
+            .unwrap_or_else(|| start_vb.saturating_add(240));
+        if end_vb <= start_vb {
+            eprintln!(
+                "ERROR: --bench-browser requires end VBlank ({end_vb}) > start VBlank ({start_vb})"
+            );
+            return ExitCode::FAILURE;
+        }
+        let bench_max_cycles = args.max_cycles.max(6_000_000_000);
+        return run_bench_browser(
+            target_bios,
+            args.no_companions,
+            start_vb,
+            end_vb,
+            bench_max_cycles,
+            mode,
+        );
+    }
+
     if let Some(ref boot_arg) = args.boot_bios {
         let target_bios = boot_arg.as_deref().unwrap_or(args.bios.as_path());
         return run_bios_boot(
@@ -6025,6 +6283,22 @@ mod tests {
         assert!(!parsed.gate);
         assert_eq!(parsed.bench_runs, 3);
         assert_eq!(parsed.tests_dir, PathBuf::from("custom/ps2autotests"));
+
+        let bench_browser = Args::try_parse_from([
+            "ps2-autotest",
+            "--bench-browser",
+            "--boot-bios",
+            "local/bios/SCPH-39001.BIN",
+            "--jit",
+            "--mtvu",
+            "--mtgs",
+        ])
+        .expect("--bench-browser should parse");
+        assert!(bench_browser.bench_browser);
+        assert_eq!(
+            bench_browser.boot_bios,
+            Some(Some(PathBuf::from("local/bios/SCPH-39001.BIN")))
+        );
 
         let alias_parsed =
             Args::try_parse_from(["ps2-autotest", "--gate", "--suite-dir", "legacy/tests"])

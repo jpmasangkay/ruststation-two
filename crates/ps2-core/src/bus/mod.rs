@@ -1291,6 +1291,11 @@ impl Bus {
         self.gs.is_mtgs_active()
     }
 
+    /// Enable or disable opt-in coarse GPU work & backpressure wall-time profiling on `MTGS`.
+    pub fn set_gs_profile_timing(&mut self, enable: bool) {
+        self.gs.set_profile_timing(enable);
+    }
+
     /// Return cumulative `MTGS` statistics (if attached).
     #[inline]
     pub fn mtgs_stats(&self) -> Option<MtgsStats> {

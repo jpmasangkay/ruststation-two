@@ -181,6 +181,13 @@ impl GsPrivilegedStub {
         self.mtgs.is_some()
     }
 
+    /// Enable or disable opt-in coarse GPU work & backpressure wall-time profiling on `MTGS`.
+    pub fn set_profile_timing(&mut self, enable: bool) {
+        if let Some(ref mut mtgs) = self.mtgs {
+            mtgs.set_profile_timing(enable);
+        }
+    }
+
     /// Return cumulative `MTGS` telemetry if Thread 3 is attached.
     #[inline]
     pub fn mtgs_stats(&self) -> Option<MtgsStats> {

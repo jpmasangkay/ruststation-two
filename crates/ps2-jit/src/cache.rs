@@ -123,6 +123,8 @@ pub struct JitStats {
     pub bytes_emitted: u64,
     pub links_patched: u64,
     pub links_unlinked: u64,
+    /// Cumulative host wall time spent in `compile_block` (populated only when `profile_compile_time` is enabled).
+    pub compile_ns: u64,
 }
 
 /// Metadata for a single compiled EE basic block stored inside [`CodeCache`].

@@ -103,6 +103,9 @@ pub struct VulkanGsBackend {
     exact_feedback_draws_last_frame: u64,
     exact_feedback_draws_max_frame: u64,
     frames_counted: u64,
+    profile_timing: bool,
+    in_timed_gpu_op: bool,
+    gpu_work_ns: u64,
 }
 
 // Compile-time guarantee that `VulkanGsBackend` can move into Thread 3 (`MTGS`).
@@ -172,7 +175,16 @@ impl VulkanGsBackend {
             exact_feedback_draws_last_frame: 0,
             exact_feedback_draws_max_frame: 0,
             frames_counted: 0,
+            profile_timing: false,
+            in_timed_gpu_op: false,
+            gpu_work_ns: 0,
         })
+    }
+
+    /// Enable or disable opt-in coarse GPU submission/readback wall-time profiling.
+    #[inline]
+    pub fn set_profile_timing(&mut self, enable: bool) {
+        self.profile_timing = enable;
     }
 
     #[inline]
@@ -256,6 +268,7 @@ impl VulkanGsBackend {
             pipeline_cache_loaded_bytes: self.pipelines.loaded_bytes,
             pipeline_cache_saved_bytes: self.pipelines.saved_bytes,
             frames_counted: self.frames_counted,
+            gpu_work_ns: self.gpu_work_ns,
         }
     }
 
@@ -1291,6 +1304,24 @@ impl VulkanGsBackend {
         fbp: u32,
         reason: CpuReadbackReason,
     ) -> Result<(), VulkanGsError> {
+        if !self.profile_timing || self.in_timed_gpu_op {
+            return self.resolve_color_target_to_edram_inner(fbp, reason);
+        }
+        self.in_timed_gpu_op = true;
+        let t0 = std::time::Instant::now();
+        let res = self.resolve_color_target_to_edram_inner(fbp, reason);
+        self.gpu_work_ns = self
+            .gpu_work_ns
+            .saturating_add(t0.elapsed().as_nanos() as u64);
+        self.in_timed_gpu_op = false;
+        res
+    }
+
+    fn resolve_color_target_to_edram_inner(
+        &mut self,
+        fbp: u32,
+        reason: CpuReadbackReason,
+    ) -> Result<(), VulkanGsError> {
         let Some((src_image, width, height, fbw, fb_psm, has_32bit_alpha, dirty_pages)) =
             self.color_targets.get(&fbp).map(|t| {
                 (
@@ -1446,6 +1477,20 @@ impl VulkanGsBackend {
     /// Submit all batched texture uploads, CLUT uploads, Tex-in-RT copies, feedback snapshots,
     /// Channel Shuffles, and geometry/textured draws to Vulkan in ONE command buffer.
     pub fn flush(&mut self) -> Result<(), VulkanGsError> {
+        if !self.profile_timing || self.in_timed_gpu_op {
+            return self.flush_inner();
+        }
+        self.in_timed_gpu_op = true;
+        let t0 = std::time::Instant::now();
+        let res = self.flush_inner();
+        self.gpu_work_ns = self
+            .gpu_work_ns
+            .saturating_add(t0.elapsed().as_nanos() as u64);
+        self.in_timed_gpu_op = false;
+        res
+    }
+
+    fn flush_inner(&mut self) -> Result<(), VulkanGsError> {
         if self.assembler.is_batch_empty()
             && !self.tex_cache.has_pending_transfers()
             && !self.clut_pool.has_pending_uploads()

@@ -35,6 +35,27 @@
 
 ---
 
+## Measured Milestone M7 — Developer Machine (Phase 4 Step 4b.3 `--bench-browser` Idle Browser Baseline & Wall-Time Attribution)
+
+Measured after **Phase 4 Step 4b.3 Commit C** (`--bench-browser` settled 240-frame window `VBlank 400 -> 640`, tracing off, `--jit --mtvu --mtgs --vulkan`, warm `VkPipelineCache`, with Commit B's idle `MTVU` sync skip active) on the developer machine (`Ryzen 9 8945HX`, `NVIDIA GeForce RTX 5070 Laptop GPU`, Vulkan `1.4.357`):
+
+- **Command:** `.\target\release\ps2-autotest.exe --bench-browser --boot-bios <BIOS> --jit --mtvu --mtgs --vulkan`
+- **Percentile rule:** `N = 240` frames (`>= 100` -> `P50` & `P99` reported; `< 1000` -> `P99.9 = n/a`).
+
+| BIOS (`ROMVER`, Mode) | Wall (`240f`) | `EE MHz` (`RT`) | `P50` / `P99` / `P99.9` | `T1` `ee_exec` | `T1` `iop` | `T1` `jit_compile` | `T1` `mtvu_wait` (`sync`/`skip`) | `T1` `mtgs_wait` | `T3` `vulkan` | `cpu_rb` (`tex_rt`) | `jit_new` (`EE`/`IOP`) |
+|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `scph10000` (`0100JC20000117`, NTSC) | `12.858 s` | `91.82` (**`0.31x`**) | `52.986` / `57.201 ms` / `n/a` | `11,974.1 ms` (`93.1%`) | `393.3 ms` (`3.1%`) | `25.9 ms` (`0.2%`) | `195.4 ms` (`1.5%`, `43,171`/`100,397`) | `0.3 ms` (`0.0%`) | `4,397.6 ms` | `3,720` (`3,720`) | `6,406 / 88` |
+| `SCPH-39001` (`0160AC20020207`, NTSC) | `8.596 s` | `137.34` (**`0.47x`**) | `33.051` / `48.931 ms` / `n/a` | `2,476.6 ms` (`28.8%`) | `321.8 ms` (`3.7%`) | `37.1 ms` (`0.4%`) | `195.5 ms` (`2.3%`, `43,334`/`96,591`) | `5,303.3 ms` (`61.7%`) | `4,261.5 ms` | `3,720` (`3,720`) | `9,042 / 98` |
+| `SCPH-70004` (`0200EC20040614`, PAL) | `8.896 s` | `159.13` (**`0.54x`**) | `34.315` / `43.455 ms` / `n/a` | `2,695.5 ms` (`30.3%`) | `367.6 ms` (`4.1%`) | `69.6 ms` (`0.8%`) | `206.6 ms` (`2.3%`, `43,440`/`96,723`) | `5,242.5 ms` (`58.9%`) | `4,562.7 ms` | `3,720` (`3,720`) | `21,197 / 102` |
+| `SCPH-70012` (`0200AC20040614`, NTSC) | `8.605 s` | `137.20` (**`0.47x`**) | `32.979` / `45.414 ms` / `n/a` | `2,508.5 ms` (`29.2%`) | `325.3 ms` (`3.8%`) | `69.9 ms` (`0.8%`) | `196.8 ms` (`2.3%`, `43,334`/`96,594`) | `5,243.7 ms` (`60.9%`) | `4,249.8 ms` | `3,720` (`3,720`) | `19,937 / 89` |
+
+- **Key Attribution Takeaways (Pre-`tex_rt`/`EeJit` Optimization)**:
+  - Commit B's idle `MTVU` sync skip eliminated **`96,591–100,397`** (`~69%`) of idle Browser `MTVU` syncs, cutting `mtvu_wait` from `469–530 ms` down to **`195–207 ms` (`1.5%–2.3%`)** and lifting RT ratios (`0.28x -> 0.31x` on `scph10000`, `0.44x–0.51x -> 0.47x–0.54x` on OSD2).
+  - On all three OSD2 BIOSes (`39001`/`70004`/`70012`), **`mtgs_wait` accounts for `58.9%–61.7%` (`5.24–5.30 s`)** of total wall time (driven by `3,720` `tex_rt` readbacks = `15.5/frame` saturating `MTGS`), while `T1` `ee_exec` (`2.48–2.70 s`) already runs `> 1.5x` real-time and `jit_compile` is only `0.4%–0.8%` (`37–70 ms`).
+  - On `scph10000`, `T1` `ee_exec` (`11.97 s`, `93.1%`) is `4.8x` slower than OSD2 due to `OSDSYS`'s tight active wait loop (`378M+` JIT dispatches), leaving `mtgs_wait = 0.3 ms`.
+
+---
+
 ## Measured Milestone M6 — Developer Machine (Phase 4 Steps 3–4a Lock-Free `MTGS`, Full Vulkan 1.1 HW GS, `P50`/`P99`/`P99.9`, & Warm `VkPipelineCache`)
 
 Measured at **Phase 4 Step 4a (Steps 1–4a complete; Steps 4b–4c remaining)** on the developer machine (`Ryzen 9 8945HX`, `NVIDIA GeForce RTX 5070 Laptop GPU`, Vulkan `1.4.357`, `dualSrcBlend=true`, `independentBlend=true`, `subPixelPrecisionBits=8`) with the release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`):

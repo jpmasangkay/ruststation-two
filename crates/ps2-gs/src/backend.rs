@@ -155,6 +155,9 @@ pub struct GsBackendTelemetry {
     pub pipeline_cache_loaded_bytes: usize,
     pub pipeline_cache_saved_bytes: usize,
     pub frames_counted: u64,
+    /// Cumulative coarse GPU submission/readback wall time on the backend thread (populated only
+    /// when opt-in `set_profile_timing(true)` is enabled, e.g. `--bench-browser`).
+    pub gpu_work_ns: u64,
 }
 
 /// Errors produced when creating or reading back from a hardware [`GsBackend`].
@@ -225,6 +228,19 @@ impl GsBackend {
                 tracing::warn!(error = %err, "Vulkan 1.1 GS unavailable; falling back to SW GS");
                 Self::new_sw()
             }
+        }
+    }
+
+    /// Enable or disable opt-in coarse GPU submission/readback wall-time profiling (`false` by
+    /// default so normal runs incur zero `Instant::now()` calls).
+    #[inline]
+    pub fn set_profile_timing(&mut self, enable: bool) {
+        match self {
+            Self::Sw(_) => {
+                let _ = enable;
+            }
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => vk.set_profile_timing(enable),
         }
     }
 
