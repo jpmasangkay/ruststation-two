@@ -776,11 +776,18 @@ fn worker_loop<R: VuMicroRunner>(
 
     let mut state = MtvuWorkerState::from_init(init);
     let mut spins = 0u32;
+    let mut popped_since_wake = 0u32;
     let mut last_gif_flags = shared.gif_thread1_flags.load(Ordering::Acquire);
 
     loop {
         if let Some(cmd) = cmd_rx.try_pop() {
             spins = 0;
+            popped_since_wake += 1;
+            if popped_since_wake >= 64 {
+                // Wake Thread 1 promptly if it parked on a full `MtvuCmdRing`.
+                shared.wake_main.wake_if_parked();
+                popped_since_wake = 0;
+            }
             match cmd {
                 MtvuCmd::PushVif1Qwc { qwc, work_seq } => {
                     for &w in qwc.u32_lanes() {
@@ -892,6 +899,12 @@ fn worker_loop<R: VuMicroRunner>(
                     .store(state.processed_work_seq, Ordering::Release);
             }
             continue;
+        }
+
+        if popped_since_wake > 0 {
+            // Dekker guarantee: wake a full-ring parked Thread 1 before Thread 2 sleeps.
+            shared.wake_main.wake_if_parked();
+            popped_since_wake = 0;
         }
 
         // If `VIF1` was previously blocked on `VGW` and Thread 1 updated `GIF` pause/PATH3/IMT

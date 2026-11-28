@@ -653,8 +653,15 @@ fn mtgs_worker_loop(
     };
 
     let mut idle_spins = 0u32;
+    let mut popped_since_wake = 0u32;
     loop {
         let Some(cmd) = cmd_rx.try_pop() else {
+            if popped_since_wake > 0 {
+                // Dekker guarantee: if Thread 1 parked on `ack_wake` because `cmd_rx` was full,
+                // wake it after advancing `tail` before Thread 3 itself goes to sleep.
+                ack_wake.wake_if_parked();
+                popped_since_wake = 0;
+            }
             if cmd_rx.is_disconnected() {
                 backend.flush();
                 return;
@@ -669,6 +676,12 @@ fn mtgs_worker_loop(
             continue;
         };
         idle_spins = 0;
+        popped_since_wake += 1;
+        if popped_since_wake >= 64 {
+            // Wake a full-ring parked producer promptly without a `SeqCst` fence on every pop.
+            ack_wake.wake_if_parked();
+            popped_since_wake = 0;
+        }
 
         match cmd {
             MtgsCmd::WriteInternalRegBatch {
@@ -862,6 +875,25 @@ mod tests {
                 .vram
                 .read_pixel_raw(PixelFormat::Psmct32, 0, 1, 5, 5),
             0x80CC_BBAA
+        );
+    }
+
+    #[test]
+    fn mtgs_full_ring_backpressure_never_deadlocks_without_barriers() {
+        // Regression test: flooding more than 2x `MTGS_CMD_RING_CAP` batches without any
+        // `SyncBarrier` must wake Thread 1 promptly whenever Thread 3 drains `cmd_rx` slots.
+        let mut mtgs = MtgsHandle::spawn(GsBackend::new_sw()).expect("spawn sw mtgs");
+        let total_batches = (MTGS_CMD_RING_CAP as u64) * 2 + 256;
+        for i in 0..total_batches {
+            for lane in 0..MTGS_BATCH_CAP {
+                mtgs.push_internal_reg(gs_reg::NOP, i.wrapping_add(lane as u64));
+            }
+        }
+        let (_backend, stats) = mtgs.detach();
+        assert_eq!(stats.batches_pushed, total_batches);
+        assert_eq!(
+            stats.reg_writes_sent,
+            total_batches * (MTGS_BATCH_CAP as u64)
         );
     }
 
