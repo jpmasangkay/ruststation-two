@@ -10,7 +10,7 @@
 use std::cell::{Cell, UnsafeCell};
 use std::mem::{align_of, MaybeUninit};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 
@@ -69,6 +69,8 @@ const _: () = {
 pub struct ThreadWakeSignal {
     parked: CachePadded<AtomicBool>,
     target: OnceLock<Thread>,
+    park_count: CachePadded<AtomicU64>,
+    unpark_count: CachePadded<AtomicU64>,
 }
 
 impl Default for ThreadWakeSignal {
@@ -86,6 +88,8 @@ impl ThreadWakeSignal {
         Self {
             parked: CachePadded::new(AtomicBool::new(false)),
             target,
+            park_count: CachePadded::new(AtomicU64::new(0)),
+            unpark_count: CachePadded::new(AtomicU64::new(0)),
         }
     }
 
@@ -96,7 +100,21 @@ impl ThreadWakeSignal {
         Self {
             parked: CachePadded::new(AtomicBool::new(false)),
             target: OnceLock::new(),
+            park_count: CachePadded::new(AtomicU64::new(0)),
+            unpark_count: CachePadded::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Return the total number of times the sleeper thread entered `std::thread::park()` on this signal.
+    #[inline]
+    pub fn park_count(&self) -> u64 {
+        self.park_count.load(Ordering::Relaxed)
+    }
+
+    /// Return the total number of times a waker thread invoked `Thread::unpark()` on this signal.
+    #[inline]
+    pub fn unpark_count(&self) -> u64 {
+        self.unpark_count.load(Ordering::Relaxed)
     }
 
     /// Idempotently register the sleeper's [`Thread`] handle (safe to call from both spawner and
@@ -116,6 +134,7 @@ impl ThreadWakeSignal {
         fence(Ordering::SeqCst);
         if self.parked.load(Ordering::Relaxed) {
             if let Some(t) = self.target.get() {
+                self.unpark_count.fetch_add(1, Ordering::Relaxed);
                 t.unpark();
             }
         }
@@ -126,6 +145,7 @@ impl ThreadWakeSignal {
     pub fn wake_unconditional(&self) {
         fence(Ordering::SeqCst);
         if let Some(t) = self.target.get() {
+            self.unpark_count.fetch_add(1, Ordering::Relaxed);
             t.unpark();
         }
     }
@@ -137,6 +157,7 @@ impl ThreadWakeSignal {
         self.parked.store(true, Ordering::Relaxed);
         fence(Ordering::SeqCst);
         if still_idle() {
+            self.park_count.fetch_add(1, Ordering::Relaxed);
             std::thread::park();
         }
         self.parked.store(false, Ordering::Release);

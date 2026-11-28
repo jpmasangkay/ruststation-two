@@ -268,6 +268,7 @@ struct MtvuGifSink<'a> {
     gif_tx: &'a mut SpscProducer<MtvuGifEvent>,
     shared: &'a MtvuShared,
     path2_packets_sent: &'a mut u64,
+    worker_spin_iters: u32,
     disconnected: bool,
 }
 
@@ -295,7 +296,7 @@ impl<'a> MtvuGifSink<'a> {
                 Err(PushError::Full(item)) => {
                     pending = item;
                     self.shared.wake_main.wake_if_parked();
-                    if spins < WORKER_SPIN_ITERS {
+                    if spins < self.worker_spin_iters {
                         spins += 1;
                         core::hint::spin_loop();
                     } else {
@@ -416,11 +417,12 @@ struct MtvuWorkerState {
     path2_packets_sent: u64,
     vu1_cycles_run: u64,
     vu1_kick_cap_hits: u64,
+    worker_spin_iters: u32,
     disconnected: bool,
 }
 
 impl MtvuWorkerState {
-    fn from_init(init: MtvuInitState) -> Self {
+    fn from_init(init: MtvuInitState, worker_spin_iters: u32) -> Self {
         Self {
             vif1: init.vif1,
             vu1: init.vu1,
@@ -435,6 +437,7 @@ impl MtvuWorkerState {
             path2_packets_sent: 0,
             vu1_cycles_run: 0,
             vu1_kick_cap_hits: 0,
+            worker_spin_iters,
             disconnected: false,
         }
     }
@@ -498,6 +501,7 @@ impl MtvuWorkerState {
                 gif_tx,
                 shared,
                 path2_packets_sent: &mut self.path2_packets_sent,
+                worker_spin_iters: self.worker_spin_iters,
                 disconnected: self.disconnected,
             };
             sink.push_event_blocking(MtvuGifEvent::Path1Start);
@@ -542,6 +546,7 @@ impl MtvuWorkerState {
             gif_tx,
             shared,
             path2_packets_sent: &mut self.path2_packets_sent,
+            worker_spin_iters: self.worker_spin_iters,
             disconnected: self.disconnected,
         };
         sink.push_event_blocking(MtvuGifEvent::Path1Qwc(qwc));
@@ -748,6 +753,7 @@ impl MtvuWorkerState {
                     gif_tx,
                     shared,
                     path2_packets_sent: &mut self.path2_packets_sent,
+                    worker_spin_iters: self.worker_spin_iters,
                     disconnected: self.disconnected,
                 };
                 let irq = self.vif1.step_with_sink(
@@ -831,13 +837,14 @@ fn worker_loop<R: VuMicroRunner>(
     mut ack_tx: SpscProducer<(u64, Box<MtvuSnapshot>)>,
     shared: Arc<MtvuShared>,
     mut vu_runner: R,
+    worker_spin_iters: u32,
 ) {
     let _alive_guard = WorkerAliveGuard {
         shared: Arc::clone(&shared),
     };
     shared.wake_worker.register_sleeper(thread::current());
 
-    let mut state = MtvuWorkerState::from_init(init);
+    let mut state = MtvuWorkerState::from_init(init, worker_spin_iters);
     let mut spins = 0u32;
     let mut last_gif_flags = shared.gif_thread1_flags.load(Ordering::Acquire);
 
@@ -914,6 +921,7 @@ fn worker_loop<R: VuMicroRunner>(
                                 gif_tx: &mut gif_tx,
                                 shared: &shared,
                                 path2_packets_sent: &mut state.path2_packets_sent,
+                                worker_spin_iters: state.worker_spin_iters,
                                 disconnected: state.disconnected,
                             };
                             sink.push_event_blocking(MtvuGifEvent::Path1End { aborted: true });
@@ -988,7 +996,7 @@ fn worker_loop<R: VuMicroRunner>(
             break;
         }
 
-        if spins < WORKER_SPIN_ITERS {
+        if spins < worker_spin_iters {
             spins += 1;
             core::hint::spin_loop();
         } else {
@@ -1033,6 +1041,7 @@ pub struct MtvuHandle {
     in_path1_burst: bool,
     /// `true` while draining an active `PATH2` (`DIRECT`/`DIRECTHL`) burst from `gif_rx`.
     in_path2_burst: bool,
+    producer_spin_iters: u32,
     pub stats: MtvuStats,
 }
 
@@ -1120,6 +1129,21 @@ impl MtvuHandle {
         R: VuMicroRunner,
         F: FnOnce() -> R + Send + 'static,
     {
+        Self::spawn_with_config(make_runner, init, cmd_cap, gif_cap, 64, WORKER_SPIN_ITERS)
+    }
+
+    fn spawn_with_config<R, F>(
+        make_runner: F,
+        init: MtvuInitState,
+        cmd_cap: usize,
+        gif_cap: usize,
+        producer_spin_iters: u32,
+        worker_spin_iters: u32,
+    ) -> std::io::Result<Self>
+    where
+        R: VuMicroRunner,
+        F: FnOnce() -> R + Send + 'static,
+    {
         let wake_worker = Arc::new(ThreadWakeSignal::new_unbound());
         let wake_main = Arc::new(ThreadWakeSignal::new(thread::current()));
 
@@ -1156,7 +1180,15 @@ impl MtvuHandle {
             .name("ps2-mtvu".to_owned())
             .spawn(move || {
                 let runner = make_runner();
-                worker_loop(init, cmd_rx, gif_tx, ack_tx, thread_shared, runner);
+                worker_loop(
+                    init,
+                    cmd_rx,
+                    gif_tx,
+                    ack_tx,
+                    thread_shared,
+                    runner,
+                    worker_spin_iters,
+                );
             })?;
         wake_worker.register_sleeper(join_handle.thread().clone());
 
@@ -1173,6 +1205,7 @@ impl MtvuHandle {
             next_sync_seq: 1,
             in_path1_burst: false,
             in_path2_burst: false,
+            producer_spin_iters,
             stats: MtvuStats::default(),
         })
     }
@@ -1298,7 +1331,7 @@ impl MtvuHandle {
                     if !self.is_worker_alive() {
                         return false;
                     }
-                    if spins < 64 {
+                    if spins < self.producer_spin_iters {
                         spins += 1;
                         core::hint::spin_loop();
                     } else {
@@ -1560,7 +1593,7 @@ impl MtvuHandle {
                 break;
             }
 
-            if spins < 128 {
+            if spins < self.producer_spin_iters.saturating_mul(2) {
                 spins += 1;
                 core::hint::spin_loop();
             } else {
@@ -2458,5 +2491,113 @@ mod tests {
         assert_eq!(st4.syncs_skipped_idle, 32);
 
         let _ = bus.detach_mtvu();
+    }
+
+    #[test]
+    fn mtvu_zero_spin_tight_ring_forces_bidirectional_os_parks() {
+        // Real-thread `spin_iters = 0` stress test on tight 2-slot & 4-slot rings forcing genuine
+        // OS `std::thread::park()` contention in BOTH directions (`wake_worker`: Thread 2 idle or
+        // `MtvuGifRing` full; `wake_main`: Thread 1 `MtvuCmdRing` full backpressure or sync ack),
+        // asserting `park_count > 100` in both directions and exact GIF write parity.
+        for cap in [2usize, 4usize] {
+            let init = MtvuInitState {
+                vif1: VifUnit::new(crate::vif::VifKind::Vif1),
+                vu1: VuState::new(),
+                vu1_code_mem: Box::new([0u8; VU1_DATA_MEM_SIZE]),
+                vu1_data_mem: Box::new([0u8; VU1_DATA_MEM_SIZE]),
+                vu1_code_epoch: 0,
+            };
+            let mut handle =
+                MtvuHandle::spawn_with_config(|| VuInterpreterRunner, init, cap, cap, 0, 0)
+                    .expect("spawn zero-spin tight-ring mtvu");
+            let wake_worker = Arc::clone(&handle.shared.wake_worker);
+            let wake_main = Arc::clone(&handle.shared.wake_main);
+            let mut gif = GifUnit::new();
+            let mut gs = crate::bus::gs_stub::GsPrivilegedStub::new();
+            let mut intc = crate::bus::EeIntc::new();
+
+            let mut pump = |m: &mut MtvuHandle| {
+                for _ in 0..256 {
+                    let (_pushed, blocked) = m.drain_gif_events_into(&mut gif);
+                    let out = gif.step_with_vu1_mem(None, &mut gs, &mut intc);
+                    if !blocked && !out.progressed {
+                        break;
+                    }
+                }
+            };
+
+            // Upload a short 24-iteration VU1 loop followed by `XGKICK vi00` (QWC 0, 2 A+D writes):
+            // - During the 24-iteration loop, `gif_rx` stays empty while Thread 1 fills `cmd_tx`
+            //   (cap 2 / 4), forcing real OS backpressure parks on `wake_main`.
+            // - Then `XGKICK` emits 5 `MtvuGifEvent`s into `gif_tx` (cap 2 / 4), forcing real OS
+            //   backpressure parks on `wake_worker`, alongside idle pauses draining `cmd_rx`.
+            let prog: [(u32, u32); 6] = [
+                (vu_iaddiu(1, 0, 24), VU_UPPER_NOP),
+                (vu_isubiu(1, 1, 1), VU_UPPER_NOP),
+                (vu_ibne(1, 0, -2), VU_UPPER_NOP),
+                (VU_LOWER_NOP, VU_UPPER_NOP),
+                (vu_xgkick(0), VU_UPPER_NOP_E),
+                (VU_LOWER_NOP, VU_UPPER_NOP),
+            ];
+            for (i, &(lo, hi)) in prog.iter().enumerate() {
+                handle.push_vu1_mem_write(
+                    (i as u16) * 8,
+                    8,
+                    Reg128::from_u64_pair(u64::from(lo) | (u64::from(hi) << 32), 0),
+                    &mut pump,
+                );
+            }
+            handle.push_vu1_mem_write(0x4000, 16, make_giftag_ad(2, true), &mut pump);
+            handle.push_vu1_mem_write(0x4010, 16, ad_reg(gs_reg::FOGCOL, 0x0011_2233), &mut pump);
+
+            let mut expected_kicks = 0u64;
+            for round in 0..400u64 {
+                handle.push_vu1_mem_write(
+                    0x4020,
+                    16,
+                    ad_reg(gs_reg::FOGCOL, 0x0020_0000 | round),
+                    &mut pump,
+                );
+                handle.push_start_vu1_cmsar1(0, &mut pump);
+                expected_kicks += 1;
+                // Overfill `cmd_tx` immediately behind the running VU1 loop so Thread 1 parks on
+                // `wake_main` (`free_slots() == 0 && gif_rx.is_empty()`).
+                for _ in 0..(cap * 4) {
+                    handle.push_vif1_word(0, &mut pump);
+                }
+                if round % 2 == 0 {
+                    thread::yield_now();
+                    if wake_worker.park_count() < 150 && round % 4 == 0 {
+                        thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                }
+            }
+
+            let mut final_kicks = 0u64;
+            handle.sync_and_apply(MtvuSyncReason::Explicit, &mut pump, |snap| {
+                final_kicks = snap.xgkicks_sent;
+            });
+            while gif.step_with_vu1_mem(None, &mut gs, &mut intc).progressed {}
+            drop(handle);
+
+            assert_eq!(final_kicks, expected_kicks);
+            assert_eq!(gs.internal_write_count, expected_kicks * 2);
+
+            let worker_parks = wake_worker.park_count();
+            let worker_unparks = wake_worker.unpark_count();
+            let main_parks = wake_main.park_count();
+            let main_unparks = wake_main.unpark_count();
+            eprintln!(
+                "[MTVU spin=0 cap={cap}] worker(wake_worker): parks={worker_parks} unparks={worker_unparks} | main(wake_main): parks={main_parks} unparks={main_unparks}"
+            );
+            assert!(
+                worker_parks > 100,
+                "MTVU cap={cap} must exercise >100 real worker OS parks (got {worker_parks})"
+            );
+            assert!(
+                main_parks > 100,
+                "MTVU cap={cap} must exercise >100 real main/producer backpressure OS parks (got {main_parks})"
+            );
+        }
     }
 }

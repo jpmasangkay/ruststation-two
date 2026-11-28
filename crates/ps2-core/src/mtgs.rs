@@ -212,6 +212,7 @@ pub struct MtgsHandle {
     ack_wake: Arc<ThreadWakeSignal>,
     recycled_reply: Option<Box<MtgsReadbackReply>>,
     profile_timing: bool,
+    producer_spin_iters: u32,
     pub stats: MtgsStats,
     worker: Option<JoinHandle<()>>,
 }
@@ -249,6 +250,15 @@ impl MtgsHandle {
     }
 
     fn spawn_with_capacity(backend: GsBackend, cmd_cap: usize) -> std::io::Result<Self> {
+        Self::spawn_with_config(backend, cmd_cap, 64, WORKER_SPIN_ITERS)
+    }
+
+    fn spawn_with_config(
+        backend: GsBackend,
+        cmd_cap: usize,
+        producer_spin_iters: u32,
+        worker_spin_iters: u32,
+    ) -> std::io::Result<Self> {
         let is_vulkan = backend.kind() == GsBackendKind::Vulkan;
         let cmd_wake = Arc::new(ThreadWakeSignal::new_unbound());
         let ack_wake = Arc::new(ThreadWakeSignal::new(thread::current()));
@@ -283,6 +293,7 @@ impl MtgsHandle {
                     w_disconnected,
                     w_cmd_wake,
                     w_ack_wake,
+                    worker_spin_iters,
                 );
             })?;
         cmd_wake.register_sleeper(worker.thread().clone());
@@ -299,6 +310,7 @@ impl MtgsHandle {
             ack_wake,
             recycled_reply: Some(Box::new(MtgsReadbackReply::default())),
             profile_timing: false,
+            producer_spin_iters,
             stats: MtgsStats {
                 backend_kind_is_vulkan: is_vulkan,
                 ..MtgsStats::default()
@@ -627,7 +639,7 @@ impl MtgsHandle {
                         return;
                     }
                     self.cmd_wake.wake_if_parked();
-                    if spins < 64 {
+                    if spins < self.producer_spin_iters {
                         spins += 1;
                         core::hint::spin_loop();
                     } else {
@@ -655,7 +667,7 @@ impl MtgsHandle {
             if self.disconnected.load(Ordering::Acquire) || self.ack_rx.is_disconnected() {
                 return self.ack_rx.try_pop();
             }
-            if spins < WORKER_SPIN_ITERS {
+            if spins < self.producer_spin_iters.saturating_mul(4) {
                 spins += 1;
                 core::hint::spin_loop();
             } else {
@@ -708,6 +720,7 @@ fn push_ack_blocking(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mtgs_worker_loop(
     mut backend: GsBackend,
     mut cmd_rx: SpscConsumer<MtgsCmd>,
@@ -716,6 +729,7 @@ fn mtgs_worker_loop(
     disconnected: Arc<AtomicBool>,
     cmd_wake: Arc<ThreadWakeSignal>,
     ack_wake: Arc<ThreadWakeSignal>,
+    worker_spin_iters: u32,
 ) {
     let _guard = DisconnectGuard {
         disconnected,
@@ -729,7 +743,7 @@ fn mtgs_worker_loop(
                 backend.flush();
                 return;
             }
-            if idle_spins < WORKER_SPIN_ITERS {
+            if idle_spins < worker_spin_iters {
                 idle_spins += 1;
                 core::hint::spin_loop();
             } else {
@@ -1010,6 +1024,86 @@ mod tests {
         assert_eq!(stats.reg_writes_sent, expected_writes);
         assert_eq!(stats.priv_writes_sent, expected_priv);
         assert_eq!(sw.internal_reg(gs_reg::FOGCOL), 0x0012_3456);
+    }
+
+    #[test]
+    fn mtgs_zero_spin_tight_ring_forces_bidirectional_os_parks() {
+        // Real-thread `spin_iters = 0` stress test on tight 2-slot & 4-slot rings forcing genuine
+        // OS `std::thread::park()` contention in BOTH directions (Producer->Consumer empty parks
+        // AND Consumer->Producer full-ring backpressure parks), asserting `park_count > 100` each.
+        for cap in [2usize, 4usize] {
+            let mut mtgs = MtgsHandle::spawn_with_config(GsBackend::new_sw(), cap, 0, 0)
+                .expect("spawn zero-spin sw mtgs");
+            let cmd_wake = Arc::clone(&mtgs.cmd_wake);
+            let ack_wake = Arc::clone(&mtgs.ack_wake);
+
+            let mut expected_writes = 0u64;
+            // Configure a 32x32 SW GS sprite so each flushed batch gives Thread 3 real raster work
+            // (~1,024 pixel writes), reliably outrunning Thread 3 during bursts (forcing producer
+            // `ack_wake` OS backpressure parks) while periodic pauses let Thread 3 drain & park on
+            // `cmd_wake` (forcing consumer OS idle parks).
+            let setup: &[(u8, u64)] = &[
+                (gs_reg::PRMODECONT, 1),
+                (gs_reg::FRAME_1, 0x0000_0000_0001_0000),
+                (gs_reg::SCISSOR_1, 0x003F_0000_003F_0000),
+                (gs_reg::XYOFFSET_1, 0),
+                (gs_reg::TEST_1, 0),
+                (gs_reg::PRIM, 6),
+                (gs_reg::RGBAQ, 0x3F80_0000_80CC_BBAA),
+            ];
+            for &(reg, val) in setup {
+                mtgs.push_internal_reg(reg, val);
+                expected_writes += 1;
+            }
+            for round in 0..400u64 {
+                // Burst `cap * 4` full 64-write batches (each drawing a 32x32 sprite) to force
+                // repeated full-ring producer backpressure OS parks on `ack_wake`.
+                let burst = (cap as u64) * 4;
+                for b in 0..burst {
+                    let val = (round << 16) | b;
+                    mtgs.push_internal_reg(gs_reg::XYZ2, 0x0000_0000);
+                    mtgs.push_internal_reg(gs_reg::XYZ2, 0x0200_0200);
+                    expected_writes += 2;
+                    for lane in 2..MTGS_BATCH_CAP {
+                        mtgs.push_internal_reg(gs_reg::NOP, val.wrapping_add(lane as u64));
+                        expected_writes += 1;
+                    }
+                }
+                // Let Thread 3 drain and enter OS `park()` on `cmd_wake` between bursts.
+                if round % 2 == 0 {
+                    thread::yield_now();
+                    if cmd_wake.park_count() < 200 {
+                        thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                }
+            }
+            mtgs.push_internal_reg(gs_reg::FOGCOL, 0x00AB_CDEF);
+            expected_writes += 1;
+            let (backend, stats) = mtgs.detach();
+            let sw = backend.expect("detached sw").into_sw().expect("sw");
+            assert_eq!(stats.reg_writes_sent, expected_writes);
+            assert_eq!(sw.internal_reg(gs_reg::FOGCOL), 0x00AB_CDEF);
+            assert_eq!(
+                sw.vram.read_pixel_raw(PixelFormat::Psmct32, 0, 1, 10, 10),
+                0x80CC_BBAA
+            );
+
+            let consumer_parks = cmd_wake.park_count();
+            let consumer_unparks = cmd_wake.unpark_count();
+            let producer_parks = ack_wake.park_count();
+            let producer_unparks = ack_wake.unpark_count();
+            eprintln!(
+                "[MTGS spin=0 cap={cap}] consumer(cmd_wake): parks={consumer_parks} unparks={consumer_unparks} | producer(ack_wake): parks={producer_parks} unparks={producer_unparks}"
+            );
+            assert!(
+                consumer_parks > 100,
+                "MTGS cap={cap} must exercise >100 real consumer OS parks (got {consumer_parks})"
+            );
+            assert!(
+                producer_parks > 100,
+                "MTGS cap={cap} must exercise >100 real producer backpressure OS parks (got {producer_parks})"
+            );
+        }
     }
 
     #[cfg(feature = "vulkan")]
