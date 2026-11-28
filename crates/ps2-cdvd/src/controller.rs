@@ -9,11 +9,340 @@
 //!   FIFO (correcting `ps2tek` L3348 typo), `0x40..=0x43` 15-byte + checksum config blocks, and
 //!   key/decryption registers `0x20..=0x3A`.
 
-use crate::bios::{BiosCompanions, BiosInfo};
+use std::fmt;
+
+use crate::bios::{BiosCompanions, BiosInfo, BiosRegion};
 use crate::disc::{DiscImage, DiscType, DVD_FRAMED_SECTOR_SIZE, USER_SECTOR_SIZE};
 use crate::nvm::NvmState;
 use crate::rtc::{FixedRtcClock, RtcClock, RtcTime};
 use crate::CdvdError;
+
+/// Maximum events retained by an opt-in [`CdvdTraceLog`] (`4,096` entries).
+pub const MAX_CDVD_TRACE_ENTRIES: usize = 4_096;
+
+/// Kind of IOP DMA Channel 3 (`CDVD`) event recorded in [`CdvdTraceLog`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CdvdDma3TraceKind {
+    /// Channel 3 `CHCR.24` armed by IOP (`cdvdman_setdma3` / `intrh_dma_3`).
+    Arm,
+    /// Staged sector/ToC payload transferred into IOP RAM.
+    Transfer,
+    /// Channel 3 disarmed without transfer (`NoDisc` / `IPI` / `BREAK` / invalid mode).
+    Abort,
+}
+
+/// Chronological event recorded by an opt-in [`CdvdTraceLog`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CdvdTraceEvent {
+    NcmdStart {
+        ee_cycle: u64,
+        cmd: u8,
+        params: [u8; CDVD_FIFO_CAPACITY],
+        params_len: u8,
+        drive_status: u8,
+        disc_type: u8,
+    },
+    NcmdComplete {
+        ee_cycle: u64,
+        cmd: u8,
+        error: u8,
+        i_stat: u8,
+        drive_status: u8,
+        staged_bytes: usize,
+    },
+    Scmd {
+        ee_cycle: u64,
+        cmd: u8,
+        params: [u8; CDVD_FIFO_CAPACITY],
+        params_len: u8,
+        result: [u8; CDVD_FIFO_CAPACITY],
+        result_len: u8,
+    },
+    RegWrite {
+        ee_cycle: u64,
+        offset: u8,
+        val: u8,
+    },
+    StatusTransition {
+        ee_cycle: u64,
+        offset: u8,
+        old_val: Option<u8>,
+        new_val: u8,
+    },
+    Dma3 {
+        ee_cycle: u64,
+        kind: CdvdDma3TraceKind,
+        madr: u32,
+        bcr: u32,
+        chcr: u32,
+        words: u32,
+        staged_rem: usize,
+        irq3: bool,
+    },
+}
+
+fn ncmd_name(cmd: u8) -> &'static str {
+    match cmd {
+        0x00 => "NOP",
+        0x01 => "NOPsync",
+        0x02 => "Standby",
+        0x03 => "Stop",
+        0x04 => "Pause",
+        0x05 => "Seek",
+        0x06 => "ReadCd",
+        0x08 => "ReadDvd",
+        0x09 => "GetToc",
+        0x0C => "ReadKey",
+        _ => "Unknown",
+    }
+}
+
+fn scmd_name(cmd: u8, sub: Option<u8>) -> &'static str {
+    match (cmd, sub) {
+        (0x03, Some(0x00)) => "MechaconVersion",
+        (0x03, Some(0x44)) => "WriteConsoleID",
+        (0x03, Some(0x45)) => "ReadConsoleID",
+        (0x03, Some(0xFD)) => "RenewalDate",
+        (0x03, _) => "SubCmd03",
+        (0x05, _) => "UpdateStickyFlags",
+        (0x06, _) => "TrayReq",
+        (0x08, _) => "ReadRTC",
+        (0x09, _) => "WriteRTC",
+        (0x0A, _) => "ReadNVM",
+        (0x0B, _) => "WriteNVM",
+        (0x0C, _) => "SetHDMode",
+        (0x12, _) => "ReadILinkID",
+        (0x13, _) => "WriteILinkID",
+        (0x15, _) => "ForbidDVD",
+        (0x17, _) => "ReadModelName",
+        (0x18, _) => "WriteModelName",
+        (0x19, _) => "ForbidRead",
+        (0x1A, _) => "BootCertify",
+        (0x1B, _) => "CancelPOffRdy",
+        (0x1E, _) => "ReadRemote",
+        (0x21, _) => "WriteWakeUpTime",
+        (0x22, _) => "ReadWakeUpTime",
+        (0x24, _) => "RcBypassCtl",
+        (0x36, _) => "ReadRegionParams",
+        (0x3B, _) => "TrayReqDragon",
+        (0x40, _) => "OpenConfig",
+        (0x41, _) => "ReadConfig",
+        (0x42, _) => "WriteConfig",
+        (0x43, _) => "CloseConfig",
+        _ => "Unknown",
+    }
+}
+
+fn fmt_hex_bytes(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
+    f.write_str("[")?;
+    for (idx, b) in bytes.iter().enumerate() {
+        if idx > 0 {
+            f.write_str(" ")?;
+        }
+        write!(f, "{b:02X}")?;
+    }
+    f.write_str("]")
+}
+
+impl fmt::Display for CdvdTraceEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::NcmdStart {
+                ee_cycle,
+                cmd,
+                params,
+                params_len,
+                drive_status,
+                disc_type,
+            } => {
+                let n = usize::from(params_len).min(CDVD_FIFO_CAPACITY);
+                let name = ncmd_name(cmd);
+                write!(f, "[{ee_cycle:>12}] NCMD 0x{cmd:02X} ({name}) ")?;
+                match cmd {
+                    0x05 if n >= 4 => {
+                        let lsn = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+                        write!(f, "lsn={lsn}")?;
+                    }
+                    0x06 if n >= 11 => {
+                        let lsn = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+                        let cnt = u32::from_le_bytes([params[4], params[5], params[6], params[7]]);
+                        write!(f, "lsn={lsn} cnt={cnt} mode={}", params[10])?;
+                    }
+                    0x08 if n >= 8 => {
+                        let lsn = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+                        let cnt = u32::from_le_bytes([params[4], params[5], params[6], params[7]]);
+                        write!(f, "lsn={lsn} cnt={cnt}")?;
+                    }
+                    _ => {
+                        write!(f, "in=")?;
+                        fmt_hex_bytes(f, &params[..n])?;
+                    }
+                }
+                write!(f, " | stat=0x{drive_status:02X} type=0x{disc_type:02X}")
+            }
+            Self::NcmdComplete {
+                ee_cycle,
+                cmd,
+                error,
+                i_stat,
+                drive_status,
+                staged_bytes,
+            } => write!(
+                f,
+                "[{ee_cycle:>12}] NCMD_DONE 0x{cmd:02X} ({}) err=0x{error:02X} istat=0x{i_stat:02X} stat=0x{drive_status:02X} staged={staged_bytes}B",
+                ncmd_name(cmd)
+            ),
+            Self::Scmd {
+                ee_cycle,
+                cmd,
+                params,
+                params_len,
+                result,
+                result_len,
+            } => {
+                let pn = usize::from(params_len).min(CDVD_FIFO_CAPACITY);
+                let rn = usize::from(result_len).min(CDVD_FIFO_CAPACITY);
+                let sub = if pn > 0 { Some(params[0]) } else { None };
+                write!(
+                    f,
+                    "[{ee_cycle:>12}] SCMD 0x{cmd:02X} ({}) in=",
+                    scmd_name(cmd, sub)
+                )?;
+                fmt_hex_bytes(f, &params[..pn])?;
+                f.write_str(" -> out=")?;
+                fmt_hex_bytes(f, &result[..rn])
+            }
+            Self::RegWrite {
+                ee_cycle,
+                offset,
+                val,
+            } => {
+                let reg = match offset {
+                    0x06 => "HOWTO",
+                    0x07 => "BREAK",
+                    0x08 => "I_STAT_W1C",
+                    0x38 => "KEYSTATE",
+                    0x39 => "KEYXOR",
+                    0x3A => "DEC",
+                    _ => "REG",
+                };
+                write!(f, "[{ee_cycle:>12}] REG_W 0x{offset:02X} ({reg}) = 0x{val:02X}")
+            }
+            Self::StatusTransition {
+                ee_cycle,
+                offset,
+                old_val,
+                new_val,
+            } => {
+                let reg = match offset {
+                    0x0A => "DRIVE_STATUS",
+                    0x0B => "STICKY_STATUS",
+                    0x0F => "DISC_TYPE",
+                    0x38 => "KEYSTATE",
+                    _ => "STAT",
+                };
+                match old_val {
+                    Some(prev) => write!(
+                        f,
+                        "[{ee_cycle:>12}] STAT_R 0x{offset:02X} ({reg}): 0x{prev:02X} -> 0x{new_val:02X}"
+                    ),
+                    None => write!(
+                        f,
+                        "[{ee_cycle:>12}] STAT_R 0x{offset:02X} ({reg}): init=0x{new_val:02X}"
+                    ),
+                }
+            }
+            Self::Dma3 {
+                ee_cycle,
+                kind,
+                madr,
+                bcr,
+                chcr,
+                words,
+                staged_rem,
+                irq3,
+            } => {
+                let tag = match kind {
+                    CdvdDma3TraceKind::Arm => "ARM",
+                    CdvdDma3TraceKind::Transfer => "XFER",
+                    CdvdDma3TraceKind::Abort => "ABORT",
+                };
+                write!(
+                    f,
+                    "[{ee_cycle:>12}] DMA3_{tag} madr=0x{madr:08X} bcr=0x{bcr:08X} chcr=0x{chcr:08X} words={words} ({}B) rem={staged_rem}B irq3={irq3}",
+                    u64::from(words) * 4
+                )
+            }
+        }
+    }
+}
+
+/// Bounded chronological trace log for CDVD MMIO & IOP DMA Ch 3 activity (opt-in only).
+#[derive(Clone, Debug, Default)]
+pub struct CdvdTraceLog {
+    events: Vec<CdvdTraceEvent>,
+    dropped: u64,
+    current_ee_cycle: u64,
+    last_polled: [(u8, Option<u8>); 4],
+}
+
+impl CdvdTraceLog {
+    /// Construct a new empty bounded trace log.
+    pub fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            dropped: 0,
+            current_ee_cycle: 0,
+            last_polled: [(0x0A, None), (0x0B, None), (0x0F, None), (0x38, None)],
+        }
+    }
+
+    /// Update the EE cycle clock stamped onto subsequent trace entries.
+    #[inline]
+    pub fn set_ee_cycle(&mut self, ee_cycle: u64) {
+        self.current_ee_cycle = ee_cycle;
+    }
+
+    /// Push one trace event, enforcing [`MAX_CDVD_TRACE_ENTRIES`].
+    pub fn push(&mut self, event: CdvdTraceEvent) {
+        if self.events.len() < MAX_CDVD_TRACE_ENTRIES {
+            self.events.push(event);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    fn record_polled_status(&mut self, offset: u8, val: u8) {
+        for (slot_off, prev) in &mut self.last_polled {
+            if *slot_off == offset {
+                if *prev != Some(val) {
+                    let old_val = *prev;
+                    *prev = Some(val);
+                    let ee_cycle = self.current_ee_cycle;
+                    self.push(CdvdTraceEvent::StatusTransition {
+                        ee_cycle,
+                        offset,
+                        old_val,
+                        new_val: val,
+                    });
+                }
+                return;
+            }
+        }
+    }
+
+    /// Captured events in chronological order (at most [`MAX_CDVD_TRACE_ENTRIES`]).
+    #[inline]
+    pub fn events(&self) -> &[CdvdTraceEvent] {
+        &self.events
+    }
+
+    /// Number of events dropped after reaching [`MAX_CDVD_TRACE_ENTRIES`].
+    #[inline]
+    pub const fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
 
 /// Capacity of the N-command parameter, S-command parameter, and S-command result FIFOs.
 pub const CDVD_FIFO_CAPACITY: usize = 16;
@@ -199,6 +528,8 @@ pub struct CdvdController {
     rtc: Box<dyn RtcClock>,
     /// Optional mounted disc image.
     disc: Option<Box<dyn DiscImage>>,
+    /// Opt-in boxed trace log (`None` by default -> zero struct bloat & zero allocations).
+    trace: Option<Box<CdvdTraceLog>>,
 }
 
 impl Default for CdvdController {
@@ -241,6 +572,62 @@ impl CdvdController {
             nvm: NvmState::new_default(),
             rtc: Box::new(FixedRtcClock::default()),
             disc: None,
+            trace: None,
+        }
+    }
+
+    /// Enable the opt-in bounded CDVD + IOP DMA Ch 3 trace log (`--trace-cdvd`).
+    pub fn enable_trace(&mut self) {
+        if self.trace.is_none() {
+            self.trace = Some(Box::new(CdvdTraceLog::new()));
+        }
+    }
+
+    /// Disable and drop the opt-in trace log.
+    pub fn disable_trace(&mut self) {
+        self.trace = None;
+    }
+
+    /// Access the opt-in trace log, if enabled.
+    #[inline]
+    pub fn trace_log(&self) -> Option<&CdvdTraceLog> {
+        self.trace.as_deref()
+    }
+
+    /// Update the EE cycle timestamp used for subsequent trace entries (no-op when disabled).
+    #[inline]
+    pub fn set_trace_cycle(&mut self, ee_cycle: u64) {
+        if let Some(ref mut log) = self.trace {
+            log.set_ee_cycle(ee_cycle);
+        }
+    }
+
+    /// Record an IOP DMA Channel 3 (`0x1F80_10B0..=0x1F80_10BC`) event when tracing is enabled.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn record_dma3_event(
+        &mut self,
+        ee_cycle: u64,
+        kind: CdvdDma3TraceKind,
+        madr: u32,
+        bcr: u32,
+        chcr: u32,
+        words: u32,
+        staged_rem: usize,
+        irq3: bool,
+    ) {
+        if let Some(ref mut log) = self.trace {
+            log.set_ee_cycle(ee_cycle);
+            log.push(CdvdTraceEvent::Dma3 {
+                ee_cycle,
+                kind,
+                madr,
+                bcr,
+                chcr,
+                words,
+                staged_rem,
+                irq3,
+            });
         }
     }
 
@@ -366,16 +753,16 @@ impl CdvdController {
 
     /// Read a byte from CDVD I/O port `0x1F40_2000 + offset`.
     pub fn read_reg(&mut self, offset: u8) -> Result<u8, CdvdError> {
-        match offset {
-            0x04 => Ok(self.n_cmd),
-            0x05 => Ok(self.n_status),
-            0x06 => Ok(self.error),
-            0x07 => Ok(0),
-            0x08 => Ok(self.i_stat & cdvd_istat::VALID_MASK),
-            0x0A => Ok(self.drive_status),
-            0x0B => Ok(self.sticky_status),
-            0x0F => Ok(self.disc_type.as_u8()),
-            0x16 => Ok(self.s_cmd),
+        let val = match offset {
+            0x04 => self.n_cmd,
+            0x05 => self.n_status,
+            0x06 => self.error,
+            0x07 => 0,
+            0x08 => self.i_stat & cdvd_istat::VALID_MASK,
+            0x0A => self.drive_status,
+            0x0B => self.sticky_status,
+            0x0F => self.disc_type.as_u8(),
+            0x16 => self.s_cmd,
             0x17 => {
                 // Bit 7 = Busy (0: S-cmds complete synchronously),
                 // Bit 6 = RFIFO empty (1 if no unread result bytes remain),
@@ -385,29 +772,37 @@ impl CdvdController {
                     status |= s_status::RFIFO_EMPTY;
                 }
                 debug_assert!((status & s_status::BUSY) == 0);
-                Ok(status)
+                status
             }
             0x18 => {
                 if self.s_result_head < self.s_result_len {
                     let b = self.s_result_fifo[usize::from(self.s_result_head)];
                     self.s_result_head += 1;
-                    Ok(b)
+                    b
                 } else {
-                    Ok(0)
+                    0
                 }
             }
-            0x20..=0x24 => Ok(self.key_bytes[usize::from(offset - 0x20)]),
-            0x28..=0x2C => Ok(self.key_bytes[5 + usize::from(offset - 0x28)]),
-            0x30..=0x34 => Ok(self.key_bytes[10 + usize::from(offset - 0x30)]),
-            0x38 => Ok(self.key_state),
-            0x39 => Ok(self.key_xor),
-            0x3A => Ok(self.dec_ctrl),
-            _ => Err(CdvdError::UnimplementedRegister {
-                offset,
-                is_write: false,
-                value: 0,
-            }),
+            0x20..=0x24 => self.key_bytes[usize::from(offset - 0x20)],
+            0x28..=0x2C => self.key_bytes[5 + usize::from(offset - 0x28)],
+            0x30..=0x34 => self.key_bytes[10 + usize::from(offset - 0x30)],
+            0x38 => self.key_state,
+            0x39 => self.key_xor,
+            0x3A => self.dec_ctrl,
+            _ => {
+                return Err(CdvdError::UnimplementedRegister {
+                    offset,
+                    is_write: false,
+                    value: 0,
+                });
+            }
+        };
+        if let Some(ref mut log) = self.trace {
+            if matches!(offset, 0x0A | 0x0B | 0x0F | 0x38) {
+                log.record_polled_status(offset, val);
+            }
         }
+        Ok(val)
     }
 
     /// Write a byte to CDVD I/O port `0x1F40_2000 + offset`.
@@ -428,6 +823,14 @@ impl CdvdController {
             }
             0x06 => {
                 self.howto = val;
+                if let Some(ref mut log) = self.trace {
+                    let ee_cycle = log.current_ee_cycle;
+                    log.push(CdvdTraceEvent::RegWrite {
+                        ee_cycle,
+                        offset,
+                        val,
+                    });
+                }
                 if self.pending_ncmd.is_none() {
                     // `cdvdman_setdma3` (`cdvdman.c` L5640, `FETCHED`) writes `HOWTO` right before
                     // pre-arming Ch 3 for a new N-command; drop any unconsumed bytes from an older read.
@@ -436,6 +839,14 @@ impl CdvdController {
             }
             0x07 => {
                 // BREAK (`ps2tek` L3186, `ps2sdk` `iop_regs.h` L35): aborts active N-cmd and raises IRQ.
+                if let Some(ref mut log) = self.trace {
+                    let ee_cycle = log.current_ee_cycle;
+                    log.push(CdvdTraceEvent::RegWrite {
+                        ee_cycle,
+                        offset,
+                        val,
+                    });
+                }
                 self.pending_ncmd = None;
                 self.n_param_len = 0;
                 self.clear_staged_sectors();
@@ -452,6 +863,14 @@ impl CdvdController {
             }
             0x08 => {
                 // W1C acknowledge (`ps2tek` L3191).
+                if let Some(ref mut log) = self.trace {
+                    let ee_cycle = log.current_ee_cycle;
+                    log.push(CdvdTraceEvent::RegWrite {
+                        ee_cycle,
+                        offset,
+                        val,
+                    });
+                }
                 self.i_stat &= !(val & cdvd_istat::VALID_MASK);
             }
             0x16 => {
@@ -466,9 +885,39 @@ impl CdvdController {
                     tracing::warn!("CDVD S-command param FIFO overflow (16-byte cap)");
                 }
             }
-            0x38 => self.key_state = val,
-            0x39 => self.key_xor = val,
-            0x3A => self.dec_ctrl = val,
+            0x38 => {
+                self.key_state = val;
+                if let Some(ref mut log) = self.trace {
+                    let ee_cycle = log.current_ee_cycle;
+                    log.push(CdvdTraceEvent::RegWrite {
+                        ee_cycle,
+                        offset,
+                        val,
+                    });
+                }
+            }
+            0x39 => {
+                self.key_xor = val;
+                if let Some(ref mut log) = self.trace {
+                    let ee_cycle = log.current_ee_cycle;
+                    log.push(CdvdTraceEvent::RegWrite {
+                        ee_cycle,
+                        offset,
+                        val,
+                    });
+                }
+            }
+            0x3A => {
+                self.dec_ctrl = val;
+                if let Some(ref mut log) = self.trace {
+                    let ee_cycle = log.current_ee_cycle;
+                    log.push(CdvdTraceEvent::RegWrite {
+                        ee_cycle,
+                        offset,
+                        val,
+                    });
+                }
+            }
             _ => {
                 return Err(CdvdError::UnimplementedRegister {
                     offset,
@@ -538,6 +987,17 @@ impl CdvdController {
         };
 
         self.pending_ncmd = Some(pending);
+        if let Some(ref mut log) = self.trace {
+            let ee_cycle = log.current_ee_cycle;
+            log.push(CdvdTraceEvent::NcmdStart {
+                ee_cycle,
+                cmd,
+                params,
+                params_len: params_len as u8,
+                drive_status: self.drive_status,
+                disc_type: self.disc_type.as_u8(),
+            });
+        }
         debug_assert!(self.pending_ncmd.is_some());
         debug_assert!((self.n_status & n_status::BUSY) != 0);
         delay
@@ -551,6 +1011,7 @@ impl CdvdController {
             return false;
         };
 
+        let cmd_opcode = self.n_cmd;
         let mut is_data_read = false;
         match cmd {
             PendingNcmd::Nop => {}
@@ -587,21 +1048,18 @@ impl CdvdController {
             PendingNcmd::GetToc => {
                 self.clear_staged_sectors();
                 if let Some(ref disc) = self.disc {
+                    let sector_count = disc.sector_count();
+                    let layer1 = disc.layer1_start_lsn();
                     let toc_len = if self.disc_type.is_dvd() {
                         DVD_FRAMED_SECTOR_SIZE
                     } else {
                         CD_TOC_BYTES
                     };
                     self.sector_buffer.resize(toc_len, 0);
-                    // Populate DVD dual-layer PTP descriptor when present (`ps2sdk` `cdvdman.c` L4361, L4384, `FETCHED`).
                     if self.disc_type.is_dvd() {
-                        if let Some(l1_lsn) = disc.layer1_start_lsn() {
-                            let encoded = l1_lsn.saturating_add(0x3_0000).saturating_sub(1);
-                            self.sector_buffer[14] = 0x20;
-                            self.sector_buffer[21] = ((encoded >> 16) & 0xFF) as u8;
-                            self.sector_buffer[22] = ((encoded >> 8) & 0xFF) as u8;
-                            self.sector_buffer[23] = (encoded & 0xFF) as u8;
-                        }
+                        populate_dvd_toc(&mut self.sector_buffer, sector_count, layer1);
+                    } else {
+                        populate_cd_toc(&mut self.sector_buffer, sector_count);
                     }
                     self.set_drive_status(drive_stat::PAUSE);
                     is_data_read = true;
@@ -611,10 +1069,20 @@ impl CdvdController {
                 }
             }
             PendingNcmd::ReadKey => {
-                // MagicGate disc-key authentication stub (satisfies clean-room boot checks).
-                self.key_bytes.fill(0);
-                self.key_state = 0x05;
-                self.key_xor = 0;
+                // Clean-room PS2 disc key registers (`0x20..=0x24`, `0x30..=0x34`, `0x38 = 0x05`):
+                // exact inverse of `ps2sdk` `cdvdman.c` L8361–8365 (`FETCHED`) using a region-matched
+                // 4-letter PS2 product prefix + serial `00001`, plus `key[14] |= 0x04` (`H-CDVD-07`).
+                if self.disc.is_some() {
+                    let prefix = default_region_serial_prefix(self.nvm.bios_region);
+                    self.key_bytes = encode_disc_readkey_bytes(prefix, 1);
+                    self.key_state = 0x05;
+                    self.key_xor = 0;
+                } else {
+                    self.key_bytes.fill(0);
+                    self.key_state = 0x00;
+                    self.key_xor = 0;
+                    self.error = 0x12; // SCECdErNODISC
+                }
             }
             PendingNcmd::Unknown(_) => {
                 self.error = 0x10; // SCECdErCMD
@@ -625,6 +1093,23 @@ impl CdvdController {
         self.i_stat |= cdvd_istat::NCMD_COMPLETE;
         if is_data_read && self.error == 0 {
             self.i_stat |= cdvd_istat::DATA_READY;
+        }
+        if self.trace.is_some() {
+            let staged_bytes = self.staged_remaining();
+            let error = self.error;
+            let i_stat = self.i_stat;
+            let drive_status = self.drive_status;
+            if let Some(ref mut log) = self.trace {
+                let ee_cycle = log.current_ee_cycle;
+                log.push(CdvdTraceEvent::NcmdComplete {
+                    ee_cycle,
+                    cmd: cmd_opcode,
+                    error,
+                    i_stat,
+                    drive_status,
+                    staged_bytes,
+                });
+            }
         }
         debug_assert!((self.n_status & n_status::BUSY) == 0);
         debug_assert!((self.n_status & n_status::READY) != 0);
@@ -930,6 +1415,11 @@ impl CdvdController {
             0x1B => {
                 self.push_s_result(&[0x00]);
             }
+            // 0x1E ReadRemote (`sceRemote2Read`, Slim/Dragon built-in IR receiver, `H-CDVD-03` `SEARCH-ONLY`):
+            // 0 params -> 5 bytes `[status=0x00, 0x14, key_lo, key_mid, key_hi]` (all-zero = idle).
+            0x1E => {
+                self.push_s_result(&[0x00, 0x14, 0x00, 0x00, 0x00]);
+            }
             // 0x21 WriteWakeUpTime (`cdvdman.c` L7755–7782, `FETCHED`): 8-byte alarm -> [stat]
             0x21 => {
                 if plen >= 8 {
@@ -956,13 +1446,27 @@ impl CdvdController {
                     self.push_s_result(&[0x80]);
                 }
             }
-            // 0x36 ReadRegionParams (`cdvdman.c` L7890, `H-CDVD-03` `GUESS`)
+            // 0x36 ReadRegionParams (`ps2sdk` `cdvdman.c` L7878–7894, `FETCHED`):
+            // 0 params -> 15 bytes: `[status=0x00, region_params[12], extra[2]]`.
             0x36 => {
                 let rp = self.nvm.read_region_params();
                 let mut out = [0u8; 15];
                 out[0] = 0x00;
                 out[1..13].copy_from_slice(&rp);
                 self.push_s_result(&out);
+            }
+            // 0x3B TrayReqDragon (`ps2sdk` `cdvdman.c` L8045–8062, `FETCHED`):
+            // Slim/Dragon Mechacon >= 6.02 tray open/close: `[mode]` -> `[status=0x00]`.
+            0x3B => {
+                let req = if plen > 0 { params[0] } else { 1 };
+                if req == 0 {
+                    self.set_drive_status(drive_stat::SHELL_OPEN);
+                } else if self.disc.is_some() {
+                    self.set_drive_status(drive_stat::PAUSE);
+                } else {
+                    self.set_drive_status(drive_stat::STOP);
+                }
+                self.push_s_result(&[0x00]);
             }
             // 0x40 OpenConfig (`cdvdman.c` L8484–8509, `FETCHED`)
             0x40 => {
@@ -1003,7 +1507,136 @@ impl CdvdController {
                 self.push_s_result(&[0x80]);
             }
         }
+
+        if let Some(ref mut log) = self.trace {
+            let ee_cycle = log.current_ee_cycle;
+            log.push(CdvdTraceEvent::Scmd {
+                ee_cycle,
+                cmd,
+                params,
+                params_len: plen as u8,
+                result: self.s_result_fifo,
+                result_len: self.s_result_len,
+            });
+        }
     }
+}
+
+/// Clean-room 4-letter PS2 disc product prefix matched to `region` for `N-cmd 0x0C` (`ReadKey`,
+/// `H-CDVD-07`) when no retail serial is present on the disc.
+const fn default_region_serial_prefix(region: BiosRegion) -> [u8; 4] {
+    match region {
+        BiosRegion::Japan => *b"SLPS",
+        BiosRegion::America => *b"SLUS",
+        BiosRegion::Europe => *b"SLES",
+        BiosRegion::China => *b"SCPM",
+        BiosRegion::Asia => *b"SCPS",
+        BiosRegion::Tool | BiosRegion::Unknown(_) => *b"SLPS",
+    }
+}
+
+/// Pack a 4-letter 7-bit ASCII prefix (`SLUS`/`SLPS`/`SLES`) and 17-bit serial number into the
+/// 15-byte CDVD key registers (`0x20..=0x24`, `0x28..=0x2C`, `0x30..=0x34`), forming the exact
+/// inverse of `ps2sdk` `cdvdman.c` L8361–8365 (`FETCHED`), with `key[14]` bit 2 (`0x04`) set
+/// (`H-CDVD-07`).
+pub(crate) const fn encode_disc_readkey_bytes(prefix: [u8; 4], serial_num: u32) -> [u8; 15] {
+    let c0 = prefix[0] & 0x7F;
+    let c1 = prefix[1] & 0x7F;
+    let c2 = prefix[2] & 0x7F;
+    let c3 = prefix[3] & 0x7F;
+    let num = serial_num & 0x1_FFFF;
+    let mut key = [0u8; 15];
+    key[0] = ((c3 & 0x01) << 7) | (((num >> 10) & 0x7F) as u8);
+    key[1] = ((c2 & 0x03) << 6) | ((c3 >> 1) & 0x3F);
+    key[2] = ((c1 & 0x07) << 5) | ((c2 >> 2) & 0x1F);
+    key[3] = ((c0 & 0x0F) << 4) | ((c1 >> 3) & 0x0F);
+    key[4] = (((num & 0x1F) as u8) << 3) | ((c0 >> 4) & 0x07);
+    key[14] = ((((num >> 5) & 0x1F) as u8) << 3) | 0x04;
+    key
+}
+
+/// Encode an integer `0..=99` as packed 2-digit BCD (clamped to `99`).
+#[inline]
+const fn to_bcd(val: u32) -> u8 {
+    let clamped = if val > 99 { 99 } else { val };
+    (((clamped / 10) << 4) | (clamped % 10)) as u8
+}
+
+/// Convert a logical sector number (`LSN`) into standard CD-ROM BCD `(minute, second, frame)` with
+/// the `150`-frame (`00:02:00`) Track-1 pregap.
+#[inline]
+pub(crate) const fn lsn_to_bcd_msf(lsn: u32) -> (u8, u8, u8) {
+    let total = lsn.saturating_add(150);
+    let frame = total % 75;
+    let total_secs = total / 75;
+    let sec = total_secs % 60;
+    let min = total_secs / 60;
+    (to_bcd(min), to_bcd(sec), to_bcd(frame))
+}
+
+/// Populate a clean-room 2064-byte DVD `GetToc` (`N-cmd 0x09`) payload combining the 12-byte
+/// Control Data Zone sector header (`PSN 0x02F200`) with ECMA-267 §29.1 Physical Format
+/// Information (`toc[14]` layer/path and `toc[21..=23]` end PSN verified against `ps2sdk`
+/// `cdvdman.c` L4361 & L4384, `FETCHED`).
+fn populate_dvd_toc(buf: &mut [u8], sector_count: u32, layer1_start_lsn: Option<u32>) {
+    debug_assert!(buf.len() >= DVD_FRAMED_SECTOR_SIZE);
+    // 12-byte framed DVD Control Data sector header (Lead-in Control Data Zone start PSN 0x02F200).
+    buf[0] = 0x24;
+    buf[1] = 0x02;
+    buf[2] = 0xF2;
+    buf[3] = 0x00;
+
+    // ECMA-267 §29.1 Physical Format Information at offset +12:
+    buf[12] = 0x01; // Book type 0 (DVD-ROM), Part version 1
+    buf[13] = 0x02; // 120mm disc, 10.08 Mbps max transfer rate
+    buf[14] = if layer1_start_lsn.is_some() {
+        0x21 // 2 layers (0x20), PTP (0x00), embossed data (0x01)
+    } else {
+        0x01 // 1 layer (0x00), PTP (0x00), embossed data (0x01)
+    };
+    buf[15] = 0x00; // Linear/track density
+                    // Starting PSN of Data Area = 0x0003_0000
+    buf[16] = 0x00;
+    buf[17] = 0x03;
+    buf[18] = 0x00;
+    buf[19] = 0x00;
+    // Ending PSN of Data Area (or Layer 0 for dual-layer PTP per cdvdman.c L4361)
+    let end_lsn = layer1_start_lsn.unwrap_or_else(|| sector_count.max(1));
+    let end_psn = end_lsn.saturating_add(0x0003_0000).saturating_sub(1);
+    buf[20] = 0x00;
+    buf[21] = ((end_psn >> 16) & 0xFF) as u8;
+    buf[22] = ((end_psn >> 8) & 0xFF) as u8;
+    buf[23] = (end_psn & 0xFF) as u8;
+}
+
+/// Populate a clean-room 1024-byte CD-ROM `GetToc` (`N-cmd 0x09`) payload with Red Book Q-channel
+/// 10-byte descriptors (`0xA0` first track, `0xA1` last track, `0xA2` lead-out MSF, Track 1 at
+/// `00:02:00`; `H-CDVD-06`, `SEARCH-ONLY`/`GUESS`).
+fn populate_cd_toc(buf: &mut [u8], sector_count: u32) {
+    debug_assert!(buf.len() >= CD_TOC_BYTES);
+    let (lo_m, lo_s, lo_f) = lsn_to_bcd_msf(sector_count);
+    // Entry 0 [0..10]: POINT 0xA0 — First track = 1, Disc type = 0x20 (CD-ROM XA Mode 2)
+    buf[0] = 0x41;
+    buf[2] = 0xA0;
+    buf[7] = 0x01;
+    buf[8] = 0x20;
+    buf[9] = 0x00;
+    // Entry 1 [10..20]: POINT 0xA1 — Last track = 1
+    buf[10] = 0x41;
+    buf[12] = 0xA1;
+    buf[17] = 0x01;
+    // Entry 2 [20..30]: POINT 0xA2 — Lead-out start MSF (BCD)
+    buf[20] = 0x41;
+    buf[22] = 0xA2;
+    buf[27] = lo_m;
+    buf[28] = lo_s;
+    buf[29] = lo_f;
+    // Entry 3 [30..40]: Track 01 start = 00:02:00 MSF (LSN 0)
+    buf[30] = 0x41;
+    buf[32] = 0x01;
+    buf[37] = 0x00;
+    buf[38] = 0x02;
+    buf[39] = 0x00;
 }
 
 #[cfg(test)]
@@ -1332,5 +1965,141 @@ mod tests {
         ctrl.eject_disc();
         assert_eq!(ctrl.staged_remaining(), 0);
         assert_eq!(ctrl.read_dma_word(), None);
+    }
+
+    #[test]
+    fn scmd_0x06_0x1a_0x36_0x3b_and_bios_region_fallback_work() {
+        use crate::bios::{parse_bios_info_from_slice, BiosCompanions};
+
+        // Verify BIOS region fallback on a companion .nvm whose 0x260 slot is zeroed.
+        let cases = [
+            (*b"0100JC20000117\n\0", b"JJjpnJJ\0\0\0\0\0"),
+            (*b"0160AC20020207\n\0", b"AAengAA\0\0\0\0\0"),
+            (*b"0200EC20040614\n\0", b"EEengEE\0\0\0\0\0"),
+        ];
+        for (romver, expected_rp) in cases {
+            let mut rom = vec![0u8; 512];
+            let entries: [(&[u8], u32); 4] = [
+                (b"RESET", 64),
+                (b"ROMDIR", 80),
+                (b"EXTINFO", 16),
+                (b"ROMVER", 16),
+            ];
+            for (i, &(name, size)) in entries.iter().enumerate() {
+                let off = 0x40 + i * 16;
+                rom[off..off + name.len()].copy_from_slice(name);
+                rom[off + 12..off + 16].copy_from_slice(&size.to_le_bytes());
+            }
+            rom[0xA0..0xB0].copy_from_slice(&romver);
+            let info = parse_bios_info_from_slice(&rom).expect("parse romver");
+            let comp = BiosCompanions {
+                nvm: Some([0u8; crate::nvm::NVM_SIZE]),
+                ..BiosCompanions::default()
+            };
+
+            let mut ctrl = CdvdController::new();
+            ctrl.configure_for_bios(&info, Some(&comp));
+
+            // 0x36 ReadRegionParams -> 15 bytes: [0x00, region[12], 0x00, 0x00].
+            let rp = send_scmd(&mut ctrl, 0x36, &[]);
+            assert_eq!(rp.len(), 15);
+            assert_eq!(rp[0], 0x00);
+            assert_eq!(&rp[1..13], expected_rp);
+            assert_eq!(&rp[13..15], &[0x00, 0x00]);
+
+            // 0x1A BootCertify -> 4-byte romname -> 1-byte [0x01].
+            let bc = send_scmd(&mut ctrl, 0x1A, &[0x01, 0x60, romver[4], b'C']);
+            assert_eq!(bc, vec![0x01]);
+
+            // 0x06 TrayReq & 0x3B TrayReqDragon -> 1-byte [0x00] and drive status update.
+            assert_eq!(send_scmd(&mut ctrl, 0x06, &[0x00]), vec![0x00]);
+            assert_eq!(ctrl.read_reg(0x0A).unwrap(), drive_stat::SHELL_OPEN);
+            assert_eq!(send_scmd(&mut ctrl, 0x3B, &[0x01]), vec![0x00]);
+            assert_eq!(ctrl.read_reg(0x0A).unwrap(), drive_stat::STOP);
+        }
+    }
+
+    #[test]
+    fn trace_log_deduplicates_status_polls_and_enforces_cap() {
+        let mut ctrl = CdvdController::new();
+        assert!(ctrl.trace_log().is_none());
+        assert_eq!(
+            std::mem::size_of::<Option<Box<CdvdTraceLog>>>(),
+            std::mem::size_of::<usize>(),
+            "boxed trace log must add only one pointer when disabled"
+        );
+
+        ctrl.enable_trace();
+        ctrl.set_trace_cycle(100);
+        // Repeated identical status reads produce only one StatusTransition entry.
+        for _ in 0..10 {
+            let _ = ctrl.read_reg(0x0A).unwrap();
+            let _ = ctrl.read_reg(0x0F).unwrap();
+        }
+        assert_eq!(ctrl.trace_log().unwrap().events().len(), 2);
+
+        // S-cmd & N-cmd + DMA3 events are logged chronologically with Display formatting.
+        let _ = send_scmd(&mut ctrl, 0x05, &[]);
+        ctrl.set_trace_cycle(200);
+        let _ = ctrl.write_reg(0x04, 0x00).unwrap();
+        assert!(ctrl.complete_pending_ncmd());
+        ctrl.record_dma3_event(
+            250,
+            CdvdDma3TraceKind::Arm,
+            0x1000,
+            0x0001_0010,
+            0x4100_0200,
+            0,
+            0,
+            false,
+        );
+
+        let log = ctrl.trace_log().unwrap();
+        assert_eq!(log.events().len(), 6);
+        assert_eq!(log.dropped(), 0);
+        let rendered: Vec<String> = log.events().iter().map(ToString::to_string).collect();
+        assert!(rendered[2].contains("UpdateStickyFlags"));
+        assert!(rendered[3].contains("NCMD 0x00 (NOP)"));
+        assert!(rendered[5].contains("DMA3_ARM"));
+
+        // Pushing beyond MAX_CDVD_TRACE_ENTRIES increments dropped instead of growing unboundedly.
+        for i in 0..(MAX_CDVD_TRACE_ENTRIES + 5) {
+            ctrl.record_dma3_event(
+                1000 + i as u64,
+                CdvdDma3TraceKind::Transfer,
+                0,
+                0,
+                0,
+                1,
+                0,
+                true,
+            );
+        }
+        let log = ctrl.trace_log().unwrap();
+        assert_eq!(log.events().len(), MAX_CDVD_TRACE_ENTRIES);
+        assert_eq!(log.dropped(), 11);
+    }
+
+    #[test]
+    fn readkey_encoding_roundtrips_ps2sdk_cdvdman_l8361_formula() {
+        for (prefix, serial) in [
+            (*b"SLUS", 1u32),
+            (*b"SLPS", 20062u32),
+            (*b"SLES", 54321u32),
+            (*b"SCUS", 97328u32),
+        ] {
+            let key = encode_disc_readkey_bytes(prefix, serial);
+            // Exact decode equations from `ps2sdk` `cdvdman.c` L8361–8365 (`FETCHED`):
+            let c0 = (key[3] >> 4) | ((key[4] << 4) & 0x70);
+            let c1 = (key[2] >> 5) | ((key[3] << 3) & 0x78);
+            let c2 = (key[1] >> 6) | ((key[2] << 2) & 0x7C);
+            let c3 = (key[0] >> 7) | ((key[1] << 1) & 0x7E);
+            let decoded_num = u32::from(key[0] & 0x7F) << 10
+                | u32::from(key[4] >> 3)
+                | (u32::from(key[14] >> 3) << 5);
+            assert_eq!([c0, c1, c2, c3], prefix);
+            assert_eq!(decoded_num, serial);
+            assert_eq!(key[14] & 0x07, 0x04);
+        }
     }
 }

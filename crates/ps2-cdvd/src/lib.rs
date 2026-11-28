@@ -34,14 +34,19 @@ pub use bios::{
 };
 #[cfg(feature = "chd")]
 pub use chd::ChdImage;
-pub use controller::{CdvdController, CdvdWriteEffect};
+pub use controller::{
+    CdvdController, CdvdDma3TraceKind, CdvdTraceEvent, CdvdTraceLog, CdvdWriteEffect,
+    MAX_CDVD_TRACE_ENTRIES,
+};
 #[cfg(feature = "cso")]
 pub use cso::{CsoCompression, CsoImage};
 pub use cue::{BinCueImage, CueSheet, CueTrack, CueTrackMode};
 pub use disc::{open_disc_image, CachedDiscImage, DiscImage, DiscType, IsoImage};
 pub use iso9660::{
-    crc32_ieee, extract_serial_from_boot_path, find_file, parse_pvd, parse_system_cnf, read_file,
-    Iso9660Entry, Iso9660Volume, SystemCnf, MAX_SYSTEM_CNF_BYTES,
+    build_iso9660_level1_image, crc32_ieee, crc32_ieee_update, extract_serial_from_boot_path,
+    find_file, inspect_disc_boot_metadata, parse_elf32_entry_pc, parse_pvd, parse_system_cnf,
+    read_file, DiscBootMetadata, Iso9660Entry, Iso9660Volume, SystemCnf, MAX_BOOT_ELF_CRC_BYTES,
+    MAX_SYSTEM_CNF_BYTES, MIN_SYNTHETIC_ISO_SECTORS,
 };
 pub use nvm::{NvmLayout, NvmState, CONFIG_BLOCK_SIZE, NVM_SIZE};
 pub use rtc::{FixedRtcClock, RtcClock, RtcTime};

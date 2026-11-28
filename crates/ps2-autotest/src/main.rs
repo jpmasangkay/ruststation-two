@@ -7,14 +7,15 @@ use std::time::Instant;
 
 use clap::Parser;
 use ps2_cdvd::{
-    find_file, load_bios_companions, open_disc_image, parse_pvd, parse_system_cnf, read_file,
-    BiosCompanions, MAX_SYSTEM_CNF_BYTES,
+    inspect_disc_boot_metadata, load_bios_companions, open_disc_image, BiosCompanions,
+    DiscBootMetadata,
 };
 use ps2_common::VmemConfig;
 use ps2_core::bus::{
     Bus, UnimplementedDmaTransfer, UnimplementedEeRegister, UnimplementedIopRegister,
 };
 
+mod disc_synth;
 mod gs_elf_gate;
 mod gs_gate;
 use ps2_core::ee::{EeCpuState, EeHleState, HleStepResult};
@@ -460,9 +461,25 @@ struct Args {
     #[arg(long, num_args = 0..=1, value_name = "BIOS_PATH")]
     boot_bios: Option<Option<PathBuf>>,
 
-    /// Optional `.iso` / `.cue` / `.bin` / `.cso` / `.zso` / `.chd` disc image to mount during `--boot-bios`.
-    #[arg(long, value_name = "DISC_PATH")]
-    disc: Option<PathBuf>,
+    /// Optional `.iso` / `.cue` / `.bin` / `.cso` / `.zso` / `.chd` disc image to boot via LLE `--boot-bios`.
+    #[arg(long = "boot-disc", visible_alias = "disc", value_name = "DISC_PATH")]
+    boot_disc: Option<PathBuf>,
+
+    /// Emit a clean-room synthetic ISO/IEC 9660 Level 1 homebrew `.iso` (`SYSTEM.CNF` + `TEST.ELF` from `04_sprite_flat.gsp`) and exit (keep under gitignored `local/`).
+    #[arg(long, value_name = "ISO_PATH")]
+    emit_synthetic_iso: Option<PathBuf>,
+
+    /// Enable the opt-in bounded CDVD + IOP DMA Ch 3 chronological trace log during `--boot-bios` / `--boot-disc`.
+    #[arg(long)]
+    trace_cdvd: bool,
+
+    /// Stop `--boot-bios --boot-disc` deterministically once the guest `BOOT2` ELF launches and completes its first VBlank.
+    #[arg(long)]
+    stop_on_guest_boot: bool,
+
+    /// Stop `--boot-bios --boot-disc` deterministically once `N` VBlanks have elapsed after guest `BOOT2` ELF launch.
+    #[arg(long, value_name = "N")]
+    stop_after_guest_vblanks: Option<u64>,
 
     /// Ignore adjacent companion files (`.mec`, `.nvm`, `.rom1`, `.rom2`, `.erom`) during `--boot-bios` to test clean-room synthesis.
     #[arg(long)]
@@ -506,6 +523,12 @@ pub enum RunStopReason {
     MaxCyclesReached(u64),
     /// Reached `--stop-after-pcrtc-vblanks <N>` active PCRTC VBlanks during `--boot-bios`.
     PcrtVblanksReached { vblanks: u64, ee_cycles: u64 },
+    /// Guest `BOOT2` ELF launched via LLE disc boot and reached the requested guest VBlank target.
+    GuestBootReached {
+        entry_pc: u32,
+        guest_vblanks: u64,
+        ee_cycles: u64,
+    },
     /// Hit an unimplemented EE kernel syscall (`$v1`).
     UnimplementedSyscall { pc: u32, syscall: i16 },
     /// Hit an instruction from a deferred ISA extension (`MMI`, `COP1`, `COP2`).
@@ -532,6 +555,14 @@ impl std::fmt::Display for RunStopReason {
             Self::PcrtVblanksReached { vblanks, ee_cycles } => write!(
                 f,
                 "PcrtVblanksReached(vblanks={vblanks}, ee_cycles={ee_cycles})"
+            ),
+            Self::GuestBootReached {
+                entry_pc,
+                guest_vblanks,
+                ee_cycles,
+            } => write!(
+                f,
+                "GuestBootReached(entry=0x{entry_pc:08X}, guest_vblanks={guest_vblanks}, ee_cycles={ee_cycles})"
             ),
             Self::UnimplementedSyscall { pc, syscall } => write!(
                 f,
@@ -3183,6 +3214,8 @@ struct BiosBootReport {
     ee_pc: u32,
     iop_pc: u32,
     pcrtc_active_vblanks: u64,
+    guest_boot_detected: bool,
+    guest_vblanks: u64,
     final_pcrtc_frame: Option<ps2_gs::PcrtFrame>,
     jit_stats: Option<JitStats>,
     iop_jit_stats: Option<IopJitStats>,
@@ -3194,6 +3227,66 @@ struct BiosBootReport {
     bus: Bus,
 }
 
+#[derive(Copy, Clone, Debug, Default)]
+struct BiosBootExtra<'a> {
+    trace_cdvd: bool,
+    expected_guest_entry_pc: Option<u32>,
+    expected_guest_elf_lba: Option<u32>,
+    stop_after_guest_vblanks: Option<u64>,
+    gs_dump_crc_override: Option<u32>,
+    record_gs: Option<&'a Path>,
+}
+
+fn format_disc_metadata_line(meta: &DiscBootMetadata) -> String {
+    let vol = meta
+        .volume
+        .as_ref()
+        .map_or("<no-pvd>", |v| v.volume_id.as_str());
+    let l1 = meta
+        .layer1_start_lsn
+        .map_or_else(String::new, |lsn| format!(", layer1_lsn={lsn}"));
+    let boot2 = meta
+        .system_cnf
+        .as_ref()
+        .and_then(|c| c.boot2.as_deref().or(c.boot.as_deref()))
+        .unwrap_or("<none>");
+    let serial = meta
+        .system_cnf
+        .as_ref()
+        .and_then(|c| c.serial.as_deref())
+        .unwrap_or("<none>");
+    let ver = meta
+        .system_cnf
+        .as_ref()
+        .and_then(|c| c.ver.as_deref())
+        .unwrap_or("<none>");
+    let vmode = meta
+        .system_cnf
+        .as_ref()
+        .and_then(|c| c.vmode.as_deref())
+        .unwrap_or("<none>");
+    let elf_desc = match (
+        meta.boot_elf_entry.as_ref(),
+        meta.boot_elf_entry_pc,
+        meta.boot_elf_crc32,
+    ) {
+        (Some(entry), Some(epc), Some(crc)) => format!(
+            "{} B (lba={}, e_entry=0x{epc:08X}, CRC32=0x{crc:08X})",
+            entry.size, entry.lba
+        ),
+        (Some(entry), None, Some(crc)) => {
+            format!("{} B (lba={}, CRC32=0x{crc:08X})", entry.size, entry.lba)
+        }
+        (Some(entry), _, None) => format!("{} B (lba={}, CRC32=<err>)", entry.size, entry.lba),
+        (None, _, _) => "<not-found>".to_owned(),
+    };
+    format!(
+        "{:?} ({} sectors{l1}, vol=\"{vol}\") | BOOT2={boot2} | serial={serial} | VER={ver} | VMODE={vmode} | ELF={elf_desc}",
+        meta.disc_type, meta.sector_count
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_bios_boot_with_options(
     bios_bytes: &[u8],
     companions: Option<&BiosCompanions>,
@@ -3201,7 +3294,7 @@ fn run_bios_boot_with_options(
     stop_after_pcrtc_vblanks: Option<u64>,
     max_ee_cycles: u64,
     mode: EeExecMode,
-    record_gs: Option<&Path>,
+    extra: BiosBootExtra<'_>,
 ) -> Result<BiosBootReport, String> {
     let mut ee = EeCpuState::new();
     let mut iop = IopCpuState::new();
@@ -3283,6 +3376,9 @@ fn run_bios_boot_with_options(
     if let Some(img) = disc {
         bus.cdvd.attach_disc(img);
     }
+    if extra.trace_cdvd {
+        bus.cdvd.enable_trace();
+    }
 
     bus.enable_iop_timeslice();
     if use_mtvu {
@@ -3291,10 +3387,12 @@ fn run_bios_boot_with_options(
     if use_mtgs {
         attach_mtgs_worker(&mut bus, use_vulkan, vulkan_exact_blend)?;
     }
-    if let Some(rec_path) = record_gs {
+    if let Some(rec_path) = extra.record_gs {
         let writer = ps2_gs_runner::gs_dump::create_gs_dump_file_writer(rec_path)
             .map_err(|e| format!("failed to create GS dump {}: {e}", rec_path.display()))?;
-        let crc = fnv1a_bytes_u32(bios_bytes);
+        let crc = extra
+            .gs_dump_crc_override
+            .unwrap_or_else(|| fnv1a_bytes_u32(bios_bytes));
         bus.attach_gs_recorder(writer, crc)
             .map_err(|e| format!("failed to write GS dump header {}: {e}", rec_path.display()))?;
     }
@@ -3304,6 +3402,9 @@ fn run_bios_boot_with_options(
     let mut last_iop_sync_ee_cycle = bus.scheduler.current_ee_cycle;
     let mut last_vblank_count = bus.gs.vblank_count;
     let mut pcrtc_active_vblanks = 0u64;
+    let mut guest_elf_sector_read = extra.expected_guest_elf_lba.is_none();
+    let mut guest_boot_detected = false;
+    let mut guest_vblanks = 0u64;
 
     let (stop_cpu, stop_pc, stop_reason) = 'outer: loop {
         if ee_cycles >= max_ee_cycles {
@@ -3332,8 +3433,39 @@ fn run_bios_boot_with_options(
                 RunStopReason::UnimplementedDmaTransfer(dma_err),
             );
         }
+        if !guest_elf_sector_read {
+            if let Some(elf_lba) = extra.expected_guest_elf_lba {
+                if bus.cdvd.current_lsn() > elf_lba {
+                    guest_elf_sector_read = true;
+                }
+            }
+        }
+        if !guest_boot_detected && guest_elf_sector_read {
+            if let Some(entry_pc) = extra.expected_guest_entry_pc {
+                if ee.pc >= entry_pc && ee.pc < entry_pc.saturating_add(0x400) {
+                    guest_boot_detected = true;
+                }
+            }
+        }
+
         if bus.gs.vblank_count != last_vblank_count {
             last_vblank_count = bus.gs.vblank_count;
+            if guest_boot_detected {
+                guest_vblanks += 1;
+                if let Some(target_guest) = extra.stop_after_guest_vblanks {
+                    if guest_vblanks >= target_guest.max(1) {
+                        break 'outer (
+                            "EE/IOP",
+                            ee.pc,
+                            RunStopReason::GuestBootReached {
+                                entry_pc: extra.expected_guest_entry_pc.unwrap_or(ee.pc),
+                                guest_vblanks,
+                                ee_cycles,
+                            },
+                        );
+                    }
+                }
+            }
             if bus.gs.is_pcrtc_active() {
                 pcrtc_active_vblanks += 1;
                 if let Some(target_vblanks) = stop_after_pcrtc_vblanks {
@@ -3420,6 +3552,8 @@ fn run_bios_boot_with_options(
         ee_pc: ee.pc,
         iop_pc: iop.pc,
         pcrtc_active_vblanks,
+        guest_boot_detected,
+        guest_vblanks,
         final_pcrtc_frame,
         jit_stats,
         iop_jit_stats,
@@ -3458,6 +3592,9 @@ fn run_bios_boot(
     bios_path: &Path,
     disc_path: Option<&Path>,
     no_companions: bool,
+    trace_cdvd: bool,
+    stop_on_guest_boot: bool,
+    stop_after_guest_vblanks: Option<u64>,
     dump_frame: Option<&Path>,
     record_gs: Option<&Path>,
     stop_after_pcrtc_vblanks: Option<u64>,
@@ -3496,22 +3633,11 @@ fn run_bios_boot(
         }
     };
 
-    let mut disc_summary: Option<String> = None;
+    let mut disc_meta: Option<DiscBootMetadata> = None;
     let disc = if let Some(dp) = disc_path {
         match open_disc_image(dp) {
             Ok(mut img) => {
-                let dtype = img.disc_type();
-                let serial = parse_pvd(img.as_mut())
-                    .ok()
-                    .and_then(|vol| find_file(img.as_mut(), &vol, "SYSTEM.CNF;1").ok())
-                    .and_then(|entry| read_file(img.as_mut(), &entry, MAX_SYSTEM_CNF_BYTES).ok())
-                    .and_then(|bytes| parse_system_cnf(&String::from_utf8_lossy(&bytes)).serial);
-                disc_summary = Some(format!(
-                    "{:?} ({} sectors, serial={})",
-                    dtype,
-                    img.sector_count(),
-                    serial.as_deref().unwrap_or("<none>")
-                ));
+                disc_meta = Some(inspect_disc_boot_metadata(img.as_mut()));
                 Some(img)
             }
             Err(err) => {
@@ -3522,6 +3648,14 @@ fn run_bios_boot(
     } else {
         None
     };
+
+    let eff_guest_vblanks =
+        stop_after_guest_vblanks.or(if stop_on_guest_boot { Some(1) } else { None });
+    let expected_guest_entry_pc = disc_meta.as_ref().and_then(|m| m.boot_elf_entry_pc);
+    let expected_guest_elf_lba = disc_meta
+        .as_ref()
+        .and_then(|m| m.boot_elf_entry.as_ref().map(|e| e.lba));
+    let gs_dump_crc_override = disc_meta.as_ref().and_then(|m| m.boot_elf_crc32);
 
     let mut diff_sync_report: Option<(&'static str, BiosBootReport, f64)> = None;
     let diff_sync_mode = match mode {
@@ -3579,7 +3713,14 @@ fn run_bios_boot(
             stop_after_pcrtc_vblanks,
             max_ee_cycles,
             sync_mode,
-            None,
+            BiosBootExtra {
+                trace_cdvd: false,
+                expected_guest_entry_pc,
+                expected_guest_elf_lba,
+                stop_after_guest_vblanks: eff_guest_vblanks,
+                gs_dump_crc_override,
+                record_gs: None,
+            },
         ) {
             Ok(r) => r,
             Err(err) => {
@@ -3598,7 +3739,14 @@ fn run_bios_boot(
         stop_after_pcrtc_vblanks,
         max_ee_cycles,
         mode,
-        record_gs,
+        BiosBootExtra {
+            trace_cdvd,
+            expected_guest_entry_pc,
+            expected_guest_elf_lba,
+            stop_after_guest_vblanks: eff_guest_vblanks,
+            gs_dump_crc_override,
+            record_gs,
+        },
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -3607,6 +3755,7 @@ fn run_bios_boot(
         }
     };
     let main_elapsed_s = mtvu_t0.elapsed().as_secs_f64();
+    let disc_summary = disc_meta.as_ref().map(format_disc_metadata_line);
 
     let bios_label = resolved_path
         .file_name()
@@ -3793,6 +3942,38 @@ fn run_bios_boot(
                 }
             }
         }
+        if report.guest_boot_detected {
+            if let Ok((exp_w, exp_h, exp_rgb)) = disc_synth::expected_synthetic_test_elf_rgb() {
+                let is_synth = disc_meta
+                    .as_ref()
+                    .and_then(|m| m.volume.as_ref())
+                    .is_some_and(|v| v.volume_id == disc_synth::SYNTHETIC_VOLUME_ID);
+                if is_synth {
+                    if frame.width == exp_w && frame.height == exp_h {
+                        let diff_px = frame
+                            .rgb
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .zip(exp_rgb.as_chunks::<3>().0.iter())
+                            .filter(|(a, b)| a != b)
+                            .count();
+                        println!(
+                            "Guest PCRTC vs 04_sprite_flat.gsp: {} ({}x{}, diff_px={diff_px}, guest_vblanks={})",
+                            if diff_px == 0 { "BIT-EXACT" } else { "MISMATCH" },
+                            frame.width,
+                            frame.height,
+                            report.guest_vblanks
+                        );
+                    } else {
+                        println!(
+                            "Guest PCRTC vs 04_sprite_flat.gsp: DIMENSION MISMATCH ({}x{} vs {}x{})",
+                            frame.width, frame.height, exp_w, exp_h
+                        );
+                    }
+                }
+            }
+        }
     } else {
         println!(
             "PCRTC: inactive (EN1={}, EN2={}, pcrtc_vblanks={}, gs_writes={}, wall={:.3} s)",
@@ -3807,6 +3988,17 @@ fn run_bios_boot(
                 "Skipped --dump-frame {}: PCRTC display circuits not enabled yet",
                 out_path.display()
             );
+        }
+    }
+
+    if let Some(trace) = report.bus.cdvd.trace_log() {
+        println!(
+            "CDVD + IOP DMA Ch 3 Trace ({} events, dropped={}):",
+            trace.events().len(),
+            trace.dropped()
+        );
+        for ev in trace.events() {
+            println!("  {ev}");
         }
     }
 
@@ -5097,12 +5289,57 @@ fn main() -> ExitCode {
             vulkan_exact_blend,
         );
     }
+    if let Some(ref iso_out) = args.emit_synthetic_iso {
+        let (iso_bytes, _elf) = match disc_synth::build_synthetic_homebrew_iso("NTSC") {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("ERROR: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Some(parent) = iso_out.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(err) = fs::create_dir_all(parent) {
+                    eprintln!("ERROR: failed to create {}: {err}", parent.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if let Err(err) = fs::write(iso_out, &iso_bytes) {
+            eprintln!("ERROR: failed to write {}: {err}", iso_out.display());
+            return ExitCode::FAILURE;
+        }
+        match open_disc_image(iso_out) {
+            Ok(mut img) => {
+                let meta = inspect_disc_boot_metadata(img.as_mut());
+                println!("Emitted clean-room synthetic ISO: {}", iso_out.display());
+                println!("Disc: {}", format_disc_metadata_line(&meta));
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!(
+                    "ERROR: emitted ISO failed reopen check {}: {err}",
+                    iso_out.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if args.boot_disc.is_some() && args.boot_bios.is_none() {
+        eprintln!("ERROR: --boot-disc requires --boot-bios <BIOS_PATH>");
+        return ExitCode::FAILURE;
+    }
+
     if let Some(ref boot_arg) = args.boot_bios {
         let target_bios = boot_arg.as_deref().unwrap_or(args.bios.as_path());
         return run_bios_boot(
             target_bios,
-            args.disc.as_deref(),
+            args.boot_disc.as_deref(),
             args.no_companions,
+            args.trace_cdvd,
+            args.stop_on_guest_boot,
+            args.stop_after_guest_vblanks,
             args.dump_frame.as_deref(),
             args.record_gs.as_deref(),
             args.stop_after_pcrtc_vblanks,
@@ -5349,7 +5586,7 @@ mod tests {
                 vulkan: false,
                 vulkan_exact_blend: false,
             },
-            None,
+            BiosBootExtra::default(),
         )
         .expect("4 MB BIOS image should load cleanly");
         assert!(
@@ -5919,5 +6156,54 @@ mod tests {
         gs.write_privileged_display(0x0000, 0); // PMODE = 0 (EN1=0, EN2=0)
         assert!(!gs.is_pcrtc_active());
         let _ = fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn cli_accepts_boot_disc_trace_cdvd_guest_stop_and_emit_synthetic_iso() {
+        let parsed = Args::try_parse_from([
+            "ps2-autotest",
+            "--boot-bios",
+            "local/bios/SCPH-39001.BIN",
+            "--boot-disc",
+            "local/test_homebrew.iso",
+            "--trace-cdvd",
+            "--stop-on-guest-boot",
+            "--stop-after-guest-vblanks",
+            "3",
+        ])
+        .expect("parse --boot-disc flags");
+        assert!(parsed.boot_bios.is_some());
+        assert_eq!(
+            parsed.boot_disc.as_deref(),
+            Some(Path::new("local/test_homebrew.iso"))
+        );
+        assert!(parsed.trace_cdvd);
+        assert!(parsed.stop_on_guest_boot);
+        assert_eq!(parsed.stop_after_guest_vblanks, Some(3));
+
+        // Legacy `--disc` alias remains accepted.
+        let alias = Args::try_parse_from([
+            "ps2-autotest",
+            "--boot-bios",
+            "local/bios/scph10000.bin",
+            "--disc",
+            "local/game.chd",
+        ])
+        .expect("parse --disc alias");
+        assert_eq!(
+            alias.boot_disc.as_deref(),
+            Some(Path::new("local/game.chd"))
+        );
+
+        let emit = Args::try_parse_from([
+            "ps2-autotest",
+            "--emit-synthetic-iso",
+            "local/test_homebrew.iso",
+        ])
+        .expect("parse --emit-synthetic-iso");
+        assert_eq!(
+            emit.emit_synthetic_iso.as_deref(),
+            Some(Path::new("local/test_homebrew.iso"))
+        );
     }
 }

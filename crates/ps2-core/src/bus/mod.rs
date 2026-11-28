@@ -2006,15 +2006,18 @@ impl Bus {
                         self.gs.flush_mtgs_batch();
                     }
                 }
-                HardwareEventKind::CdvdNcmdComplete if self.cdvd.complete_pending_ncmd() => {
-                    if self.cdvd.last_error() != 0 {
-                        // Cleanly disarm any pre-armed Ch 3 transfer on NoDisc / read error so
-                        // `CHCR.24` never remains permanently wedged (`cdvdman.c` L4333, L5620).
-                        self.abort_cdvd_dma_if_armed();
-                    } else {
-                        let _ = self.try_run_cdvd_dma();
+                HardwareEventKind::CdvdNcmdComplete => {
+                    self.cdvd.set_trace_cycle(event.trigger_cycle);
+                    if self.cdvd.complete_pending_ncmd() {
+                        if self.cdvd.last_error() != 0 {
+                            // Cleanly disarm any pre-armed Ch 3 transfer on NoDisc / read error so
+                            // `CHCR.24` never remains permanently wedged (`cdvdman.c` L4333, L5620).
+                            self.abort_cdvd_dma_if_armed();
+                        } else {
+                            let _ = self.try_run_cdvd_dma();
+                        }
+                        self.iop_intc.raise_irq(IopIrqFlags::CDVD);
                     }
-                    self.iop_intc.raise_irq(IopIrqFlags::CDVD);
                 }
                 HardwareEventKind::Spu2Batch => {
                     self.sync_spu2();
@@ -2087,7 +2090,6 @@ impl Bus {
                         &mut self.scheduler,
                     );
                 }
-                _ => {}
             }
         }
     }
@@ -2449,7 +2451,21 @@ impl Bus {
     /// or fails (`NoDisc` / `IPI`).
     #[inline]
     fn abort_cdvd_dma_if_armed(&mut self) {
-        self.iop_dmac.channels[3].chcr &= !(1 << 24);
+        let ch3 = self.iop_dmac.channels[3];
+        if (ch3.chcr & (1 << 24)) != 0 {
+            self.iop_dmac.channels[3].chcr &= !(1 << 24);
+            let rem = self.cdvd.staged_remaining();
+            self.cdvd.record_dma3_event(
+                self.scheduler.current_ee_cycle,
+                ps2_cdvd::CdvdDma3TraceKind::Abort,
+                ch3.madr,
+                ch3.bcr,
+                ch3.chcr,
+                0,
+                rem,
+                false,
+            );
+        }
     }
 
     /// Execute IOP DMA Ch 3 (`CDVD` `0x1F80_10B0`: `CdvdController` staged sector/ToC buffer -> IOP RAM)
@@ -2504,9 +2520,21 @@ impl Bus {
         self.iop_dmac.channels[3].madr = madr;
         self.iop_dmac.channels[3].bcr &= 0xFFFF;
         self.iop_dmac.channels[3].chcr &= !(1 << 24);
-        if self.iop_dmac.raise_channel_irq(3, false) {
+        let irq3 = self.iop_dmac.raise_channel_irq(3, false);
+        if irq3 {
             self.iop_intc.raise_irq(IopIrqFlags::DMA);
         }
+        let rem = self.cdvd.staged_remaining();
+        self.cdvd.record_dma3_event(
+            self.scheduler.current_ee_cycle,
+            ps2_cdvd::CdvdDma3TraceKind::Transfer,
+            ch3.madr,
+            ch3.bcr,
+            ch3.chcr,
+            total_words,
+            rem,
+            irq3,
+        );
         true
     }
 
@@ -2953,6 +2981,7 @@ impl Bus {
             | 0x1000_F520
             | 0x1000_F590
             | 0x1200_0000..=0x1200_1FFF
+            | 0x1D00_0000..=0x1D00_006F
             | 0x1F80_1400..=0x1F80_1423
             | 0x1F80_3204
             | 0x1F80_3218 => {
@@ -3013,6 +3042,7 @@ impl Bus {
             | 0x1000_F520
             | 0x1000_F590
             | 0x1200_0000..=0x1200_1FFF
+            | 0x1D00_0000..=0x1D00_006F
             | 0x1F80_1400..=0x1F80_1423
             | 0x1F80_3204
             | 0x1F80_3218 => {
@@ -3089,6 +3119,7 @@ impl Bus {
                 self.gs.read32(paddr)
             }
             0x1A00_0000..=0x1A00_001F => self.early_dve.read32(paddr - 0x1A00_0000),
+            0x1D00_0000..=0x1D00_006F => self.sif.read32_iop(paddr),
             0x1F40_2000..=0x1F40_203C => {
                 let b0 = u32::from(self.ee_read_cdvd8(paddr));
                 let b1 = u32::from(self.ee_read_cdvd8(paddr.wrapping_add(1)));
@@ -3215,7 +3246,8 @@ impl Bus {
             | 0x1000_F220
             | 0x1000_F230
             | 0x1000_F240
-            | 0x1200_1000 => {
+            | 0x1200_1000
+            | 0x1D00_0020..=0x1D00_0043 => {
                 self.write_mmio32(aligned, shifted_val);
             }
             // EE Timer `TN_MODE` (`0x1000_0010`, `0x0810`, `0x1010`, `0x1810`):
@@ -3246,6 +3278,7 @@ impl Bus {
             | 0x1000_F520
             | 0x1000_F590
             | 0x1200_0000..=0x1200_1FFF
+            | 0x1D00_0000..=0x1D00_006F
             | 0x1F80_1400..=0x1F80_1423
             | 0x1F80_3218 => {
                 let cur = self.read_mmio32(aligned);
@@ -3450,6 +3483,13 @@ impl Bus {
             0x1A00_0000..=0x1A00_001F => {
                 self.early_dve.write32(paddr - 0x1A00_0000, val);
             }
+            0x1D00_0000..=0x1D00_006F => {
+                self.sif.write32_iop(paddr, val);
+                self.sif_wakeup_iop = true;
+                if (paddr & 0xFF) == 0x40 {
+                    self.schedule_dmac_tick_if_needed();
+                }
+            }
             0x1F40_2000..=0x1F40_203C => {
                 for (i, &b) in val.to_le_bytes().iter().enumerate() {
                     self.ee_write_cdvd8(paddr.wrapping_add(i as u32), b);
@@ -3558,6 +3598,7 @@ impl Bus {
     /// Read an 8-bit byte from shared SSBUS CDVD MMIO (`0x1F40_2000..=0x1F40_203F`) on EE.
     #[cold]
     fn ee_read_cdvd8(&mut self, paddr: u32) -> u8 {
+        self.cdvd.set_trace_cycle(self.scheduler.current_ee_cycle);
         let offset = (paddr - 0x1F40_2000) as u8;
         match self.cdvd.read_reg(offset) {
             Ok(b) => b,
@@ -3571,6 +3612,7 @@ impl Bus {
     /// Write an 8-bit byte to shared SSBUS CDVD MMIO (`0x1F40_2000..=0x1F40_203F`) on EE.
     #[cold]
     fn ee_write_cdvd8(&mut self, paddr: u32, val: u8) {
+        self.cdvd.set_trace_cycle(self.scheduler.current_ee_cycle);
         let offset = (paddr - 0x1F40_2000) as u8;
         match self.cdvd.write_reg(offset, val) {
             Ok(eff) => {
@@ -3598,6 +3640,7 @@ impl Bus {
     /// Read an 8-bit byte from CDVD MMIO (`0x1F40_2000..=0x1F40_203F`).
     #[cold]
     fn iop_read_cdvd8(&mut self, paddr: u32) -> u8 {
+        self.cdvd.set_trace_cycle(self.scheduler.current_ee_cycle);
         let offset = (paddr - 0x1F40_2000) as u8;
         match self.cdvd.read_reg(offset) {
             Ok(b) => b,
@@ -3612,6 +3655,7 @@ impl Bus {
     /// completion and asserting IOP `IRQ2` (`IopIrqFlags::CDVD`) when triggered.
     #[cold]
     fn iop_write_cdvd8(&mut self, paddr: u32, val: u8) {
+        self.cdvd.set_trace_cycle(self.scheduler.current_ee_cycle);
         let offset = (paddr - 0x1F40_2000) as u8;
         match self.cdvd.write_reg(offset, val) {
             Ok(eff) => {
@@ -4368,6 +4412,18 @@ impl Bus {
                 if self.iop_dmac.write_channel_reg(ch, paddr & 0xF, val) {
                     match ch {
                         3 => {
+                            let ch3 = self.iop_dmac.channels[3];
+                            let rem = self.cdvd.staged_remaining();
+                            self.cdvd.record_dma3_event(
+                                self.scheduler.current_ee_cycle,
+                                ps2_cdvd::CdvdDma3TraceKind::Arm,
+                                ch3.madr,
+                                ch3.bcr,
+                                ch3.chcr,
+                                0,
+                                rem,
+                                false,
+                            );
                             let mode = (val >> 9) & 3;
                             if (val & 1) != 0 || mode > 1 {
                                 self.abort_cdvd_dma_if_armed();

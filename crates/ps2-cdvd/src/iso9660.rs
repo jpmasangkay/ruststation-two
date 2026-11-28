@@ -6,7 +6,7 @@
 //! - `Play!` (`BSD-2-Clause`, `Source/ISO9660/ISO9660.cpp`, `Source/DiskUtils.cpp` L290–360):
 //!   confirms `SYSTEM.CNF;1` `BOOT2` key format (`cdrom0:\SLUS_XXX.XX;1`) and serial normalization.
 
-use crate::disc::DiscImage;
+use crate::disc::{DiscImage, DiscType};
 use crate::CdvdError;
 
 /// Primary Volume Descriptor logical sector number (`ISO 9660`).
@@ -20,6 +20,18 @@ pub const MAX_DIR_SECTORS: u32 = 256;
 
 /// Maximum `SYSTEM.CNF` file size read from disc (`4 KiB`).
 pub const MAX_SYSTEM_CNF_BYTES: usize = 4096;
+
+/// Maximum boot ELF bytes hashed for `DiscBootMetadata::boot_elf_crc32` (`16 MiB`).
+pub const MAX_BOOT_ELF_CRC_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum files accepted in a single root directory by [`build_iso9660_level1_image`].
+pub const MAX_SYNTHETIC_ISO_FILES: usize = 64;
+
+/// Minimum sector count emitted by [`build_iso9660_level1_image`] (`272` sectors = `544 KiB`),
+/// placing the Type-L Path Table at `LSN 257` so retail PS2 `CDVDMAN` (`CD_newmedia`:
+/// `case SCECdPS2DVD: ptsector = 257`, `ps2sdk` `cdvdman.c` L2857–2864, `FETCHED`) resolves
+/// `SYSTEM.CNF;1` and boot ELFs cleanly alongside standard ISO9660 PVD pointers.
+pub const MIN_SYNTHETIC_ISO_SECTORS: u32 = 272;
 
 /// Parsed ISO9660 Primary Volume Descriptor metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +72,28 @@ pub struct SystemCnf {
     pub vmode: Option<String>,
     /// Normalized game serial extracted from `BOOT2` or `BOOT` (e.g. `SLUS-20062`).
     pub serial: Option<String>,
+}
+
+/// Complete clean-room disc boot metadata extracted from any [`DiscImage`] (`ISO`, `BIN+CUE`,
+/// `CSO`, `ZSO`, `CHD`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscBootMetadata {
+    /// Media type reported at `0x1F40_200F`.
+    pub disc_type: DiscType,
+    /// Total readable sectors in the image.
+    pub sector_count: u32,
+    /// Layer-1 start LSN on dual-layer DVD-9 images, if detected.
+    pub layer1_start_lsn: Option<u32>,
+    /// Parsed ISO9660 Primary Volume Descriptor, if present at LSN `16`.
+    pub volume: Option<Iso9660Volume>,
+    /// Parsed `SYSTEM.CNF;1`, if present on the volume.
+    pub system_cnf: Option<SystemCnf>,
+    /// Resolved `BOOT2` (or `BOOT`) executable entry on the volume, if found.
+    pub boot_elf_entry: Option<Iso9660Entry>,
+    /// IEEE 802.3 CRC-32 of the `BOOT2`/`BOOT` executable (bounded to [`MAX_BOOT_ELF_CRC_BYTES`]).
+    pub boot_elf_crc32: Option<u32>,
+    /// Little-endian MIPS `ELF32` `e_entry` virtual address from the boot executable header, if valid.
+    pub boot_elf_entry_pc: Option<u32>,
 }
 
 /// Parse the ISO9660 Primary Volume Descriptor at LSN `16`.
@@ -284,18 +318,333 @@ pub fn extract_serial_from_boot_path(boot_path: &str) -> Option<String> {
     None
 }
 
+/// Update a running IEEE 802.3 CRC-32 state (`0xEDB8_8320` reflected polynomial).
+///
+/// Pass `0xFFFF_FFFF` as the initial `state`, feed any number of chunks, and bitwise-invert (`!state`)
+/// to obtain the final CRC-32 digest.
+#[inline]
+pub fn crc32_ieee_update(mut state: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        state ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (state & 1).wrapping_neg();
+            state = (state >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    state
+}
+
 /// Clean-room standard IEEE 802.3 CRC-32 (`0xEDB8_8320` reflected polynomial), useful for
 /// computing boot ELF CRCs without pulling an external crate.
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+    !crc32_ieee_update(0xFFFF_FFFF, bytes)
+}
+
+/// Parse `e_entry` from a little-endian 32-bit MIPS ELF (`ET_EXEC`, `EM_MIPS`) header slice.
+#[inline]
+pub fn parse_elf32_entry_pc(header: &[u8]) -> Option<u32> {
+    if header.len() < 52 {
+        return None;
+    }
+    if &header[0..4] != b"\x7FELF" || header[4] != 1 || header[5] != 1 {
+        return None;
+    }
+    let e_type = u16::from_le_bytes([header[16], header[17]]);
+    let e_machine = u16::from_le_bytes([header[18], header[19]]);
+    if e_type != 2 || e_machine != 8 {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        header[24], header[25], header[26], header[27],
+    ]))
+}
+
+/// Stream an ISO9660 file entry sector-by-sector (bounded to `max_bytes`, zero full-file heap
+/// buffering) to compute its IEEE CRC-32 and optional MIPS ELF32 `e_entry`.
+fn stream_boot_elf_crc_and_entry(
+    disc: &mut dyn DiscImage,
+    entry: &Iso9660Entry,
+    max_bytes: usize,
+) -> Result<(u32, Option<u32>), CdvdError> {
+    let target_len = (entry.size as usize).min(max_bytes);
+    let sectors_needed = target_len.div_ceil(2048);
+    let mut sector = [0u8; 2048];
+    let mut crc_state = 0xFFFF_FFFFu32;
+    let mut entry_pc = None;
+    let mut hashed = 0usize;
+
+    for i in 0..sectors_needed {
+        let lsn = entry
+            .lba
+            .checked_add(i as u32)
+            .ok_or(CdvdError::InvalidIso9660("file LSN overflow"))?;
+        disc.read_user_sector(lsn, &mut sector)?;
+        let take = (target_len - hashed).min(2048);
+        if i == 0 {
+            entry_pc = parse_elf32_entry_pc(&sector[..take]);
+        }
+        crc_state = crc32_ieee_update(crc_state, &sector[..take]);
+        hashed += take;
+    }
+
+    Ok((!crc_state, entry_pc))
+}
+
+/// Inspect a mounted [`DiscImage`] (`ISO`, `BIN+CUE`, `CSO`, `ZSO`, `CHD`) for its ISO9660 PVD,
+/// `SYSTEM.CNF;1`, serial, `BOOT2`/`BOOT` ELF entry, `e_entry`, and IEEE CRC-32.
+pub fn inspect_disc_boot_metadata(disc: &mut dyn DiscImage) -> DiscBootMetadata {
+    let disc_type = disc.disc_type();
+    let sector_count = disc.sector_count();
+    let layer1_start_lsn = disc.layer1_start_lsn();
+
+    let volume = parse_pvd(disc).ok();
+    let system_cnf = volume.as_ref().and_then(|vol| {
+        let entry = find_file(disc, vol, "SYSTEM.CNF;1").ok()?;
+        let raw = read_file(disc, &entry, MAX_SYSTEM_CNF_BYTES).ok()?;
+        Some(parse_system_cnf(&String::from_utf8_lossy(&raw)))
+    });
+
+    let boot_elf_entry = volume.as_ref().and_then(|vol| {
+        let cnf = system_cnf.as_ref()?;
+        let boot_path = cnf.boot2.as_deref().or(cnf.boot.as_deref())?;
+        find_file(disc, vol, boot_path).ok()
+    });
+
+    let (boot_elf_crc32, boot_elf_entry_pc) = match boot_elf_entry.as_ref() {
+        Some(entry) => match stream_boot_elf_crc_and_entry(disc, entry, MAX_BOOT_ELF_CRC_BYTES) {
+            Ok((crc, pc)) => (Some(crc), pc),
+            Err(_) => (None, None),
+        },
+        None => (None, None),
+    };
+
+    DiscBootMetadata {
+        disc_type,
+        sector_count,
+        layer1_start_lsn,
+        volume,
+        system_cnf,
+        boot_elf_entry,
+        boot_elf_crc32,
+        boot_elf_entry_pc,
+    }
+}
+
+#[inline]
+fn write_both_u16(dst: &mut [u8], off: usize, val: u16) {
+    dst[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    dst[off + 2..off + 4].copy_from_slice(&val.to_be_bytes());
+}
+
+#[inline]
+fn write_both_u32(dst: &mut [u8], off: usize, val: u32) {
+    dst[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    dst[off + 4..off + 8].copy_from_slice(&val.to_be_bytes());
+}
+
+#[inline]
+fn write_dir_record(
+    dst: &mut [u8],
+    off: usize,
+    name: &[u8],
+    lba: u32,
+    size: u32,
+    flags: u8,
+) -> Result<usize, CdvdError> {
+    let rec_len = (33 + name.len() + 1) & !1;
+    if rec_len > 254 || off + rec_len > dst.len() {
+        return Err(CdvdError::InvalidIso9660(
+            "root directory exceeds single 2048-byte sector",
+        ));
+    }
+    dst[off] = rec_len as u8;
+    dst[off + 1] = 0; // extended attribute record length
+    write_both_u32(dst, off + 2, lba);
+    write_both_u32(dst, off + 10, size);
+    // 7-byte ECMA-119 recording date/time: 2026-01-01 00:00:00 UTC
+    dst[off + 18..off + 25].copy_from_slice(&[126, 1, 1, 0, 0, 0, 0]);
+    dst[off + 25] = flags;
+    dst[off + 26] = 0; // file unit size
+    dst[off + 27] = 0; // interleave gap size
+    write_both_u16(dst, off + 28, 1); // volume sequence number
+    dst[off + 32] = name.len() as u8;
+    dst[off + 33..off + 33 + name.len()].copy_from_slice(name);
+    Ok(rec_len)
+}
+
+/// Build a clean-room, strictly conforming **ECMA-119 / ISO 9660 Level 1** disc image (`2048` B/sector).
+///
+/// Layout:
+/// - `LSN 0..=15`: Zero-filled System Area (`32 KiB`, zero proprietary logo bytes).
+/// - `LSN 16`: Primary Volume Descriptor (`"CD001"`, `"PLAYSTATION"` system ID, both-byte-order LE+BE
+///   fields, `logical_block_size = 2048`, Type-L Path Table at `LSN 257`, Type-M at `LSN 258`, root
+///   directory record at `LSN 259`).
+/// - `LSN 17`: Volume Descriptor Set Terminator (`0xFF`, `"CD001"`, `0x01`).
+/// - `LSN 257`: Type-L Path Table (little-endian root entry; matches retail PS2 `CDVDMAN` DVD
+///   hardcoded `ptsector = 257` per `ps2sdk` `cdvdman.c` L2861, `FETCHED`).
+/// - `LSN 258`: Type-M Path Table (big-endian root entry).
+/// - `LSN 259`: Root Directory (`"."`, `".."`, and lexicographically sorted uppercase `;1` file entries).
+/// - `LSN 260..`: 2048-byte-aligned file extents, padded to at least `min_sectors.max(272)`.
+pub fn build_iso9660_level1_image(
+    volume_id: &str,
+    files: &[(&str, &[u8])],
+    min_sectors: u32,
+) -> Result<Vec<u8>, CdvdError> {
+    if files.len() > MAX_SYNTHETIC_ISO_FILES {
+        return Err(CdvdError::InvalidIso9660(
+            "too many files for synthetic ISO9660 image",
+        ));
+    }
+
+    let mut normalized: Vec<(String, &[u8])> = Vec::with_capacity(files.len());
+    for &(raw_name, data) in files {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(['/', '\\', ':', '\0'])
+            || data.len() > (u32::MAX as usize)
+        {
+            return Err(CdvdError::InvalidIso9660(
+                "invalid synthetic ISO9660 filename",
+            ));
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        let with_ver = if upper.contains(';') {
+            upper
+        } else {
+            format!("{upper};1")
+        };
+        if with_ver.len() > 31 || !with_ver.is_ascii() {
+            return Err(CdvdError::InvalidIso9660(
+                "filename exceeds ISO9660 Level 1 limits",
+            ));
+        }
+        normalized.push((with_ver, data));
+    }
+
+    // ECMA-119 §9.3 requires directory records to be sorted lexicographically by identifier.
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    for pair in normalized.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(CdvdError::InvalidIso9660(
+                "duplicate filename in synthetic ISO9660 root directory",
+            ));
         }
     }
-    !crc
+
+    const PVD_LSN: u32 = 16;
+    const TERM_LSN: u32 = 17;
+    // Retail PS2 `CDVDMAN` hardcodes `ptsector = 257` for `SCECdPS2DVD` (`ps2sdk` `cdvdman.c`
+    // L2861, `FETCHED`), while CDs read `m_type_l_path_table` from the PVD; placing Type-L at 257
+    // satisfies both ISO9660 PVD readers and retail PS2 DVD `CDVDMAN` simultaneously.
+    const PATH_L_LSN: u32 = 257;
+    const PATH_M_LSN: u32 = 258;
+    const ROOT_DIR_LSN: u32 = 259;
+    const FIRST_DATA_LSN: u32 = 260;
+
+    let mut next_lba = FIRST_DATA_LSN;
+    let mut placed: Vec<(String, u32, &[u8])> = Vec::with_capacity(normalized.len());
+    for (name, data) in normalized {
+        let sectors = (data.len().div_ceil(2048)).max(1) as u32;
+        let lba = next_lba;
+        next_lba = next_lba
+            .checked_add(sectors)
+            .ok_or(CdvdError::InvalidIso9660("synthetic ISO sector overflow"))?;
+        placed.push((name, lba, data));
+    }
+
+    let total_sectors = next_lba.max(min_sectors.max(MIN_SYNTHETIC_ISO_SECTORS));
+    let total_bytes =
+        (total_sectors as usize)
+            .checked_mul(2048)
+            .ok_or(CdvdError::InvalidIso9660(
+                "synthetic ISO byte size overflow",
+            ))?;
+    let mut img = vec![0u8; total_bytes];
+
+    // LSN 16: Primary Volume Descriptor (ECMA-119 §8.4).
+    let pvd = &mut img[(PVD_LSN as usize) * 2048..((PVD_LSN + 1) as usize) * 2048];
+    pvd[0] = 0x01;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[6] = 0x01;
+    // System Identifier [8..40] & Volume Identifier [40..72], space-padded ASCII.
+    pvd[8..40].fill(b' ');
+    pvd[8..19].copy_from_slice(b"PLAYSTATION");
+    pvd[40..72].fill(b' ');
+    let vol_clean: String = volume_id
+        .trim()
+        .chars()
+        .take(32)
+        .map(|c| {
+            let up = c.to_ascii_uppercase();
+            if up.is_ascii_alphanumeric() || up == '_' {
+                up
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    pvd[40..40 + vol_clean.len()].copy_from_slice(vol_clean.as_bytes());
+
+    write_both_u32(pvd, 80, total_sectors);
+    write_both_u16(pvd, 120, 1); // Volume Set Size
+    write_both_u16(pvd, 124, 1); // Volume Sequence Number
+    write_both_u16(pvd, 128, 2048); // Logical Block Size
+    write_both_u32(pvd, 132, 10); // Path Table Size (root record = 10 bytes)
+    pvd[140..144].copy_from_slice(&PATH_L_LSN.to_le_bytes());
+    pvd[148..152].copy_from_slice(&PATH_M_LSN.to_be_bytes());
+    let root_rec_len = write_dir_record(pvd, 156, &[0x00], ROOT_DIR_LSN, 2048, 0x02)?;
+    debug_assert_eq!(root_rec_len, 34);
+
+    // Space-padded ASCII identifier fields [190..813].
+    pvd[190..813].fill(b' ');
+    // Four 17-byte ECMA-119 date/time fields [813..881].
+    const TIMESTAMP: &[u8; 17] = b"2026010100000000\0";
+    pvd[813..830].copy_from_slice(TIMESTAMP);
+    pvd[830..847].copy_from_slice(TIMESTAMP);
+    pvd[847..864].copy_from_slice(b"0000000000000000\0");
+    pvd[864..881].copy_from_slice(b"0000000000000000\0");
+    pvd[881] = 0x01; // File Structure Version
+
+    // LSN 17: Volume Descriptor Set Terminator (ECMA-119 §8.3).
+    let term = &mut img[(TERM_LSN as usize) * 2048..((TERM_LSN + 1) as usize) * 2048];
+    term[0] = 0xFF;
+    term[1..6].copy_from_slice(b"CD001");
+    term[6] = 0x01;
+
+    // LSN 18: Type-L Path Table (LE).
+    let pt_l = &mut img[(PATH_L_LSN as usize) * 2048..((PATH_L_LSN + 1) as usize) * 2048];
+    pt_l[0] = 1; // directory identifier length
+    pt_l[1] = 0; // extended attribute length
+    pt_l[2..6].copy_from_slice(&ROOT_DIR_LSN.to_le_bytes());
+    pt_l[6..8].copy_from_slice(&1u16.to_le_bytes()); // parent dir number = 1 (root)
+    pt_l[8] = 0x00;
+    pt_l[9] = 0x00;
+
+    // LSN 19: Type-M Path Table (BE).
+    let pt_m = &mut img[(PATH_M_LSN as usize) * 2048..((PATH_M_LSN + 1) as usize) * 2048];
+    pt_m[0] = 1;
+    pt_m[1] = 0;
+    pt_m[2..6].copy_from_slice(&ROOT_DIR_LSN.to_be_bytes());
+    pt_m[6..8].copy_from_slice(&1u16.to_be_bytes());
+    pt_m[8] = 0x00;
+    pt_m[9] = 0x00;
+
+    // LSN 20: Root Directory ("." + ".." + sorted file entries).
+    let root = &mut img[(ROOT_DIR_LSN as usize) * 2048..((ROOT_DIR_LSN + 1) as usize) * 2048];
+    let mut off = 0usize;
+    off += write_dir_record(root, off, &[0x00], ROOT_DIR_LSN, 2048, 0x02)?;
+    off += write_dir_record(root, off, &[0x01], ROOT_DIR_LSN, 2048, 0x02)?;
+    for (name, lba, data) in &placed {
+        off += write_dir_record(root, off, name.as_bytes(), *lba, data.len() as u32, 0x00)?;
+    }
+
+    // LSN 21+: Contiguous file payloads.
+    for (_, lba, data) in &placed {
+        let start = (*lba as usize) * 2048;
+        img[start..start + data.len()].copy_from_slice(data);
+    }
+
+    Ok(img)
 }
 
 #[cfg(test)]
@@ -305,46 +654,14 @@ pub(crate) mod tests {
     use super::*;
     use crate::disc::IsoImage;
 
-    /// Build a minimal synthetic ISO9660 image with PVD at LSN 16, root dir at LSN 18,
-    /// `SYSTEM.CNF;1` at LSN 19, and a dummy ELF at LSN 20.
+    /// Build a clean-room synthetic ISO9660 Level 1 image containing `SYSTEM.CNF;1` and `SLUS_200.62;1`.
     pub(crate) fn build_synthetic_ps2_iso(system_cnf: &[u8], elf_bytes: &[u8]) -> Vec<u8> {
-        let mut img = vec![0u8; 24 * 2048];
-
-        // LSN 16: Primary Volume Descriptor
-        let pvd = &mut img[16 * 2048..17 * 2048];
-        pvd[0] = 0x01;
-        pvd[1..6].copy_from_slice(b"CD001");
-        pvd[6] = 0x01;
-        pvd[40..48].copy_from_slice(b"PS2_TEST");
-        pvd[80..84].copy_from_slice(&24u32.to_le_bytes());
-        // Root directory record at offset 156
-        pvd[156] = 34;
-        pvd[158..162].copy_from_slice(&18u32.to_le_bytes());
-        pvd[166..170].copy_from_slice(&2048u32.to_le_bytes());
-        pvd[181] = 0x02; // directory flag
-
-        // LSN 18: Root Directory
-        let root = &mut img[18 * 2048..19 * 2048];
-        let mut off = 0usize;
-        for &(name, lba, size) in &[
-            (&b"SYSTEM.CNF;1"[..], 19u32, system_cnf.len() as u32),
-            (&b"SLUS_200.62;1"[..], 20u32, elf_bytes.len() as u32),
-        ] {
-            let rec_len = (33 + name.len() + 1) & !1;
-            root[off] = rec_len as u8;
-            root[off + 2..off + 6].copy_from_slice(&lba.to_le_bytes());
-            root[off + 10..off + 14].copy_from_slice(&size.to_le_bytes());
-            root[off + 32] = name.len() as u8;
-            root[off + 33..off + 33 + name.len()].copy_from_slice(name);
-            off += rec_len;
-        }
-
-        // LSN 19: SYSTEM.CNF
-        img[19 * 2048..19 * 2048 + system_cnf.len()].copy_from_slice(system_cnf);
-        // LSN 20: Boot ELF payload
-        img[20 * 2048..20 * 2048 + elf_bytes.len()].copy_from_slice(elf_bytes);
-
-        img
+        build_iso9660_level1_image(
+            "PS2_TEST",
+            &[("SYSTEM.CNF;1", system_cnf), ("SLUS_200.62;1", elf_bytes)],
+            MIN_SYNTHETIC_ISO_SECTORS,
+        )
+        .expect("build synthetic ISO9660 Level 1 image")
     }
 
     #[test]
@@ -352,24 +669,79 @@ pub(crate) mod tests {
         let cnf_bytes = b"BOOT2 = cdrom0:\\SLUS_200.62;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n";
         let elf_bytes = b"123456789"; // standard IEEE CRC32 test vector = 0xCBF4_3926
         let iso_data = build_synthetic_ps2_iso(cnf_bytes, elf_bytes);
+        // Verify strict ECMA-119 Terminator at LSN 17, Path Tables at 257/258 (matching retail PS2
+        // DVD `CD_newmedia` hardcoded `ptsector = 257`), and both-byte-order fields.
+        assert_eq!(iso_data[17 * 2048], 0xFF);
+        assert_eq!(&iso_data[17 * 2048 + 1..17 * 2048 + 6], b"CD001");
+        assert_eq!(iso_data[17 * 2048 + 6], 0x01);
+        assert_eq!(
+            u16::from_le_bytes([iso_data[16 * 2048 + 128], iso_data[16 * 2048 + 129]]),
+            2048
+        );
+        assert_eq!(
+            u16::from_be_bytes([iso_data[16 * 2048 + 130], iso_data[16 * 2048 + 131]]),
+            2048
+        );
+        assert_eq!(
+            u32::from_le_bytes([
+                iso_data[257 * 2048 + 2],
+                iso_data[257 * 2048 + 3],
+                iso_data[257 * 2048 + 4],
+                iso_data[257 * 2048 + 5],
+            ]),
+            259
+        );
+        assert_eq!(
+            u32::from_be_bytes([
+                iso_data[258 * 2048 + 2],
+                iso_data[258 * 2048 + 3],
+                iso_data[258 * 2048 + 4],
+                iso_data[258 * 2048 + 5],
+            ]),
+            259
+        );
+
         let mut iso = IsoImage::from_reader(Cursor::new(iso_data)).expect("open synthetic ISO");
 
         let vol = parse_pvd(&mut iso).expect("parse PVD");
         assert_eq!(vol.volume_id, "PS2_TEST");
-        assert_eq!(vol.root_lba, 18);
+        assert_eq!(vol.root_lba, 259);
+        assert_eq!(vol.volume_space_size, MIN_SYNTHETIC_ISO_SECTORS);
 
-        let cnf_entry = find_file(&mut iso, &vol, "system.cnf").expect("find SYSTEM.CNF");
-        let cnf_raw = read_file(&mut iso, &cnf_entry, MAX_SYSTEM_CNF_BYTES).expect("read cnf");
-        let parsed = parse_system_cnf(&String::from_utf8_lossy(&cnf_raw));
+        let meta = inspect_disc_boot_metadata(&mut iso);
+        assert_eq!(meta.disc_type, DiscType::Ps2Dvd);
+        assert_eq!(meta.sector_count, MIN_SYNTHETIC_ISO_SECTORS);
+        let parsed = meta.system_cnf.expect("SYSTEM.CNF parsed");
         assert_eq!(parsed.boot2.as_deref(), Some("cdrom0:\\SLUS_200.62;1"));
         assert_eq!(parsed.ver.as_deref(), Some("1.00"));
         assert_eq!(parsed.vmode.as_deref(), Some("NTSC"));
         assert_eq!(parsed.serial.as_deref(), Some("SLUS-20062"));
+        assert_eq!(meta.boot_elf_crc32, Some(0xCBF4_3926));
+        assert_eq!(meta.boot_elf_entry_pc, None);
+    }
 
-        let elf_entry =
-            find_file(&mut iso, &vol, parsed.boot2.as_deref().unwrap()).expect("find boot ELF");
-        let elf_read = read_file(&mut iso, &elf_entry, 64 * 1024).expect("read boot ELF");
-        assert_eq!(crc32_ieee(&elf_read), 0xCBF4_3926);
+    #[test]
+    fn inspect_disc_boot_metadata_extracts_mips_elf32_entry_and_streaming_crc32() {
+        let mut fake_elf = vec![0u8; 3000];
+        fake_elf[0..4].copy_from_slice(b"\x7FELF");
+        fake_elf[4] = 1; // ELFCLASS32
+        fake_elf[5] = 1; // ELFDATA2LSB
+        fake_elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        fake_elf[18..20].copy_from_slice(&8u16.to_le_bytes()); // EM_MIPS
+        fake_elf[24..28].copy_from_slice(&0x0010_0000u32.to_le_bytes()); // e_entry
+        let cnf = b"BOOT2 = cdrom0:\\TEST.ELF;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n";
+
+        let iso_bytes = build_iso9660_level1_image(
+            "HOMEBREW",
+            &[("TEST.ELF", &fake_elf), ("SYSTEM.CNF", cnf)],
+            64,
+        )
+        .expect("build homebrew ISO");
+        let mut iso = IsoImage::from_reader(Cursor::new(iso_bytes)).expect("open ISO");
+        let meta = inspect_disc_boot_metadata(&mut iso);
+        assert_eq!(meta.boot_elf_entry_pc, Some(0x0010_0000));
+        assert_eq!(meta.boot_elf_crc32, Some(crc32_ieee(&fake_elf)));
+        assert_eq!(meta.boot_elf_entry.as_ref().map(|e| e.size), Some(3000));
     }
 
     #[test]
