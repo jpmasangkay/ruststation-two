@@ -49,11 +49,22 @@ const _: () = {
 
 /// Zero-mutex Dekker-safe sleep/wake signal backed by `std::thread::park` / `Thread::unpark`.
 ///
-/// Protocol (Guardrail #1 — eliminates Store-Load lost wakeups on x86-64 TSO and ARM64):
-/// - **Waker** (after storing new work with `Ordering::Release`):
+/// Formal Dekker Protocol (C++20 `[atomics.fences]` p4 — eliminates Store-Load lost wakeups on
+/// x86-64 TSO and ARM64):
+/// - **Waker** (after storing new state `X` with `Ordering::Release`, e.g. `head` on push, `tail`
+///   on pop, `gif_thread1_flags`, or `disconnected`/`shutdown_requested`):
 ///   `fence(Ordering::SeqCst); if parked.load(Ordering::Relaxed) { thread.unpark(); }`
 /// - **Sleeper** (after spinning):
 ///   `parked.store(true, Ordering::Relaxed); fence(Ordering::SeqCst); if still_idle() { park(); } parked.store(false, Ordering::Release);`
+///
+/// Soundness requirements on callers:
+/// 1. `still_idle()` MUST perform an actual `Ordering::Acquire` load of every shared atomic state
+///    variable `X` whenever it returns `true` ([`SpscProducer::free_slots`] guarantees an
+///    `Acquire` load of `tail` before returning `0`; [`SpscConsumer::is_empty`] guarantees an
+///    `Acquire` load of `head` before returning `true`).
+/// 2. The Waker MUST call [`Self::wake_if_parked`] after every state store that can flip
+///    `still_idle()` from `true` to `false` (never gating solely on [`SpscProducer::try_push`]'s
+///    cached `was_empty` hint or a modulo pop counter before potentially-blocking work).
 #[derive(Debug)]
 pub struct ThreadWakeSignal {
     parked: CachePadded<AtomicBool>,
@@ -292,6 +303,10 @@ impl<T> SpscProducer<T> {
     }
 
     /// Approximate number of currently free slots (refreshes `cached_tail` if needed).
+    ///
+    /// Dekker invariant: never returns `0` without first performing a fresh `Ordering::Acquire`
+    /// load of `inner.tail`, so `free_slots() == 0` is safe inside
+    /// [`ThreadWakeSignal::park_if_still_idle`].
     #[inline]
     pub fn free_slots(&self) -> usize {
         let head = self.local_head.get();
@@ -322,8 +337,11 @@ impl<T> SpscProducer<T> {
 
     /// Attempt to push `value` without blocking.
     ///
-    /// Returns `Ok(was_empty)` where `was_empty` is `true` if the ring appeared empty right before
-    /// publishing `value` (hinting that a parked consumer may need a wakeup).
+    /// Returns `Ok(was_empty_hint)` where `was_empty_hint` is `true` if `local_head == cached_tail`
+    /// right before publishing `value`. Because `cached_tail` may lag behind `inner.tail`,
+    /// `was_empty_hint` can be `false` even when the consumer has already drained the ring and
+    /// parked; Dekker-safe callers MUST invoke [`ThreadWakeSignal::wake_if_parked`] unconditionally
+    /// (or at every bounded non-blocking burst boundary) rather than gating solely on this hint.
     #[inline]
     pub fn try_push(&mut self, value: T) -> Result<bool, PushError<T>> {
         if self.inner.disconnected.load(Ordering::Acquire) {
@@ -426,6 +444,10 @@ impl<T> SpscConsumer<T> {
     }
 
     /// Return `true` if no unread items are currently available (refreshes `cached_head`).
+    ///
+    /// Dekker invariant: never returns `true` without first performing a fresh `Ordering::Acquire`
+    /// load of `inner.head`, so `is_empty()` is safe inside
+    /// [`ThreadWakeSignal::park_if_still_idle`].
     #[inline]
     pub fn is_empty(&mut self) -> bool {
         let tail = self.local_tail.get();

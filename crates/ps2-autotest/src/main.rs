@@ -497,6 +497,10 @@ struct Args {
     #[arg(long, value_name = "N")]
     stop_after_pcrtc_vblanks: Option<u64>,
 
+    /// Capture a steady-state baseline snapshot at active PCRTC VBlank `N` (after cold boot settles) and report steady-state deltas through run completion.
+    #[arg(long, value_name = "N")]
+    steady_start_vblank: Option<u64>,
+
     /// Path to the `ps2autotests` repository root or its `tests/` directory.
     #[arg(
         long = "tests-dir",
@@ -3205,6 +3209,43 @@ fn print_disasm_window(bus: &Bus, is_iop: bool, center_pc: u32) {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SteadyStateSnapshot {
+    start_vblank: u64,
+    start_time: Instant,
+    ee_cycles: u64,
+    iop_cycles: u64,
+    gs_writes: u64,
+    ee_blocks_compiled: u64,
+    iop_blocks_compiled: u64,
+    mtvu_stats: Option<MtvuStats>,
+    mtgs_stats: Option<MtgsStats>,
+}
+
+#[derive(Clone, Debug)]
+struct SteadyStateDelta {
+    start_vblank: u64,
+    end_vblank: u64,
+    wall_secs: f64,
+    ee_cycles: u64,
+    iop_cycles: u64,
+    gs_writes: u64,
+    ee_blocks_compiled: u64,
+    iop_blocks_compiled: u64,
+    mtvu_syncs: u64,
+    mtvu_wait_ns: u64,
+    mtgs_syncs: u64,
+    mtgs_wait_ns: u64,
+    dual_src_draws: u64,
+    one_one_draws: u64,
+    exact_feedback_draws: u64,
+    exact_feedback_reasons: ps2_gs::ExactFeedbackBreakdown,
+    shuffles: u64,
+    cpu_rb: u64,
+    cpu_rb_reasons: ps2_gs::CpuReadbackBreakdown,
+    pipelines_compiled: u64,
+}
+
 struct BiosBootReport {
     stop_cpu: &'static str,
     stop_pc: u32,
@@ -3222,6 +3263,7 @@ struct BiosBootReport {
     vu_jit_stats: Option<VuJitStats>,
     mtvu_stats: Option<MtvuStats>,
     mtgs_stats: Option<MtgsStats>,
+    steady_state: Option<SteadyStateDelta>,
     gs_record_stats: Option<ps2_core::gs_dump::GsDumpRecordStats>,
     fastmem_active: bool,
     bus: Bus,
@@ -3233,6 +3275,7 @@ struct BiosBootExtra<'a> {
     expected_guest_entry_pc: Option<u32>,
     expected_guest_elf_lba: Option<u32>,
     stop_after_guest_vblanks: Option<u64>,
+    steady_start_vblank: Option<u64>,
     gs_dump_crc_override: Option<u32>,
     record_gs: Option<&'a Path>,
 }
@@ -3405,6 +3448,7 @@ fn run_bios_boot_with_options(
     let mut guest_elf_sector_read = extra.expected_guest_elf_lba.is_none();
     let mut guest_boot_detected = false;
     let mut guest_vblanks = 0u64;
+    let mut steady_snap: Option<SteadyStateSnapshot> = None;
 
     let (stop_cpu, stop_pc, stop_reason) = 'outer: loop {
         if ee_cycles >= max_ee_cycles {
@@ -3468,6 +3512,28 @@ fn run_bios_boot_with_options(
             }
             if bus.gs.is_pcrtc_active() {
                 pcrtc_active_vblanks += 1;
+                if steady_snap.is_none() {
+                    if let Some(steady_start) = extra.steady_start_vblank {
+                        if pcrtc_active_vblanks >= steady_start.max(1) {
+                            bus.sync_mtgs();
+                            steady_snap = Some(SteadyStateSnapshot {
+                                start_vblank: pcrtc_active_vblanks,
+                                start_time: Instant::now(),
+                                ee_cycles,
+                                iop_cycles,
+                                gs_writes: bus.gs.internal_write_count,
+                                ee_blocks_compiled: jit
+                                    .as_ref()
+                                    .map_or(0, |j| j.stats().blocks_compiled),
+                                iop_blocks_compiled: iop_jit
+                                    .as_ref()
+                                    .map_or(0, |j| j.stats().blocks_compiled),
+                                mtvu_stats: bus.mtvu_stats(),
+                                mtgs_stats: bus.mtgs_stats(),
+                            });
+                        }
+                    }
+                }
                 if let Some(target_vblanks) = stop_after_pcrtc_vblanks {
                     if pcrtc_active_vblanks >= target_vblanks.max(1) {
                         break 'outer (
@@ -3538,10 +3604,118 @@ fn run_bios_boot_with_options(
         None => None,
     };
     let mtgs_stats = bus.detach_mtgs();
+    let steady_end_time = Instant::now();
     let jit_stats = jit.as_ref().map(EeJit::stats);
     let iop_jit_stats = iop_jit.as_ref().map(IopJit::stats);
     let vu_jit_stats = jit.as_ref().map(EeJit::vu_stats);
     let fastmem_active = use_jit && fastmem && !bus.fastmem_base_ptr().is_null();
+
+    let steady_state = steady_snap.map(|snap| {
+        let wall_secs = steady_end_time
+            .saturating_duration_since(snap.start_time)
+            .as_secs_f64();
+        let (mtvu_syncs, mtvu_wait_ns) = match (snap.mtvu_stats, mtvu_stats) {
+            (Some(s0), Some(s1)) => (
+                s1.sync_total.saturating_sub(s0.sync_total),
+                s1.sync_wait_ns.saturating_sub(s0.sync_wait_ns),
+            ),
+            _ => (0, 0),
+        };
+        let (
+            mtgs_syncs,
+            mtgs_wait_ns,
+            dual_src_draws,
+            one_one_draws,
+            exact_feedback_draws,
+            exact_feedback_reasons,
+            shuffles,
+            cpu_rb,
+            cpu_rb_reasons,
+            pipelines_compiled,
+        ) = match (snap.mtgs_stats, mtgs_stats) {
+            (Some(g0), Some(g1)) => {
+                let t0 = g0.gs_telemetry;
+                let t1 = g1.gs_telemetry;
+                let f0 = t0.exact_feedback_reasons;
+                let f1 = t1.exact_feedback_reasons;
+                let r0 = t0.cpu_rb_reasons;
+                let r1 = t1.cpu_rb_reasons;
+                (
+                    g1.sync_total.saturating_sub(g0.sync_total),
+                    g1.sync_wait_ns.saturating_sub(g0.sync_wait_ns),
+                    t1.dual_src_draws_total
+                        .saturating_sub(t0.dual_src_draws_total),
+                    t1.one_one_blend_draws_total
+                        .saturating_sub(t0.one_one_blend_draws_total),
+                    t1.exact_feedback_draws_total
+                        .saturating_sub(t0.exact_feedback_draws_total),
+                    ps2_gs::ExactFeedbackBreakdown {
+                        blend_eq: f1.blend_eq.saturating_sub(f0.blend_eq),
+                        c_gt_80: f1.c_gt_80.saturating_sub(f0.c_gt_80),
+                        c_ad: f1.c_ad.saturating_sub(f0.c_ad),
+                        pabe: f1.pabe.saturating_sub(f0.pabe),
+                        date: f1.date.saturating_sub(f0.date),
+                        colclamp0: f1.colclamp0.saturating_sub(f0.colclamp0),
+                        dthe_16bit: f1.dthe_16bit.saturating_sub(f0.dthe_16bit),
+                        bitwise_fbmsk: f1.bitwise_fbmsk.saturating_sub(f0.bitwise_fbmsk),
+                        afail_rgb_only: f1.afail_rgb_only.saturating_sub(f0.afail_rgb_only),
+                        forced_exact: f1.forced_exact.saturating_sub(f0.forced_exact),
+                    },
+                    t1.channel_shuffles_folded
+                        .saturating_sub(t0.channel_shuffles_folded),
+                    t1.cpu_rt_readbacks.saturating_sub(t0.cpu_rt_readbacks),
+                    ps2_gs::CpuReadbackBreakdown {
+                        tex_in_rt: r1.tex_in_rt.saturating_sub(r0.tex_in_rt),
+                        clut_from_rt: r1.clut_from_rt.saturating_sub(r0.clut_from_rt),
+                        trxdir_0: r1.trxdir_0.saturating_sub(r0.trxdir_0),
+                        trxdir_1_2: r1.trxdir_1_2.saturating_sub(r0.trxdir_1_2),
+                        format_switch: r1.format_switch.saturating_sub(r0.format_switch),
+                        pcrtc_fallback: r1.pcrtc_fallback.saturating_sub(r0.pcrtc_fallback),
+                        surface_readout: r1.surface_readout.saturating_sub(r0.surface_readout),
+                    },
+                    t1.pipelines_compiled.saturating_sub(t0.pipelines_compiled),
+                )
+            }
+            _ => (
+                0,
+                0,
+                0,
+                0,
+                0,
+                ps2_gs::ExactFeedbackBreakdown::default(),
+                0,
+                0,
+                ps2_gs::CpuReadbackBreakdown::default(),
+                0,
+            ),
+        };
+        SteadyStateDelta {
+            start_vblank: snap.start_vblank,
+            end_vblank: pcrtc_active_vblanks,
+            wall_secs,
+            ee_cycles: ee_cycles.saturating_sub(snap.ee_cycles),
+            iop_cycles: iop_cycles.saturating_sub(snap.iop_cycles),
+            gs_writes: bus.gs.internal_write_count.saturating_sub(snap.gs_writes),
+            ee_blocks_compiled: jit_stats
+                .map_or(0, |s| s.blocks_compiled)
+                .saturating_sub(snap.ee_blocks_compiled),
+            iop_blocks_compiled: iop_jit_stats
+                .map_or(0, |s| s.blocks_compiled)
+                .saturating_sub(snap.iop_blocks_compiled),
+            mtvu_syncs,
+            mtvu_wait_ns,
+            mtgs_syncs,
+            mtgs_wait_ns,
+            dual_src_draws,
+            one_one_draws,
+            exact_feedback_draws,
+            exact_feedback_reasons,
+            shuffles,
+            cpu_rb,
+            cpu_rb_reasons,
+            pipelines_compiled,
+        }
+    });
 
     Ok(BiosBootReport {
         stop_cpu,
@@ -3560,6 +3734,7 @@ fn run_bios_boot_with_options(
         vu_jit_stats,
         mtvu_stats,
         mtgs_stats,
+        steady_state,
         gs_record_stats,
         fastmem_active,
         bus,
@@ -3598,6 +3773,7 @@ fn run_bios_boot(
     dump_frame: Option<&Path>,
     record_gs: Option<&Path>,
     stop_after_pcrtc_vblanks: Option<u64>,
+    steady_start_vblank: Option<u64>,
     max_ee_cycles: u64,
     mode: EeExecMode,
 ) -> ExitCode {
@@ -3718,6 +3894,7 @@ fn run_bios_boot(
                 expected_guest_entry_pc,
                 expected_guest_elf_lba,
                 stop_after_guest_vblanks: eff_guest_vblanks,
+                steady_start_vblank: None,
                 gs_dump_crc_override,
                 record_gs: None,
             },
@@ -3744,6 +3921,7 @@ fn run_bios_boot(
             expected_guest_entry_pc,
             expected_guest_elf_lba,
             stop_after_guest_vblanks: eff_guest_vblanks,
+            steady_start_vblank,
             gs_dump_crc_override,
             record_gs,
         },
@@ -3873,6 +4051,57 @@ fn run_bios_boot(
     }
     if let Some(ref gst) = report.mtgs_stats {
         println!("{}", format_mtgs_stats_line(gst));
+    }
+    if let Some(ref ss) = report.steady_state {
+        let mcps = mcycles_per_sec(ss.ee_cycles, ss.wall_secs);
+        let rt_ratio = mcps / EE_CLOCK_MHZ;
+        let mtvu_wait_ms = (ss.mtvu_wait_ns as f64) / 1_000_000.0;
+        let mtgs_wait_ms = (ss.mtgs_wait_ns as f64) / 1_000_000.0;
+        let frames = ss.end_vblank.saturating_sub(ss.start_vblank).max(1);
+        let fb = ss.exact_feedback_reasons;
+        let rb = ss.cpu_rb_reasons;
+        println!(
+            "Steady-State (pcrtc_vblank {} -> {}, {} frames): delta_ee={} | delta_iop={} | wall={:.3} s | speed={:.2} EE Mcycles/s ({:.2}x RT) | gs_writes={} | jit_new=(ee={}, iop={})",
+            ss.start_vblank,
+            ss.end_vblank,
+            frames,
+            ss.ee_cycles,
+            ss.iop_cycles,
+            ss.wall_secs,
+            mcps,
+            rt_ratio,
+            ss.gs_writes,
+            ss.ee_blocks_compiled,
+            ss.iop_blocks_compiled
+        );
+        println!(
+            "Steady-State Sync/GPU: mtvu_wait={mtvu_wait_ms:.3} ms ({} syncs) | mtgs_wait={mtgs_wait_ms:.3} ms ({} syncs) | dual_src={} one_one={} | exact_feedback={} ({:.2}/frame) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}] | shuffles={} | cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}] | new_pipelines={}",
+            ss.mtvu_syncs,
+            ss.mtgs_syncs,
+            ss.dual_src_draws,
+            ss.one_one_draws,
+            ss.exact_feedback_draws,
+            (ss.exact_feedback_draws as f64) / (frames as f64),
+            fb.blend_eq,
+            fb.c_gt_80,
+            fb.c_ad,
+            fb.pabe,
+            fb.date,
+            fb.colclamp0,
+            fb.dthe_16bit,
+            fb.bitwise_fbmsk,
+            fb.afail_rgb_only,
+            ss.shuffles,
+            ss.cpu_rb,
+            rb.tex_in_rt,
+            rb.clut_from_rt,
+            rb.trxdir_0,
+            rb.trxdir_1_2,
+            rb.format_switch,
+            rb.pcrtc_fallback,
+            rb.surface_readout,
+            ss.pipelines_compiled
+        );
     }
     if let (Some(rec_path), Some(rst)) = (record_gs, report.gs_record_stats) {
         println!(
@@ -5343,6 +5572,7 @@ fn main() -> ExitCode {
             args.dump_frame.as_deref(),
             args.record_gs.as_deref(),
             args.stop_after_pcrtc_vblanks,
+            args.steady_start_vblank,
             args.max_cycles,
             mode,
         );
@@ -6170,6 +6400,8 @@ mod tests {
             "--stop-on-guest-boot",
             "--stop-after-guest-vblanks",
             "3",
+            "--steady-start-vblank",
+            "60",
         ])
         .expect("parse --boot-disc flags");
         assert!(parsed.boot_bios.is_some());
@@ -6180,6 +6412,7 @@ mod tests {
         assert!(parsed.trace_cdvd);
         assert!(parsed.stop_on_guest_boot);
         assert_eq!(parsed.stop_after_guest_vblanks, Some(3));
+        assert_eq!(parsed.steady_start_vblank, Some(60));
 
         // Legacy `--disc` alias remains accepted.
         let alias = Args::try_parse_from([

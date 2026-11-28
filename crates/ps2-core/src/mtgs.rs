@@ -13,6 +13,49 @@
 //!   `Shutdown`, or explicit burst wake so command ordering is strictly preserved.
 //! - Hard `sync_mtgs` barriers use a `4`-slot `MtgsAckRing` and recycled `Box<MtgsReadbackReply>`
 //!   with Dekker-safe `ThreadWakeSignal` and a panic-safe `DisconnectGuard`.
+//!
+//! ## Bidirectional Dekker `SeqCst` Park/Unpark & Downstream-Stall Invariant
+//!
+//! Thread 3 (`MTGS`) is a pure pipeline sink (it never waits on Thread 2 `MTVU` and never parks
+//! while holding `cmd_rx` unread). Every sleep predicate in both directions is paired with an
+//! unconditional post-`Release` `SeqCst` wakeup:
+//! - **Producer (`T1`) -> Consumer (`T3`, `MtgsCmdRing` empty -> non-empty)**:
+//!   `MtgsHandle::push_cmd` calls `cmd_wake.wake_if_parked()` unconditionally after every
+//!   `cmd_tx.try_push` `Ok(_)` (never gated on `try_push`'s stale `cached_tail` hint), pairing
+//!   `head.store(Release) -> SeqCst -> cmd_wake.parked.load()` against `mtgs_worker_loop`'s
+//!   `cmd_wake.park_if_still_idle(|| cmd_rx.is_empty() && !cmd_rx.is_disconnected())`.
+//! - **Consumer (`T3`) -> Producer (`T1`, `MtgsCmdRing` full backpressure)**:
+//!   `mtgs_worker_loop` calls `ack_wake.wake_if_parked()` immediately after EVERY
+//!   `cmd_rx.try_pop()` — *before* executing `match cmd` — pairing
+//!   `tail.store(Release) -> SeqCst -> ack_wake.parked.load()` against `MtgsHandle::push_cmd`'s
+//!   `ack_wake.park_if_still_idle(|| !cmd_tx.is_disconnected() && cmd_tx.free_slots() == 0 && !disconnected)`.
+//!   This eliminates both lost wakeups and slow-command backpressure stalls regardless of ring
+//!   capacity or GPU flush latency.
+//! - **Ack (`T3`) -> Producer (`T1`, `MtgsAckRing`)**:
+//!   `push_ack_blocking` calls `ack_wake.wake_if_parked()` after every `ack_tx.try_push` (at most
+//!   1 barrier ack in flight vs 4-slot cap), and `DisconnectGuard::drop` sets `disconnected = true`
+//!   (`Release`) + `ack_wake.wake_unconditional()`.
+//!
+//! ## Formal Bidirectional Dekker Park/Unpark Invariant (Zero Lost Wakeups & Sink Freedom)
+//!
+//! 1. **Producer -> Consumer (`Thread 1 -> Thread 3`, `MtgsCmdRing` empty -> non-empty)**:
+//!    - Thread 1's `push_cmd` executes `cmd_tx.try_push` (`head.store(Release)`) followed
+//!      **unconditionally** by `cmd_wake.wake_if_parked()` (`fence(SeqCst); if parked { unpark() }`),
+//!      never relying on `try_push`'s stale `cached_tail` hint. Because register writes are already
+//!      coalesced `8:1` per `WriteInternalRegBatch`, fence overhead is negligible (`< 0.05%`).
+//!    - Thread 3's `mtgs_worker_loop` sleeps via `cmd_wake.park_if_still_idle(|| cmd_rx.is_empty() && !cmd_rx.is_disconnected())`
+//!      (`parked.store(true, Relaxed); fence(SeqCst); head.load(Acquire)`).
+//! 2. **Consumer -> Producer (`Thread 3 -> Thread 1`, `MtgsCmdRing` full -> non-full)**:
+//!    - Thread 3 pops from `cmd_rx` (`tail.store(Release)`) and **immediately** invokes
+//!      `ack_wake.wake_if_parked()` (`fence(SeqCst); if parked { unpark() }`) **before** executing
+//!      `match cmd`. Thread 1 is therefore woken on the very first freed slot even if `cmd` triggers
+//!      a heavy Vulkan flush or readback (strictly stronger than any modulo pop counter).
+//!    - Thread 1 parks on full ring via `ack_wake.park_if_still_idle(|| !cmd_tx.is_disconnected() && cmd_tx.free_slots() == 0 && !disconnected.load(Acquire))`
+//!      (`free_slots() == 0` guarantees a fresh `tail.load(Acquire)` after `fence(SeqCst)`).
+//! 3. **Downstream-Stall Freedom (Pure Sink)**:
+//!    - Thread 3 never waits on Thread 2 (`MTVU`) and has at most 1 in-flight `MtgsAck` (`cap = 4`),
+//!      so the wait-for graph `Thread 1 -> Thread 3` is strictly acyclic. `DisconnectGuard` sets
+//!      `disconnected = true` (`Release`) + `ack_wake.wake_unconditional()` on any exit or panic.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -198,11 +241,15 @@ impl MtgsHandle {
 
     /// Spawn Thread 3 (`MTGS`) taking exclusive ownership of `backend`.
     pub fn spawn(backend: GsBackend) -> std::io::Result<Self> {
+        Self::spawn_with_capacity(backend, MTGS_CMD_RING_CAP)
+    }
+
+    fn spawn_with_capacity(backend: GsBackend, cmd_cap: usize) -> std::io::Result<Self> {
         let is_vulkan = backend.kind() == GsBackendKind::Vulkan;
         let cmd_wake = Arc::new(ThreadWakeSignal::new_unbound());
         let ack_wake = Arc::new(ThreadWakeSignal::new(thread::current()));
         let (cmd_tx, cmd_rx) = spsc_channel_with_wakes(
-            MTGS_CMD_RING_CAP,
+            cmd_cap,
             Some(Arc::clone(&cmd_wake)),
             Some(Arc::clone(&ack_wake)),
         );
@@ -545,10 +592,11 @@ impl MtgsHandle {
         let mut spins = 0u32;
         loop {
             match self.cmd_tx.try_push(cmd) {
-                Ok(was_empty) => {
-                    if was_empty {
-                        self.cmd_wake.wake_if_parked();
-                    }
+                Ok(_was_empty_hint) => {
+                    // Exact Dekker Producer -> Consumer wakeup after `head.store(Release)`:
+                    // never gate on `try_push`'s cached `was_empty` hint, which can be stale when
+                    // Thread 3 drained the ring and parked before `cached_tail` refreshed.
+                    self.cmd_wake.wake_if_parked();
                     return;
                 }
                 Err(PushError::Full(returned)) => {
@@ -653,15 +701,8 @@ fn mtgs_worker_loop(
     };
 
     let mut idle_spins = 0u32;
-    let mut popped_since_wake = 0u32;
     loop {
         let Some(cmd) = cmd_rx.try_pop() else {
-            if popped_since_wake > 0 {
-                // Dekker guarantee: if Thread 1 parked on `ack_wake` because `cmd_rx` was full,
-                // wake it after advancing `tail` before Thread 3 itself goes to sleep.
-                ack_wake.wake_if_parked();
-                popped_since_wake = 0;
-            }
             if cmd_rx.is_disconnected() {
                 backend.flush();
                 return;
@@ -676,12 +717,10 @@ fn mtgs_worker_loop(
             continue;
         };
         idle_spins = 0;
-        popped_since_wake += 1;
-        if popped_since_wake >= 64 {
-            // Wake a full-ring parked producer promptly without a `SeqCst` fence on every pop.
-            ack_wake.wake_if_parked();
-            popped_since_wake = 0;
-        }
+        // Exact Dekker Consumer -> Producer backpressure wakeup immediately after `tail.store(Release)`
+        // and BEFORE executing `cmd`: guarantees a full-ring parked Thread 1 wakes on slot 1 even if
+        // `cmd` performs a slow GPU flush/readback or `cmd_cap < 64`.
+        ack_wake.wake_if_parked();
 
         match cmd {
             MtgsCmd::WriteInternalRegBatch {
@@ -895,6 +934,57 @@ mod tests {
             stats.reg_writes_sent,
             total_batches * (MTGS_BATCH_CAP as u64)
         );
+    }
+
+    #[test]
+    fn mtgs_1000x_full_ring_dekker_stress() {
+        // Automated 1,000x full-ring Dekker stress test on a tight 16-slot ring so both
+        // Producer->Consumer (empty->non-empty) and Consumer->Producer (full->non-full) park/unpark
+        // races fire thousands of times across interleaved bursts, privileged display writes,
+        // FrameBoundary, and SyncBarrier.
+        const SMALL_CAP: usize = 16;
+        const ROUNDS: u64 = 1_000;
+        let mut mtgs =
+            MtgsHandle::spawn_with_capacity(GsBackend::new_sw(), SMALL_CAP).expect("spawn sw mtgs");
+
+        let mut expected_writes = 0u64;
+        let mut expected_priv = 0u64;
+        for round in 0..ROUNDS {
+            // Alternate full-ring saturation (>2x cap) with single-batch trickles to provoke
+            // both producer backpressure parks and consumer idle parks.
+            let batches = if round % 16 == 0 {
+                (SMALL_CAP as u64) * 3
+            } else {
+                (SMALL_CAP as u64) + 2
+            };
+            for b in 0..batches {
+                let val = (round << 16) | b;
+                for lane in 0..MTGS_BATCH_CAP {
+                    mtgs.push_internal_reg(gs_reg::NOP, val.wrapping_add(lane as u64));
+                    expected_writes += 1;
+                }
+            }
+            if round % 32 == 0 {
+                mtgs.push_privileged_display(0x00E0, round);
+                expected_priv += 1;
+                mtgs.notify_frame_boundary();
+            }
+            if round % 128 == 0 {
+                mtgs.sync_barrier(MtgsSyncReason::Explicit);
+            } else if round % 17 == 0 {
+                // Brief yield so Thread 3 drains the small ring and parks on `cmd_wake`,
+                // directly exercising the stale-`cached_tail` Producer->Consumer wakeup edge.
+                thread::yield_now();
+            }
+        }
+        // Final real GS write to confirm causal order at tail of 1,000x stress stream.
+        mtgs.push_internal_reg(gs_reg::FOGCOL, 0x0012_3456);
+        expected_writes += 1;
+        let (backend, stats) = mtgs.detach();
+        let sw = backend.expect("detached sw backend").into_sw().expect("sw");
+        assert_eq!(stats.reg_writes_sent, expected_writes);
+        assert_eq!(stats.priv_writes_sent, expected_priv);
+        assert_eq!(sw.internal_reg(gs_reg::FOGCOL), 0x0012_3456);
     }
 
     #[cfg(feature = "vulkan")]

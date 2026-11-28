@@ -12,6 +12,50 @@
 //! - Hard synchronization (`sync_mtvu`) moves a single pre-allocated recycled `Box<MtvuSnapshot>`
 //!   across `MtvuCmdRing` -> `MtvuAckRing` (compile-time exclusive ownership, zero mutexes, zero
 //!   allocations per sync) while continuously draining `MtvuGifRing` (breaking circular wait).
+//!
+//! ## Formal Bidirectional Dekker `SeqCst` Park/Unpark & Acyclic Wait-For Invariant
+//!
+//! Every park predicate across all three SPSC rings (`MtvuCmdRing`, `MtvuGifRing`, `MtvuAckRing`)
+//! and `gif_thread1_flags` pairs `{state.store(Release); fence(SeqCst); parked.load(Relaxed)}`
+//! against `{parked.store(true, Relaxed); fence(SeqCst); state.load(Acquire)}`:
+//! - **`MtvuCmdRing` (`T1 -> T2`)**: every `cmd_tx.try_push` `Ok(_)` unconditionally calls
+//!   `wake_worker.wake_if_parked()` (never gated on stale `cached_tail` `was_empty`).
+//! - **`MtvuCmdRing` backpressure (`T2 -> T1`)**: `worker_loop` calls `wake_main.wake_if_parked()`
+//!   immediately after EVERY `cmd_rx.try_pop()` — *before* executing `match cmd` — so a full-ring
+//!   parked Thread 1 wakes on slot 1 even if `cmd` runs a long VU1 microprogram or fills `gif_tx`.
+//! - **`MtvuGifRing` (`T2 -> T1`)**: `MtvuGifSink::push_event_blocking` calls
+//!   `wake_main.wake_if_parked()` unconditionally after every `gif_tx.try_push` `Ok(_)`.
+//! - **`MtvuGifRing` backpressure (`T1 -> T2`)**: `drain_gif_events_into` never parks mid-loop and
+//!   calls `wake_worker.wake_if_parked()` whenever `popped_count > 0` before returning.
+//! - **Downstream-stall & `Drop` deadlock freedom**: Thread 1 pumps `MtvuGifRing` -> `GIF` ->
+//!   `MTGS` (where `MTGS` is a pure sink) inside both `push_cmd_with_drain` and `sync_and_apply`,
+//!   while `MtvuHandle::drop` publishes `shutdown_requested = true` (`Release`) +
+//!   `wake_worker.wake_unconditional()` so Thread 2 exits cleanly even if both rings are saturated.
+//!
+//! ## Formal Bidirectional Dekker Park/Unpark Invariant (Zero Lost Wakeups & Drop Freedom)
+//!
+//! All three SPSC rings (`MtvuCmdRing`, `MtvuGifRing`, `MtvuAckRing`), `gif_thread1_flags`, and
+//! `shutdown_requested` obey C++20 `[atomics.fences]` p4 Dekker pairing via [`ThreadWakeSignal`]:
+//! 1. **`MtvuCmdRing` (`Thread 1 -> Thread 2`)**:
+//!    - Every successful `cmd_tx.try_push` (`head.store(Release)`) unconditionally calls
+//!      `wake_worker.wake_if_parked()` (`fence(SeqCst); if parked { unpark() }`), never gating on
+//!      the cached `was_empty` hint.
+//!    - Every `cmd_rx.try_pop` (`tail.store(Release)`) immediately calls `wake_main.wake_if_parked()`
+//!      **before** executing `match cmd`, so Thread 1 wakes on slot 1 even if `cmd` kicks a long VU1
+//!      microprogram or encounters `MtvuGifRing` backpressure (no modulo pop-count lag).
+//! 2. **`MtvuGifRing` (`Thread 2 -> Thread 1`)**:
+//!    - Every successful `gif_tx.try_push` (`head.store(Release)`) unconditionally calls
+//!      `wake_main.wake_if_parked()`.
+//!    - `drain_gif_events_into` pops a bounded non-blocking batch (`tail.store(Release)`) without
+//!      parking mid-loop and invokes `wake_worker.wake_if_parked()` whenever `popped_count > 0`.
+//!    - Both `push_cmd_with_drain` and `sync_and_apply` continuously pump `MtvuGifRing` -> `GifUnit`
+//!      -> `MTGS` (which is a pure sink), ensuring the 3-thread wait-for graph is strictly acyclic.
+//! 3. **Abrupt `Drop` & Panic Freedom**:
+//!    - `MtvuHandle::drop` stores `shutdown_requested = true` (`Release`) + drains `gif_rx` +
+//!      `wake_worker.wake_unconditional()`, and every blocking loop/park predicate on Thread 2
+//!      observes `shutdown_requested.load(Acquire)` so dropping while both rings are full never hangs.
+//!    - `WorkerAliveGuard` stores `worker_alive = false` (`Release`) + `wake_main.wake_unconditional()`
+//!      on any exit or panic.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -198,6 +242,7 @@ struct MtvuShared {
     vif1_irq_pending: CachePadded<AtomicBool>,
     gif_thread1_flags: CachePadded<AtomicU8>,
     worker_alive: CachePadded<AtomicBool>,
+    shutdown_requested: CachePadded<AtomicBool>,
 }
 
 /// Drop guard ensuring `worker_alive = false` and Thread 1 is unparked even if Thread 2 panics.
@@ -224,17 +269,22 @@ struct MtvuGifSink<'a> {
 impl<'a> MtvuGifSink<'a> {
     #[inline]
     fn push_event_blocking(&mut self, ev: MtvuGifEvent) {
-        if self.disconnected {
+        if self.disconnected || self.shared.shutdown_requested.load(Ordering::Acquire) {
+            self.disconnected = true;
             return;
         }
         let mut pending = ev;
         let mut spins = 0u32;
         loop {
+            if self.shared.shutdown_requested.load(Ordering::Acquire) {
+                self.disconnected = true;
+                return;
+            }
             match self.gif_tx.try_push(pending) {
-                Ok(was_empty) => {
-                    if was_empty {
-                        self.shared.wake_main.wake_if_parked();
-                    }
+                Ok(_was_empty_hint) => {
+                    // Exact Dekker Producer -> Consumer wakeup on `MtvuGifRing` after
+                    // `head.store(Release)`; never gate on stale `cached_tail` hint.
+                    self.shared.wake_main.wake_if_parked();
                     return;
                 }
                 Err(PushError::Full(item)) => {
@@ -245,7 +295,9 @@ impl<'a> MtvuGifSink<'a> {
                         core::hint::spin_loop();
                     } else {
                         self.shared.wake_worker.park_if_still_idle(|| {
-                            !self.gif_tx.is_disconnected() && self.gif_tx.free_slots() == 0
+                            !self.shared.shutdown_requested.load(Ordering::Acquire)
+                                && !self.gif_tx.is_disconnected()
+                                && self.gif_tx.free_slots() == 0
                         });
                         spins = 0;
                     }
@@ -588,7 +640,11 @@ impl MtvuWorkerState {
         shared: &MtvuShared,
     ) {
         let mut kick_cycles = 0u32;
-        while self.vu1.running && kick_cycles < MAX_MTVU_CYCLES_PER_KICK && !self.disconnected {
+        while self.vu1.running
+            && kick_cycles < MAX_MTVU_CYCLES_PER_KICK
+            && !self.disconnected
+            && !shared.shutdown_requested.load(Ordering::Acquire)
+        {
             // If `VU1` is stalled on a second `XGKICK`, step the active first `XGKICK` until it
             // finishes (`EOP == 1` or cap), promoting the queued kick and releasing `xgkick_stall`.
             if self.vu1.xgkick_stall {
@@ -677,7 +733,7 @@ impl MtvuWorkerState {
         shared: &MtvuShared,
     ) {
         for _ in 0..MAX_VIF_VU_STEP_ITERS {
-            if self.disconnected {
+            if self.disconnected || shared.shutdown_requested.load(Ordering::Acquire) {
                 break;
             }
             let moved = self.drain_staged_into_vif1();
@@ -776,18 +832,18 @@ fn worker_loop<R: VuMicroRunner>(
 
     let mut state = MtvuWorkerState::from_init(init);
     let mut spins = 0u32;
-    let mut popped_since_wake = 0u32;
     let mut last_gif_flags = shared.gif_thread1_flags.load(Ordering::Acquire);
 
     loop {
+        if shared.shutdown_requested.load(Ordering::Acquire) {
+            break;
+        }
         if let Some(cmd) = cmd_rx.try_pop() {
             spins = 0;
-            popped_since_wake += 1;
-            if popped_since_wake >= 64 {
-                // Wake Thread 1 promptly if it parked on a full `MtvuCmdRing`.
-                shared.wake_main.wake_if_parked();
-                popped_since_wake = 0;
-            }
+            // Exact Dekker Consumer -> Producer backpressure wakeup immediately after
+            // `tail.store(Release)` and BEFORE executing `match cmd`: wakes a full-ring parked
+            // Thread 1 on slot 1 even if `cmd` executes a long VU1 kick or hits `MtvuGifRing`.
+            shared.wake_main.wake_if_parked();
             match cmd {
                 MtvuCmd::PushVif1Qwc { qwc, work_seq } => {
                     for &w in qwc.u32_lanes() {
@@ -870,6 +926,10 @@ fn worker_loop<R: VuMicroRunner>(
                         .store(state.processed_work_seq, Ordering::Release);
                     let mut pending = (seq, buf);
                     loop {
+                        if shared.shutdown_requested.load(Ordering::Acquire) {
+                            state.disconnected = true;
+                            break;
+                        }
                         match ack_tx.try_push(pending) {
                             Ok(_) => {
                                 shared.wake_main.wake_if_parked();
@@ -901,12 +961,6 @@ fn worker_loop<R: VuMicroRunner>(
             continue;
         }
 
-        if popped_since_wake > 0 {
-            // Dekker guarantee: wake a full-ring parked Thread 1 before Thread 2 sleeps.
-            shared.wake_main.wake_if_parked();
-            popped_since_wake = 0;
-        }
-
         // If `VIF1` was previously blocked on `VGW` and Thread 1 updated `GIF` pause/PATH3/IMT
         // status flags, re-step cleanly before parking.
         let cur_gif_flags = shared.gif_thread1_flags.load(Ordering::Acquire);
@@ -919,7 +973,11 @@ fn worker_loop<R: VuMicroRunner>(
             continue;
         }
 
-        if cmd_rx.is_disconnected() || gif_tx.is_disconnected() || ack_tx.is_disconnected() {
+        if shared.shutdown_requested.load(Ordering::Acquire)
+            || cmd_rx.is_disconnected()
+            || gif_tx.is_disconnected()
+            || ack_tx.is_disconnected()
+        {
             break;
         }
 
@@ -933,7 +991,8 @@ fn worker_loop<R: VuMicroRunner>(
             shared.wake_worker.park_if_still_idle(|| {
                 let gif_changed = state.vif1.is_waiting_on_gif()
                     && shared.gif_thread1_flags.load(Ordering::Acquire) != last_gif_flags;
-                !gif_changed
+                !shared.shutdown_requested.load(Ordering::Acquire)
+                    && !gif_changed
                     && cmd_rx.is_empty()
                     && !cmd_rx.is_disconnected()
                     && !gif_tx.is_disconnected()
@@ -1035,16 +1094,29 @@ impl MtvuHandle {
         R: VuMicroRunner,
         F: FnOnce() -> R + Send + 'static,
     {
+        Self::spawn_with_capacities(make_runner, init, MTVU_CMD_RING_CAP, MTVU_GIF_RING_CAP)
+    }
+
+    fn spawn_with_capacities<R, F>(
+        make_runner: F,
+        init: MtvuInitState,
+        cmd_cap: usize,
+        gif_cap: usize,
+    ) -> std::io::Result<Self>
+    where
+        R: VuMicroRunner,
+        F: FnOnce() -> R + Send + 'static,
+    {
         let wake_worker = Arc::new(ThreadWakeSignal::new_unbound());
         let wake_main = Arc::new(ThreadWakeSignal::new(thread::current()));
 
         let (cmd_tx, cmd_rx) = spsc_channel_with_wakes::<MtvuCmd>(
-            MTVU_CMD_RING_CAP,
+            cmd_cap,
             Some(Arc::clone(&wake_worker)),
             Some(Arc::clone(&wake_main)),
         );
         let (gif_tx, gif_rx) = spsc_channel_with_wakes::<MtvuGifEvent>(
-            MTVU_GIF_RING_CAP,
+            gif_cap,
             Some(Arc::clone(&wake_main)),
             Some(Arc::clone(&wake_worker)),
         );
@@ -1061,6 +1133,7 @@ impl MtvuHandle {
             vif1_irq_pending: CachePadded::new(AtomicBool::new(false)),
             gif_thread1_flags: CachePadded::new(AtomicU8::new(0)),
             worker_alive: CachePadded::new(AtomicBool::new(true)),
+            shutdown_requested: CachePadded::new(AtomicBool::new(false)),
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -1133,23 +1206,26 @@ impl MtvuHandle {
     #[inline]
     fn push_vif1_qwc_nonblocking_hint(&mut self, qwc: Reg128) {
         let work_seq = self.next_work_seq();
-        if let Ok(was_empty) = self.cmd_tx.try_push(MtvuCmd::PushVif1Qwc { qwc, work_seq }) {
-            if was_empty {
-                self.shared.wake_worker.wake_if_parked();
-            }
+        if self
+            .cmd_tx
+            .try_push(MtvuCmd::PushVif1Qwc { qwc, work_seq })
+            .is_ok()
+        {
+            // Exact Dekker wakeup after `head.store(Release)`; prevents `D1` stall if
+            // `MtvuCmdRing` fills while Thread 2 parked after stale `cached_tail`.
+            self.shared.wake_worker.wake_if_parked();
         }
     }
 
     #[inline]
     fn push_vif1_tte_nonblocking_hint(&mut self, lo: u32, hi: u32) {
         let work_seq = self.next_work_seq();
-        if let Ok(was_empty) = self
+        if self
             .cmd_tx
             .try_push(MtvuCmd::PushVif1Tte { lo, hi, work_seq })
+            .is_ok()
         {
-            if was_empty {
-                self.shared.wake_worker.wake_if_parked();
-            }
+            self.shared.wake_worker.wake_if_parked();
         }
     }
 
@@ -1158,17 +1234,16 @@ impl MtvuHandle {
     pub(crate) fn push_cmd_with_drain(
         &mut self,
         cmd: MtvuCmd,
-        wake_burst: bool,
+        _wake_burst: bool,
         mut pump_gif: impl FnMut(&mut Self),
     ) -> bool {
         let mut pending = cmd;
         let mut spins = 0u32;
         loop {
             match self.cmd_tx.try_push(pending) {
-                Ok(was_empty) => {
-                    if was_empty || wake_burst {
-                        self.shared.wake_worker.wake_if_parked();
-                    }
+                Ok(_was_empty_hint) => {
+                    // Exact Dekker Producer -> Consumer wakeup after `head.store(Release)`.
+                    self.shared.wake_worker.wake_if_parked();
                     return true;
                 }
                 Err(PushError::Full(item)) => {
@@ -1462,22 +1537,13 @@ impl MtvuHandle {
 
 impl Drop for MtvuHandle {
     fn drop(&mut self) {
-        if self.is_worker_alive() {
-            let mut pending = MtvuCmd::Shutdown;
-            for _ in 0..4096 {
-                match self.cmd_tx.try_push(pending) {
-                    Ok(_) | Err(PushError::Disconnected(_)) => break,
-                    Err(PushError::Full(cmd)) => {
-                        pending = cmd;
-                        while self.gif_rx.try_pop().is_some() {}
-                        self.shared.wake_worker.wake_unconditional();
-                        core::hint::spin_loop();
-                    }
-                }
-            }
-            self.shared.wake_worker.wake_unconditional();
-        }
-        // Drain outbound rings before joining so Thread 2 can never stay parked on `gif_tx` full.
+        // Signal immediate shutdown with `Release` BEFORE waking Thread 2 so even an abrupt
+        // `Drop` while BOTH `MtvuCmdRing` and `MtvuGifRing` are saturated can never deadlock
+        // inside `join()` (clean `Bus::detach_mtvu` always runs `sync_mtvu_reason` before drop).
+        self.shared
+            .shutdown_requested
+            .store(true, Ordering::Release);
+        let _ = self.cmd_tx.try_push(MtvuCmd::Shutdown);
         while self.gif_rx.try_pop().is_some() {}
         self.shared.wake_worker.wake_unconditional();
         if let Some(handle) = self.join_handle.take() {
@@ -2120,5 +2186,144 @@ mod tests {
         let stats = st.expect("MTVU stats");
         assert_eq!(stats.xgkicks_sent, 2);
         assert_eq!(stats.path1_qwc_sent, 7); // 5 QWCs for kick #1 (0..=4) + 2 QWCs for kick #2 (3..=4)
+    }
+
+    #[test]
+    fn mtvu_1000x_bidirectional_full_ring_dekker_stress() {
+        // Automated 1,000x full-ring bidirectional Dekker stress test on tight 16-slot rings
+        // (`MtvuCmdRing` cap=16 AND `MtvuGifRing` cap=16) exercising BOTH producer->consumer and
+        // consumer->producer park/unpark races across >16,000 commands and >32,000 GIF events.
+        const SMALL_CAP: usize = 16;
+        const ROUNDS: u64 = 1_000;
+
+        let init = MtvuInitState {
+            vif1: VifUnit::new(crate::vif::VifKind::Vif1),
+            vu1: VuState::new(),
+            vu1_code_mem: Box::new([0u8; VU1_DATA_MEM_SIZE]),
+            vu1_data_mem: Box::new([0u8; VU1_DATA_MEM_SIZE]),
+            vu1_code_epoch: 0,
+        };
+        let mut handle =
+            MtvuHandle::spawn_with_capacities(|| VuInterpreterRunner, init, SMALL_CAP, SMALL_CAP)
+                .expect("spawn tight-ring mtvu");
+        let mut gif = GifUnit::new();
+        let mut gs = crate::bus::gs_stub::GsPrivilegedStub::new();
+        let mut intc = crate::bus::EeIntc::new();
+
+        let mut pump = |m: &mut MtvuHandle| {
+            for _ in 0..256 {
+                let (_pushed, blocked) = m.drain_gif_events_into(&mut gif);
+                let out = gif.step_with_vu1_mem(None, &mut gs, &mut intc);
+                if !blocked && !out.progressed {
+                    break;
+                }
+            }
+        };
+
+        // Upload a tiny 3-LIW VU1 microprogram that XGKICKs QWC 0 (GIFtag NLOOP=2, A+D FOGCOL).
+        let prog: [(u32, u32); 3] = [
+            (vu_iaddiu(1, 0, 0), VU_UPPER_NOP),
+            (vu_xgkick(1), VU_UPPER_NOP_E),
+            (VU_LOWER_NOP, VU_UPPER_NOP),
+        ];
+        for (i, &(lo, hi)) in prog.iter().enumerate() {
+            handle.push_vu1_mem_write(
+                (i as u16) * 8,
+                8,
+                Reg128::from_u64_pair(u64::from(lo) | (u64::from(hi) << 32), 0),
+                &mut pump,
+            );
+        }
+        handle.push_vu1_mem_write(0x4000, 16, make_giftag_ad(2, true), &mut pump);
+        handle.push_vu1_mem_write(0x4010, 16, ad_reg(gs_reg::FOGCOL, 0x00AA_BBCC), &mut pump);
+
+        let mut expected_kicks = 0u64;
+        for round in 0..ROUNDS {
+            // Burst >1x SMALL_CAP commands (alternating VU1 mem writes, VIF NOPs, and CMSAR1 kicks)
+            // so `MtvuCmdRing` and `MtvuGifRing` both repeatedly hit full-ring backpressure AND empty.
+            for slot in 0..(SMALL_CAP as u64) {
+                if slot % 8 == 7 {
+                    handle.push_vu1_mem_write(
+                        0x4020,
+                        16,
+                        ad_reg(gs_reg::FOGCOL, (round << 8) | slot),
+                        &mut pump,
+                    );
+                    handle.push_start_vu1_cmsar1(0, &mut pump);
+                    expected_kicks += 1;
+                } else {
+                    handle.push_vif1_word(0, &mut pump);
+                }
+            }
+            if round % 64 == 0 {
+                handle.sync_and_apply(MtvuSyncReason::Explicit, &mut pump, |_| {});
+            } else if round % 19 == 0 {
+                // Yield so Thread 2 drains `cmd_rx` and parks on `wake_worker`.
+                thread::yield_now();
+            }
+        }
+
+        let mut final_kicks = 0u64;
+        handle.sync_and_apply(MtvuSyncReason::Explicit, &mut pump, |snap| {
+            final_kicks = snap.xgkicks_sent;
+        });
+        while gif.step_with_vu1_mem(None, &mut gs, &mut intc).progressed {}
+        assert_eq!(final_kicks, expected_kicks);
+        assert_eq!(gs.internal_write_count, expected_kicks * 2);
+        drop(handle);
+    }
+
+    #[test]
+    fn mtvu_abrupt_drop_while_both_rings_saturated_never_deadlocks() {
+        // Verify that dropping `MtvuHandle` abruptly (without `sync_and_apply`) while both
+        // `MtvuCmdRing` and `MtvuGifRing` are saturated terminates Thread 2 cleanly.
+        const SMALL_CAP: usize = 8;
+        let mut init = MtvuInitState {
+            vif1: VifUnit::new(crate::vif::VifKind::Vif1),
+            vu1: VuState::new(),
+            vu1_code_mem: Box::new([0u8; VU1_DATA_MEM_SIZE]),
+            vu1_data_mem: Box::new([0u8; VU1_DATA_MEM_SIZE]),
+            vu1_code_epoch: 0,
+        };
+        // Pre-load a VU1 microprogram that loops 200 times emitting XGKICKs to saturate `gif_tx`.
+        let prog: [(u32, u32); 7] = [
+            (vu_iaddiu(1, 0, 200), VU_UPPER_NOP),
+            (vu_xgkick(0), VU_UPPER_NOP),
+            (vu_isubiu(1, 1, 1), VU_UPPER_NOP),
+            (vu_ibne(1, 0, -3), VU_UPPER_NOP),
+            (VU_LOWER_NOP, VU_UPPER_NOP),
+            (VU_LOWER_NOP, VU_UPPER_NOP_E),
+            (VU_LOWER_NOP, VU_UPPER_NOP),
+        ];
+        for (i, &(lo, hi)) in prog.iter().enumerate() {
+            init.vu1_code_mem[i * 8..i * 8 + 4].copy_from_slice(&lo.to_le_bytes());
+            init.vu1_code_mem[i * 8 + 4..i * 8 + 8].copy_from_slice(&hi.to_le_bytes());
+        }
+        let tag = make_giftag_ad(8, true).0.to_le_bytes();
+        init.vu1_data_mem[0..16].copy_from_slice(&tag);
+        for q in 1..=8usize {
+            let ad = ad_reg(gs_reg::FOGCOL, q as u64).0.to_le_bytes();
+            init.vu1_data_mem[q * 16..(q + 1) * 16].copy_from_slice(&ad);
+        }
+
+        let mut handle =
+            MtvuHandle::spawn_with_capacities(|| VuInterpreterRunner, init, SMALL_CAP, SMALL_CAP)
+                .expect("spawn tight-ring mtvu");
+        // Kick VU1 and immediately saturate `cmd_tx` without ever draining `gif_rx`.
+        let _ = handle.cmd_tx.try_push(MtvuCmd::StartVu1Cmsar1 {
+            tpc: 0,
+            work_seq: 1,
+        });
+        handle.shared.wake_worker.wake_if_parked();
+        for seq in 2..=(SMALL_CAP as u64 + 4) {
+            let _ = handle.cmd_tx.try_push(MtvuCmd::PushVif1Word {
+                word: 0,
+                work_seq: seq,
+            });
+        }
+        // Let Thread 2 fill `gif_tx` (cap 8) and park on `wake_worker` inside `push_event_blocking`.
+        thread::sleep(std::time::Duration::from_millis(5));
+        // Abrupt drop MUST wake and exit Thread 2 immediately without hanging!
+        drop(handle);
     }
 }
