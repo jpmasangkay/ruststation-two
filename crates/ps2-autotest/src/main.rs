@@ -478,6 +478,10 @@ struct Args {
     #[arg(long)]
     jit_fast_fpu: bool,
 
+    /// Emotion Engine cycle-rate percentage (`50..=300`, default `100`) using fractional carry-remainder scaling.
+    #[arg(long, default_value_t = 100, value_parser = parse_ee_cycle_rate, value_name = "PCT")]
+    ee_cycle_rate: u16,
+
     /// Number of timed iterations for `--bench` (minimum 1).
     #[arg(long, default_value_t = 3)]
     bench_runs: usize,
@@ -551,6 +555,21 @@ struct Args {
     /// Maximum EE cycles to execute per test before timing out.
     #[arg(long, default_value_t = 50_000_000)]
     max_cycles: u64,
+}
+
+fn parse_ee_cycle_rate(token: &str) -> Result<u16, String> {
+    let val = token
+        .trim()
+        .parse::<u16>()
+        .map_err(|e| format!("invalid EE cycle rate '{token}': {e}"))?;
+    if ps2_core::ee::EeCycleRate::new(val).is_none() {
+        return Err(format!(
+            "EE cycle rate {val} out of range ({}..={})",
+            ps2_core::ee::MIN_EE_CYCLE_RATE_PCT,
+            ps2_core::ee::MAX_EE_CYCLE_RATE_PCT
+        ));
+    }
+    Ok(val)
 }
 
 /// Termination reason for an ELF test run.
@@ -3383,6 +3402,7 @@ struct BiosBootExtra<'a> {
     gs_dump_crc_override: Option<u32>,
     record_gs: Option<&'a Path>,
     fast_boot_target: Option<(&'a str, &'a str, u32, u32, u32)>,
+    ee_cycle_rate: ps2_core::ee::EeCycleRate,
 }
 
 fn format_disc_metadata_line(meta: &DiscBootMetadata) -> String {
@@ -3445,6 +3465,7 @@ fn run_bios_boot_with_options(
     extra: BiosBootExtra<'_>,
 ) -> Result<BiosBootReport, String> {
     let mut ee = EeCpuState::new();
+    ee.set_ee_cycle_rate(extra.ee_cycle_rate);
     let mut iop = IopCpuState::new();
     let (use_jit, fastmem, idle_skip, fpu_mode, use_mtvu, use_mtgs, use_vulkan, vulkan_exact_blend) =
         match mode {
@@ -4058,6 +4079,7 @@ fn run_bench_browser(
     steady_start_vblank: u64,
     stop_after_pcrtc_vblanks: u64,
     max_ee_cycles: u64,
+    ee_cycle_rate: ps2_core::ee::EeCycleRate,
     mode: EeExecMode,
 ) -> ExitCode {
     let resolved_path = if bios_path.is_dir() {
@@ -4101,6 +4123,7 @@ fn run_bench_browser(
             trace_cdvd: false,
             profile_wall: true,
             steady_start_vblank: Some(steady_start_vblank),
+            ee_cycle_rate,
             ..BiosBootExtra::default()
         },
     ) {
@@ -4290,6 +4313,7 @@ fn run_bios_boot(
     stop_after_pcrtc_vblanks: Option<u64>,
     steady_start_vblank: Option<u64>,
     max_ee_cycles: u64,
+    ee_cycle_rate: ps2_core::ee::EeCycleRate,
     mode: EeExecMode,
 ) -> ExitCode {
     let resolved_path = if bios_path.is_dir() {
@@ -4470,6 +4494,7 @@ fn run_bios_boot(
                 gs_dump_crc_override,
                 record_gs: None,
                 fast_boot_target,
+                ee_cycle_rate,
             },
         ) {
             Ok(r) => r,
@@ -4499,6 +4524,7 @@ fn run_bios_boot(
             gs_dump_crc_override,
             record_gs,
             fast_boot_target,
+            ee_cycle_rate,
         },
     ) {
         Ok(r) => r,
@@ -6196,18 +6222,21 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         let bench_max_cycles = args.max_cycles.max(6_000_000_000);
+        let ee_rate = ps2_core::ee::EeCycleRate::new(args.ee_cycle_rate).unwrap_or_default();
         return run_bench_browser(
             target_bios,
             args.no_companions,
             start_vb,
             end_vb,
             bench_max_cycles,
+            ee_rate,
             mode,
         );
     }
 
     if let Some(ref boot_arg) = args.boot_bios {
         let target_bios = boot_arg.as_deref().unwrap_or(args.bios.as_path());
+        let ee_rate = ps2_core::ee::EeCycleRate::new(args.ee_cycle_rate).unwrap_or_default();
         return run_bios_boot(
             target_bios,
             args.boot_disc.as_deref(),
@@ -6221,6 +6250,7 @@ fn main() -> ExitCode {
             args.stop_after_pcrtc_vblanks,
             args.steady_start_vblank,
             args.max_cycles,
+            ee_rate,
             mode,
         );
     }

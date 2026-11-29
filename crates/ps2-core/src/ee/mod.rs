@@ -12,6 +12,7 @@ pub use cop0::{cause_bits, cop0_reg, status_bits, Level1ExceptionCode};
 pub use cop1::FCR31_WRITABLE_MASK;
 pub use interpreter::HleStepResult;
 pub use state::{
-    EeCpuState, EE_COP0_PRID_DEFAULT, EE_COP1_FCR0_DEFAULT, EE_COP1_FCR31_DEFAULT, EE_RESET_PC,
+    EeCpuState, EeCycleRate, DEFAULT_EE_CYCLE_RATE_PCT, EE_COP0_PRID_DEFAULT, EE_COP1_FCR0_DEFAULT,
+    EE_COP1_FCR31_DEFAULT, EE_RESET_PC, MAX_EE_CYCLE_RATE_PCT, MIN_EE_CYCLE_RATE_PCT,
 };
 pub use syscall::{EeHleState, SyscallError, EE_HLE_IRQ_RETURN_RA, EE_HLE_THREAD_EXIT_RA};

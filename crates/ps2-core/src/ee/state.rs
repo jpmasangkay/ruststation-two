@@ -31,6 +31,47 @@ pub const EE_COP1_FCR0_DEFAULT: u32 = 0x0000_2E30;
 /// & `local/ps2autotests/tests/cpu/ee_fpu/transfer.expected` line 18).
 pub const EE_COP1_FCR31_DEFAULT: u32 = 0x0100_0001;
 
+/// Minimum supported Emotion Engine cycle-rate percentage (`50%`).
+pub const MIN_EE_CYCLE_RATE_PCT: u16 = 50;
+/// Default nominal Emotion Engine cycle-rate percentage (`100%`, bit-exact `1:1` timing).
+pub const DEFAULT_EE_CYCLE_RATE_PCT: u16 = 100;
+/// Maximum supported Emotion Engine cycle-rate percentage (`300%`).
+pub const MAX_EE_CYCLE_RATE_PCT: u16 = 300;
+
+/// Validated Emotion Engine cycle-rate percentage (`50..=300`, default `100`).
+///
+/// Scales EE instruction execution throughput relative to the nominal `294.912 MHz` guest
+/// bus/scheduler clock using an exact fractional carry-remainder accumulator while keeping
+/// `VBlank`, `HBlank`, `IOP`, `SPU2`, `DMAC`, `EeTimers`, `CDVD`, and `COP0.Count` in nominal
+/// guest time.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EeCycleRate(u16);
+
+impl Default for EeCycleRate {
+    #[inline]
+    fn default() -> Self {
+        Self(DEFAULT_EE_CYCLE_RATE_PCT)
+    }
+}
+
+impl EeCycleRate {
+    /// Parse a cycle-rate percentage strictly within `50..=300`.
+    #[inline]
+    pub const fn new(pct: u16) -> Option<Self> {
+        if pct >= MIN_EE_CYCLE_RATE_PCT && pct <= MAX_EE_CYCLE_RATE_PCT {
+            Some(Self(pct))
+        } else {
+            None
+        }
+    }
+
+    /// Return the raw percentage value (`50..=300`).
+    #[inline]
+    pub const fn pct(self) -> u16 {
+        self.0
+    }
+}
+
 /// Cache-line-aligned (`64`-byte) Emotion Engine CPU state (`docs/PS2_BLUEPRINT.md` §3 & §12).
 ///
 /// Kept `#[repr(C, align(64))]` with Cache Line 0 (`0x00..0x40`) holding the hottest scalar JIT
@@ -91,6 +132,16 @@ pub struct EeCpuState {
     pub last_error_pc: u32,
     /// Set during an active batch whenever an I/O, COP0, COP2, or exception requires an immediate flush/re-check.
     pub(super) batch_break: bool,
+    /// Nominal `294.912 MHz` EE cycles flushed so far within the active sub-batch.
+    pub(super) batch_nominal_cycles: u32,
+    /// EE instructions accounted so far within the active sub-batch (used by idle-poll tracking).
+    pub(super) batch_insns_executed: u32,
+    /// Session-init EE cycle-rate specialization constant (`50..=300`, default `100`).
+    pub(super) ee_cycle_rate_pct: u16,
+    /// Exact fractional carry remainder in `0..ee_cycle_rate_pct` for `(b2)` cycle-rate scaling.
+    pub(super) ee_cycle_rem: u32,
+    /// Total EE instructions executed (updated strictly per-batch / per-flush; zero per-block JIT overhead).
+    pub(super) instructions_executed: u64,
 }
 
 impl Default for EeCpuState {
@@ -137,7 +188,52 @@ impl EeCpuState {
             batch_extra_cycles: 0,
             last_error_pc: EE_RESET_PC,
             batch_break: false,
+            batch_nominal_cycles: 0,
+            batch_insns_executed: 0,
+            ee_cycle_rate_pct: DEFAULT_EE_CYCLE_RATE_PCT,
+            ee_cycle_rem: 0,
+            instructions_executed: 0,
         }
+    }
+
+    /// Configure the Emotion Engine cycle-rate percentage (`50..=300`, default `100`).
+    ///
+    /// Preserves the fractional accumulator invariant `0 <= ee_cycle_rem < ee_cycle_rate_pct`
+    /// without requiring any JIT `CodeCache` flush.
+    #[inline]
+    pub fn set_ee_cycle_rate(&mut self, rate: EeCycleRate) {
+        self.ee_cycle_rate_pct = rate.pct();
+        self.ee_cycle_rem %= u32::from(self.ee_cycle_rate_pct);
+    }
+
+    /// Active Emotion Engine cycle-rate percentage (`50..=300`).
+    #[inline(always)]
+    pub const fn ee_cycle_rate(&self) -> EeCycleRate {
+        EeCycleRate(self.ee_cycle_rate_pct)
+    }
+
+    /// Raw active Emotion Engine cycle-rate percentage (`50..=300`).
+    #[inline(always)]
+    pub const fn ee_cycle_rate_pct(&self) -> u16 {
+        self.ee_cycle_rate_pct
+    }
+
+    /// Current exact fractional cycle-rate remainder (`0..ee_cycle_rate_pct`).
+    #[inline(always)]
+    pub const fn ee_cycle_rem(&self) -> u32 {
+        self.ee_cycle_rem
+    }
+
+    /// Cumulative EE instructions executed (including fast-forwarded idle-poll iterations).
+    #[inline(always)]
+    pub const fn instructions_executed(&self) -> u64 {
+        self.instructions_executed
+    }
+
+    /// EE instructions executed during the most recently completed sub-batch window.
+    #[inline(always)]
+    pub const fn last_batch_insns(&self) -> u32 {
+        self.batch_insns_executed
     }
 
     /// Read the low 32-bit unsigned word of `GPR[reg]`.
@@ -242,5 +338,60 @@ mod tests {
         assert!(offset_of!(EeCpuState, gpr) < 128);
         // All architectural register banks fit well inside ARM64 `imm12` (`< 4096`).
         assert!(offset_of!(EeCpuState, cop0_pcr) + size_of::<[u32; 2]>() < 4096);
+    }
+
+    #[test]
+    fn ee_cycle_rate_domain_bounds_and_exact_dda_conservation() {
+        assert!(EeCycleRate::new(0).is_none());
+        assert!(EeCycleRate::new(49).is_none());
+        assert_eq!(EeCycleRate::new(50).map(EeCycleRate::pct), Some(50));
+        assert_eq!(EeCycleRate::new(100).map(EeCycleRate::pct), Some(100));
+        assert_eq!(EeCycleRate::new(300).map(EeCycleRate::pct), Some(300));
+        assert!(EeCycleRate::new(301).is_none());
+        assert_eq!(EeCycleRate::default().pct(), 100);
+
+        for rate_pct in [50u16, 75, 100, 150, 225, 300] {
+            let rate = EeCycleRate::new(rate_pct).unwrap();
+            let mut cpu = EeCpuState::new();
+            cpu.set_ee_cycle_rate(rate);
+
+            // Conservation law: sum(nom_j) == floor(100 * sum(insns_j) / rate) across mixed chunks.
+            let chunks = [1u32, 1, 1, 2, 3, 7, 13, 64, 255, 1000, 1, 5, 19, 311];
+            let mut total_insns = 0u64;
+            let mut total_nom = 0u64;
+            for &c in &chunks {
+                let nom = cpu.consume_ee_instructions(c);
+                total_insns += u64::from(c);
+                total_nom += u64::from(nom);
+                assert!(cpu.ee_cycle_rem() < u32::from(rate_pct));
+            }
+            assert_eq!(cpu.instructions_executed(), total_insns);
+            assert_eq!(total_nom, (total_insns * 100) / u64::from(rate_pct));
+            assert_eq!(
+                u64::from(cpu.ee_cycle_rem()),
+                (total_insns * 100) % u64::from(rate_pct)
+            );
+
+            // Verify `max_insns_within_nominal(safe)` never exceeds `safe` nominal cycles,
+            // and `nominal_to_insn_budget(1)` always returns >= 1 (zero-hang guarantee).
+            for safe_nom in [1u32, 2, 7, 255, 4_919_249] {
+                let max_i = cpu.max_insns_within_nominal(safe_nom);
+                let check_nom =
+                    (u64::from(max_i) * 100 + u64::from(cpu.ee_cycle_rem())) / u64::from(rate_pct);
+                assert!(check_nom <= u64::from(safe_nom));
+                let next_nom = (u64::from(max_i + 1) * 100 + u64::from(cpu.ee_cycle_rem()))
+                    / u64::from(rate_pct);
+                assert!(next_nom > u64::from(safe_nom));
+            }
+            assert!(cpu.nominal_to_insn_budget(1) >= 1);
+        }
+
+        // At 300%, single-instruction flushes make forward progress within <= 3 instructions.
+        let mut cpu300 = EeCpuState::new();
+        cpu300.set_ee_cycle_rate(EeCycleRate::new(300).unwrap());
+        assert_eq!(cpu300.consume_ee_instructions(1), 0);
+        assert_eq!(cpu300.consume_ee_instructions(1), 0);
+        assert_eq!(cpu300.consume_ee_instructions(1), 1);
+        assert_eq!(cpu300.ee_cycle_rem(), 0);
     }
 }

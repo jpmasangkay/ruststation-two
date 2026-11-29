@@ -131,6 +131,80 @@ impl EeCpuState {
         }
     }
 
+    /// Convert a nominal `294.912 MHz` guest cycle budget into the exact EE instruction budget
+    /// needed to reach (without prematurely stopping short of) `nom_budget` under `(b2)` fractional
+    /// carry-remainder scaling (`100%` is an exact identity).
+    ///
+    /// Always returns `>= 1` when `nom_budget >= 1`, guaranteeing zero-hang forward progress at
+    /// `50%` underclock (`1` instruction = `2` nominal cycles) and `300%` overclock (`3` insns =
+    /// `1` nominal cycle).
+    #[inline(always)]
+    pub const fn nominal_to_insn_budget(&self, nom_budget: u32) -> u32 {
+        if nom_budget == 0 {
+            return 0;
+        }
+        let rate = self.ee_cycle_rate_pct;
+        if rate == 100 {
+            return nom_budget;
+        }
+        let target = (nom_budget as u64) * (rate as u64);
+        let rem = self.ee_cycle_rem as u64;
+        if target <= rem {
+            1
+        } else {
+            let insns = (target - rem).div_ceil(100);
+            if insns == 0 {
+                1
+            } else if insns > i32::MAX as u64 {
+                i32::MAX as u32
+            } else {
+                insns as u32
+            }
+        }
+    }
+
+    /// Largest number of EE instructions `I` whose carry-remainder nominal cost is strictly
+    /// `<= max_nom` (used by idle-poll fast-forward to guarantee zero scheduled events fire
+    /// during the skip).
+    #[inline(always)]
+    pub const fn max_insns_within_nominal(&self, max_nom: u32) -> u32 {
+        if max_nom == 0 {
+            return 0;
+        }
+        let rate = self.ee_cycle_rate_pct;
+        if rate == 100 {
+            return max_nom;
+        }
+        let rate_u64 = rate as u64;
+        let rem = self.ee_cycle_rem as u64;
+        // Solve `(100 * I + rem) / rate <= max_nom` <=> `100 * I <= max_nom * rate + (rate - 1) - rem`.
+        let numer = (max_nom as u64) * rate_u64 + (rate_u64 - 1) - rem;
+        let insns = numer / 100;
+        if insns > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            insns as u32
+        }
+    }
+
+    /// Account `insns` executed EE instructions into `instructions_executed` and convert them via
+    /// the exact `(b2)` fractional carry-remainder accumulator into nominal `294.912 MHz` guest
+    /// cycles (`100%` is an exact identity with zero division).
+    #[inline(always)]
+    pub fn consume_ee_instructions(&mut self, insns: u32) -> u32 {
+        self.instructions_executed = self.instructions_executed.saturating_add(u64::from(insns));
+        let rate = self.ee_cycle_rate_pct;
+        if rate == 100 {
+            return insns;
+        }
+        let rate_u64 = u64::from(rate);
+        let num = u64::from(insns) * 100 + u64::from(self.ee_cycle_rem);
+        let nom = (num / rate_u64) as u32;
+        self.ee_cycle_rem = (num % rate_u64) as u32;
+        debug_assert!(self.ee_cycle_rem < u32::from(rate));
+        nom
+    }
+
     /// Flush any accumulated cycles in the active [`Self::run_batch`] / [`Self::run_batch_hle`]
     /// into `COP0.Count` and [`Bus::step_timers`] and request a batch break after this instruction.
     #[inline(always)]
@@ -147,10 +221,15 @@ impl EeCpuState {
         vu_runner: &mut R,
     ) {
         if self.batch_start_countdown > 0 {
-            let elapsed = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
-            if elapsed > 0 {
-                self.advance_cop0_count(elapsed);
-                bus.step_timers_with_vu(elapsed, vu_runner);
+            let elapsed_insns = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
+            if elapsed_insns > 0 {
+                let nom = self.consume_ee_instructions(elapsed_insns);
+                self.batch_insns_executed = self.batch_insns_executed.saturating_add(elapsed_insns);
+                if nom > 0 {
+                    self.advance_cop0_count(nom);
+                    bus.step_timers_with_vu(nom, vu_runner);
+                    self.batch_nominal_cycles = self.batch_nominal_cycles.saturating_add(nom);
+                }
                 self.batch_start_countdown = self.cycle_countdown;
             }
             self.batch_break = true;
@@ -216,20 +295,24 @@ impl EeCpuState {
     }
 
     /// Initialize batch countdown and flush tracking before entering a JIT or interpreter sub-batch.
+    ///
+    /// `insn_budget` is expressed in EE instructions (`nominal_to_insn_budget(nom_budget)`).
     #[inline(always)]
-    pub fn begin_batch_window(&mut self, budget: u32) {
-        self.cycle_countdown = budget as i32;
+    pub fn begin_batch_window(&mut self, insn_budget: u32) {
+        self.cycle_countdown = insn_budget as i32;
         self.batch_start_countdown = self.cycle_countdown;
+        self.batch_nominal_cycles = 0;
+        self.batch_insns_executed = 0;
         self.batch_extra_cycles = 0;
         self.batch_break = false;
     }
 
-    /// Flush remaining elapsed cycles at the end of a sub-batch and return total EE cycles run
-    /// (including any mid-batch proportional VU0 interlock stalls).
+    /// Flush remaining elapsed EE instructions at the end of a sub-batch and return total nominal
+    /// `294.912 MHz` EE cycles advanced (including any mid-batch proportional VU0 interlock stalls).
     #[inline(always)]
-    pub fn finish_batch_window(&mut self, bus: &mut Bus, budget: u32) -> u32 {
+    pub fn finish_batch_window(&mut self, bus: &mut Bus) -> u32 {
         let mut interp = VuInterpreterRunner;
-        self.finish_batch_window_with_vu(bus, budget, &mut interp)
+        self.finish_batch_window_with_vu(bus, &mut interp)
     }
 
     /// Monomorphized variant of [`Self::finish_batch_window`] forwarding VU execution to `vu_runner`.
@@ -237,17 +320,23 @@ impl EeCpuState {
     pub fn finish_batch_window_with_vu<R: VuMicroRunner>(
         &mut self,
         bus: &mut Bus,
-        budget: u32,
         vu_runner: &mut R,
     ) -> u32 {
-        let rem = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
+        let rem_insns = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
         self.batch_start_countdown = 0;
-        if rem > 0 {
-            self.advance_cop0_count(rem);
-            bus.step_timers_with_vu(rem, vu_runner);
+        if rem_insns > 0 {
+            let nom = self.consume_ee_instructions(rem_insns);
+            self.batch_insns_executed = self.batch_insns_executed.saturating_add(rem_insns);
+            if nom > 0 {
+                self.advance_cop0_count(nom);
+                bus.step_timers_with_vu(nom, vu_runner);
+                self.batch_nominal_cycles = self.batch_nominal_cycles.saturating_add(nom);
+            }
         }
-        let executed_in_sub = (budget as i32 - self.cycle_countdown).max(0) as u32;
-        let total = executed_in_sub.saturating_add(self.batch_extra_cycles);
+        let total = self
+            .batch_nominal_cycles
+            .saturating_add(self.batch_extra_cycles);
+        self.batch_nominal_cycles = 0;
         self.batch_extra_cycles = 0;
         total
     }
@@ -349,9 +438,12 @@ impl EeCpuState {
         // 4. Commit control-flow state transition.
         self.commit_outcome(outcome, instr_pc, default_after, was_in_delay_slot);
 
-        // 5. Advance COP0 `Count` and EE hardware timers by 1 EE cycle.
-        self.advance_cop0_count(1);
-        bus.step_timers(1);
+        // 5. Advance COP0 `Count` and EE hardware timers by scaled nominal cycles (`1` at 100%).
+        let nom = self.consume_ee_instructions(1);
+        if nom > 0 {
+            self.advance_cop0_count(nom);
+            bus.step_timers(nom);
+        }
         self.cycle_countdown -= 1;
     }
 
@@ -389,11 +481,9 @@ impl EeCpuState {
             }
 
             let remaining = max_cycles - total_ran;
-            let budget = self.compute_batch_budget(bus, remaining);
-            self.cycle_countdown = budget as i32;
-            self.batch_start_countdown = self.cycle_countdown;
-            self.batch_extra_cycles = 0;
-            self.batch_break = false;
+            let nom_budget = self.compute_batch_budget(bus, remaining);
+            let insn_budget = self.nominal_to_insn_budget(nom_budget);
+            self.begin_batch_window(insn_budget);
 
             while self.cycle_countdown > 0 && !self.batch_break {
                 let instr_pc = self.pc;
@@ -422,18 +512,8 @@ impl EeCpuState {
                 self.cycle_countdown -= 1;
             }
 
-            let rem = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
-            self.batch_start_countdown = 0;
-            if rem > 0 {
-                self.advance_cop0_count(rem);
-                bus.step_timers(rem);
-            }
-
-            let executed_in_sub = (budget as i32 - self.cycle_countdown).max(0) as u32;
-            total_ran = total_ran
-                .saturating_add(executed_in_sub)
-                .saturating_add(self.batch_extra_cycles);
-            self.batch_extra_cycles = 0;
+            let sub_ran = self.finish_batch_window(bus);
+            total_ran = total_ran.saturating_add(sub_ran);
 
             if bus.iop_timeslice_due
                 || bus.sif_wakeup_iop
@@ -544,17 +624,15 @@ impl EeCpuState {
             }
 
             let remaining = max_cycles - total_ran;
-            let budget = if self.in_delay_slot {
-                // Clamp to 1 when entering inside a delay slot so any pending HLE IRQ is checked
-                // immediately after the delay-slot instruction completes.
+            let insn_budget = if self.in_delay_slot {
+                // Clamp to 1 EE instruction when entering inside a delay slot so any pending HLE
+                // IRQ is checked immediately after the delay-slot instruction completes.
                 1
             } else {
-                self.compute_batch_budget(bus, remaining)
+                let nom_budget = self.compute_batch_budget(bus, remaining);
+                self.nominal_to_insn_budget(nom_budget)
             };
-            self.cycle_countdown = budget as i32;
-            self.batch_start_countdown = self.cycle_countdown;
-            self.batch_extra_cycles = 0;
-            self.batch_break = false;
+            self.begin_batch_window(insn_budget);
 
             while self.cycle_countdown > 0 && !self.batch_break {
                 let instr_pc = self.pc;
@@ -588,18 +666,8 @@ impl EeCpuState {
                 self.cycle_countdown -= 1;
             }
 
-            let rem = (self.batch_start_countdown - self.cycle_countdown).max(0) as u32;
-            self.batch_start_countdown = 0;
-            if rem > 0 {
-                self.advance_cop0_count(rem);
-                bus.step_timers(rem);
-            }
-
-            let executed_in_sub = (budget as i32 - self.cycle_countdown).max(0) as u32;
-            total_ran = total_ran
-                .saturating_add(executed_in_sub)
-                .saturating_add(self.batch_extra_cycles);
-            self.batch_extra_cycles = 0;
+            let sub_ran = self.finish_batch_window(bus);
+            total_ran = total_ran.saturating_add(sub_ran);
 
             if let Some(info) = bus.dmac.unimplemented_transfer.take() {
                 return (total_ran, HleStepResult::UnimplementedDmaTransfer(info));
