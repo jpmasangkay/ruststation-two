@@ -528,6 +528,9 @@ pub struct CdvdController {
     rtc: Box<dyn RtcClock>,
     /// Optional mounted disc image.
     disc: Option<Box<dyn DiscImage>>,
+    /// Parsed `SYSTEM.CNF` `(4-letter prefix, 5-digit serial)` for the mounted disc (`ReadKey`),
+    /// or `None` when absent/unparseable (falling back to region default + serial `00001`).
+    disc_serial: Option<([u8; 4], u32)>,
     /// Opt-in boxed trace log (`None` by default -> zero struct bloat & zero allocations).
     trace: Option<Box<CdvdTraceLog>>,
     /// Optional exact LSN watchpoint `[start, end)` used by callers to verify that a specific
@@ -578,6 +581,7 @@ impl CdvdController {
             nvm: NvmState::new_default(),
             rtc: Box::new(FixedRtcClock::default()),
             disc: None,
+            disc_serial: None,
             trace: None,
             watched_lsn_range: None,
             watched_lsn_hit: false,
@@ -654,9 +658,10 @@ impl CdvdController {
     }
 
     /// Mount an optical disc image into the drive (closing the tray and updating `0x0F`).
-    pub fn attach_disc(&mut self, disc: Box<dyn DiscImage>) {
+    pub fn attach_disc(&mut self, mut disc: Box<dyn DiscImage>) {
         self.clear_staged_sectors();
         self.disc_type = disc.disc_type();
+        self.disc_serial = crate::iso9660::read_disc_serial_components(disc.as_mut());
         self.disc = Some(disc);
         self.current_lsn = 0;
         self.watched_lsn_hit = false;
@@ -680,6 +685,7 @@ impl CdvdController {
     /// Eject the currently mounted disc image (if any).
     pub fn eject_disc(&mut self) {
         self.disc = None;
+        self.disc_serial = None;
         self.disc_type = DiscType::NoDisc;
         self.watched_lsn_hit = false;
         self.clear_staged_sectors();
@@ -1094,11 +1100,14 @@ impl CdvdController {
             }
             PendingNcmd::ReadKey => {
                 // Clean-room PS2 disc key registers (`0x20..=0x24`, `0x30..=0x34`, `0x38 = 0x05`):
-                // exact inverse of `ps2sdk` `cdvdman.c` L8361–8365 (`FETCHED`) using a region-matched
-                // 4-letter PS2 product prefix + serial `00001`, plus `key[14] |= 0x04` (`H-CDVD-07`).
+                // exact inverse of `ps2sdk` `cdvdman.c` L8361–8365 (`FETCHED`) using the mounted
+                // disc's parsed `SYSTEM.CNF` `(prefix, serial_num)`, falling back to the
+                // region-matched default prefix + serial `00001` only when absent (`H-CDVD-07`).
                 if self.disc.is_some() {
-                    let prefix = default_region_serial_prefix(self.nvm.bios_region);
-                    self.key_bytes = encode_disc_readkey_bytes(prefix, 1);
+                    let (prefix, serial_num) = self
+                        .disc_serial
+                        .unwrap_or_else(|| (default_region_serial_prefix(self.nvm.bios_region), 1));
+                    self.key_bytes = encode_disc_readkey_bytes(prefix, serial_num);
                     self.key_state = 0x05;
                     self.key_xor = 0;
                 } else {
@@ -2180,5 +2189,71 @@ mod tests {
         let _ = ctrl.write_reg(0x04, 0x06).unwrap();
         assert!(ctrl.complete_pending_ncmd());
         assert!(ctrl.watched_lsn_hit());
+    }
+
+    #[test]
+    fn readkey_encodes_mounted_disc_system_cnf_serial_and_falls_back_when_absent() {
+        use crate::iso9660::build_iso9660_level1_image;
+
+        let decode_ctrl_key = |ctrl: &mut CdvdController| -> ([u8; 4], u32, u8) {
+            for &b in &[0x00u8, 0x00, 0x00, 0x4B, 0x00, 0x00, 0x00] {
+                ctrl.write_reg(0x05, b).unwrap();
+            }
+            let _ = ctrl.write_reg(0x04, 0x0C).unwrap(); // N-cmd ReadKey
+            assert!(ctrl.complete_pending_ncmd());
+            assert_eq!(ctrl.read_reg(0x38).unwrap(), 0x05);
+            let k0 = ctrl.read_reg(0x20).unwrap();
+            let k1 = ctrl.read_reg(0x21).unwrap();
+            let k2 = ctrl.read_reg(0x22).unwrap();
+            let k3 = ctrl.read_reg(0x23).unwrap();
+            let k4 = ctrl.read_reg(0x24).unwrap();
+            let k14 = ctrl.read_reg(0x34).unwrap();
+            let c0 = (k3 >> 4) | ((k4 << 4) & 0x70);
+            let c1 = (k2 >> 5) | ((k3 << 3) & 0x78);
+            let c2 = (k1 >> 6) | ((k2 << 2) & 0x7C);
+            let c3 = (k0 >> 7) | ((k1 << 1) & 0x7E);
+            let num = u32::from(k0 & 0x7F) << 10 | u32::from(k4 >> 3) | (u32::from(k14 >> 3) << 5);
+            ([c0, c1, c2, c3], num, k14)
+        };
+
+        let cases: &[(&str, BiosRegion, [u8; 4], u32)] = &[
+            ("SLUS_217.82;1", BiosRegion::America, *b"SLUS", 21782),
+            ("SLPM_669.78;1", BiosRegion::Japan, *b"SLPM", 66978),
+            ("SLES_554.74;1", BiosRegion::Europe, *b"SLES", 55474),
+            ("TEST.ELF;1", BiosRegion::America, *b"SLUS", 1),
+            ("TEST.ELF;1", BiosRegion::Japan, *b"SLPS", 1),
+            ("TEST.ELF;1", BiosRegion::Europe, *b"SLES", 1),
+        ];
+
+        for &(boot_file, region, expected_prefix, expected_num) in cases {
+            let cnf = format!("BOOT2 = cdrom0:\\{boot_file}\r\nVER = 1.00\r\nVMODE = NTSC\r\n");
+            let elf_stub = b"\x7FELFdummy";
+            let iso_bytes = build_iso9660_level1_image(
+                "TESTVOL",
+                &[
+                    ("SYSTEM.CNF;1", cnf.as_bytes()),
+                    (boot_file, elf_stub.as_slice()),
+                ],
+                272,
+            )
+            .expect("synthetic iso");
+            let img = IsoImage::from_reader(Cursor::new(iso_bytes)).expect("iso");
+            let mut ctrl = CdvdController::new();
+            ctrl.nvm.bios_region = region;
+            ctrl.attach_disc(Box::new(img));
+
+            let (prefix, num, k14) = decode_ctrl_key(&mut ctrl);
+            assert_eq!(prefix, expected_prefix, "prefix mismatch for {boot_file}");
+            assert_eq!(num, expected_num, "serial mismatch for {boot_file}");
+            assert_eq!(k14 & 0x07, 0x04);
+
+            // Eject clears `disc_serial`, so a subsequent raw disc falls back cleanly.
+            ctrl.eject_disc();
+            let raw_img = IsoImage::from_reader(Cursor::new(vec![0u8; 272 * 2048])).expect("raw");
+            ctrl.attach_disc(Box::new(raw_img));
+            let (fb_prefix, fb_num, _) = decode_ctrl_key(&mut ctrl);
+            assert_eq!(fb_prefix, default_region_serial_prefix(region));
+            assert_eq!(fb_num, 1);
+        }
     }
 }

@@ -318,6 +318,32 @@ pub fn extract_serial_from_boot_path(boot_path: &str) -> Option<String> {
     None
 }
 
+/// Parse a normalized `AAAA-NNNNN` PlayStation serial (e.g. `SLUS-21782`) into its 4-byte ASCII
+/// prefix and 5-digit numeric serial component.
+pub fn parse_serial_components(serial: &str) -> Option<([u8; 4], u32)> {
+    let b = serial.as_bytes();
+    if b.len() != 10
+        || !b[0..4].iter().all(u8::is_ascii_uppercase)
+        || b[4] != b'-'
+        || !b[5..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let prefix = [b[0], b[1], b[2], b[3]];
+    let num = serial[5..10].parse::<u32>().ok()?;
+    Some((prefix, num))
+}
+
+/// Inspect `SYSTEM.CNF;1` on a mounted [`DiscImage`] (PVD + root lookup only; no full ELF scan)
+/// and return its parsed `(prefix, serial_num)` components for `N-cmd 0x0C` (`ReadKey`).
+pub fn read_disc_serial_components(disc: &mut dyn DiscImage) -> Option<([u8; 4], u32)> {
+    let vol = parse_pvd(disc).ok()?;
+    let entry = find_file(disc, &vol, "SYSTEM.CNF;1").ok()?;
+    let raw = read_file(disc, &entry, MAX_SYSTEM_CNF_BYTES).ok()?;
+    let cnf = parse_system_cnf(&String::from_utf8_lossy(&raw));
+    parse_serial_components(cnf.serial.as_deref()?)
+}
+
 /// Update a running IEEE 802.3 CRC-32 state (`0xEDB8_8320` reflected polynomial).
 ///
 /// Pass `0xFFFF_FFFF` as the initial `state`, feed any number of chunks, and bitwise-invert (`!state`)

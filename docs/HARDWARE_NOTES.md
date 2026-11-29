@@ -1226,3 +1226,23 @@ Captured via `RUST_LOG=ps2_gs::tex_rt=debug ps2-autotest --bench-browser --boot-
 - **`tex_rt` `F1`/`F2`/`D1` GPU fast-copy (`d3118fb`):** Eliminated `100%` of `F1`/`F2` `FmtMismatch` (`1,560 -> 0`) via shader-side `PSMCT24` `TEXA` expansion (`AEM` + `TA0`, ignoring `TA1`) and `50%` of `D1` `DimExceedsRt` (`960 -> 480`, `osdsys_39001.gs.zst` `227 -> 1`) via bounded `64×32` page-wrapped RT copies, lifting all OSD2 BIOSes to `1.61x–1.73x` RT (`mtgs_wait = 0.0%`).
 - **Idle-poll fast-forward (`24b6804`):** Fast-forwarded `948.2M` idle-poll cycles on `scph10000` (`ee_exec 11.64 s -> 2.19 s`, `0.32x -> 1.35x` RT) with 100% bit-exact 30-VBlank parity against `--no-idle-skip` and `COP0.PCCR.CTE` disable protection.
 - **Exact-range SMC filtering (`893e190`):** Eliminated `100%` of false `0x0008_1F00` invalidations (`smc_fm: 947–958 -> 0` on 4/4 BIOSes, absorbing `5,719–12,381` non-overlapping same-granule hits) while preserving MIPS alignment masks and delay-slot invalidation.
+
+---
+
+## 35. Retail Disc LLE Boot Check (`ReadKey` Serial Fix & *Persona 4* USA / PAL / JPN Traces)
+
+- **`PendingNcmd::ReadKey` (`H-CDVD-07`) Fix (`crates/ps2-cdvd/src/{iso9660.rs,controller.rs}`):**
+  - Previously, `N-cmd 0x0C` (`ReadKey`) encoded `(default_region_serial_prefix(bios_region), 1)` (`SLUS-00001`/`SLPS-00001`/`SLES-00001`), which caused `OSDSYS`'s `ExecutePs2GameDisk` disc-key cross-check to reject retail discs with ` !!! !!! !!! !!!` and restart to the Browser before launching `rom0:PS2LOGO`.
+  - `CdvdController::attach_disc` now parses `SYSTEM.CNF;1` (`PVD` + root lookup only, zero full-ELF scan) and encodes the mounted disc's actual `(prefix, serial_num)` into the `ReadKey` registers (`0x20..=0x24`, `0x34`), falling back to `(default_region_serial_prefix, 1)` only when absent (unit-tested on `SLUS-21782`, `SLPM-66978`, `SLES-55474`, and fallback/eject).
+- **Unmodified LLE `--boot-disc` Results (`--jit --mtvu --mtgs --vulkan --trace-cdvd --max-cycles 4000000000`, NO `--fast-boot`, gitignored `local/games/`):**
+  1. **`SLUS-21782` (USA, `SCPH-39001`, `BOOT2=cdrom0:\SLUS_217.82;1`, `ELF lba=1757086, e_entry=0x00100008, CRC32=0xB2E0C1F3`):**
+     - Cleared `OSDSYS` `ExecutePs2GameDisk` (zero ` !!! !!! !!! !!!`), launched `rom0:PS2LOGO`, wrote `REG_W 0x3A (DEC) = 0x53`, read `NCMD 0x06 (ReadCd) lsn=0 cnt=12` (`24,576 B`), cleared `DEC = 0x00`, and submitted **`9` `DMAC D2 (GIF) TTE=1` tags** (`tadr=0x00130400/0x001304C0/0x00130540/0x00166F00/0x00167040`, `id=1 qwc=11/19/2` & `id=7 qwc=0`), **all `9/9` with `upper64 = 0x0000000000000000`** (confirming `H-DMAC-GIF-TTE-01` did not drop non-zero GIF data).
+     - **Guest ELF `0x0010_0008` NOT reached** (stopped at `MaxCyclesReached(4000000000)`, `EE PC = 0x0011FF48`, `non_black_px = 0`, `wall = 103.133 s`).
+     - **Next blocker identified:** `ps2-cdvd` latches `CDVDreg_DEC` (`0x3A = 0x53`) without decrypting `LSN 0..11` logo sectors, and `PS2LOGO` entered a tight `33,554,692`-iteration `VIF1_STAT` (`& 0x0100`) polling loop (`MTVU vif1_reg = 33,554,692`, `wait = 74.99 s`).
+  2. **`SLES-55474` (PAL, `SCPH-70004`, `BOOT2=cdrom0:\SLES_554.74;1`, `ELF lba=622, e_entry=0x00100008, CRC32=0xCD13D8A7`):**
+     - Cleared `OSDSYS` `ExecutePs2GameDisk` (zero ` !!! !!! !!! !!!`), launched `rom0:PS2LOGO`, wrote `DEC = 0x53`, read `LSN 0..11` (`24,576 B`), cleared `DEC = 0x00`, rejected the undecrypted logo payload (`0` `D2 TTE=1` tags), executed `# Restart.` back into `OSDSYS` Browser (`non_black_px = 124,312`, `642` VBlanks, `wall = 8.987 s`, `EE PC = 0x00081FC0`).
+     - **Guest ELF `0x0010_0008` NOT reached** (blocked on unimplemented `CDVDreg_DEC` `0x3A` sector decryption).
+  3. **`SLPM-66978` (JPN, `scph10000`, `BOOT2=cdrom0:\SLPM_669.78;1`, `ELF lba=627, e_entry=0x00100008, CRC32=0x1A42D5DE`):**
+     - Cleared `OSDSYS` `ExecutePs2GameDisk` (`Program name = cdrom0:\SLPM_669.78;1`, zero ` !!! !!! !!! !!!`), printed `# LoadExec 'rom0:PS2LOGO':pc=00200008` -> `init rpc` -> `OSDSND`, wrote `DEC = 0x53`, read `LSN 0..11` (`24,576 B`), cleared `DEC = 0x00`, and submitted **`10` `DMAC D2 (GIF) TTE=1` tags** (`tadr=0x0022D760/0x0022D820/0x0022D8A0/0x00264260/0x002643A0`, `id=1 qwc=11/19/2` & `id=7 qwc=0`), **all `10/10` with `upper64 = 0x0000000000000000`**.
+     - **Guest ELF `0x0010_0008` NOT reached** (stopped at `MaxCyclesReached(4000000000)`, `EE PC = 0x002071F8` polling `lw $v0, 0($s0); andi $v0, 0x0100; bne $v0, $zero, 0x002071A8`, `MTVU vif1_reg = 33,554,693`, `non_black_px = 0`, `wall = 103.323 s`).
+     - **Next blocker identified:** Same pair as USA (`CDVDreg_DEC` logo decryption + `VIF1_STAT & 0x0100` spin inside `PS2LOGO`).
