@@ -1245,4 +1245,43 @@ Captured via `RUST_LOG=ps2_gs::tex_rt=debug ps2-autotest --bench-browser --boot-
   3. **`SLPM-66978` (JPN, `scph10000`, `BOOT2=cdrom0:\SLPM_669.78;1`, `ELF lba=627, e_entry=0x00100008, CRC32=0x1A42D5DE`):**
      - Cleared `OSDSYS` `ExecutePs2GameDisk` (`Program name = cdrom0:\SLPM_669.78;1`, zero ` !!! !!! !!! !!!`), printed `# LoadExec 'rom0:PS2LOGO':pc=00200008` -> `init rpc` -> `OSDSND`, wrote `DEC = 0x53`, read `LSN 0..11` (`24,576 B`), cleared `DEC = 0x00`, and submitted **`10` `DMAC D2 (GIF) TTE=1` tags** (`tadr=0x0022D760/0x0022D820/0x0022D8A0/0x00264260/0x002643A0`, `id=1 qwc=11/19/2` & `id=7 qwc=0`), **all `10/10` with `upper64 = 0x0000000000000000`**.
      - **Guest ELF `0x0010_0008` NOT reached** (stopped at `MaxCyclesReached(4000000000)`, `EE PC = 0x002071F8` polling `lw $v0, 0($s0); andi $v0, 0x0100; bne $v0, $zero, 0x002071A8`, `MTVU vif1_reg = 33,554,693`, `non_black_px = 0`, `wall = 103.323 s`).
-     - **Next blocker identified:** Same pair as USA (`CDVDreg_DEC` logo decryption + `VIF1_STAT & 0x0100` spin inside `PS2LOGO`).
+     - **Next blocker identified:** Same pair as USA (`CDVDreg_DEC` logo decryption + `PS2LOGO` `D2_CHCR`/`VIF1_STAT` spin).
+
+---
+
+## 36. Clean-Room `CDVDreg_DEC` (`0x1F40_203A`) Sector Decryption & Retail *Persona 4* LLE Breakthrough
+
+### 36.1 Pre-Implementation `LSN 0..11` Entropy Check (`local/games/*.iso`, Read-Only)
+
+Verified all three user-owned *Persona 4* ISOs in gitignored `local/games/` contain valid non-zero encrypted PlayStation 2 logo sectors across `LSN 0..11` (`24,576` bytes; zero raw bytes logged or stored):
+
+| Disc Image (gitignored `local/games/`) | Serial | Non-Zero Bytes (`LSN 0..11`) | Shannon Entropy |
+|:---|:---|---:|---:|
+| `Shin Megami Tensei - Persona 4 (USA).iso` | `SLUS-21782` | `24,567 / 24,576` (`99.96%`) | `2.1269 bits/byte` |
+| `Persona 4 (Europe).iso` | `SLES-55474` | `24,570 / 24,576` (`99.98%`) | `2.2428 bits/byte` |
+| `Persona 4 (Japan).iso` | `SLPM-66978` | `24,568 / 24,576` (`99.97%`) | `2.1269 bits/byte` |
+
+### 36.2 Clean-Room Primary-Source Specification (`FETCHED`, `ps2sdk` `AFL-2.0`)
+
+- **Primary source audit:** `local/ps2tek/index.html` only enumerates CDVD registers through `0x1F40_2018` plus export `24h sceCdDecSet` (no algorithm); `Play!` (`jpd002/Play-`, `BSD-2-Clause`, commit `1f272327`) HLEs `CDVDMAN` and does not implement `CDVDreg_DEC`. Full hardware register layout and inverse transform are `FETCHED` from `ps2dev/ps2sdk` (`AFL-2.0`, commit `b04e8973c8a9839d0653d87a8d30cc67fd3c3f05`):
+  - `common/include/dev5_mmio_hwport.h` (L57, L77–79): identifies `m_dev5_reg_024` (offset `0x24`, ReadKey block 0 byte 4, used as XOR key when enabled), `m_dev5_reg_039` (`CDVDreg_KEYXOR`), and `m_dev5_reg_03A` (`CDVDreg_DEC`).
+  - `common/include/libcdvd-common.h` (L712–720) & `iop/cdvd/cdvdman/src/cdvdman.c` (L8468–8475, `sceCdDecSet`): writes `((shiftval & 7) << 4) | ((!!enable_xor) << 1) | (!!enable_shift)` to offset `0x3A`. Writing `0x00` disables decryption; `PS2LOGO`'s `0x53` encodes `shiftval = 5`, `enable_xor = 1` (bit 1), `enable_shift = 1` (bit 0).
+  - `iop/cdvd/cdvdman/src/cdvdman.c` (L6666–6705 & L6877–6880, `cdvdman_syncdec`): reverses hardware `DEC` on an entire DMA-transferred sector buffer (including DVD/CD sector headers) by rotating each byte left by `shiftval & 7` when bit 0 is set and then XORing with `key_byte_4 ^ key_xor` when bit 1 is set (`rotate_left(shift) ^ key`). Because `cdvdman_syncdec` is the exact mathematical inverse of hardware `DEC`, hardware forward transformation order is uniquely determined:
+    1. If `(dec_ctrl & 0x02) != 0`: `byte ^= key_bytes[4] ^ key_xor`.
+    2. If `(dec_ctrl & 0x01) != 0`: `byte = byte.rotate_right(u32::from((dec_ctrl >> 4) & 7))`.
+- **Implementation (`crates/ps2-cdvd/src/controller.rs`):** Applied in-place inside `refill_stream_chunk()` strictly guarded by `if (self.dec_ctrl & 0x03) != 0` (zero-overhead passthrough when `DEC == 0`); `eject_disc()` clears `dec_ctrl`, `key_bytes`, `key_state`, and `key_xor`. Covered by unit tests for `DEC = 0x00` passthrough, `DEC = 0x53`, individual bit-0/bit-1 modes, `cdvdman_syncdec` exact round-trip across all 8 shift amounts, and reset on `DEC = 0x00` / eject.
+
+### 36.3 Post-`DEC` Retail *Persona 4* LLE Results & Independent `MTVU` / `Vulkan` / `CDVD` Diagnostics
+
+1. **Unmodified LLE `--boot-disc` (`--jit --mtvu --mtgs --vulkan --trace-cdvd --stop-after-guest-vblanks 10 --max-cycles 4000000000`, NO `--fast-boot`):**
+   - **`SLES-55474` (PAL, `SCPH-70004`):** **Decryption verified on PAL!** Previously rejected undecrypted `LSN 0..11` with `0` `D2 TTE=1` tags and `# Restart.` to Browser; now accepts the decrypted logo and submits **`9` `DMAC D2 (GIF) TTE=1` tags** (`tadr=0x00130E00/0x00130EC0/0x00167900/0x00167A40/0x00130F40`, `id=1 qwc=11/19/2` & `id=7 qwc=0`, `9/9` `upper64 = 0`), then hits the same `--mtvu` `PS2LOGO` stall (`MTVU vif1_reg = 33,554,651`, `wait = 80.933 s`, `MaxCyclesReached(4000000000)`, `EE PC = 0x0012088C`, `non_black_px = 0`, `pcrtc_vblanks = 642`, `wall = 108.224 s`; `0x0010_0008` not reached).
+   - **`SLUS-21782` (USA, `SCPH-39001`):** Accepts decrypted logo, submits **`9` `D2 TTE=1` tags** (`9/9` `upper64 = 0`), hits `--mtvu` stall (`MTVU vif1_reg = 33,554,692`, `wait = 87.701 s`, `MaxCyclesReached(4000000000)`, `EE PC = 0x0011FF48`, `non_black_px = 0`, `pcrtc_vblanks = 770`, `wall = 117.948 s`; `0x0010_0008` not reached).
+   - **`SLPM-66978` (JPN, `scph10000`):** Accepts decrypted logo, submits **`10` `D2 TTE=1` tags** (`10/10` `upper64 = 0`), hits `--mtvu` stall (`MTVU vif1_reg = 33,554,693`, `wait = 73.456 s`, `MaxCyclesReached(4000000000)`, `EE PC = 0x002071F8`, `non_black_px = 0`, `pcrtc_vblanks = 780`, `wall = 103.949 s`; `0x0010_0008` not reached).
+2. **`rom0:PS2LOGO` Spin-PC Disassembly (`SCPH-39001` & `scph10000`) & Root Cause of `--mtvu` Stall:**
+   - Disassembling uncompressed `rom0:PS2LOGO` shows `SCPH-39001` `0x0011_FEB8..0x0012_004C` (and `scph10000` `0x0020_60C0..0x0020_624C`) is `sceGsSyncPath(0, 0)`, containing 5 consecutive `0x0100_0000` (`16,777,216`)-iteration timeout loops polling `D1_CHCR & 0x0100`, **`D2_CHCR & 0x0100` (`0x0011_FF48`)**, **`VIF1_STAT & 0x1F00_0003` (`FQC[28:24] | VPS[1:0]`, source of the `2 × 16,777,216 = 33.55M` `MTVU vif1_reg` syncs)**, `CFC2 $29 (VPU_STAT) & 0x0100`, and `GIF_STAT & 0x0C00`. `scph10000` `0x0020_71F8` is `sceDmaSend` waiting for `Dn_CHCR.STR` (`0($s0) & 0x0100`) to clear on `D2`.
+   - **Diagnosed pre-existing `MTVU` deadlock (outside Step 1 scope):** In `crates/ps2-core/src/bus/mod.rs` (`encode_mtvu_gif_flags`), `GIF_FLAG_PATH3_BUSY` is OR'd with `dmac.is_channel_active(dmac_ch::GIF)` even when `gif.m3p_vif1 == true` masks `PATH3` and `gif.is_path3_busy() == false`. When `PS2LOGO` activates `D2` (`PATH3`) while `VIF1` holds `MSKPATH3(1)` and issues `FLUSHA`/`DIRECT`, `D2` waits for `VIF1` `MSKPATH3(0)` while `MTVU` Thread 2 stalls forever in `VGW` seeing `GIF_FLAG_PATH3_BUSY == 1` (and every `VIF1_STAT` poll triggers a hard `MtvuCmd::Sync` because `!snap.vif1.is_waiting_on_gif()` is false).
+3. **Diagnostic Non-`MTVU` Probes on `SLUS-21782` (USA, `SCPH-39001`) — Retail `0x0010_0008` Reached!**
+   - **Non-`MTVU` + Vulkan (`--jit --mtgs --vulkan`):** Instantly clears the `PS2LOGO` `D2`/`VIF1` deadlock (`300+` `D2 TTE=1` tags at `~10 us/tag`), then exposes a pre-existing Vulkan batch bug (`crates/ps2-gs/src/vulkan/mod.rs:2683`, `framebuffers[&fb_key]` panic `"no entry found for key"`): `record_pending_batch_inner` calls `ensure_framebuffer(fbp, zbp)` inside the target-resize loop (`L2430`), so when a later draw in the same batch resizes a shared `fbp` or `zbp`, `invalidate_framebuffers_for_view` deletes the earlier draw's framebuffer without recreating it.
+   - **Non-`MTVU` + SW GS (`--jit --mtgs`):** **Completes `PS2LOGO` cleanly (`6,102` `D2 TTE=1` tags, `100%` `upper64 = 0`, `non_black_px = 3,357–3,688` at `640×256`) and boots into retail `SLUS_217.82` at `e_entry = 0x0010_0008`** (`Stop reason: GuestBootReached(entry=0x00100008, guest_vblanks=5, ee_cycles=3600469350)`, `pcrtc_vblanks = 688`, `wall = 60.022 s`).
+   - **First post-`0x0010_0008` `SLUS_217.82` blocker (`--stop-after-guest-vblanks 180`):** `9` VBlanks into guest execution (`ee_cycles = 3,644,698,368`, `pcrtc_vblanks = 697`, before the game renders its first frame — hence no `local/p4_usa_intro.gs.zst` captured yet), `SLUS_217.82`'s `IOPRP` `CDVDMAN` fails fast at `IOP PC = 0x0002_6718` on `UnimplementedIopRegister(paddr=0x1F402013, width=1, is_write=false)` (`lbu` masked `& 0x0F`, `m_dev5_reg_013` in `ps2sdk`).
+

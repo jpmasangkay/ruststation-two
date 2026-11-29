@@ -687,6 +687,10 @@ impl CdvdController {
         self.disc = None;
         self.disc_serial = None;
         self.disc_type = DiscType::NoDisc;
+        self.dec_ctrl = 0;
+        self.key_bytes.fill(0);
+        self.key_state = 0;
+        self.key_xor = 0;
         self.watched_lsn_hit = false;
         self.clear_staged_sectors();
         self.set_drive_status(drive_stat::STOP);
@@ -1259,6 +1263,11 @@ impl CdvdController {
             }
         }
 
+        if (self.dec_ctrl & 0x03) != 0 {
+            let xor_key = self.key_bytes[4] ^ self.key_xor;
+            apply_cdvd_dec_in_place(&mut self.sector_buffer, self.dec_ctrl, xor_key);
+        }
+
         stream.next_lsn = stream.next_lsn.saturating_add(chunk);
         stream.remaining_sectors -= chunk;
         self.active_read_stream = if stream.remaining_sectors > 0 {
@@ -1562,6 +1571,39 @@ impl CdvdController {
                 result_len: self.s_result_len,
             });
         }
+    }
+}
+
+/// Apply hardware `CDVDreg_DEC` (`0x1F40_203A`) on-the-fly sector decryption in place.
+///
+/// Primary clean-room source (`ps2sdk` `AFL-2.0`, commit `b04e8973c8a9839d0653d87a8d30cc67fd3c3f05`, `FETCHED`):
+/// - `common/include/dev5_mmio_hwport.h` L57 & L79 (`m_dev5_reg_024` XOR key, `CDVDreg_DEC`).
+/// - `common/include/libcdvd-common.h` L712–720 (`enable_xor`, `enable_shift`, `shiftval`).
+/// - `iop/cdvd/cdvdman/src/cdvdman.c` L8474 (`((shiftval & 7) << 4) | ((!!enable_xor) << 1) | (!!enable_shift)`)
+///   and L6877–6880 (`cdvdman_syncdec` recovers the raw sector byte via `data.rotate_left(shift) ^ decxor`,
+///   uniquely proving hardware forward order: XOR by `key[4]` first, then 8-bit `rotate_right(shift)`).
+#[inline]
+pub(crate) fn apply_cdvd_dec_in_place(buf: &mut [u8], dec_ctrl: u8, xor_key: u8) {
+    let enable_shift = (dec_ctrl & 0x01) != 0;
+    let enable_xor = (dec_ctrl & 0x02) != 0;
+    let shift = u32::from((dec_ctrl >> 4) & 7);
+    match (enable_xor, enable_shift && shift != 0) {
+        (true, true) => {
+            for b in buf.iter_mut() {
+                *b = (*b ^ xor_key).rotate_right(shift);
+            }
+        }
+        (true, false) => {
+            for b in buf.iter_mut() {
+                *b ^= xor_key;
+            }
+        }
+        (false, true) => {
+            for b in buf.iter_mut() {
+                *b = b.rotate_right(shift);
+            }
+        }
+        (false, false) => {}
     }
 }
 
@@ -2255,5 +2297,118 @@ mod tests {
             assert_eq!(fb_prefix, default_region_serial_prefix(region));
             assert_eq!(fb_num, 1);
         }
+    }
+
+    #[test]
+    fn cdvd_dec_transform_matches_ps2sdk_syncdec_inverse_and_individual_bits() {
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let key4 = 0xB5u8;
+
+        // DEC = 0x00 and DEC = 0x50 (enable bits 0/1 clear): exact passthrough.
+        for &ctrl in &[0x00u8, 0x50u8, 0x01u8] {
+            let mut buf = all_bytes.clone();
+            apply_cdvd_dec_in_place(&mut buf, ctrl, key4);
+            assert_eq!(buf, all_bytes, "DEC=0x{ctrl:02X} must be identity");
+        }
+
+        // Individual bit 1 (enable_xor only: DEC = 0x02 / 0x52).
+        for &ctrl in &[0x02u8, 0x52u8] {
+            let mut buf = all_bytes.clone();
+            apply_cdvd_dec_in_place(&mut buf, ctrl, key4);
+            for (orig, &out) in all_bytes.iter().zip(buf.iter()) {
+                assert_eq!(out, orig ^ key4);
+            }
+        }
+
+        // Individual bit 0 (enable_shift only: DEC = 0x31 -> rotate_right(3)).
+        {
+            let mut buf = all_bytes.clone();
+            apply_cdvd_dec_in_place(&mut buf, 0x31, key4);
+            for (orig, &out) in all_bytes.iter().zip(buf.iter()) {
+                assert_eq!(out, orig.rotate_right(3));
+            }
+        }
+
+        // Combined DEC = 0x53 (enable_xor=1, enable_shift=1, shift=5): exact inverse of ps2sdk
+        // `cdvdman_syncdec` (`out.rotate_left(shift) ^ key4 == orig`) across all 256 byte values.
+        for shift in 0u8..=7 {
+            let ctrl = (shift << 4) | 0x03;
+            let mut buf = all_bytes.clone();
+            apply_cdvd_dec_in_place(&mut buf, ctrl, key4);
+            for (&orig, &out) in all_bytes.iter().zip(buf.iter()) {
+                assert_eq!(out, (orig ^ key4).rotate_right(u32::from(shift)));
+                let recovered = out.rotate_left(u32::from(shift)) ^ key4;
+                assert_eq!(
+                    recovered, orig,
+                    "syncdec roundtrip failed for shift={shift}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cdvd_dec_controller_read_passthrough_0x53_and_reset_on_zero_or_eject() {
+        let mut raw_img = vec![0u8; 32 * USER_SECTOR_SIZE];
+        let key4 = encode_disc_readkey_bytes(*b"SLUS", 21782)[4];
+        // Pre-encrypt sector 0 with inverse of DEC=0x53 (`plain.rotate_left(5) ^ key4`).
+        let mut expected_plain = vec![0u8; USER_SECTOR_SIZE];
+        for (i, slot) in expected_plain.iter_mut().enumerate() {
+            let plain = ((i * 37 + 11) & 0xFF) as u8;
+            *slot = plain;
+            raw_img[i] = plain.rotate_left(5) ^ key4;
+        }
+        let expected_raw = raw_img[..USER_SECTOR_SIZE].to_vec();
+
+        let issue_read_cd_lsn0 = |ctrl: &mut CdvdController| -> Vec<u8> {
+            for &b in &0u32.to_le_bytes() {
+                ctrl.write_reg(0x05, b).unwrap();
+            }
+            for &b in &1u32.to_le_bytes() {
+                ctrl.write_reg(0x05, b).unwrap();
+            }
+            ctrl.write_reg(0x05, 0).unwrap();
+            ctrl.write_reg(0x05, 0).unwrap();
+            ctrl.write_reg(0x05, 0).unwrap(); // 2048 B user sector
+            let _ = ctrl.write_reg(0x04, 0x06).unwrap();
+            assert!(ctrl.complete_pending_ncmd());
+            ctrl.staged_sector_bytes().to_vec()
+        };
+
+        let mut ctrl = CdvdController::new();
+        ctrl.nvm.bios_region = BiosRegion::America;
+        let img = IsoImage::from_reader(Cursor::new(raw_img.clone())).expect("iso");
+        ctrl.attach_disc(Box::new(img));
+        ctrl.disc_serial = Some((*b"SLUS", 21782));
+
+        // Populate key_bytes[4] via N-cmd ReadKey.
+        for &b in &[0x00u8, 0x00, 0x00, 0x4B, 0x00, 0x00, 0x00] {
+            ctrl.write_reg(0x05, b).unwrap();
+        }
+        let _ = ctrl.write_reg(0x04, 0x0C).unwrap();
+        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.read_reg(0x24).unwrap(), key4);
+
+        // 1. DEC = 0x00 -> exact raw passthrough.
+        assert_eq!(issue_read_cd_lsn0(&mut ctrl), expected_raw);
+
+        // 2. DEC = 0x53 -> decrypted back to exact plaintext.
+        let _ = ctrl.write_reg(0x3A, 0x53).unwrap();
+        assert_eq!(ctrl.read_reg(0x3A).unwrap(), 0x53);
+        assert_eq!(issue_read_cd_lsn0(&mut ctrl), expected_plain);
+
+        // 3. Reset via DEC = 0x00 -> back to raw passthrough.
+        let _ = ctrl.write_reg(0x3A, 0x00).unwrap();
+        assert_eq!(issue_read_cd_lsn0(&mut ctrl), expected_raw);
+
+        // 4. Enable DEC = 0x53 then eject disc -> DEC & key state reset cleanly.
+        let _ = ctrl.write_reg(0x3A, 0x53).unwrap();
+        ctrl.eject_disc();
+        assert_eq!(ctrl.read_reg(0x3A).unwrap(), 0x00);
+        assert_eq!(ctrl.read_reg(0x38).unwrap(), 0x00);
+        assert_eq!(ctrl.read_reg(0x24).unwrap(), 0x00);
+
+        let img2 = IsoImage::from_reader(Cursor::new(raw_img)).expect("iso2");
+        ctrl.attach_disc(Box::new(img2));
+        assert_eq!(issue_read_cd_lsn0(&mut ctrl), expected_raw);
     }
 }
