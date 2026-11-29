@@ -671,10 +671,22 @@ pub struct DepthTarget {
     pub allocation: Option<Allocation>,
     pub width: u32,
     pub height: u32,
+    pub fbw: u32,
+    pub z_psm: PixelFormat,
+    /// `8 KiB` eDRAM pages written on the GPU since the last CPU readback/clear.
+    pub dirty_pages: PageMask,
+    /// Monotonic generation bumped on every GPU depth write/clear/upload/resize.
+    pub write_gen: u64,
 }
 
 impl DepthTarget {
-    pub fn new(ctx: &mut VulkanContext, width: u32, height: u32) -> Result<Self, VulkanGsError> {
+    pub fn new(
+        ctx: &mut VulkanContext,
+        width: u32,
+        height: u32,
+        fbw: u32,
+        z_psm: PixelFormat,
+    ) -> Result<Self, VulkanGsError> {
         debug_assert!(width > 0 && height > 0);
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -756,6 +768,10 @@ impl DepthTarget {
             allocation: Some(alloc),
             width,
             height,
+            fbw,
+            z_psm,
+            dirty_pages: PageMask::EMPTY,
+            write_gen: 1,
         };
         if let Err(err) = target.record_clear_to_zero(ctx) {
             target.destroy(ctx);
@@ -764,8 +780,13 @@ impl DepthTarget {
         Ok(target)
     }
 
+    #[inline]
+    pub fn bump_write_gen(&mut self) {
+        self.write_gen = self.write_gen.wrapping_add(1).max(1);
+    }
+
     /// Record clear of `D32_SFLOAT` depth buffer to `0.0` (PS2 reversed-Z far value) into the open
-    /// command buffer and transition to `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
+    /// command buffer and transition from `UNDEFINED` to `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
     pub fn record_clear_to_zero(&self, ctx: &VulkanContext) -> Result<(), VulkanGsError> {
         let range = depth_subresource_range();
         let clear = vk::ClearDepthStencilValue {
@@ -786,6 +807,64 @@ impl DepthTarget {
                 vk::PipelineStageFlags::TRANSFER,
             );
             // SAFETY: `self.image` is in `TRANSFER_DST_OPTIMAL` with `TRANSFER_DST` usage.
+            unsafe {
+                device.cmd_clear_depth_stencil_image(
+                    cmd,
+                    self.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            );
+            Ok(())
+        })
+    }
+
+    /// Record a full-target `vkCmdClearDepthStencilImage` clear to `clear_depth` (`[0.0, 1.0]`)
+    /// directly inside the open batched command buffer (outside render passes), transitioning
+    /// `DEPTH_STENCIL_ATTACHMENT_OPTIMAL -> TRANSFER_DST_OPTIMAL -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
+    pub fn record_clear_depth(
+        &self,
+        ctx: &VulkanContext,
+        clear_depth: f32,
+    ) -> Result<(), VulkanGsError> {
+        debug_assert!((0.0..=1.0).contains(&clear_depth));
+        let range = depth_subresource_range();
+        let clear = vk::ClearDepthStencilValue {
+            depth: clear_depth,
+            stencil: 0,
+        };
+        ctx.record_into_cmd(|device, cmd| {
+            cmd_image_barrier(
+                device,
+                cmd,
+                self.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            // SAFETY: `self.image` is in `TRANSFER_DST_OPTIMAL` with `TRANSFER_DST` usage and
+            // `cmd` is recording outside any render pass.
             unsafe {
                 device.cmd_clear_depth_stencil_image(
                     cmd,

@@ -400,6 +400,9 @@ pub struct GsBackendTelemetry {
     pub exact_feedback_reasons: ExactFeedbackBreakdown,
     pub channel_shuffles_folded: u64,
     pub rt_fast_copies: u64,
+    /// Full-target Z-clear-via-color-alias (`FRAME.FBP == ZBP`) draws handled via
+    /// `vkCmdClearDepthStencilImage` with zero CPU readback.
+    pub depth_clear_fast_paths: u64,
     pub render_passes_total: u64,
     pub cpu_rt_readbacks: u64,
     pub cpu_rb_reasons: CpuReadbackBreakdown,

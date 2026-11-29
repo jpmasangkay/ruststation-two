@@ -43,19 +43,28 @@ pub const NO_OWNER: u16 = u16::MAX;
 pub struct PageState {
     /// Monotonic counter incremented whenever this page's contents change (CPU transfer or GPU draw).
     pub write_epoch: u64,
-    /// True when host `edram` has newer bytes than GPU render targets covering this page.
+    /// True when host `edram` has newer color bytes than GPU `ColorTarget`s covering this page.
     pub cpu_dirty: bool,
-    /// True when a GPU render target has newer pixels than `edram`.
+    /// True when a GPU `ColorTarget` has newer pixels than `edram`.
     pub gpu_dirty: bool,
-    /// Pixel format most recently written into this page.
+    /// Pixel format most recently written into this page by color/transfer paths.
     pub active_psm: Option<PixelFormat>,
     /// Base `FBP` owning GPU-dirty color pixels (`NO_OWNER` when none).
     pub owner_fbp: u16,
     /// Base `FBP` whose `ColorTarget` currently holds bit-coherent pixels for this page (preserved
     /// across `resolve_color_target_to_edram`, cleared on CPU writes or writes by another target).
     pub coherent_fbp: u16,
+    /// True when host `edram` has newer depth bytes than GPU `DepthTarget`s covering this page.
+    pub depth_cpu_dirty: bool,
+    /// True when a GPU `DepthTarget` has newer depth values than `edram`.
+    pub depth_gpu_dirty: bool,
     /// Base `ZBP` owning GPU-dirty depth values (`NO_OWNER` when none).
     pub owner_zbp: u16,
+    /// Base `ZBP` whose `DepthTarget` currently holds bit-coherent depth values for this page
+    /// (preserved across `resolve_depth_target_to_edram`, cleared on conflicting CPU/color writes).
+    pub coherent_zbp: u16,
+    /// Depth pixel format (`PSMZ32`/`PSMZ24`/`PSMZ16`/`PSMZ16S`) most recently active on this page.
+    pub active_z_psm: Option<PixelFormat>,
 }
 
 impl Default for PageState {
@@ -67,17 +76,43 @@ impl Default for PageState {
             active_psm: None,
             owner_fbp: NO_OWNER,
             coherent_fbp: NO_OWNER,
+            depth_cpu_dirty: false,
+            depth_gpu_dirty: false,
             owner_zbp: NO_OWNER,
+            coherent_zbp: NO_OWNER,
+            active_z_psm: None,
         }
     }
 }
 
-/// Flat contiguous 512-entry `8 KiB` page dependency table tracking CPU vs GPU ownership.
+/// Returns `true` for formats that exclusively read/write the upper 8 bits (`[31:24]`) of 32-bit
+/// eDRAM words and therefore never overlap the `[23:0]` depth plane of `PSMZ24`.
+#[inline]
+pub const fn is_upper8_only_format(psm: PixelFormat) -> bool {
+    matches!(
+        psm,
+        PixelFormat::Psmt8h | PixelFormat::Psmt4hl | PixelFormat::Psmt4hh
+    )
+}
+
+/// Returns `true` for GS Z-buffer formats (`PSMZ32`, `PSMZ24`, `PSMZ16`, `PSMZ16S`).
+#[inline]
+pub const fn is_depth_format(psm: PixelFormat) -> bool {
+    matches!(
+        psm,
+        PixelFormat::Psmz32 | PixelFormat::Psmz24 | PixelFormat::Psmz16 | PixelFormat::Psmz16s
+    )
+}
+
+/// Flat contiguous 512-entry `8 KiB` page dependency table tracking CPU vs GPU ownership across
+/// both color (`ColorTarget`) and depth (`DepthTarget`) planes.
 #[derive(Clone, Debug)]
 pub struct VramPageTable {
     pages: [PageState; VRAM_PAGES],
     cpu_dirty_mask: PageMask,
     gpu_dirty_mask: PageMask,
+    depth_cpu_dirty_mask: PageMask,
+    depth_gpu_dirty_mask: PageMask,
     epoch_counter: u64,
 }
 
@@ -93,6 +128,8 @@ impl VramPageTable {
             pages: [PageState::default(); VRAM_PAGES],
             cpu_dirty_mask: PageMask::EMPTY,
             gpu_dirty_mask: PageMask::EMPTY,
+            depth_cpu_dirty_mask: PageMask::EMPTY,
+            depth_gpu_dirty_mask: PageMask::EMPTY,
             epoch_counter: 1,
         }
     }
@@ -101,6 +138,8 @@ impl VramPageTable {
         self.pages.fill(PageState::default());
         self.cpu_dirty_mask = PageMask::EMPTY;
         self.gpu_dirty_mask = PageMask::EMPTY;
+        self.depth_cpu_dirty_mask = PageMask::EMPTY;
+        self.depth_gpu_dirty_mask = PageMask::EMPTY;
         self.epoch_counter = 1;
     }
 
@@ -112,6 +151,16 @@ impl VramPageTable {
     #[inline]
     pub const fn gpu_dirty_mask(&self) -> PageMask {
         self.gpu_dirty_mask
+    }
+
+    #[inline]
+    pub const fn depth_cpu_dirty_mask(&self) -> PageMask {
+        self.depth_cpu_dirty_mask
+    }
+
+    #[inline]
+    pub const fn depth_gpu_dirty_mask(&self) -> PageMask {
+        self.depth_gpu_dirty_mask
     }
 
     #[inline]
@@ -127,11 +176,16 @@ impl VramPageTable {
     }
 
     /// Record a CPU write (`TRXDIR=0` or `TRXDIR=2`) across `mask`, advancing `write_epoch`.
+    ///
+    /// Upper-8-only writes (`PSMT8H`, `PSMT4HL`, `PSMT4HH`) touch only bits `[31:24]` and
+    /// therefore do not dirty `PSMZ24` depth pages (Guardrail #2).
     pub fn mark_cpu_written(&mut self, mask: PageMask, psm: PixelFormat) {
         if mask.is_empty() {
             return;
         }
         let epoch = self.next_epoch();
+        let upper8_only = is_upper8_only_format(psm);
+        let depth_fmt = is_depth_format(psm);
         mask.for_each_page(|p| {
             let st = &mut self.pages[p];
             st.write_epoch = epoch;
@@ -140,6 +194,19 @@ impl VramPageTable {
             st.owner_fbp = NO_OWNER;
             st.coherent_fbp = NO_OWNER;
             st.active_psm = Some(psm);
+
+            let preserves_psmz24 = upper8_only && st.active_z_psm == Some(PixelFormat::Psmz24);
+            if !preserves_psmz24 {
+                st.depth_cpu_dirty = true;
+                st.depth_gpu_dirty = false;
+                st.owner_zbp = NO_OWNER;
+                st.coherent_zbp = NO_OWNER;
+                if depth_fmt {
+                    st.active_z_psm = Some(psm);
+                }
+                self.depth_cpu_dirty_mask.set(p);
+                self.depth_gpu_dirty_mask.clear(p);
+            }
         });
         self.cpu_dirty_mask.union_assign(mask);
         self.gpu_dirty_mask.subtract_assign(mask);
@@ -163,6 +230,152 @@ impl VramPageTable {
         });
         self.gpu_dirty_mask.union_assign(mask);
         self.cpu_dirty_mask.subtract_assign(mask);
+    }
+
+    /// Record a GPU depth-target write (draw with `depth_write` or Z-clear fast path) across `mask`.
+    pub fn mark_gpu_depth_written(&mut self, mask: PageMask, zbp: u32, z_psm: PixelFormat) {
+        if mask.is_empty() {
+            return;
+        }
+        let epoch = self.next_epoch();
+        let owner = zbp as u16;
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            st.write_epoch = epoch;
+            st.depth_gpu_dirty = true;
+            st.depth_cpu_dirty = false;
+            st.owner_zbp = owner;
+            st.coherent_zbp = owner;
+            st.active_z_psm = Some(z_psm);
+        });
+        self.depth_gpu_dirty_mask.union_assign(mask);
+        self.depth_cpu_dirty_mask.subtract_assign(mask);
+    }
+
+    /// Clear stale `ColorTarget` GPU ownership (`gpu_dirty`, `owner_fbp`, `coherent_fbp`) on pages
+    /// overwritten by a Z-clear-via-color-alias fast path (`FRAME.FBP == ZBP`).
+    ///
+    /// When `full_word_overwrite` is `true` (`PSMCT32` `FBMSK=0` or `PSMCT16`/`16S`), `cpu_dirty`
+    /// is also cleared because every bit of the page is replaced by the clear value. When `false`
+    /// (`PSMCT32` `FBMSK=0xFF00_0000` or `PSMCT24` clearing `PSMZ24`), `edram`'s `[31:24]` plane
+    /// remains authoritative so `cpu_dirty` is preserved.
+    pub fn clear_color_ownership_on_depth_clear(
+        &mut self,
+        mask: PageMask,
+        full_word_overwrite: bool,
+    ) {
+        if mask.is_empty() {
+            return;
+        }
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            st.gpu_dirty = false;
+            st.owner_fbp = NO_OWNER;
+            st.coherent_fbp = NO_OWNER;
+            if full_word_overwrite {
+                st.cpu_dirty = false;
+                self.cpu_dirty_mask.clear(p);
+            }
+        });
+        self.gpu_dirty_mask.subtract_assign(mask);
+    }
+
+    /// Mark pages as `depth_cpu_dirty` after a non-fast-path color write resolved to `edram`
+    /// modifies bytes overlapping a depth target, invalidating GPU depth ownership.
+    pub fn mark_depth_cpu_dirty(&mut self, mask: PageMask) {
+        if mask.is_empty() {
+            return;
+        }
+        let epoch = self.next_epoch();
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            st.write_epoch = epoch;
+            st.depth_cpu_dirty = true;
+            st.depth_gpu_dirty = false;
+            st.owner_zbp = NO_OWNER;
+            st.coherent_zbp = NO_OWNER;
+        });
+        self.depth_cpu_dirty_mask.union_assign(mask);
+        self.depth_gpu_dirty_mask.subtract_assign(mask);
+    }
+
+    /// Clear `depth_gpu_dirty` on pages owned by `zbp` after resolving `DepthTarget(zbp)` into `edram`.
+    ///
+    /// Does not bump `write_epoch` and preserves `coherent_zbp`.
+    pub fn mark_gpu_depth_resolved_to_cpu(&mut self, mask: PageMask, zbp: u32) {
+        if mask.is_empty() {
+            return;
+        }
+        let owner = zbp as u16;
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            if st.depth_gpu_dirty && st.owner_zbp == owner {
+                st.depth_gpu_dirty = false;
+                st.owner_zbp = NO_OWNER;
+                self.depth_gpu_dirty_mask.clear(p);
+            }
+        });
+    }
+
+    /// Clear `depth_cpu_dirty` on pages in `mask` after uploading `edram` tiles into `DepthTarget(zbp)`.
+    pub fn mark_cpu_synced_to_depth(&mut self, mask: PageMask, zbp: u32, z_psm: PixelFormat) {
+        if mask.is_empty() {
+            return;
+        }
+        let owner = zbp as u16;
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            st.depth_cpu_dirty = false;
+            st.coherent_zbp = owner;
+            st.active_z_psm = Some(z_psm);
+        });
+        self.depth_cpu_dirty_mask.subtract_assign(mask);
+    }
+
+    /// Collect all distinct `owner_zbp` targets holding GPU-dirty depth pages inside `mask`.
+    pub fn depth_gpu_dirty_owners(&self, mask: PageMask) -> ([u16; 64], usize) {
+        let mut out = [NO_OWNER; 64];
+        let mut len = 0usize;
+        if !mask.intersects(self.depth_gpu_dirty_mask) {
+            return (out, 0);
+        }
+        mask.for_each_page(|p| {
+            let st = self.pages[p];
+            if st.depth_gpu_dirty && st.owner_zbp != NO_OWNER {
+                let owner = st.owner_zbp;
+                let mut seen = false;
+                for &existing in &out[..len] {
+                    if existing == owner {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen && len < out.len() {
+                    out[len] = owner;
+                    len += 1;
+                }
+            }
+        });
+        (out, len)
+    }
+
+    /// Return `true` iff `mask` contains any `depth_gpu_dirty` page that is NOT solely `PSMZ24`
+    /// when queried by an upper-8-only (`PSMT8H`/`PSMT4HL`/`PSMT4HH`) reader/writer.
+    pub fn intersects_conflicting_depth_gpu_dirty(&self, mask: PageMask, fmt: PixelFormat) -> bool {
+        if !mask.intersects(self.depth_gpu_dirty_mask) {
+            return false;
+        }
+        if !is_upper8_only_format(fmt) {
+            return true;
+        }
+        let mut conflicts = false;
+        mask.for_each_page(|p| {
+            let st = self.pages[p];
+            if st.depth_gpu_dirty && st.active_z_psm != Some(PixelFormat::Psmz24) {
+                conflicts = true;
+            }
+        });
+        conflicts
     }
 
     /// Clear `gpu_dirty` on pages owned by `fbp` after resolving `ColorTarget(fbp)` back into `edram`.
@@ -1612,5 +1825,47 @@ mod tests {
         assert!(tbl.gpu_dirty_mask().contains(0));
         assert!(!tbl.gpu_dirty_mask().contains(1));
         assert_eq!(tbl.epoch_digest(m0), d_gpu);
+    }
+
+    #[test]
+    fn vram_page_table_isolates_psmz24_depth_from_psmt8h_upper8_writes() {
+        let mut tbl = VramPageTable::new();
+        let z_mask = compute_page_mask(140 * 32, 2, PixelFormat::Psmz24, 0, 0, 128, 64);
+
+        // GPU depth writes to PSMZ24 at ZBP=140.
+        tbl.mark_gpu_depth_written(z_mask, 140, PixelFormat::Psmz24);
+        assert!(tbl.depth_gpu_dirty_mask().contains(140));
+        assert!(!tbl.depth_cpu_dirty_mask().contains(140));
+        assert_eq!(tbl.page(140).owner_zbp, 140);
+        assert_eq!(tbl.page(140).coherent_zbp, 140);
+        assert_eq!(tbl.page(140).active_z_psm, Some(PixelFormat::Psmz24));
+
+        // Guardrail #2: TRXDIR=0 in PSMT8H touches only bits [31:24] and MUST NOT dirty PSMZ24!
+        assert!(!tbl.intersects_conflicting_depth_gpu_dirty(z_mask, PixelFormat::Psmt8h));
+        tbl.mark_cpu_written(z_mask, PixelFormat::Psmt8h);
+        assert!(tbl.cpu_dirty_mask().contains(140));
+        assert!(tbl.depth_gpu_dirty_mask().contains(140));
+        assert!(!tbl.depth_cpu_dirty_mask().contains(140));
+        assert_eq!(tbl.page(140).owner_zbp, 140);
+
+        // Conversely, PSMZ32 occupies bits [31:0], so PSMT8H DOES conflict and marks depth_cpu_dirty.
+        tbl.mark_gpu_depth_written(z_mask, 140, PixelFormat::Psmz32);
+        assert!(tbl.intersects_conflicting_depth_gpu_dirty(z_mask, PixelFormat::Psmt8h));
+        tbl.mark_cpu_written(z_mask, PixelFormat::Psmt8h);
+        assert!(tbl.depth_cpu_dirty_mask().contains(140));
+        assert!(!tbl.depth_gpu_dirty_mask().contains(140));
+
+        // Guardrail #1: clearing color ownership on Z-clear clears gpu_dirty/coherent_fbp while
+        // preserving cpu_dirty when partial-word (PSMZ24) vs clearing it when full-word (PSMZ32).
+        tbl.mark_gpu_color_written(z_mask, 140, PixelFormat::Psmct32);
+        tbl.clear_color_ownership_on_depth_clear(z_mask, true);
+        assert!(!tbl.gpu_dirty_mask().contains(140));
+        assert!(!tbl.cpu_dirty_mask().contains(140));
+        assert_eq!(tbl.page(140).coherent_fbp, NO_OWNER);
+
+        tbl.mark_cpu_written(z_mask, PixelFormat::Psmt8h);
+        tbl.clear_color_ownership_on_depth_clear(z_mask, false);
+        assert!(!tbl.gpu_dirty_mask().contains(140));
+        assert!(tbl.cpu_dirty_mask().contains(140));
     }
 }
