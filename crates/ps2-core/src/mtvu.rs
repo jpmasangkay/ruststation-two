@@ -98,6 +98,7 @@ pub(crate) const GIF_FLAG_PAUSED: u8 = 1 << 0;
 pub(crate) const GIF_FLAG_PATH3_BUSY: u8 = 1 << 1;
 pub(crate) const GIF_FLAG_PATH3_IMAGE: u8 = 1 << 2;
 pub(crate) const GIF_FLAG_IMT: u8 = 1 << 3;
+pub(crate) const GIF_FLAG_PATH3_ACTIVE: u8 = 1 << 4;
 
 /// Reason why Thread 1 requested a hard [`MtvuHandle`] synchronization (`SyncStats` telemetry).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -349,7 +350,7 @@ impl VifGifSink for MtvuGifSink<'_> {
         if (flags & (GIF_FLAG_PAUSED | GIF_FLAG_PATH3_IMAGE)) != 0 {
             return false;
         }
-        if !is_hl && (flags & GIF_FLAG_PATH3_BUSY) != 0 && (flags & GIF_FLAG_IMT) == 0 {
+        if !is_hl && (flags & GIF_FLAG_PATH3_ACTIVE) != 0 && (flags & GIF_FLAG_IMT) == 0 {
             return false;
         }
         true
@@ -2604,5 +2605,102 @@ mod tests {
                 "MTVU cap={cap} must exercise >100 real main/producer backpressure OS parks (got {main_parks})"
             );
         }
+    }
+
+    /// Regression for retail `PS2LOGO` deadlock: `VIF1 MSKPATH3(1)` + active `DMAC D2` (>16-QWC
+    /// `PATH3` transfer filling the FIFO while masked) + `VIF1 FLUSHA` + `VIF1 DIRECT` +
+    /// `MSKPATH3(0)` must complete without deadlocking in both synchronous and `MTVU` modes.
+    #[test]
+    fn mtvu_mskpath3_with_active_d2_and_vif1_flusha_direct_does_not_deadlock() {
+        let run_case = |use_mtvu: bool| -> (u64, u64) {
+            let mut bus = Bus::new();
+            bus.write32(0xB000_E000, 1); // D_CTRL.DMAE = 1
+            if use_mtvu {
+                bus.attach_mtvu(VuInterpreterRunner::default)
+                    .expect("attach MTVU");
+            }
+
+            // Build a 20-QWC (>16-QWC PATH3 FIFO) D2 transfer writing CLAMP_1 = 0x55 at the end.
+            let mut d2_words: Vec<u32> = Vec::new();
+            push_qwc_words(&mut d2_words, make_giftag_ad(19, true));
+            for i in 0..18u64 {
+                push_qwc_words(&mut d2_words, ad_reg(gs_reg::CLAMP_1, i));
+            }
+            push_qwc_words(&mut d2_words, ad_reg(gs_reg::CLAMP_1, 0x55));
+            write_ram_words(&mut bus, 0x8002_0000, &d2_words);
+
+            // Step 1: VIF1 issues MSKPATH3(1) (opcode 0x06, bit 15 = 1).
+            bus.write32(0xB000_5000, 0x0600_8000);
+            if use_mtvu {
+                bus.sync_mtvu();
+            } else {
+                bus.step_timers(16);
+            }
+            assert!(bus.gif.m3p_vif1, "MSKPATH3(1) must mask PATH3");
+
+            // Step 2: Arm 20-QWC DMAC D2 (GIF PATH3). D2 fills 16 QWC into PATH3 FIFO and stays
+            // active (`CHCR.STR == 1`) with 4 QWC remaining while PATH3 is masked.
+            bus.write32(0xB000_A010, 0x0002_0000); // D2_MADR
+            bus.write32(0xB000_A020, 20); // D2_QWC = 20
+            bus.write32(0xB000_A000, chcr_bits::DIR | chcr_bits::STR); // Normal, to-GIF, start
+            bus.step_timers(64);
+            assert_ne!(
+                bus.read32(0xB000_A000) & chcr_bits::STR,
+                0,
+                "D2 must remain active while PATH3 is masked"
+            );
+
+            // Step 3: While D2 is active and masked, send VIF1 FLUSHA + DIRECT (2 QWC writing
+            // FOGCOL = 0x00AA_BBCC) + MSKPATH3(0) via D1 Normal DMA.
+            let mut d1_words: Vec<u32> = vec![
+                0x1300_0000, // FLUSHA
+                0x0000_0000, // NOP
+                0x0000_0000, // NOP
+                0x5000_0002, // DIRECT (2 QWC)
+            ];
+            push_qwc_words(&mut d1_words, make_giftag_ad(1, true));
+            push_qwc_words(&mut d1_words, ad_reg(gs_reg::FOGCOL, 0x00AA_BBCC));
+            d1_words.extend_from_slice(&[
+                0x0600_0000, // MSKPATH3(0) -> unmasks PATH3 so D2 finishes!
+                0x0000_0000,
+                0x0000_0000,
+                0x0000_0000,
+            ]);
+            assert_eq!(d1_words.len() % 4, 0);
+            let d1_qwc = (d1_words.len() / 4) as u32;
+            write_ram_words(&mut bus, 0x8003_0000, &d1_words);
+            bus.write32(0xB000_9010, 0x0003_0000); // D1_MADR
+            bus.write32(0xB000_9020, d1_qwc); // D1_QWC
+            bus.write32(0xB000_9000, chcr_bits::DIR | chcr_bits::STR);
+
+            // Bounded pump: both D1 and D2 must drain cleanly without hanging on VGW/VIF1_STAT.
+            let mut completed = false;
+            for _ in 0..2000 {
+                bus.step_timers(16);
+                let d1_busy = (bus.read32(0xB000_9000) & chcr_bits::STR) != 0;
+                let d2_busy = (bus.read32(0xB000_A000) & chcr_bits::STR) != 0;
+                let vif1_busy = (bus.read32(0xB000_3C00) & 0x1F00_0003) != 0;
+                if !d1_busy && !d2_busy && !vif1_busy && !bus.gif.is_any_path_busy() {
+                    completed = true;
+                    break;
+                }
+            }
+            if use_mtvu {
+                let _ = bus.detach_mtvu();
+            }
+            assert!(
+                completed,
+                "MSKPATH3(1)+D2+FLUSHA+DIRECT+MSKPATH3(0) deadlocked (use_mtvu={use_mtvu})"
+            );
+            (
+                bus.gs.internal_reg(gs_reg::FOGCOL),
+                bus.gs.internal_reg(gs_reg::CLAMP_1),
+            )
+        };
+
+        let sync_res = run_case(false);
+        let mtvu_res = run_case(true);
+        assert_eq!(sync_res, (0x00AA_BBCC, 0x55));
+        assert_eq!(mtvu_res, sync_res);
     }
 }

@@ -36,7 +36,7 @@ use crate::mmu::{Tlb, TlbEntry, TranslatedAddr, Vtlb, VtlbTarget};
 use crate::mtgs::{MtgsStats, MtgsSyncReason};
 use crate::mtvu::{
     MtvuDmaSink, MtvuHandle, MtvuInitState, MtvuQuerySink, MtvuStats, MtvuSyncReason, GIF_FLAG_IMT,
-    GIF_FLAG_PATH3_BUSY, GIF_FLAG_PATH3_IMAGE, GIF_FLAG_PAUSED,
+    GIF_FLAG_PATH3_ACTIVE, GIF_FLAG_PATH3_BUSY, GIF_FLAG_PATH3_IMAGE, GIF_FLAG_PAUSED,
 };
 use crate::scheduler::{
     HardwareEventKind, Scheduler, IOP_TIMESLICE_EE_CYCLES, SPU2_BATCH_EE_CYCLES,
@@ -1385,7 +1385,14 @@ impl Bus {
         if gif.is_paused() {
             flags |= GIF_FLAG_PAUSED;
         }
-        if gif.is_path3_busy() || dmac.is_channel_active(dmac::dmac_ch::GIF) {
+        let path3_active = gif.is_path3_active();
+        if path3_active {
+            flags |= GIF_FLAG_PATH3_ACTIVE;
+        }
+        if path3_active
+            || (!gif.is_path3_masked()
+                && (gif.is_path3_busy() || dmac.is_channel_active(dmac::dmac_ch::GIF)))
+        {
             flags |= GIF_FLAG_PATH3_BUSY;
         }
         if gif.path3_image_active() {
@@ -1461,7 +1468,10 @@ impl Bus {
         if pushed {
             self.schedule_gif_tick_if_needed();
         }
-        if !self.dmac_tick_scheduled && self.dmac.is_channel_active(dmac::dmac_ch::VIF1) {
+        if !self.dmac_tick_scheduled
+            && (self.dmac.is_channel_active(dmac::dmac_ch::VIF1)
+                || self.dmac.is_channel_active(dmac::dmac_ch::GIF))
+        {
             self.schedule_dmac_tick_if_needed();
         }
     }

@@ -796,6 +796,9 @@ impl CdvdController {
             0x0A => self.drive_status,
             0x0B => self.sticky_status,
             0x0F => self.disc_type.as_u8(),
+            // `ps2sdk` (`dev5_mmio_hwport.h` L40, `cdvdman.c` L3973–4011, `FETCHED`): read-only
+            // low-nibble spindle error-recovery hint (`& 0x0F`); `0` = no step-down retry needed.
+            0x13 => 0,
             0x16 => self.s_cmd,
             0x17 => {
                 // Bit 7 = Busy (0: S-cmds complete synchronously),
@@ -2410,5 +2413,19 @@ mod tests {
         let img2 = IsoImage::from_reader(Cursor::new(raw_img)).expect("iso2");
         ctrl.attach_disc(Box::new(img2));
         assert_eq!(issue_read_cd_lsn0(&mut ctrl), expected_raw);
+    }
+
+    #[test]
+    fn cdvd_reg_013_read_returns_zero_and_write_fails_fast() {
+        let mut ctrl = CdvdController::new();
+        assert_eq!(ctrl.read_reg(0x13).unwrap(), 0);
+        assert!(matches!(
+            ctrl.write_reg(0x13, 0x05),
+            Err(CdvdError::UnimplementedRegister {
+                offset: 0x13,
+                is_write: true,
+                value: 0x05,
+            })
+        ));
     }
 }

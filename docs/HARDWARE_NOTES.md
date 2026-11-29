@@ -1285,3 +1285,32 @@ Verified all three user-owned *Persona 4* ISOs in gitignored `local/games/` cont
    - **Non-`MTVU` + SW GS (`--jit --mtgs`):** **Completes `PS2LOGO` cleanly (`6,102` `D2 TTE=1` tags, `100%` `upper64 = 0`, `non_black_px = 3,357–3,688` at `640×256`) and boots into retail `SLUS_217.82` at `e_entry = 0x0010_0008`** (`Stop reason: GuestBootReached(entry=0x00100008, guest_vblanks=5, ee_cycles=3600469350)`, `pcrtc_vblanks = 688`, `wall = 60.022 s`).
    - **First post-`0x0010_0008` `SLUS_217.82` blocker (`--stop-after-guest-vblanks 180`):** `9` VBlanks into guest execution (`ee_cycles = 3,644,698,368`, `pcrtc_vblanks = 697`, before the game renders its first frame — hence no `local/p4_usa_intro.gs.zst` captured yet), `SLUS_217.82`'s `IOPRP` `CDVDMAN` fails fast at `IOP PC = 0x0002_6718` on `UnimplementedIopRegister(paddr=0x1F402013, width=1, is_write=false)` (`lbu` masked `& 0x0F`, `m_dev5_reg_013` in `ps2sdk`).
 
+---
+
+## 37. Retail LLE Unblockers (`MTVU` `MSKPATH3`, Vulkan `ensure_framebuffer`, `CDVD 0x1F40_2013`) & 3-Region *Persona 4* Boot Milestone
+
+### 37.1 Clean-Room `CDVD 0x1F40_2013` (`m_dev5_reg_013`) Specification (`FETCHED`, `ps2sdk` `AFL-2.0`)
+
+- **Primary source (`FETCHED`, `ps2dev/ps2sdk` `AFL-2.0`, commit `b04e8973c8a9839d0653d87a8d30cc67fd3c3f05`):**
+  - `common/include/dev5_mmio_hwport.h` (L40): declares read-only `vu8 m_dev5_reg_013;` at `0xBF40_2013`.
+  - `iop/cdvd/cdvdman/src/cdvdman.c` (`cdvdman_intr_cb` L3973–4011 & `cdvdman_speedctl` L6450–6470): on every CDVD interrupt callback, `CDVDMAN` reads `m_dev5_reg_013 & 0x0F`. If zero, no error-recovery spindle step-down retry (`dec mode 0x01`) is attempted; if non-zero (`1..=5`), on a read/timeout error (`SCECdErREAD` or timed-out `SCECdErABRT`), `CDVDMAN` retries using `spindlctrl = (reg_013 & 0x0F) + 13` (`0x0E..=0x12`). `ps2sdk` never writes `0x1F40_2013`.
+- **Implementation (`crates/ps2-cdvd/src/controller.rs`):** `read_reg(0x13)` returns `0x00` (healthy drive / no step-down retry needed), while `write_reg(0x13, _)` remains fail-fast `UnimplementedRegister`. Covered by unit test `cdvd_reg_013_read_returns_zero_and_write_fails_fast`.
+
+### 37.2 `MTVU` `MSKPATH3` Deadlock & Vulkan `ensure_framebuffer` Post-Resize Fixes
+
+- **`MTVU` `GIF_FLAG_PATH3_BUSY` / `GIF_FLAG_PATH3_ACTIVE` (`crates/ps2-core/src/{gif/mod.rs,mtvu.rs,bus/mod.rs}`):** Separated `GIF_FLAG_PATH3_ACTIVE` (`gif.active_path == Some(GifPath::Path3)`, gating `VIF1 DIRECT`) from `GIF_FLAG_PATH3_BUSY` (gating `VIF1 FLUSHA`), and gated queued/DMA `PATH3` busy status by `!gif.is_path3_masked()` (`!m3r && !m3p_vif1`) in both `GifUnit::is_any_path_busy()` and `Bus::encode_mtvu_gif_flags`, plus woke `DmacTick` when `D2` (`GIF`) is active in `poll_mtvu_nonblocking`. Covered by regression test `mtvu_mskpath3_with_active_d2_and_vif1_flusha_direct_does_not_deadlock`.
+- **Vulkan `ensure_framebuffer` post-resize pass (`crates/ps2-gs/src/vulkan/mod.rs`):** Split `record_pending_batch_inner` Pass 1 so `ensure_framebuffer(fbp, zbp)` runs in Pass 1b *after* all `ensure_color_target` / `ensure_depth_target` resizes (and their `invalidate_framebuffers_for_view` removals) complete. Covered by headless Vulkan unit test `shared_zbp_mid_batch_resize_recreates_earlier_framebuffer_without_panic`.
+
+### 37.3 3-Region *Persona 4* Unmodified LLE `--boot-disc` Milestone (`--jit --mtvu --mtgs --vulkan --trace-cdvd --max-cycles 4000000000`, NO `--fast-boot`)
+
+All three retail *Persona 4* regions in gitignored `local/games/` now clear `OSDSYS` -> `CDVDreg_DEC` (`0x53`) -> `PS2LOGO` -> guest ELF `e_entry = 0x0010_0008` -> `IOPRP300.IMG` reboot -> real *Persona 4* game engine execution under full 3-thread `JIT + MTVU + MTGS-Vulkan` with `0` panics and `0` unimplemented registers:
+
+| Disc (`local/games/`) | BIOS | `D2 TTE=1` (`upper64=0`) | `MTVU vif1_reg` / Wait | Guest Engine PC (`4.0B` cyc) | PCRTC State & Wall |
+|:---|:---|---:|:---|:---|:---|
+| `Persona 4 (USA).iso` (`SLUS-21782`) | `SCPH-39001` | `6,102` (`100%` zero) | `257` / `4.223 ms` (down from `33.55M` / `87.7 s`) | `0x0045_6160` (`50,470` EE / `54,921` IOP blocks, `2` IOP resets) | `EN1=true, EN2=true, 640×223, non_black_px=0, vblanks=770, wall=22.204 s` |
+| `Persona 4 (Europe).iso` (`SLES-55474`) | `SCPH-70004` | `5,414` (`100%` zero) | `219` / `3.142 ms` (down from `33.55M` / `80.9 s`) | `0x0046_9DC0` (`53,131` EE / `54,793` IOP blocks, `2` IOP resets) | `EN1=true, EN2=true, 640×255, non_black_px=0, vblanks=642, wall=19.727 s` |
+| `Persona 4 (Japan).iso` (`SLPM-66978`) | `scph10000` | `6,102` (`100%` zero) | `258` / `3.377 ms` (down from `33.55M` / `73.5 s`) | `0x0046_0884` (`44,500` EE / `36,747` IOP blocks, `1` IOP reset) | `EN1=true, EN2=true, 640×223, non_black_px=0, vblanks=780, wall=20.953 s` |
+
+- **Post-`4.0B` diagnostic check (USA `SLUS-21782`, `--max-cycles 7000000000`, `wall = 26.054 s`, `pcrtc_vblanks = 1,380`):** `gs_writes` stayed at `2,580,464` (`non_black_px = 0`, no guest frames rendered yet — hence no `local/p4_usa_intro.gs.zst` captured yet), with EE polling a game-side state value (`lw $a0, 12($s2); beq $a0, 4 / 3` at `0x0046_8D38`, same loop as JPN `0x0046_0884`) while IOP executes `0x0000_C26C` (likely `SIF`/CRI/SPU2/PAD/MC init wait; stopped cleanly here to keep Commit 0 focused).
+
+

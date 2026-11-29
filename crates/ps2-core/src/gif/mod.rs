@@ -336,6 +336,18 @@ impl GifUnit {
         !self.path2_queue.is_empty() || self.active_path == Some(GifPath::Path2)
     }
 
+    /// Return `true` if `PATH3` is currently mid-packet (`active_path == Some(GifPath::Path3)`).
+    #[inline(always)]
+    pub fn is_path3_active(&self) -> bool {
+        self.active_path == Some(GifPath::Path3)
+    }
+
+    /// Return `true` if `PATH3` is currently masked by `GIF_MODE.M3R` or `VIF1 MSKPATH3`.
+    #[inline(always)]
+    pub fn is_path3_masked(&self) -> bool {
+        self.path3_masked()
+    }
+
     /// Return `true` if `PATH3` has active, interrupted, or queued work.
     #[inline]
     pub fn is_path3_busy(&self) -> bool {
@@ -363,13 +375,15 @@ impl GifUnit {
         !self.path2_queue.is_full()
     }
 
-    /// Return `true` if any GIF path has active, interrupted, or queued work (`VIF1 FLUSHA`).
+    /// Return `true` if any GIF path has active, interrupted, or unmasked queued work (`VIF1 FLUSHA`).
+    ///
+    /// Masked `PATH3` FIFO/interrupted work (`M3R` / `M3P`) cannot start until unmasked, so it must
+    /// not block `VIF1 FLUSHA` (an already-started `active_path == Some(Path3)` still finishes to `EOP`).
     #[inline]
     pub fn is_any_path_busy(&self) -> bool {
         self.is_path1_or_path2_busy()
-            || !self.path3_queue.is_empty()
             || self.active_path.is_some()
-            || self.ip3
+            || (!self.path3_masked() && (!self.path3_queue.is_empty() || self.ip3))
     }
 
     /// Return the current number of quadwords buffered in the `PATH3` 16-QWC FIFO.

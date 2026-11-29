@@ -2427,7 +2427,6 @@ impl VulkanGsBackend {
                 draw.target.fb_psm,
             )?;
             self.ensure_depth_target(draw.target.zbp, unified_w, unified_h)?;
-            self.ensure_framebuffer(draw.target.fbp, draw.target.zbp)?;
             if draw.frag_state.needs_dst_feedback
                 || draw.shuffle_state.is_some_and(|s| s.self_sample)
             {
@@ -2437,6 +2436,12 @@ impl VulkanGsBackend {
             }
             self.pipelines
                 .get_or_create(&self.ctx.device, draw.pipeline)?;
+        }
+        // Pass 1b: create/verify framebuffers AFTER all target resizes finish, because resizing a
+        // shared `fbp`/`zbp` invalidates earlier framebuffer keys referencing the old `ImageView`.
+        for i in 0..draw_count {
+            let draw = self.assembler.draws()[i];
+            self.ensure_framebuffer(draw.target.fbp, draw.target.zbp)?;
         }
 
         // 2. Enforce disjoint CPU->GPU write caps on all host-visible rings, descriptor pool, and
@@ -5895,6 +5900,66 @@ mod tests {
         assert!(
             fast_copy_cases >= 5,
             "expected randomized UV sweep to exercise >= 5 GPU fast-copy cases (got {fast_copy_cases})"
+        );
+    }
+
+    /// Regression for retail `PS2LOGO` crash: two draws in the same batch sharing `ZBP` where the
+    /// second draw enlarges `ZBP` (invalidating framebuffers referencing the old depth `ImageView`)
+    /// must recreate framebuffers for ALL draws after resizes finish, matching SW GS bit-exact.
+    #[test]
+    fn shared_zbp_mid_batch_resize_recreates_earlier_framebuffer_without_panic() {
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        for b in [&mut sw, &mut vk] {
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            // Shared ZBP = 140 (PSMZ32, ZMSK=0).
+            b.write_internal_reg(gs_reg::ZBUF_1, 140);
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (1u64 << 17)); // ZTE=1, ZTST=ALWAYS
+
+            // Draw 0: FBP = 0, FBW = 1 (64x64) sharing ZBP = 140.
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::SCISSOR_1, (63u64 << 16) | (63u64 << 48));
+            b.write_internal_reg(gs_reg::PRIM, 0x0006); // flat Sprite
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8010_20F0);
+            b.write_internal_reg(gs_reg::XYZ2, 100u64 << 32);
+            b.write_internal_reg(gs_reg::XYZ2, (64u64 << 4) | (64u64 << 20) | (100u64 << 32));
+
+            // Draw 1 (same batch, NO flush in between!): FBP = 8, FBW = 2 (128x128) sharing ZBP = 140,
+            // forcing `ensure_depth_target(140, 128, 128)` to resize and invalidate old ZBP views.
+            b.write_internal_reg(gs_reg::FRAME_1, 8u64 | (2u64 << 16));
+            b.write_internal_reg(gs_reg::SCISSOR_1, (127u64 << 16) | (127u64 << 48));
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_80E0_4020);
+            b.write_internal_reg(gs_reg::XYZ2, 200u64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (128u64 << 4) | (128u64 << 20) | (200u64 << 32),
+            );
+        }
+
+        let sw0 = sw
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 64)
+            .expect("sw0");
+        let vk0 = vk
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 64)
+            .expect("vk0");
+        assert_eq!(
+            vk0, sw0,
+            "FBP=0 64x64 mismatch after mid-batch shared ZBP resize"
+        );
+
+        let sw1 = sw
+            .readout_surface_rgba8(8 * BLOCKS_PER_PAGE, 2, PixelFormat::Psmct32, 128, 128)
+            .expect("sw1");
+        let vk1 = vk
+            .readout_surface_rgba8(8 * BLOCKS_PER_PAGE, 2, PixelFormat::Psmct32, 128, 128)
+            .expect("vk1");
+        assert_eq!(
+            vk1, sw1,
+            "FBP=8 128x128 mismatch after mid-batch shared ZBP resize"
         );
     }
 }
