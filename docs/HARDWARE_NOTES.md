@@ -1313,4 +1313,22 @@ All three retail *Persona 4* regions in gitignored `local/games/` now clear `OSD
 
 - **Post-`4.0B` diagnostic check (USA `SLUS-21782`, `--max-cycles 7000000000`, `wall = 26.054 s`, `pcrtc_vblanks = 1,380`):** `gs_writes` stayed at `2,580,464` (`non_black_px = 0`, no guest frames rendered yet — hence no `local/p4_usa_intro.gs.zst` captured yet), with EE polling a game-side state value (`lw $a0, 12($s2); beq $a0, 4 / 3` at `0x0046_8D38`, same loop as JPN `0x0046_0884`) while IOP executes `0x0000_C26C` (likely `SIF`/CRI/SPU2/PAD/MC init wait; stopped cleanly here to keep Commit 0 focused).
 
+---
+
+## 38. Phase 4 Step 4d: Bidirectional Vulkan Depth Sync & LunarG `1.4.363.0` Sync Validation
+
+### 38.1 Split Color/Depth `VramPageTable`, Guardrails #1–#3, & `OSDSYS` Zero-Page Discovery
+
+- **Split page tracking (`crates/ps2-gs/src/vulkan/tex_cache.rs`, `target.rs`, `mod.rs`):** Separated color (`cpu_dirty`/`gpu_dirty`/`owner_fbp`/`coherent_fbp`) and depth (`depth_cpu_dirty`/`depth_gpu_dirty`/`owner_zbp`/`coherent_zbp`/`active_z_psm`) coherence states plus `non_depth_written_mask` on `VramPageTable` and `non_zero_pages` / `has_upper8_z` on `DepthTarget`.
+- **Guardrail #1 (Z-clear-via-color-alias `vkCmdClearDepthStencilImage`):** Constant-color `SCISSOR`-clipped full-target page-aligned `Sprite` draws targeting `FRAME.FBP == ZBP` (`PSMCT32/24/16/16S -> PSMZ32/24/16/16S`) clear `DepthTarget` directly on GPU (`depth_clear_fast_paths`), clearing stale `ColorTarget` ownership (`clear_color_ownership_on_depth_clear`) while preserving `[31:24]` (`PSMT8H`) on 24-bit clears.
+- **Guardrail #2 (`PSMT8H`/`PSMT4HL`/`PSMT4HH` isolation & partial-page `TRXDIR=0` safety):** Upper-8-only accesses never dirty or read back `PSMZ24` depth targets (`cpu_rb == 0`); conversely, `TRXDIR=0` depth/color writes overlapping `[23:0]` of a GPU-dirty `DepthTarget` resolve `DepthTarget -> edram` *before* `TransferState::start_trxdir` so untouched pixels on the same `8 KiB` page survive.
+- **Guardrail #3 (`DepthTarget` creation/resize preservation):** Creating or growing a `DepthTarget` clears its newly allocated `D32_SFLOAT` image to `0.0` without clearing `depth_cpu_dirty`, ensuring pre-existing `TRXDIR=0` depth tiles (including newly covered rows after growth, e.g., `64×32 -> 64×64`) upload cleanly before any draw reads or writes them.
+- **Retail `OSDSYS` (`osdsys_39001.gs.zst`) finding:** `OSDSYS` clears `ZBP=140` (`640×224`, immediately adjacent to `FBP=70` pages `70..140`) to `Z=0` in `PSMZ32`, switches to `PSMZ24` for 3D rendering, and runs `640×224` bilinear blur passes on `FBP=70` whose `y = 223.5` tap spills 1 scanline into `sibling_fbp = 140`. Tracking `DepthTarget::{non_zero_pages, has_upper8_z}` and `VramPageTable::non_depth_written_mask` enables both (a) mathematically lossless in-place `PSMZ32 <-> PSMZ24` retagging when `[31:24]` is provably zero, and (b) provably-zero `RtCopyPlan` Case S1 overflow clears (`all_pages_provably_zero`), keeping `osdsys_39001.gs.zst` at **`cpu_rb = 1 [tex_rt=1, depth_tex=0, fmt_sw=0]`**, `rt_copy = 479`, `143,329/143,360` exact frame-72 parity, and `bench_synth.gs.zst` at **`1.00` submit/f**, `cpu_rb = 0`.
+- **`G-038` `D32_SFLOAT` readback precision:** `PSMZ16`, `PSMZ16S`, and `PSMZ24` round-trip bit-exact; `PSMZ32` is exact for `<= 2^24` and clamps `1.0_f32 -> 0xFFFF_FFFF` cleanly while logging `> 2^24` readbacks via `psmz32_lossy_readbacks` (`z32_lossy`) and `tracing::debug!(target: "ps2_gs::depth", ...)`.
+
+### 38.2 LunarG Vulkan SDK `1.4.363.0` Sync-Validation Verification (RTX 5070 Laptop GPU, Vulkan `1.4.357`)
+
+- Verified with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`, `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`, `VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true`, `VK_KHRONOS_VALIDATION_REPORT_FLAGS=error,warn` across both pre-4d baseline (`85/85` `ps2-gs` tests + `bench_synth.gs.zst` + `osdsys_39001.gs.zst`) and post-4d final (`94/94` `ps2-gs` tests incl. all 9 new depth tests + `bench_synth.gs.zst` + `osdsys_39001.gs.zst`): **`0` validation errors, `0` warnings, `0` synchronization hazards** (`0`-byte validation log).
+
+
 

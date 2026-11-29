@@ -113,6 +113,9 @@ pub struct VramPageTable {
     gpu_dirty_mask: PageMask,
     depth_cpu_dirty_mask: PageMask,
     depth_gpu_dirty_mask: PageMask,
+    /// Pages that have been written by any non-depth path (`TRXDIR=0`/`2` or `ColorTarget`),
+    /// cleared only by a full-word depth clear (`PSMCT32` `FBMSK=0` or `PSMCT16`/`16S`).
+    non_depth_written_mask: PageMask,
     epoch_counter: u64,
 }
 
@@ -130,6 +133,7 @@ impl VramPageTable {
             gpu_dirty_mask: PageMask::EMPTY,
             depth_cpu_dirty_mask: PageMask::EMPTY,
             depth_gpu_dirty_mask: PageMask::EMPTY,
+            non_depth_written_mask: PageMask::EMPTY,
             epoch_counter: 1,
         }
     }
@@ -140,7 +144,13 @@ impl VramPageTable {
         self.gpu_dirty_mask = PageMask::EMPTY;
         self.depth_cpu_dirty_mask = PageMask::EMPTY;
         self.depth_gpu_dirty_mask = PageMask::EMPTY;
+        self.non_depth_written_mask = PageMask::EMPTY;
         self.epoch_counter = 1;
+    }
+
+    #[inline]
+    pub const fn non_depth_written_mask(&self) -> PageMask {
+        self.non_depth_written_mask
     }
 
     #[inline]
@@ -210,6 +220,7 @@ impl VramPageTable {
         });
         self.cpu_dirty_mask.union_assign(mask);
         self.gpu_dirty_mask.subtract_assign(mask);
+        self.non_depth_written_mask.union_assign(mask);
     }
 
     /// Record a GPU color render-target write across `mask`, advancing `write_epoch`.
@@ -230,6 +241,7 @@ impl VramPageTable {
         });
         self.gpu_dirty_mask.union_assign(mask);
         self.cpu_dirty_mask.subtract_assign(mask);
+        self.non_depth_written_mask.union_assign(mask);
     }
 
     /// Record a GPU depth-target write (draw with `depth_write` or Z-clear fast path) across `mask`.
@@ -278,6 +290,24 @@ impl VramPageTable {
             }
         });
         self.gpu_dirty_mask.subtract_assign(mask);
+        if full_word_overwrite {
+            self.non_depth_written_mask.subtract_assign(mask);
+        }
+    }
+
+    /// Retag `active_z_psm` on pages currently owned by or coherent with `zbp` during a lossless
+    /// in-place `PSMZ32 <-> PSMZ24` format transition without bumping `write_epoch`.
+    pub fn retag_depth_format(&mut self, mask: PageMask, zbp: u32, new_z_psm: PixelFormat) {
+        if mask.is_empty() {
+            return;
+        }
+        let owner = zbp as u16;
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            if st.owner_zbp == owner || st.coherent_zbp == owner {
+                st.active_z_psm = Some(new_z_psm);
+            }
+        });
     }
 
     /// Mark pages as `depth_cpu_dirty` after a non-fast-path color write resolved to `edram`
@@ -297,6 +327,40 @@ impl VramPageTable {
         });
         self.depth_cpu_dirty_mask.union_assign(mask);
         self.depth_gpu_dirty_mask.subtract_assign(mask);
+    }
+
+    /// Mark pages as `depth_cpu_dirty` WITHOUT bumping `write_epoch` (used immediately after a
+    /// `ColorTarget -> edram` resolve updates `edram` bytes so any subsequent depth read/write on
+    /// those pages re-uploads from `edram`, without invalidating texture-cache epoch digests).
+    pub fn mark_depth_cpu_dirty_preserving_epoch(&mut self, mask: PageMask) {
+        if mask.is_empty() {
+            return;
+        }
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            if !st.depth_gpu_dirty {
+                st.depth_cpu_dirty = true;
+                st.coherent_zbp = NO_OWNER;
+                self.depth_cpu_dirty_mask.set(p);
+            }
+        });
+    }
+
+    /// Mark pages as `cpu_dirty` WITHOUT bumping `write_epoch` (used immediately after a
+    /// `DepthTarget -> edram` resolve updates `edram` bytes so any subsequent color draw aliasing
+    /// those pages re-uploads from `edram`, without invalidating texture-cache epoch digests).
+    pub fn mark_color_cpu_dirty_preserving_epoch(&mut self, mask: PageMask) {
+        if mask.is_empty() {
+            return;
+        }
+        mask.for_each_page(|p| {
+            let st = &mut self.pages[p];
+            if !st.gpu_dirty {
+                st.cpu_dirty = true;
+                st.coherent_fbp = NO_OWNER;
+                self.cpu_dirty_mask.set(p);
+            }
+        });
     }
 
     /// Clear `depth_gpu_dirty` on pages owned by `zbp` after resolving `DepthTarget(zbp)` into `edram`.
@@ -467,12 +531,16 @@ impl VramPageTable {
     }
 
     /// Return `true` iff every page in `mask` is virgin zero-initialized VRAM
-    /// (`!cpu_dirty && !gpu_dirty && write_epoch == 0`).
+    /// (`!cpu_dirty && !gpu_dirty && !depth_cpu_dirty && !depth_gpu_dirty && write_epoch == 0`).
     pub fn all_pages_virgin(&self, mask: PageMask) -> bool {
         if mask.is_empty() {
             return true;
         }
-        if mask.intersects(self.cpu_dirty_mask) || mask.intersects(self.gpu_dirty_mask) {
+        if mask.intersects(self.cpu_dirty_mask)
+            || mask.intersects(self.gpu_dirty_mask)
+            || mask.intersects(self.depth_cpu_dirty_mask)
+            || mask.intersects(self.depth_gpu_dirty_mask)
+        {
             return false;
         }
         let mut ok = true;
@@ -486,15 +554,19 @@ impl VramPageTable {
 
     /// Return `true` iff `ColorTarget(fbp)` holds authoritative pixels compatible with `tex_fmt`
     /// (`Psmct32` requires `active_psm == Psmct32`; `Psmct24` accepts `Psmct32 | Psmct24`) for
-    /// every page in `mask`: zero `cpu_dirty` pages, and every page is either coherent with `fbp`
-    /// (with compatible `active_psm`) or virgin zero-initialized VRAM (`!gpu_dirty && write_epoch == 0`).
+    /// every page in `mask`: zero `cpu_dirty` pages, zero conflicting `depth_gpu_dirty` pages, and
+    /// every page is either coherent with `fbp` (with compatible `active_psm`) or virgin
+    /// zero-initialized VRAM (`!gpu_dirty && write_epoch == 0`).
     pub fn pages_coherent_or_virgin_for_rt(
         &self,
         mask: PageMask,
         fbp: u32,
         tex_fmt: PixelFormat,
     ) -> bool {
-        if mask.is_empty() || mask.intersects(self.cpu_dirty_mask) {
+        if mask.is_empty()
+            || mask.intersects(self.cpu_dirty_mask)
+            || self.intersects_conflicting_depth_gpu_dirty(mask, tex_fmt)
+        {
             return false;
         }
         let owner = fbp as u16;

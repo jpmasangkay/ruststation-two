@@ -4059,6 +4059,7 @@ fn run_bios_boot_with_options(
                         format_switch: r1.format_switch.saturating_sub(r0.format_switch),
                         pcrtc_fallback: r1.pcrtc_fallback.saturating_sub(r0.pcrtc_fallback),
                         surface_readout: r1.surface_readout.saturating_sub(r0.surface_readout),
+                        depth_as_tex: r1.depth_as_tex.saturating_sub(r0.depth_as_tex),
                     },
                     ps2_gs::TexInRtBreakdown {
                         fmt_mismatch: tr1.fmt_mismatch.saturating_sub(tr0.fmt_mismatch),

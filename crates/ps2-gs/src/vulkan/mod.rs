@@ -45,7 +45,10 @@ pub use caps::VulkanCaps;
 use context::VulkanContext;
 use pipeline::{GsPushConstants, PipelineCache};
 use shuffle::{detect_channel_shuffle, ClutTexturePool};
-use target::{cmd_image_barrier, color_subresource_layers, ColorTarget, DepthTarget, GpuBuffer};
+use target::{
+    cmd_image_barrier, color_subresource_layers, depth_subresource_layers, ColorTarget,
+    DepthTarget, GpuBuffer,
+};
 use tex_cache::{
     compute_clut_page_mask, encode_texa_key, ResolvedPalette, RtCopyRect, RtCopySpec,
     DESC_VIEW_SLOTS, MAX_MIP_LEVELS, MAX_STAGING_UPLOAD_BYTES,
@@ -58,6 +61,8 @@ const MAX_OFFSCREEN_TARGETS: usize = 64;
 const MAX_DEFERRED_TEX_DESTROYS: usize = 64;
 /// Upper bound on evicted CLUT textures held until the open command buffer submits.
 const MAX_DEFERRED_CLUT_DESTROYS: usize = 16;
+/// Exact `D32_SFLOAT` NDC value of `0x00FF_FFFF` (`2^24 - 1`), the maximum `PSMZ24` depth value.
+const MAX_24BIT_Z_NDC: f32 = (0x00FF_FFFFu32 as f64 / 4_294_967_296.0) as f32;
 
 #[inline]
 const fn align_up_u64(val: u64, align: u64) -> u64 {
@@ -139,6 +144,8 @@ pub struct VulkanGsBackend {
     pending_host_to_local: Option<(PageMask, PixelFormat)>,
     batch_read_pages: PageMask,
     batch_write_pages: PageMask,
+    batch_color_write_pages: PageMask,
+    batch_depth_write_pages: PageMask,
     /// Incremented after each recorded phase inside the open command buffer.
     phase_id: u64,
     /// Incremented only after `vkWaitForFences` completes on the open command buffer.
@@ -151,6 +158,7 @@ pub struct VulkanGsBackend {
     exact_feedback_draws_last_frame: u64,
     exact_feedback_draws_max_frame: u64,
     depth_clear_fast_paths: u64,
+    psmz32_lossy_readbacks: u64,
     frames_counted: u64,
     profile_timing: bool,
     in_timed_gpu_op: bool,
@@ -246,6 +254,8 @@ impl VulkanGsBackend {
             pending_host_to_local: None,
             batch_read_pages: PageMask::EMPTY,
             batch_write_pages: PageMask::EMPTY,
+            batch_color_write_pages: PageMask::EMPTY,
+            batch_depth_write_pages: PageMask::EMPTY,
             phase_id: 1,
             submit_epoch: 1,
             open_cmd_had_draws: false,
@@ -256,6 +266,7 @@ impl VulkanGsBackend {
             exact_feedback_draws_last_frame: 0,
             exact_feedback_draws_max_frame: 0,
             depth_clear_fast_paths: 0,
+            psmz32_lossy_readbacks: 0,
             frames_counted: 0,
             profile_timing: false,
             in_timed_gpu_op: false,
@@ -588,6 +599,7 @@ impl VulkanGsBackend {
             channel_shuffles_folded: self.tex_cache.channel_shuffles_folded,
             rt_fast_copies: self.tex_cache.rt_fast_copies,
             depth_clear_fast_paths: self.depth_clear_fast_paths,
+            psmz32_lossy_readbacks: self.psmz32_lossy_readbacks,
             render_passes_total: self.tex_cache.render_passes_total,
             cpu_rt_readbacks: self.tex_cache.cpu_rt_readbacks,
             cpu_rb_reasons: self.tex_cache.cpu_rb_reasons,
@@ -619,6 +631,8 @@ impl VulkanGsBackend {
         self.assembler.on_prim_write(self.regs.prim);
         self.batch_read_pages = PageMask::EMPTY;
         self.batch_write_pages = PageMask::EMPTY;
+        self.batch_color_write_pages = PageMask::EMPTY;
+        self.batch_depth_write_pages = PageMask::EMPTY;
         self.ctx.discard_open_cmd();
         self.vertex_buf_cursor = 0;
         self.rt_upload_cursor = 0;
@@ -685,6 +699,8 @@ impl VulkanGsBackend {
         self.pending_host_to_local = None;
         self.batch_read_pages = PageMask::EMPTY;
         self.batch_write_pages = PageMask::EMPTY;
+        self.batch_color_write_pages = PageMask::EMPTY;
+        self.batch_depth_write_pages = PageMask::EMPTY;
         self.phase_id = 1;
         self.submit_epoch = 1;
         self.vertex_buf_cursor = 0;
@@ -696,6 +712,7 @@ impl VulkanGsBackend {
         self.exact_feedback_draws_last_frame = 0;
         self.exact_feedback_draws_max_frame = 0;
         self.depth_clear_fast_paths = 0;
+        self.psmz32_lossy_readbacks = 0;
         self.frames_counted = 0;
         self.gpu_work_ns = 0;
         self.ctx.discard_open_cmd();
@@ -805,7 +822,10 @@ impl VulkanGsBackend {
                         | PixelFormat::Psmz32
                         | PixelFormat::Psmz24
                 );
-                if is_32_or_24 && !mask.intersects(page_table.cpu_dirty_mask()) {
+                if is_32_or_24
+                    && !mask.intersects(page_table.cpu_dirty_mask())
+                    && !mask.intersects(page_table.depth_gpu_dirty_mask())
+                {
                     let (owners, owner_len) = page_table.gpu_dirty_owners(mask);
                     if owner_len == 1 && u32::from(owners[0]) == dispfb.fbp() {
                         if let Some(t) = color_targets.get(&dispfb.fbp()) {
@@ -825,7 +845,10 @@ impl VulkanGsBackend {
                 &self.page_table,
                 &self.color_targets,
             );
-            if direct.is_none() && mask.intersects(self.page_table.gpu_dirty_mask()) {
+            if direct.is_none()
+                && (mask.intersects(self.page_table.gpu_dirty_mask())
+                    || mask.intersects(self.page_table.depth_gpu_dirty_mask()))
+            {
                 needs_edram_fallback = true;
                 union_resolve_mask.union_assign(mask);
             }
@@ -838,7 +861,10 @@ impl VulkanGsBackend {
                 &self.page_table,
                 &self.color_targets,
             );
-            if direct.is_none() && mask.intersects(self.page_table.gpu_dirty_mask()) {
+            if direct.is_none()
+                && (mask.intersects(self.page_table.gpu_dirty_mask())
+                    || mask.intersects(self.page_table.depth_gpu_dirty_mask()))
+            {
                 needs_edram_fallback = true;
                 union_resolve_mask.union_assign(mask);
             }
@@ -849,11 +875,22 @@ impl VulkanGsBackend {
             || c2_info.is_some_and(|(_, _, d)| d.is_some());
 
         if needs_edram_fallback || !any_direct {
-            if !union_resolve_mask.is_empty() {
-                let _ = self.resolve_gpu_dirty_pages_to_edram(
-                    union_resolve_mask,
-                    CpuReadbackReason::PcrtcFallback,
-                );
+            let has_color = union_resolve_mask.intersects(self.page_table.gpu_dirty_mask());
+            let has_depth = union_resolve_mask.intersects(self.page_table.depth_gpu_dirty_mask());
+            if has_color || has_depth {
+                if has_color {
+                    let _ = self.resolve_gpu_dirty_pages_to_edram(
+                        union_resolve_mask,
+                        CpuReadbackReason::PcrtcFallback,
+                    );
+                }
+                if has_depth {
+                    let _ = self.resolve_gpu_dirty_depth_pages_to_edram(
+                        union_resolve_mask,
+                        None,
+                        CpuReadbackReason::PcrtcFallback,
+                    );
+                }
             } else {
                 let _ = self.submit_open_cmd_and_cleanup(VkSubmitReason::FrameEnd);
             }
@@ -1067,6 +1104,13 @@ impl VulkanGsBackend {
                 let _ =
                     self.resolve_gpu_dirty_pages_to_edram(clut_mask, CpuReadbackReason::ClutFromRt);
             }
+            if clut_mask.intersects(self.page_table.depth_gpu_dirty_mask()) {
+                let _ = self.resolve_gpu_dirty_depth_pages_to_edram(
+                    clut_mask,
+                    None,
+                    CpuReadbackReason::ClutFromRt,
+                );
+            }
         }
         self.clut.sync_clut(tex0, self.regs.texclut, &self.edram);
         if reloaded {
@@ -1112,6 +1156,19 @@ impl VulkanGsBackend {
                     let _ =
                         self.resolve_gpu_dirty_pages_to_edram(dst_mask, CpuReadbackReason::TrxDir0);
                 }
+                // Guardrail #2: resolve GPU-dirty depth pages BEFORE partial/overlapping CPU writes
+                // into `edram`, while skipping upper-8-only (`PSMT8H`/`PSMT4HL`/`PSMT4HH`) writes
+                // over `PSMZ24` so bits `[23:0]` stay GPU-resident with zero readback.
+                if self
+                    .page_table
+                    .intersects_conflicting_depth_gpu_dirty(dst_mask, dst_fmt)
+                {
+                    let _ = self.resolve_gpu_dirty_depth_pages_to_edram(
+                        dst_mask,
+                        Some(dst_fmt),
+                        CpuReadbackReason::TrxDir0,
+                    );
+                }
                 self.transfer
                     .start_trxdir(&self.regs, &mut self.edram, trxdir);
                 if self.transfer.mode() == TransferMode::HostToLocal {
@@ -1136,6 +1193,16 @@ impl VulkanGsBackend {
                     if src_mask.intersects(self.page_table.gpu_dirty_mask()) {
                         let _ = self.resolve_gpu_dirty_pages_to_edram(
                             src_mask,
+                            CpuReadbackReason::TrxDir12,
+                        );
+                    }
+                    if self
+                        .page_table
+                        .intersects_conflicting_depth_gpu_dirty(src_mask, src_fmt)
+                    {
+                        let _ = self.resolve_gpu_dirty_depth_pages_to_edram(
+                            src_mask,
+                            Some(src_fmt),
                             CpuReadbackReason::TrxDir12,
                         );
                     }
@@ -1180,6 +1247,26 @@ impl VulkanGsBackend {
                                 CpuReadbackReason::TrxDir12,
                             );
                         }
+                        if self
+                            .page_table
+                            .intersects_conflicting_depth_gpu_dirty(src_mask, src_fmt)
+                        {
+                            let _ = self.resolve_gpu_dirty_depth_pages_to_edram(
+                                src_mask,
+                                Some(src_fmt),
+                                CpuReadbackReason::TrxDir12,
+                            );
+                        }
+                        if self
+                            .page_table
+                            .intersects_conflicting_depth_gpu_dirty(dst_mask, dst_fmt)
+                        {
+                            let _ = self.resolve_gpu_dirty_depth_pages_to_edram(
+                                dst_mask,
+                                Some(dst_fmt),
+                                CpuReadbackReason::TrxDir12,
+                            );
+                        }
                         self.transfer
                             .start_trxdir(&self.regs, &mut self.edram, trxdir);
                         self.page_table.mark_cpu_written(dst_mask, dst_fmt);
@@ -1215,15 +1302,108 @@ impl VulkanGsBackend {
             return;
         }
 
-        let dst_frame = self.regs.ctx[ctxt].frame;
+        let ctx_regs = self.regs.ctx[ctxt];
+        let dst_frame = ctx_regs.frame;
         let dst_fbp = dst_frame.fbp();
-        // Record any queued draws to `dst_fbp` BEFORE switching target bit-depth (32 <-> 16).
-        if let Some(dst_psm) = PixelFormat::from_raw(dst_frame.psm_raw()) {
-            let depth_switch = self
-                .color_targets
-                .get(&dst_fbp)
-                .is_some_and(|t| t.fb_psm.storage_bpp() != dst_psm.storage_bpp());
-            if depth_switch && !self.assembler.is_batch_empty() {
+        let dst_fbw = dst_frame.fbw();
+        let dst_psm_opt = PixelFormat::from_raw(dst_frame.psm_raw());
+        let zbp = ctx_regs.zbuf.zbp();
+        let z_psm =
+            PixelFormat::from_zbuf_raw(ctx_regs.zbuf.zsm_raw()).unwrap_or(PixelFormat::Psmz32);
+        let is_line = matches!(
+            self.assembler.prim_type(),
+            PrimitiveType::Line | PrimitiveType::LineStrip
+        );
+        let (depth_cmp, base_depth_write) =
+            crate::geometry::resolve_depth_state(&ctx_regs, is_line && eff_prim.aa1());
+        let z_active = depth_cmp != crate::geometry::DepthCompareOp::Never
+            && (depth_cmp != crate::geometry::DepthCompareOp::Always || base_depth_write);
+
+        // Flush any queued batch BEFORE emitting this draw when:
+        // (1) Color target switches bit-depth (32 <-> 16),
+        // (2) Active depth target switches `(z_psm, fbw)`, OR
+        // (3) Cross-plane aliasing occurs within the pending batch (`batch_depth_write_pages`
+        //     overlaps this draw's color target, or `batch_color_write_pages` overlaps this draw's
+        //     active depth target).
+        if !self.assembler.is_batch_empty() {
+            let mut must_flush = dst_psm_opt.is_some_and(|dst_psm| {
+                self.color_targets
+                    .get(&dst_fbp)
+                    .is_some_and(|t| t.fb_psm.storage_bpp() != dst_psm.storage_bpp())
+            });
+            if !must_flush && z_active {
+                let compat = |old_z_psm: PixelFormat, old_fbw: u32| -> bool {
+                    if dst_fbw != 0 && old_fbw != dst_fbw {
+                        return false;
+                    }
+                    if old_z_psm == z_psm {
+                        return true;
+                    }
+                    matches!(
+                        (old_z_psm, z_psm),
+                        (PixelFormat::Psmz32, PixelFormat::Psmz24)
+                            | (PixelFormat::Psmz24, PixelFormat::Psmz32)
+                    ) && self
+                        .depth_targets
+                        .get(&zbp)
+                        .is_none_or(|dt| {
+                            !dt.has_upper8_z
+                                && !dt
+                                    .dirty_pages
+                                    .intersects(self.page_table.non_depth_written_mask())
+                        })
+                };
+                must_flush = self
+                    .depth_targets
+                    .get(&zbp)
+                    .is_some_and(|dt| !compat(dt.z_psm, dt.fbw))
+                    || self.assembler.draws().iter().any(|d| {
+                        d.pipeline.depth_write
+                            && d.target.zbp == zbp
+                            && !compat(d.target.z_psm, d.target.fbw)
+                    });
+            }
+            if !must_flush
+                && (!self.batch_depth_write_pages.is_empty()
+                    || (z_active && !self.batch_color_write_pages.is_empty()))
+            {
+                let sc = ctx_regs.scissor;
+                let sc_w = i32::from(sc.scax1()) - i32::from(sc.scax0()) + 1;
+                let sc_h = i32::from(sc.scay1()) - i32::from(sc.scay0()) + 1;
+                if sc_w > 0 && sc_h > 0 {
+                    if !self.batch_depth_write_pages.is_empty() {
+                        if let Some(dst_psm) = dst_psm_opt {
+                            let dst_sc_mask = compute_page_mask(
+                                dst_fbp * BLOCKS_PER_PAGE,
+                                dst_fbw,
+                                dst_psm,
+                                u32::from(sc.scax0()),
+                                u32::from(sc.scay0()),
+                                sc_w as u32,
+                                sc_h as u32,
+                            );
+                            if dst_sc_mask.intersects(self.batch_depth_write_pages) {
+                                must_flush = true;
+                            }
+                        }
+                    }
+                    if !must_flush && z_active && !self.batch_color_write_pages.is_empty() {
+                        let z_sc_mask = compute_page_mask(
+                            zbp * BLOCKS_PER_PAGE,
+                            dst_fbw,
+                            z_psm,
+                            u32::from(sc.scax0()),
+                            u32::from(sc.scay0()),
+                            sc_w as u32,
+                            sc_h as u32,
+                        );
+                        if z_sc_mask.intersects(self.batch_color_write_pages) {
+                            must_flush = true;
+                        }
+                    }
+                }
+            }
+            if must_flush {
                 let _ = self.record_pending_batch();
             }
         }
@@ -1262,50 +1442,86 @@ impl VulkanGsBackend {
             opts,
         );
 
-        let emitted = self
-            .assembler
-            .draws()
-            .last()
-            .copied()
-            .filter(|_| self.assembler.vertices().len() > prev_vertices_len);
-        if let Some(draw) = emitted {
-            if shuffle.is_some() {
-                self.tex_cache.channel_shuffle_strips += 1;
-                if self.assembler.draws().len() > prev_draws_len {
-                    self.tex_cache.channel_shuffles_folded += 1;
+        let new_draws_len = self.assembler.draws().len();
+        let emitted_count =
+            if self.assembler.vertices().len() > prev_vertices_len && new_draws_len > 0 {
+                if new_draws_len > prev_draws_len {
+                    (new_draws_len - prev_draws_len).min(2)
+                } else {
+                    1
                 }
+            } else {
+                0
+            };
+        let mut emitted_buf = [None; 2];
+        for (slot, idx) in ((new_draws_len - emitted_count)..new_draws_len).enumerate() {
+            emitted_buf[slot] = Some(self.assembler.draws()[idx]);
+        }
+
+        if emitted_count > 0 && shuffle.is_some() {
+            self.tex_cache.channel_shuffle_strips += 1;
+            if new_draws_len > prev_draws_len {
+                self.tex_cache.channel_shuffles_folded += 1;
             }
+        }
+
+        for draw in emitted_buf.into_iter().flatten() {
             let bbox = draw.bbox;
-            let rt_mask = compute_page_mask(
-                draw.target.fbp * BLOCKS_PER_PAGE,
-                draw.target.fbw,
-                draw.target.fb_psm,
-                bbox[0],
-                bbox[1],
-                bbox[2] - bbox[0] + 1,
-                bbox[3] - bbox[1] + 1,
-            );
-            let format_depth_switch = self
-                .color_targets
-                .get(&draw.target.fbp)
-                .is_some_and(|t| t.fb_psm.storage_bpp() != draw.target.fb_psm.storage_bpp());
-            let has_cpu_dirty = rt_mask.intersects(self.page_table.cpu_dirty_mask());
-            if format_depth_switch || has_cpu_dirty {
-                if let Err(err) = self.sync_target_before_draw(
-                    draw.target.fbp,
+            let color_touches_rt = draw.pipeline.color_write_mask != 0
+                || draw.frag_state.needs_dst_feedback
+                || draw.frag_state.test.date();
+            if color_touches_rt {
+                let rt_mask = compute_page_mask(
+                    draw.target.fbp * BLOCKS_PER_PAGE,
                     draw.target.fbw,
                     draw.target.fb_psm,
-                    draw.min_fb_width,
-                    draw.min_fb_height,
-                    rt_mask,
-                    format_depth_switch,
-                ) {
-                    tracing::error!(error = %err, "Failed to sync CPU-dirty pages into ColorTarget");
+                    bbox[0],
+                    bbox[1],
+                    bbox[2] - bbox[0] + 1,
+                    bbox[3] - bbox[1] + 1,
+                );
+                // Non-fast-path color draw aliasing a GPU-dirty DepthTarget: resolve depth into
+                // `edram` first (marking `rt_mask` `cpu_dirty`) so `sync_target_before_draw`
+                // uploads exact depth bits underneath partial/blended color draws.
+                if rt_mask.intersects(self.page_table.depth_gpu_dirty_mask()) {
+                    if let Err(err) = self.resolve_gpu_dirty_depth_pages_to_edram(
+                        rt_mask,
+                        None,
+                        CpuReadbackReason::FormatSwitch,
+                    ) {
+                        tracing::error!(
+                            error = %err,
+                            "Failed to resolve overlapping DepthTarget before ColorTarget draw"
+                        );
+                    }
+                }
+                let format_depth_switch = self
+                    .color_targets
+                    .get(&draw.target.fbp)
+                    .is_some_and(|t| t.fb_psm.storage_bpp() != draw.target.fb_psm.storage_bpp());
+                let has_cpu_dirty = rt_mask.intersects(self.page_table.cpu_dirty_mask());
+                if format_depth_switch || has_cpu_dirty {
+                    if let Err(err) = self.sync_target_before_draw(
+                        draw.target.fbp,
+                        draw.target.fbw,
+                        draw.target.fb_psm,
+                        draw.min_fb_width,
+                        draw.min_fb_height,
+                        rt_mask,
+                        format_depth_switch,
+                    ) {
+                        tracing::error!(error = %err, "Failed to sync CPU-dirty pages into ColorTarget");
+                    }
+                }
+                if draw.pipeline.color_write_mask != 0 {
+                    self.batch_write_pages.union_assign(rt_mask);
+                    self.batch_color_write_pages.union_assign(rt_mask);
+                } else {
+                    self.batch_read_pages.union_assign(rt_mask);
                 }
             }
-            self.batch_write_pages.union_assign(rt_mask);
-            let z_reads = draw.pipeline.depth_compare != crate::geometry::DepthCompareOp::Always
-                || draw.pipeline.depth_write;
+
+            let z_reads = draw.pipeline.depth_compare != crate::geometry::DepthCompareOp::Always;
             if z_reads || draw.pipeline.depth_write {
                 let z_mask = compute_page_mask(
                     draw.target.zbp * BLOCKS_PER_PAGE,
@@ -1316,11 +1532,68 @@ impl VulkanGsBackend {
                     bbox[2] - bbox[0] + 1,
                     bbox[3] - bbox[1] + 1,
                 );
-                if draw.pipeline.depth_compare != crate::geometry::DepthCompareOp::Always {
+                let z_format_switch = if let Some(dt) = self.depth_targets.get(&draw.target.zbp) {
+                    if draw.target.fbw != 0 && dt.fbw != draw.target.fbw {
+                        true
+                    } else if dt.z_psm == draw.target.z_psm {
+                        false
+                    } else {
+                        // `PSMZ32` and `PSMZ24` share identical `LUT_Z32` 32-bit storage layout and
+                        // identical `D32_SFLOAT` values when bits `[31:24]` are provably zero.
+                        let lossless_32_24 = match (dt.z_psm, draw.target.z_psm) {
+                            (PixelFormat::Psmz32, PixelFormat::Psmz24) => {
+                                !dt.has_upper8_z
+                                    && !dt
+                                        .dirty_pages
+                                        .intersects(self.page_table.non_depth_written_mask())
+                            }
+                            (PixelFormat::Psmz24, PixelFormat::Psmz32) => {
+                                !z_mask.intersects(self.page_table.non_depth_written_mask())
+                            }
+                            _ => false,
+                        };
+                        if lossless_32_24 {
+                            let retag_mask = dt.dirty_pages.union(z_mask);
+                            if let Some(dt_mut) = self.depth_targets.get_mut(&draw.target.zbp) {
+                                dt_mut.z_psm = draw.target.z_psm;
+                            }
+                            self.page_table.retag_depth_format(
+                                retag_mask,
+                                draw.target.zbp,
+                                draw.target.z_psm,
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                } else {
+                    false
+                };
+                let has_z_cpu_dirty = z_mask.intersects(self.page_table.depth_cpu_dirty_mask());
+                let has_color_overlap = z_mask.intersects(self.page_table.gpu_dirty_mask());
+                if z_format_switch || has_z_cpu_dirty || has_color_overlap {
+                    if let Err(err) = self.sync_depth_target_before_draw(
+                        draw.target.zbp,
+                        draw.target.fbw,
+                        draw.target.z_psm,
+                        draw.min_fb_width,
+                        draw.min_fb_height,
+                        z_mask,
+                        z_format_switch,
+                    ) {
+                        tracing::error!(
+                            error = %err,
+                            "Failed to sync CPU/color-dirty pages into DepthTarget"
+                        );
+                    }
+                }
+                if z_reads {
                     self.batch_read_pages.union_assign(z_mask);
                 }
                 if draw.pipeline.depth_write {
                     self.batch_write_pages.union_assign(z_mask);
+                    self.batch_depth_write_pages.union_assign(z_mask);
                 }
             }
         }
@@ -1525,6 +1798,15 @@ impl VulkanGsBackend {
             dt.fbw = z_fbw;
             dt.z_psm = z_psm;
             dt.dirty_pages.union_assign(z_mask);
+            if clear_depth == 0.0 {
+                dt.non_zero_pages = PageMask::EMPTY;
+                dt.has_upper8_z = false;
+            } else {
+                dt.non_zero_pages.union_assign(z_mask);
+                if z_psm == PixelFormat::Psmz32 && clear_depth > MAX_24BIT_Z_NDC {
+                    dt.has_upper8_z = true;
+                }
+            }
             dt.bump_write_gen();
         }
         self.page_table
@@ -1685,6 +1967,198 @@ impl VulkanGsBackend {
             }
         }
         Ok(())
+    }
+
+    /// Synchronize a `DepthTarget` when its `(z_psm, fbw)` switches, `z_mask` overlaps a
+    /// GPU-dirty `ColorTarget`, or `z_mask` contains `depth_cpu_dirty` pages that must be
+    /// uploaded from `self.edram` before the newly queued draw reads or writes depth.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_depth_target_before_draw(
+        &mut self,
+        zbp: u32,
+        fbw: u32,
+        z_psm: PixelFormat,
+        min_w: u32,
+        min_h: u32,
+        z_mask: PageMask,
+        z_format_switch: bool,
+    ) -> Result<(), VulkanGsError> {
+        if z_mask.intersects(self.page_table.gpu_dirty_mask()) {
+            self.resolve_gpu_dirty_pages_to_edram(z_mask, CpuReadbackReason::FormatSwitch)?;
+        }
+        if z_format_switch {
+            if let Some(old_dirty) = self.depth_targets.get(&zbp).map(|dt| dt.dirty_pages) {
+                if !old_dirty.is_empty() {
+                    self.resolve_depth_target_to_edram(zbp, CpuReadbackReason::FormatSwitch)?;
+                }
+                self.page_table
+                    .mark_depth_cpu_dirty(old_dirty.union(z_mask));
+            } else {
+                self.page_table.mark_depth_cpu_dirty(z_mask);
+            }
+        }
+        let (page_w, page_h) = z_psm.page_size();
+        let align_dim = |val: u32, step: u32| -> u32 {
+            let aligned = val.max(step).div_ceil(step).saturating_mul(step);
+            aligned.clamp(step, MAX_RENDER_TARGET_DIM)
+        };
+        let req_w = align_dim(min_w, page_w);
+        let req_h = align_dim(min_h, page_h);
+        // Guardrail #3: `ensure_depth_target` preserves `depth_cpu_dirty` across initial creation
+        // and target growth so all dirty tiles in `z_mask` upload below.
+        self.ensure_depth_target(zbp, req_w, req_h, fbw, z_psm)?;
+        if let Some(dt) = self.depth_targets.get_mut(&zbp) {
+            dt.fbw = fbw;
+            dt.z_psm = z_psm;
+        }
+
+        let dirty_to_upload = PageMask(core::array::from_fn(|i| {
+            z_mask.0[i] & self.page_table.depth_cpu_dirty_mask().0[i]
+        }));
+        if dirty_to_upload.is_empty() {
+            return Ok(());
+        }
+
+        let uploaded_full =
+            self.upload_edram_pages_to_depth_target(zbp, fbw, z_psm, dirty_to_upload)?;
+        self.page_table
+            .mark_cpu_synced_to_depth(uploaded_full, zbp, z_psm);
+        Ok(())
+    }
+
+    /// Upload specific `8 KiB` depth page tiles from `self.edram` into `DepthTarget(zbp)` as
+    /// `D32_SFLOAT` via `z_to_ndc`, returning the mask of pages completely covered and synced.
+    fn upload_edram_pages_to_depth_target(
+        &mut self,
+        zbp: u32,
+        fbw: u32,
+        z_psm: PixelFormat,
+        pages: PageMask,
+    ) -> Result<PageMask, VulkanGsError> {
+        let Some((target_w, target_h)) = self.depth_targets.get(&zbp).map(|t| (t.width, t.height))
+        else {
+            return Ok(PageMask::EMPTY);
+        };
+        let (page_w, page_h) = z_psm.page_size();
+        let bw_pixels = fbw.max(1) * 64;
+        let pages_per_row = (bw_pixels / page_w).max(1);
+
+        let mut staging_bytes = Vec::new();
+        let mut rects: Vec<(u64, u32, u32, u32, u32)> = Vec::new();
+        let mut uploaded_full = PageMask::EMPTY;
+        let mut uploaded_nonzero = PageMask::EMPTY;
+        let mut uploaded_zero = PageMask::EMPTY;
+        let mut uploaded_upper8 = false;
+
+        pages.for_each_page(|p| {
+            let rel = (p as u32).wrapping_sub(zbp) & (VRAM_PAGES as u32 - 1);
+            let tile_x = (rel % pages_per_row) * page_w;
+            let tile_y = (rel / pages_per_row) * page_h;
+            if tile_x >= target_w || tile_y >= target_h {
+                return;
+            }
+            let copy_w = page_w.min(target_w - tile_x);
+            let copy_h = page_h.min(target_h - tile_y);
+            let offset = staging_bytes.len() as u64;
+            staging_bytes.reserve((copy_w as usize) * (copy_h as usize) * 4);
+            let mut page_nonzero = false;
+            for dy in 0..copy_h {
+                for dx in 0..copy_w {
+                    let raw =
+                        self.edram
+                            .read_page_pixel_raw(z_psm, zbp, fbw, tile_x + dx, tile_y + dy);
+                    let ndc = z_to_ndc(raw, z_psm);
+                    if ndc != 0.0 {
+                        page_nonzero = true;
+                        if z_psm == PixelFormat::Psmz32 && ndc > MAX_24BIT_Z_NDC {
+                            uploaded_upper8 = true;
+                        }
+                    }
+                    staging_bytes.extend_from_slice(&ndc.to_le_bytes());
+                }
+            }
+            rects.push((offset, tile_x, tile_y, copy_w, copy_h));
+            if copy_w == page_w && copy_h == page_h {
+                uploaded_full.set(p);
+                if page_nonzero {
+                    uploaded_nonzero.set(p);
+                } else {
+                    uploaded_zero.set(p);
+                }
+            } else if page_nonzero {
+                uploaded_nonzero.set(p);
+            }
+        });
+
+        if rects.is_empty() {
+            return Ok(PageMask::EMPTY);
+        }
+
+        let req_bytes = staging_bytes.len() as u64;
+        if self.ctx.is_cmd_open() && !self.can_fit_rt_upload(req_bytes) {
+            self.submit_open_cmd_and_cleanup(VkSubmitReason::Flush)?;
+        }
+        let base_off = self.rt_upload_cursor;
+        let end_off = base_off.saturating_add(req_bytes);
+        self.ensure_rt_upload_buffer(end_off)?;
+        if let Some(ref mut buf) = self.rt_upload_buf {
+            buf.write_bytes_at(base_off, &staging_bytes)?;
+        }
+        self.rt_upload_cursor = align_up_u64(end_off, 16);
+        let src_buf = self
+            .rt_upload_buf
+            .as_ref()
+            .ok_or_else(|| VulkanGsError::Allocation("rt upload buffer missing".to_owned()))?
+            .buffer;
+        let target = &self.depth_targets[&zbp];
+        self.ctx.record_into_cmd(|device, cmd| {
+            target.cmd_upload_rects_from_buffer(device, cmd, src_buf, base_off, &rects);
+            Ok(())
+        })?;
+        if let Some(target) = self.depth_targets.get_mut(&zbp) {
+            target.non_zero_pages.subtract_assign(uploaded_zero);
+            target.non_zero_pages.union_assign(uploaded_nonzero);
+            if uploaded_upper8 {
+                target.has_upper8_z = true;
+            }
+            target.bump_write_gen();
+        }
+        Ok(uploaded_full)
+    }
+
+    /// Return `true` iff every `8 KiB` page in `mask` is provably all-zero bytes (`0x0000_0000`)
+    /// across both `edram` and active GPU targets (either virgin VRAM or a zero-cleared
+    /// `DepthTarget` page with no prior non-depth writes).
+    fn all_pages_provably_zero(&self, mask: PageMask) -> bool {
+        if self.page_table.all_pages_virgin(mask) {
+            return true;
+        }
+        if mask.intersects(self.page_table.cpu_dirty_mask())
+            || mask.intersects(self.page_table.gpu_dirty_mask())
+            || mask.intersects(self.page_table.depth_cpu_dirty_mask())
+            || mask.intersects(self.page_table.non_depth_written_mask())
+        {
+            return false;
+        }
+        let mut ok = true;
+        mask.for_each_page(|p| {
+            let st = self.page_table.page(p);
+            let zbp = if st.depth_gpu_dirty {
+                u32::from(st.owner_zbp)
+            } else if st.write_epoch != 0 {
+                u32::from(st.coherent_zbp)
+            } else {
+                return;
+            };
+            if !self
+                .depth_targets
+                .get(&zbp)
+                .is_some_and(|dt| !dt.non_zero_pages.contains(p))
+            {
+                ok = false;
+            }
+        });
+        ok
     }
 
     /// Cached palette snapshot avoiding redundant 256-entry CLUT hashing across consecutive sprites.
@@ -2049,8 +2523,8 @@ impl VulkanGsBackend {
                                             primary_count = 2;
                                         }
 
-                                        if self.page_table.all_pages_virgin(sibling_mask) {
-                                            // Case S1: overflow pages are virgin zero-initialized VRAM.
+                                        if self.all_pages_provably_zero(sibling_mask) {
+                                            // Case S1: overflow pages are provably all-zero VRAM (virgin or zero-cleared Z).
                                             RtCopyPlan::FastCopy {
                                                 spec: RtCopySpec {
                                                     primary_image: t.image,
@@ -2258,6 +2732,46 @@ impl VulkanGsBackend {
             }
 
             if !used_fast_rt_copy {
+                // Depth-as-Texture Stage 1: before reading `edram_mask` from `self.edram`, check
+                // for conflicting GPU-dirty depth pages. First tighten overly-wide power-of-two
+                // mip bounds (e.g. `OSDSYS` sampling `640x224` `FBP=70` as `1024x256` adjacent to
+                // `ZBP=140`) so untouched sibling depth pages never cause spurious readbacks.
+                if self
+                    .page_table
+                    .intersects_conflicting_depth_gpu_dirty(edram_mask, tex_fmt)
+                {
+                    if let Some((tight_w, tight_h)) = prove_sampled_texels_bounds(
+                        prim_type, eff_prim, &ctx_regs, prim_verts, lvl, mip.width, mip.height, 1,
+                        1, mip.width, mip.height,
+                    ) {
+                        if tight_w < edram_key.width || tight_h < edram_key.height {
+                            let tight_mask = compute_page_mask(
+                                mip.tbp, mip.tbw, tex_fmt, 0, 0, tight_w, tight_h,
+                            );
+                            if !self
+                                .page_table
+                                .intersects_conflicting_depth_gpu_dirty(tight_mask, tex_fmt)
+                            {
+                                edram_key = TexCacheKey {
+                                    width: tight_w,
+                                    height: tight_h,
+                                    ..edram_key
+                                };
+                                edram_mask = tight_mask;
+                            }
+                        }
+                    }
+                    if self
+                        .page_table
+                        .intersects_conflicting_depth_gpu_dirty(edram_mask, tex_fmt)
+                    {
+                        self.resolve_gpu_dirty_depth_pages_to_edram(
+                            edram_mask,
+                            Some(tex_fmt),
+                            CpuReadbackReason::DepthAsTex,
+                        )?;
+                    }
+                }
                 let digest = self.page_table.epoch_digest(edram_mask);
                 let (view, ma) = self.tex_cache.prepare_from_edram(
                     &mut self.ctx,
@@ -2535,9 +3049,238 @@ impl VulkanGsBackend {
 
         self.page_table
             .mark_gpu_color_resolved_to_cpu(dirty_pages, fbp);
+        self.page_table
+            .mark_depth_cpu_dirty_preserving_epoch(dirty_pages);
         if let Some(t) = self.color_targets.get_mut(&fbp) {
             t.dirty_pages = PageMask::EMPTY;
             t.has_32bit_alpha = false;
+        }
+        Ok(())
+    }
+
+    /// Resolve every conflicting GPU-dirty `DepthTarget` owning pages inside `mask` back into
+    /// `self.edram`. Upper-8-only callers (`PSMT8H`/`PSMT4HL`/`PSMT4HH`) skip `PSMZ24` owners
+    /// (Guardrail #2).
+    fn resolve_gpu_dirty_depth_pages_to_edram(
+        &mut self,
+        mask: PageMask,
+        fmt_opt: Option<PixelFormat>,
+        reason: CpuReadbackReason,
+    ) -> Result<(), VulkanGsError> {
+        let upper8_only = fmt_opt.is_some_and(tex_cache::is_upper8_only_format);
+        let (owners, len) = self.page_table.depth_gpu_dirty_owners(mask);
+        for &owner in &owners[..len] {
+            let zbp = u32::from(owner);
+            if upper8_only
+                && self
+                    .depth_targets
+                    .get(&zbp)
+                    .is_some_and(|dt| dt.z_psm == PixelFormat::Psmz24)
+            {
+                continue;
+            }
+            self.resolve_depth_target_to_edram(zbp, reason)?;
+        }
+        Ok(())
+    }
+
+    /// Read back a GPU-dirty `DepthTarget(zbp)` (`D32_SFLOAT`) and swizzle ONLY its `dirty_pages`
+    /// tiles back into `self.edram` under its active `z_psm`, preserving `[31:24]` (`PSMT8H`) on
+    /// `PSMZ24` and logging `G-038` lossy `PSMZ32` (`> 2^24`) readbacks.
+    fn resolve_depth_target_to_edram(
+        &mut self,
+        zbp: u32,
+        reason: CpuReadbackReason,
+    ) -> Result<(), VulkanGsError> {
+        if !self.profile_timing || self.in_timed_gpu_op {
+            return self.resolve_depth_target_to_edram_inner(zbp, reason);
+        }
+        self.in_timed_gpu_op = true;
+        let t0 = std::time::Instant::now();
+        let res = self.resolve_depth_target_to_edram_inner(zbp, reason);
+        self.gpu_work_ns = self
+            .gpu_work_ns
+            .saturating_add(t0.elapsed().as_nanos() as u64);
+        self.in_timed_gpu_op = false;
+        res
+    }
+
+    fn resolve_depth_target_to_edram_inner(
+        &mut self,
+        zbp: u32,
+        reason: CpuReadbackReason,
+    ) -> Result<(), VulkanGsError> {
+        let Some((src_image, width, height, fbw, z_psm, dirty_pages)) = self
+            .depth_targets
+            .get(&zbp)
+            .map(|t| (t.image, t.width, t.height, t.fbw, t.z_psm, t.dirty_pages))
+        else {
+            return Ok(());
+        };
+        if dirty_pages.is_empty() || width == 0 || height == 0 {
+            return Ok(());
+        }
+
+        self.tex_cache.cpu_rt_readbacks += 1;
+        self.tex_cache.cpu_rb_reasons.record(reason);
+
+        let staging_bytes = u64::from(width) * u64::from(height) * 4;
+        self.ensure_readback_buffer(staging_bytes)?;
+        let dst_buf = self
+            .readback_buf
+            .as_ref()
+            .ok_or_else(|| VulkanGsError::Allocation("readback buffer missing".to_owned()))?
+            .buffer;
+
+        self.ctx.record_into_cmd(|device, cmd| {
+            cmd_image_barrier(
+                device,
+                cmd,
+                src_image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(width)
+                .buffer_image_height(height)
+                .image_subresource(depth_subresource_layers())
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                });
+            // SAFETY: `src_image` is `D32_SFLOAT` in `TRANSFER_SRC_OPTIMAL`, `depth_subresource_layers()`
+            // selects the `DEPTH` aspect, and `dst_buf` fits `width * height * 4` bytes.
+            unsafe {
+                device.cmd_copy_image_to_buffer(
+                    cmd,
+                    src_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_buf,
+                    &[region],
+                );
+            }
+            cmd_image_barrier(
+                device,
+                cmd,
+                src_image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            );
+            Ok(())
+        })?;
+        self.submit_open_cmd_and_cleanup(VkSubmitReason::Readback)?;
+
+        let raw = self
+            .readback_buf
+            .as_ref()
+            .ok_or_else(|| VulkanGsError::Allocation("readback buffer missing".to_owned()))?
+            .read_bytes(staging_bytes as usize)?;
+
+        let (page_w, page_h) = z_psm.page_size();
+        let bw_pixels = fbw.max(1) * 64;
+        let pages_per_row = (bw_pixels / page_w).max(1);
+        let row_stride = (width as usize) * 4;
+        let mut lossy_psmz32_px: u64 = 0;
+        let mut max_lossy_z: u32 = 0;
+
+        dirty_pages.for_each_page(|p| {
+            let rel = (p as u32).wrapping_sub(zbp) & (VRAM_PAGES as u32 - 1);
+            let tile_x = (rel % pages_per_row) * page_w;
+            let tile_y = (rel / pages_per_row) * page_h;
+            if tile_x >= width || tile_y >= height {
+                return;
+            }
+            let copy_w = page_w.min(width - tile_x);
+            let copy_h = page_h.min(height - tile_y);
+            for dy in 0..copy_h {
+                let y = tile_y + dy;
+                let row_off = (y as usize) * row_stride;
+                for dx in 0..copy_w {
+                    let x = tile_x + dx;
+                    let off = row_off + (x as usize) * 4;
+                    let d =
+                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                    let d_clamped = if d.is_finite() {
+                        d.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let z_u32 = (f64::from(d_clamped) * 4_294_967_296.0)
+                        .round()
+                        .clamp(0.0, 4_294_967_295.0) as u32;
+                    match z_psm {
+                        PixelFormat::Psmz32 => {
+                            if z_u32 > 0x0100_0000 {
+                                lossy_psmz32_px += 1;
+                                max_lossy_z = max_lossy_z.max(z_u32);
+                            }
+                            self.edram.write_page_pixel_raw(
+                                PixelFormat::Psmz32,
+                                zbp,
+                                fbw,
+                                x,
+                                y,
+                                z_u32,
+                            );
+                        }
+                        PixelFormat::Psmz24 => {
+                            self.edram.write_page_pixel_raw(
+                                PixelFormat::Psmz24,
+                                zbp,
+                                fbw,
+                                x,
+                                y,
+                                z_u32 & 0x00FF_FFFF,
+                            );
+                        }
+                        PixelFormat::Psmz16 | PixelFormat::Psmz16s => {
+                            self.edram
+                                .write_page_pixel_raw(z_psm, zbp, fbw, x, y, z_u32 & 0xFFFF);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        if lossy_psmz32_px > 0 {
+            self.psmz32_lossy_readbacks = self.psmz32_lossy_readbacks.saturating_add(1);
+            tracing::debug!(
+                target: "ps2_gs::depth",
+                zbp,
+                fbw,
+                width,
+                height,
+                reason = ?reason,
+                lossy_psmz32_px,
+                max_lossy_z = format_args!("0x{max_lossy_z:08X}"),
+                "G-038: PSMZ32 depth readback contained values > 2^24 (D32_SFLOAT quantization region)"
+            );
+        }
+
+        self.page_table
+            .mark_gpu_depth_resolved_to_cpu(dirty_pages, zbp);
+        self.page_table
+            .mark_color_cpu_dirty_preserving_epoch(dirty_pages);
+        if let Some(dt) = self.depth_targets.get_mut(&zbp) {
+            dt.dirty_pages = PageMask::EMPTY;
         }
         Ok(())
     }
@@ -3136,12 +3879,56 @@ impl VulkanGsBackend {
                     bbox[2] - bbox[0] + 1,
                     bbox[3] - bbox[1] + 1,
                 );
+                let all_verts = self.assembler.vertices();
+                let v_start = draw.first_vertex as usize;
+                let v_end = v_start
+                    .saturating_add(draw.vertex_count as usize)
+                    .min(all_verts.len());
+                let draw_verts = &all_verts[v_start..v_end];
+                let all_z_zero = draw_verts.iter().all(|v| v.z_ndc == 0.0);
+                let has_upper8_z = draw.target.z_psm == PixelFormat::Psmz32
+                    && draw_verts.iter().any(|v| v.z_ndc > MAX_24BIT_Z_NDC);
+
                 self.page_table
                     .mark_gpu_depth_written(z_mask, draw.target.zbp, draw.target.z_psm);
                 if let Some(dt) = self.depth_targets.get_mut(&draw.target.zbp) {
                     dt.fbw = draw.target.fbw;
                     dt.z_psm = draw.target.z_psm;
                     dt.dirty_pages.union_assign(z_mask);
+                    if all_z_zero {
+                        let is_full_zero_clear = draw.pipeline.depth_compare
+                            == crate::geometry::DepthCompareOp::Always
+                            && draw.frag_state.scanmsk.msk() == 0
+                            && !draw.frag_state.test.ate()
+                            && !draw.frag_state.test.date()
+                            && draw.pipeline.topology == crate::geometry::GeomTopology::TriangleList
+                            && draw.scissor.x <= 0
+                            && draw.scissor.y <= 0
+                            && draw.scissor.x.saturating_add(draw.scissor.width as i32)
+                                >= dt.width as i32
+                            && draw.scissor.y.saturating_add(draw.scissor.height as i32)
+                                >= dt.height as i32
+                            && draw_verts.len() == 6
+                            && draw_verts[0].pos_xy[0] <= 0.0
+                            && draw_verts[0].pos_xy[1] <= 0.0
+                            && draw_verts[1].pos_xy[0] >= dt.width as f32
+                            && draw_verts[1].pos_xy[1] <= 0.0
+                            && draw_verts[2].pos_xy[0] <= 0.0
+                            && draw_verts[2].pos_xy[1] >= dt.height as f32
+                            && draw_verts[3].pos_xy == draw_verts[1].pos_xy
+                            && draw_verts[4].pos_xy[0] >= dt.width as f32
+                            && draw_verts[4].pos_xy[1] >= dt.height as f32
+                            && draw_verts[5].pos_xy == draw_verts[2].pos_xy;
+                        if is_full_zero_clear {
+                            dt.non_zero_pages = PageMask::EMPTY;
+                            dt.has_upper8_z = false;
+                        }
+                    } else {
+                        dt.non_zero_pages.union_assign(z_mask);
+                        if has_upper8_z {
+                            dt.has_upper8_z = true;
+                        }
+                    }
                     dt.bump_write_gen();
                 }
             }
@@ -3154,6 +3941,8 @@ impl VulkanGsBackend {
         self.clut_pool.finish_phase();
         self.batch_read_pages = PageMask::EMPTY;
         self.batch_write_pages = PageMask::EMPTY;
+        self.batch_color_write_pages = PageMask::EMPTY;
+        self.batch_depth_write_pages = PageMask::EMPTY;
         self.phase_id = self.phase_id.wrapping_add(1).max(1);
         Ok(())
     }
@@ -3194,21 +3983,25 @@ impl VulkanGsBackend {
         }
 
         let surf_mask = compute_page_mask(bp_blocks, bw, format, 0, 0, width, height);
+        let has_gpu_color = surf_mask.intersects(self.page_table.gpu_dirty_mask());
+        let has_gpu_depth = surf_mask.intersects(self.page_table.depth_gpu_dirty_mask());
 
-        // Case 1: Pure eDRAM (zero GPU-dirty pages, e.g. `01`..`03` transfer fixtures).
-        if !surf_mask.intersects(self.page_table.gpu_dirty_mask()) {
+        // Case 1: Pure eDRAM (zero GPU-dirty color or depth pages, e.g. `01`..`03` transfer fixtures).
+        if !has_gpu_color && !has_gpu_depth {
             self.submit_open_cmd_and_cleanup(VkSubmitReason::Flush)?;
             return readout_vram_surface_rgba8(&self.edram, bp_blocks, bw, format, width, height)
                 .map_err(|_| VulkanGsError::UnsupportedFormat(format));
         }
 
         // Case 2: Fast direct ColorTarget readout when aligned 32/24-bit surface is wholly owned
-        // by one ColorTarget with zero CPU-dirty sibling pages (e.g. `04`..`13`, `15`..`22`).
+        // by one ColorTarget with zero CPU-dirty sibling pages and zero GPU-dirty depth pages.
         let is_32_or_24 = matches!(
             format,
             PixelFormat::Psmct32 | PixelFormat::Psmct24 | PixelFormat::Psmz32 | PixelFormat::Psmz24
         );
-        if is_32_or_24
+        if has_gpu_color
+            && !has_gpu_depth
+            && is_32_or_24
             && (bp_blocks & (BLOCKS_PER_PAGE - 1)) == 0
             && !surf_mask.intersects(self.page_table.cpu_dirty_mask())
         {
@@ -3230,9 +4023,18 @@ impl VulkanGsBackend {
         }
 
         // Case 3: Mixed GPU-dirty + CPU-dirty sibling pages (e.g. `14_tex_texa_aem_csm2_cld` page 1),
-        // `PSMCT16`/`PSMCT16S`, sub-page offset, or multi-target overlap: resolve GPU-dirty pages
-        // selectively into `edram` and read through the exact reference swizzle decoder.
-        self.resolve_gpu_dirty_pages_to_edram(surf_mask, CpuReadbackReason::SurfaceReadout)?;
+        // GPU-dirty depth targets, `PSMCT16`/`PSMCT16S`, sub-page offset, or multi-target overlap:
+        // resolve GPU-dirty targets selectively into `edram` and read through the reference decoder.
+        if has_gpu_color {
+            self.resolve_gpu_dirty_pages_to_edram(surf_mask, CpuReadbackReason::SurfaceReadout)?;
+        }
+        if has_gpu_depth {
+            self.resolve_gpu_dirty_depth_pages_to_edram(
+                surf_mask,
+                Some(format),
+                CpuReadbackReason::SurfaceReadout,
+            )?;
+        }
         readout_vram_surface_rgba8(&self.edram, bp_blocks, bw, format, width, height)
             .map_err(|_| VulkanGsError::UnsupportedFormat(format))
     }
@@ -3522,6 +4324,8 @@ impl VulkanGsBackend {
             new_target.fbw = old.fbw;
             new_target.z_psm = old.z_psm;
             new_target.dirty_pages = old.dirty_pages;
+            new_target.non_zero_pages = old.non_zero_pages;
+            new_target.has_upper8_z = old.has_upper8_z;
             new_target.write_gen = old.write_gen.wrapping_add(1).max(1);
             self.invalidate_framebuffers_for_view(vk::Handle::as_raw(old.view));
             old.destroy(&mut self.ctx);
@@ -6509,5 +7313,670 @@ mod tests {
             .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 64)
             .expect("vk");
         assert_eq!(vk_px, sw_px);
+    }
+
+    #[test]
+    fn trxdir0_depth_upload_across_psmz16_16s_24_32_and_target_expand_matches_sw() {
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        let cases: &[(u32, u64, u64, u32, u32, u32)] = &[
+            // (zbp, dpsm_raw, zsm_raw, w, h, z_mid)
+            (16, 0x30, 0x0, 64, 32, 0x0002_3456), // PSMZ32
+            (20, 0x31, 0x1, 64, 32, 0x00AB_CDEF), // PSMZ24
+            (24, 0x32, 0x2, 64, 64, 0x0000_7654), // PSMZ16
+            (28, 0x3A, 0xA, 64, 64, 0x0000_9ABC), // PSMZ16S
+        ];
+
+        // Part 1: TRXDIR=0 depth upload BEFORE DepthTarget exists across all 4 depth formats.
+        for &(zbp, dpsm_raw, zsm_raw, w, h, z_mid) in cases {
+            let mut raw_bytes = Vec::new();
+            for _y in 0..h {
+                for x in 0..w {
+                    let z = if x < w / 2 { z_mid } else { z_mid - 2 };
+                    match dpsm_raw {
+                        0x30 => raw_bytes.extend_from_slice(&z.to_le_bytes()),
+                        0x31 => raw_bytes.extend_from_slice(&z.to_le_bytes()[..3]),
+                        0x32 | 0x3A => raw_bytes.extend_from_slice(&(z as u16).to_le_bytes()),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            while !raw_bytes.len().is_multiple_of(8) {
+                raw_bytes.push(0);
+            }
+
+            for b in [&mut sw, &mut vk] {
+                b.write_internal_reg(gs_reg::PRMODECONT, 1);
+                b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+                b.write_internal_reg(
+                    gs_reg::SCISSOR_1,
+                    (u64::from(w - 1) << 16) | (u64::from(h - 1) << 48),
+                );
+                b.write_internal_reg(
+                    gs_reg::BITBLTBUF,
+                    ((u64::from(zbp) * BLOCKS_PER_PAGE as u64) << 32)
+                        | (1u64 << 48)
+                        | (dpsm_raw << 56),
+                );
+                b.write_internal_reg(gs_reg::TRXPOS, 0);
+                b.write_internal_reg(gs_reg::TRXREG, u64::from(w) | (u64::from(h) << 32));
+                b.write_internal_reg(gs_reg::TRXDIR, 0);
+                for &chunk in raw_bytes.as_chunks::<8>().0 {
+                    b.write_internal_reg(gs_reg::HWREG, u64::from_le_bytes(chunk));
+                }
+
+                // Clear color FBP=0, then probe Z=z_mid-1 (fails on left, passes on right) and Z=z_mid (passes both).
+                b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+                b.write_internal_reg(
+                    gs_reg::ZBUF_1,
+                    u64::from(zbp) | (zsm_raw << 24) | (1u64 << 32),
+                );
+                b.write_internal_reg(gs_reg::TEST_1, 0);
+                b.write_internal_reg(gs_reg::PRIM, 6);
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8010_1010);
+                b.write_internal_reg(gs_reg::XYZ2, 0);
+                b.write_internal_reg(gs_reg::XYZ2, (u64::from(w) << 4) | (u64::from(h) << 20));
+
+                b.write_internal_reg(gs_reg::ZBUF_1, u64::from(zbp) | (zsm_raw << 24));
+                b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (2u64 << 17)); // ZTE=1, ZTST=GEQUAL
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8020_D040);
+                b.write_internal_reg(gs_reg::XYZ2, u64::from(z_mid - 1) << 32);
+                b.write_internal_reg(
+                    gs_reg::XYZ2,
+                    (u64::from(w) << 4) | (u64::from(h) << 20) | (u64::from(z_mid - 1) << 32),
+                );
+                // Upper band [0..h/2) at z_mid must pass everywhere (even on left where stored == z_mid).
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_80F0_4020);
+                b.write_internal_reg(gs_reg::XYZ2, u64::from(z_mid) << 32);
+                b.write_internal_reg(
+                    gs_reg::XYZ2,
+                    (u64::from(w) << 4) | (u64::from(h / 2) << 20) | (u64::from(z_mid) << 32),
+                );
+            }
+
+            let sw_px = sw
+                .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, w, h)
+                .expect("sw");
+            let vk_px = vk
+                .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, w, h)
+                .expect("vk");
+            assert_eq!(
+                vk_px, sw_px,
+                "TRXDIR=0 depth upload mismatch for dpsm=0x{dpsm_raw:02X}"
+            );
+        }
+
+        // Part 2 (Guardrail #3): TRXDIR=0 populates 64x64 PSMZ32 (pages 40 & 41) before DepthTarget(40)
+        // exists. First draw accesses only rows 0..32 (creates 64x32 target); second draw expands
+        // target to 64x64 and MUST still upload page 41 (rows 32..64) while preserving page 40!
+        let mut z_grow_words = Vec::with_capacity(64 * 64 / 2);
+        for y in 0..64u32 {
+            for x in (0..64u32).step_by(2) {
+                let z0 = if y < 32 {
+                    0x0003_0000u32
+                } else {
+                    0x0005_0000u32
+                };
+                let z1 = if x + 1 >= 32 { z0 + 0x100 } else { z0 };
+                z_grow_words.push(u64::from(z0) | (u64::from(z1) << 32));
+            }
+        }
+        for b in [&mut sw, &mut vk] {
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(
+                gs_reg::BITBLTBUF,
+                ((40u64 * BLOCKS_PER_PAGE as u64) << 32) | (1u64 << 48) | (0x30u64 << 56),
+            );
+            b.write_internal_reg(gs_reg::TRXPOS, 0);
+            b.write_internal_reg(gs_reg::TRXREG, 64u64 | (64u64 << 32));
+            b.write_internal_reg(gs_reg::TRXDIR, 0);
+            for &word in &z_grow_words {
+                b.write_internal_reg(gs_reg::HWREG, word);
+            }
+
+            // Clear FBP=4 (64x64) with ZTE=0.
+            b.write_internal_reg(gs_reg::FRAME_1, 4u64 | (1u64 << 16));
+            b.write_internal_reg(gs_reg::SCISSOR_1, (63u64 << 16) | (63u64 << 48));
+            b.write_internal_reg(gs_reg::TEST_1, 0);
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8008_0808);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::XYZ2, (64u64 << 4) | (64u64 << 20));
+
+            // Draw 1: SCISSOR=64x32 creates DepthTarget(40) at 64x32 (syncs page 40, leaves page 41 dirty!).
+            b.write_internal_reg(gs_reg::SCISSOR_1, (63u64 << 16) | (31u64 << 48));
+            b.write_internal_reg(gs_reg::ZBUF_1, 40u64); // PSMZ32, ZMSK=0
+            b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (2u64 << 17)); // ZTE=1, GEQUAL
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8010_E030);
+            b.write_internal_reg(gs_reg::XYZ2, 0x0003_0050u64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (32u64 << 20) | (0x0003_0050u64 << 32),
+            );
+
+            // Draw 2: SCISSOR=64x64 grows DepthTarget(40) to 64x64 and probes rows 32..64 at 0x0005_0050.
+            b.write_internal_reg(gs_reg::SCISSOR_1, (63u64 << 16) | (63u64 << 48));
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_80E0_4010);
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (0x0005_0050u64 << 32));
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (64u64 << 20) | (0x0005_0050u64 << 32),
+            );
+            // Draw 3: Re-probe top rows 0..32 after resize to prove page 40 survived copy_into.
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8040_20F0);
+            b.write_internal_reg(gs_reg::XYZ2, 0x0003_00FFu64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (32u64 << 20) | (0x0003_00FFu64 << 32),
+            );
+        }
+
+        let sw_grow = sw
+            .readout_surface_rgba8(4 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 64)
+            .expect("sw_grow");
+        let vk_grow = vk
+            .readout_surface_rgba8(4 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 64)
+            .expect("vk_grow");
+        assert_eq!(
+            vk_grow, sw_grow,
+            "Guardrail #3 depth target resize lost TRXDIR=0 page"
+        );
+    }
+
+    #[test]
+    fn trxdir0_partial_page_depth_and_psmt8h_isolation_matches_sw() {
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        let mut psmt8h_u64 = Vec::with_capacity(256);
+        for w in 0..256u32 {
+            let mut bytes = [0u8; 8];
+            for (k, b) in bytes.iter_mut().enumerate() {
+                *b = ((w * 8 + k as u32) as u8).wrapping_mul(7).wrapping_add(13);
+            }
+            psmt8h_u64.push(u64::from_le_bytes(bytes));
+        }
+        let mut clut_u64 = Vec::with_capacity(128);
+        for w in 0..128u32 {
+            let mut bytes = [0u8; 8];
+            for k in 0..2u32 {
+                let idx = w * 2 + k;
+                let rgba = [
+                    (idx & 0xFF) as u8,
+                    ((idx.wrapping_mul(3) ^ 0xA5) & 0xFF) as u8,
+                    ((idx.wrapping_mul(9)) & 0xFF) as u8,
+                    0x80u8,
+                ];
+                bytes[(k as usize) * 4..(k as usize) * 4 + 4].copy_from_slice(&rgba);
+            }
+            clut_u64.push(u64::from_le_bytes(bytes));
+        }
+
+        // Phase 1: Render GPU depth into ZBP=16 (PSMZ24), upload PSMT8H into page 16 (Guardrail #2:
+        // MUST NOT trigger any depth readback!), then Z-test against ZBP=16.
+        for b in [&mut sw, &mut vk] {
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(gs_reg::SCISSOR_1, (63u64 << 16) | (31u64 << 48));
+
+            // GPU depth write to ZBP=16 (PSMZ24): fill 64x32 with Z = 0x0006_0000.
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::ZBUF_1, 16u64 | (1u64 << 24)); // PSMZ24, ZMSK=0
+            b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (1u64 << 17)); // ZTE=1, ALWAYS
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8010_2030);
+            b.write_internal_reg(gs_reg::XYZ2, 0x0006_0000u64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (32u64 << 20) | (0x0006_0000u64 << 32),
+            );
+
+            // Upload PSMT8H to page 16 [31:24] and CLUT to page 24.
+            b.write_internal_reg(
+                gs_reg::BITBLTBUF,
+                ((16u64 * BLOCKS_PER_PAGE as u64) << 32) | (1u64 << 48) | (0x1Bu64 << 56),
+            );
+            b.write_internal_reg(gs_reg::TRXPOS, 0);
+            b.write_internal_reg(gs_reg::TRXREG, 64u64 | (32u64 << 32));
+            b.write_internal_reg(gs_reg::TRXDIR, 0);
+            for &word in &psmt8h_u64 {
+                b.write_internal_reg(gs_reg::HWREG, word);
+            }
+            b.write_internal_reg(
+                gs_reg::BITBLTBUF,
+                ((24u64 * BLOCKS_PER_PAGE as u64) << 32) | (1u64 << 48),
+            );
+            b.write_internal_reg(gs_reg::TRXPOS, 0);
+            b.write_internal_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32));
+            b.write_internal_reg(gs_reg::TRXDIR, 0);
+            for &word in &clut_u64 {
+                b.write_internal_reg(gs_reg::HWREG, word);
+            }
+
+            // Z-test GEQUAL at Z = 0x0005_FFFF (must fail everywhere!).
+            b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (2u64 << 17));
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8000_FF00);
+            b.write_internal_reg(gs_reg::XYZ2, 0x0005_FFFFu64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (32u64 << 20) | (0x0005_FFFFu64 << 32),
+            );
+        }
+
+        assert_eq!(
+            vk.telemetry().cpu_rt_readbacks,
+            0,
+            "Guardrail #2 violated: PSMT8H TRXDIR=0 triggered a depth readback on PSMZ24"
+        );
+
+        // Phase 2: Partial-page 16x16 PSMZ24 TRXDIR=0 at (16, 8) writing Z = 0x0002_0000.
+        // MUST resolve DepthTarget(16) -> edram BEFORE writing, preserving surrounding 0x0006_0000
+        // depth pixels AND preserving [31:24] PSMT8H bytes!
+        let mut partial_z24 = Vec::with_capacity(16 * 16 * 3);
+        for _ in 0..(16 * 16) {
+            partial_z24.extend_from_slice(&0x0002_0000u32.to_le_bytes()[..3]);
+        }
+        for b in [&mut sw, &mut vk] {
+            b.write_internal_reg(
+                gs_reg::BITBLTBUF,
+                ((16u64 * BLOCKS_PER_PAGE as u64) << 32) | (1u64 << 48) | (0x31u64 << 56),
+            );
+            b.write_internal_reg(gs_reg::TRXPOS, (16u64 << 32) | (8u64 << 48));
+            b.write_internal_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32));
+            b.write_internal_reg(gs_reg::TRXDIR, 0);
+            for &chunk in partial_z24.as_chunks::<8>().0 {
+                b.write_internal_reg(gs_reg::HWREG, u64::from_le_bytes(chunk));
+            }
+
+            // Probe GEQUAL at Z = 0x0004_0000 -> MUST pass ONLY inside [16..32, 8..24) where Z=0x0002_0000!
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::ZBUF_1, 16u64 | (1u64 << 24));
+            b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (2u64 << 17));
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_80F0_2080);
+            b.write_internal_reg(gs_reg::XYZ2, 0x0004_0000u64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (32u64 << 20) | (0x0004_0000u64 << 32),
+            );
+
+            // Sample PSMT8H from page 16 into FBP=4 to confirm [31:24] survived both GPU Z-write and partial Z24 upload.
+            b.write_internal_reg(gs_reg::FRAME_1, 4u64 | (1u64 << 16));
+            b.write_internal_reg(gs_reg::TEST_1, 0);
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::CLAMP_1, 0x5);
+            let tex0 = (16u64 * BLOCKS_PER_PAGE as u64)
+                | (1u64 << 14)
+                | (0x1Bu64 << 20)
+                | (6u64 << 26)
+                | (5u64 << 30)
+                | (1u64 << 34)
+                | (1u64 << 35)
+                | ((24u64 * BLOCKS_PER_PAGE as u64) << 37)
+                | (1u64 << 61);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0);
+            b.write_internal_reg(gs_reg::PRIM, 0x0116);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+            b.write_internal_reg(gs_reg::UV, 0);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::UV, (32u64 << 20) | (64u64 << 4));
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+        }
+
+        assert_eq!(vk.telemetry().cpu_rb_reasons.trxdir_0, 1);
+
+        let sw_fb = sw
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("sw_fb");
+        let vk_fb = vk
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("vk_fb");
+        assert_eq!(vk_fb, sw_fb, "partial-page PSMZ24 TRXDIR=0 Z-test mismatch");
+
+        let sw_8h = sw
+            .readout_surface_rgba8(4 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("sw_8h");
+        let vk_8h = vk
+            .readout_surface_rgba8(4 * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("vk_8h");
+        assert_eq!(
+            vk_8h, sw_8h,
+            "PSMT8H plane corrupted after partial PSMZ24 TRXDIR=0"
+        );
+    }
+
+    #[test]
+    fn vulkan_depth_write_trxdir1_readback_all_formats_and_g038_psmz32_clamp_match_sw() {
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        let drain_lth = |b: &mut GsBackend| -> Vec<ps2_common::Reg128> {
+            let mut out = Vec::new();
+            while let Some(qwc) = b.read_local_to_host_qwc() {
+                out.push(qwc);
+            }
+            out
+        };
+
+        // Exact formats: PSMZ16, PSMZ16S, PSMZ24, and PSMZ32 (<= 2^24).
+        let exact_cases: &[(u32, u64, u64, u32, u32, u32, u32)] = &[
+            (16, 0x32, 0x2, 64, 64, 0x0000_1234, 0x0000_FEDC),
+            (20, 0x3A, 0xA, 64, 64, 0x0000_2468, 0x0000_ACE0),
+            (24, 0x31, 0x1, 64, 32, 0x0012_3456, 0x00FE_DCBA),
+            (28, 0x30, 0x0, 64, 32, 0x0010_2030, 0x00FF_FFFF),
+        ];
+
+        for &(zbp, spsm_raw, zsm_raw, w, h, z_left, z_right) in exact_cases {
+            for b in [&mut sw, &mut vk] {
+                b.write_internal_reg(gs_reg::PRMODECONT, 1);
+                b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+                b.write_internal_reg(
+                    gs_reg::SCISSOR_1,
+                    (u64::from(w - 1) << 16) | (u64::from(h - 1) << 48),
+                );
+                b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+                b.write_internal_reg(gs_reg::ZBUF_1, u64::from(zbp) | (zsm_raw << 24));
+                b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (1u64 << 17)); // ZTE=1, ALWAYS
+                b.write_internal_reg(gs_reg::PRIM, 6);
+                b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8040_4040);
+                // Left half: z_left
+                b.write_internal_reg(gs_reg::XYZ2, u64::from(z_left) << 32);
+                b.write_internal_reg(
+                    gs_reg::XYZ2,
+                    (u64::from(w / 2) << 4) | (u64::from(h) << 20) | (u64::from(z_left) << 32),
+                );
+                // Right half: z_right
+                b.write_internal_reg(
+                    gs_reg::XYZ2,
+                    (u64::from(w / 2) << 4) | (u64::from(z_right) << 32),
+                );
+                b.write_internal_reg(
+                    gs_reg::XYZ2,
+                    (u64::from(w) << 4) | (u64::from(h) << 20) | (u64::from(z_right) << 32),
+                );
+
+                // TRXDIR=1 (LOCAL_TO_HOST) reading full Z surface.
+                b.write_internal_reg(
+                    gs_reg::BITBLTBUF,
+                    (u64::from(zbp) * BLOCKS_PER_PAGE as u64) | (1u64 << 16) | (spsm_raw << 24),
+                );
+                b.write_internal_reg(gs_reg::TRXPOS, 0);
+                b.write_internal_reg(gs_reg::TRXREG, u64::from(w) | (u64::from(h) << 32));
+                b.write_internal_reg(gs_reg::TRXDIR, 1);
+            }
+
+            let sw_qwc = drain_lth(&mut sw);
+            let vk_qwc = drain_lth(&mut vk);
+            assert!(!sw_qwc.is_empty());
+            assert_eq!(
+                vk_qwc, sw_qwc,
+                "TRXDIR=1 GPU depth readback mismatch for spsm=0x{spsm_raw:02X}"
+            );
+        }
+        assert_eq!(
+            vk.telemetry().psmz32_lossy_readbacks,
+            0,
+            "values <= 2^24 must not be flagged as G-038 lossy"
+        );
+
+        // G-038 PSMZ32 > 2^24 edge case: Z = 0xFFFF_FFFF maps to 1.0_f32 and MUST clamp cleanly
+        // back to 0xFFFF_FFFF (never overflow to 0) while incrementing `psmz32_lossy_readbacks`.
+        for b in [&mut sw, &mut vk] {
+            b.write_internal_reg(gs_reg::SCISSOR_1, (63u64 << 16) | (31u64 << 48));
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::ZBUF_1, 32u64); // ZBP=32, PSMZ32, ZMSK=0
+            b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (1u64 << 17));
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::XYZ2, 0xFFFF_FFFFu64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (32u64 << 20) | (0xFFFF_FFFFu64 << 32),
+            );
+            b.write_internal_reg(
+                gs_reg::BITBLTBUF,
+                (32u64 * BLOCKS_PER_PAGE as u64) | (1u64 << 16) | (0x30u64 << 24),
+            );
+            b.write_internal_reg(gs_reg::TRXPOS, 0);
+            b.write_internal_reg(gs_reg::TRXREG, 64u64 | (32u64 << 32));
+            b.write_internal_reg(gs_reg::TRXDIR, 1);
+        }
+        let sw_max = drain_lth(&mut sw);
+        let vk_max = drain_lth(&mut vk);
+        assert_eq!(
+            vk_max, sw_max,
+            "PSMZ32 0xFFFF_FFFF readback failed to clamp"
+        );
+        assert!(
+            vk.telemetry().psmz32_lossy_readbacks >= 1,
+            "G-038 psmz32_lossy_readbacks counter must increment on > 2^24 readback"
+        );
+    }
+
+    #[test]
+    fn partial_blended_color_alias_onto_zbp_falls_back_coherently_to_edram_match_sw() {
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        for b in [&mut sw, &mut vk] {
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(gs_reg::SCISSOR_1, (63u64 << 16) | (31u64 << 48));
+            b.write_internal_reg(gs_reg::COLCLAMP, 1);
+
+            // 1) Write GPU depth into ZBP=16 (PSMZ32): left half = 0x0004_0000, right half = 0x0002_0000.
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::ZBUF_1, 16u64); // PSMZ32, ZMSK=0
+            b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (1u64 << 17)); // ZTE=1, ALWAYS
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8010_1010);
+            b.write_internal_reg(gs_reg::XYZ2, 0x0004_0000u64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (32u64 << 4) | (32u64 << 20) | (0x0004_0000u64 << 32),
+            );
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 4) | (0x0002_0000u64 << 32));
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (32u64 << 20) | (0x0002_0000u64 << 32),
+            );
+
+            // 2) Draw a PARTIAL 16x16 alpha-blended color sprite onto FRAME.FBP=16 (PSMCT32) at (0, 0).
+            //    This MUST NOT hit the full-target Z-clear fast path; instead it resolves DepthTarget(16)
+            //    to edram, blends in PSMCT32 coordinates (quadrant-swapped vs PSMZ32!), and resolves back!
+            //    ALPHA_1: A=0(Cs), B=2(0), C=2(FIX=0x80), D=1(Cd) -> Cs + Cd (exact integer addition!).
+            b.write_internal_reg(gs_reg::FRAME_1, 16u64 | (1u64 << 16));
+            b.write_internal_reg(gs_reg::ZBUF_1, 16u64 | (1u64 << 32)); // ZMSK=1
+            b.write_internal_reg(gs_reg::TEST_1, 0);
+            b.write_internal_reg(
+                gs_reg::ALPHA_1,
+                (2u64 << 2) | (2u64 << 4) | (1u64 << 6) | (0x80u64 << 32),
+            );
+            b.write_internal_reg(gs_reg::PRIM, 0x46); // Sprite + ABE=1
+                                                      // Add B = +0x05 (adds +0x0005_0000 to the PSMCT32-aliased Z words in [0..16, 0..16)!).
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_0005_0000);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::XYZ2, (16u64 << 4) | (16u64 << 20));
+
+            // 3) Z-test full 64x32 against ZBP=16 at two thresholds (0x0003_0000 and 0x0006_0000)
+            //    to verify the quadrant-swapped sub-region AND surrounding pixels match SW bit-exact!
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::ZBUF_1, 16u64); // PSMZ32, ZMSK=0
+            b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (2u64 << 17)); // ZTE=1, GEQUAL
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8020_B0E0);
+            b.write_internal_reg(gs_reg::XYZ2, 0x0003_0000u64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (32u64 << 20) | (0x0003_0000u64 << 32),
+            );
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_80E0_3020);
+            b.write_internal_reg(gs_reg::XYZ2, 0x0006_0000u64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (32u64 << 20) | (0x0006_0000u64 << 32),
+            );
+        }
+
+        assert_eq!(vk.telemetry().depth_clear_fast_paths, 0);
+        let sw_px = sw
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("sw");
+        let vk_px = vk
+            .readout_surface_rgba8(0, 1, PixelFormat::Psmct32, 64, 32)
+            .expect("vk");
+        assert_eq!(
+            vk_px, sw_px,
+            "partial blended color alias onto ZBP diverged from SW GS"
+        );
+    }
+
+    #[test]
+    fn depth_as_texture_sampling_zbp_as_psmct32_and_psmt8h_matches_sw() {
+        let Some(mut vk) = try_vulkan_backend() else {
+            return;
+        };
+        let mut sw = GsBackend::new_sw();
+
+        let mut psmt8h_u64 = Vec::with_capacity(256);
+        for w in 0..256u32 {
+            let mut bytes = [0u8; 8];
+            for (k, b) in bytes.iter_mut().enumerate() {
+                *b = ((w * 8 + k as u32) as u8).wrapping_mul(5).wrapping_add(3);
+            }
+            psmt8h_u64.push(u64::from_le_bytes(bytes));
+        }
+        let mut clut_u64 = Vec::with_capacity(128);
+        for w in 0..128u32 {
+            let mut bytes = [0u8; 8];
+            for k in 0..2u32 {
+                let idx = w * 2 + k;
+                let rgba = [
+                    (idx & 0xFF) as u8,
+                    ((idx.wrapping_mul(7)) & 0xFF) as u8,
+                    ((idx ^ 0x3C) & 0xFF) as u8,
+                    0x80u8,
+                ];
+                bytes[(k as usize) * 4..(k as usize) * 4 + 4].copy_from_slice(&rgba);
+            }
+            clut_u64.push(u64::from_le_bytes(bytes));
+        }
+
+        // Phase 1: Upload PSMT8H + CLUT, render GPU depth into ZBP=16 (PSMZ24), and sample PSMT8H.
+        // Guardrail #2: sampling PSMT8H from live PSMZ24 MUST incur ZERO GPU depth readbacks!
+        for b in [&mut sw, &mut vk] {
+            b.write_internal_reg(gs_reg::PRMODECONT, 1);
+            b.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+            b.write_internal_reg(gs_reg::SCISSOR_1, (63u64 << 16) | (31u64 << 48));
+
+            b.write_internal_reg(
+                gs_reg::BITBLTBUF,
+                ((16u64 * BLOCKS_PER_PAGE as u64) << 32) | (1u64 << 48) | (0x1Bu64 << 56),
+            );
+            b.write_internal_reg(gs_reg::TRXPOS, 0);
+            b.write_internal_reg(gs_reg::TRXREG, 64u64 | (32u64 << 32));
+            b.write_internal_reg(gs_reg::TRXDIR, 0);
+            for &word in &psmt8h_u64 {
+                b.write_internal_reg(gs_reg::HWREG, word);
+            }
+            b.write_internal_reg(
+                gs_reg::BITBLTBUF,
+                ((24u64 * BLOCKS_PER_PAGE as u64) << 32) | (1u64 << 48),
+            );
+            b.write_internal_reg(gs_reg::TRXPOS, 0);
+            b.write_internal_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32));
+            b.write_internal_reg(gs_reg::TRXDIR, 0);
+            for &word in &clut_u64 {
+                b.write_internal_reg(gs_reg::HWREG, word);
+            }
+
+            // Write two distinct Z24 bands into ZBP=16.
+            b.write_internal_reg(gs_reg::FRAME_1, 1u64 << 16);
+            b.write_internal_reg(gs_reg::ZBUF_1, 16u64 | (1u64 << 24)); // PSMZ24, ZMSK=0
+            b.write_internal_reg(gs_reg::TEST_1, (1u64 << 16) | (1u64 << 17)); // ZTE=1, ALWAYS
+            b.write_internal_reg(gs_reg::PRIM, 6);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8010_1010);
+            b.write_internal_reg(gs_reg::XYZ2, 0x0012_3456u64 << 32);
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (32u64 << 4) | (32u64 << 20) | (0x0012_3456u64 << 32),
+            );
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 4) | (0x00AB_CDEFu64 << 32));
+            b.write_internal_reg(
+                gs_reg::XYZ2,
+                (64u64 << 4) | (32u64 << 20) | (0x00AB_CDEFu64 << 32),
+            );
+
+            // Sample PSMT8H from TBP=16*32 into FBP=4.
+            b.write_internal_reg(gs_reg::FRAME_1, 4u64 | (1u64 << 16));
+            b.write_internal_reg(gs_reg::TEST_1, 0);
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            b.write_internal_reg(gs_reg::CLAMP_1, 0x5);
+            let tex0_8h = (16u64 * BLOCKS_PER_PAGE as u64)
+                | (1u64 << 14)
+                | (0x1Bu64 << 20)
+                | (6u64 << 26)
+                | (5u64 << 30)
+                | (1u64 << 34)
+                | (1u64 << 35)
+                | ((24u64 * BLOCKS_PER_PAGE as u64) << 37)
+                | (1u64 << 61);
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_8h);
+            b.write_internal_reg(gs_reg::PRIM, 0x0116);
+            b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+            b.write_internal_reg(gs_reg::UV, 0);
+            b.write_internal_reg(gs_reg::XYZ2, 0);
+            b.write_internal_reg(gs_reg::UV, (32u64 << 20) | (64u64 << 4));
+            b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+        }
+
+        assert_eq!(
+            vk.telemetry().cpu_rt_readbacks,
+            0,
+            "PSMT8H sample over PSMZ24 must not trigger a GPU depth readback"
+        );
+        assert_eq!(vk.telemetry().cpu_rb_reasons.depth_as_tex, 0);
+
+        // Phase 2: Sample ZBP=16 as PSMCT32 (Depth-as-Texture Stage 1) twice into FBP=8 and FBP=10.
+        for b in [&mut sw, &mut vk] {
+            b.write_internal_reg(gs_reg::TEXFLUSH, 0);
+            let tex0_ct32 = (16u64 * BLOCKS_PER_PAGE as u64)
+                | (1u64 << 14)
+                | (6u64 << 26) // TW=64
+                | (5u64 << 30) // TH=32
+                | (1u64 << 34) // TCC=RGBA
+                | (1u64 << 35); // TFX=DECAL
+            b.write_internal_reg(gs_reg::TEX0_1, tex0_ct32);
+            for dst_fbp in [8u64, 10u64] {
+                b.write_internal_reg(gs_reg::FRAME_1, dst_fbp | (1u64 << 16));
+                b.write_internal_reg(gs_reg::PRIM, 0x0116);
+                b.write_internal_reg(gs_reg::UV, 0);
+                b.write_internal_reg(gs_reg::XYZ2, 0);
+                b.write_internal_reg(gs_reg::UV, (32u64 << 20) | (64u64 << 4));
+                b.write_internal_reg(gs_reg::XYZ2, (32u64 << 20) | (64u64 << 4));
+            }
+        }
+
+        // Exactly 1 DepthAsTex readback across both PSMCT32 samples (2nd hits tex_cache cleanly).
+        assert_eq!(vk.telemetry().cpu_rb_reasons.depth_as_tex, 1);
+
+        for fbp in [4u32, 8, 10] {
+            let sw_px = sw
+                .readout_surface_rgba8(fbp * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+                .expect("sw");
+            let vk_px = vk
+                .readout_surface_rgba8(fbp * BLOCKS_PER_PAGE, 1, PixelFormat::Psmct32, 64, 32)
+                .expect("vk");
+            assert_eq!(vk_px, sw_px, "Depth-as-Texture mismatch on FBP={fbp}");
+        }
     }
 }

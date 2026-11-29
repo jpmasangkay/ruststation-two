@@ -82,6 +82,8 @@ pub enum CpuReadbackReason {
     PcrtcFallback,
     /// Direct surface readout (`readout_surface_rgba8`) eDRAM fallback.
     SurfaceReadout,
+    /// `TEX0` sampling GPU-dirty `DepthTarget` pages (`Depth-as-Texture` Stage 1 coherent decode).
+    DepthAsTex,
 }
 
 /// Primary fast-path rejection reason causing a `CpuReadbackReason::TexInRtCrossFmt` readback
@@ -211,6 +213,7 @@ pub struct CpuReadbackBreakdown {
     pub format_switch: u64,
     pub pcrtc_fallback: u64,
     pub surface_readout: u64,
+    pub depth_as_tex: u64,
 }
 
 impl CpuReadbackBreakdown {
@@ -232,6 +235,9 @@ impl CpuReadbackBreakdown {
             CpuReadbackReason::SurfaceReadout => {
                 self.surface_readout = self.surface_readout.saturating_add(1)
             }
+            CpuReadbackReason::DepthAsTex => {
+                self.depth_as_tex = self.depth_as_tex.saturating_add(1)
+            }
         }
     }
 
@@ -244,6 +250,7 @@ impl CpuReadbackBreakdown {
             + self.format_switch
             + self.pcrtc_fallback
             + self.surface_readout
+            + self.depth_as_tex
     }
 }
 
@@ -403,6 +410,9 @@ pub struct GsBackendTelemetry {
     /// Full-target Z-clear-via-color-alias (`FRAME.FBP == ZBP`) draws handled via
     /// `vkCmdClearDepthStencilImage` with zero CPU readback.
     pub depth_clear_fast_paths: u64,
+    /// `G-038` diagnostic counter: number of `PSMZ32` `D32_SFLOAT` depth readbacks that observed
+    /// quantized values `> 2^24` (`0x0100_0000`).
+    pub psmz32_lossy_readbacks: u64,
     pub render_passes_total: u64,
     pub cpu_rt_readbacks: u64,
     pub cpu_rb_reasons: CpuReadbackBreakdown,

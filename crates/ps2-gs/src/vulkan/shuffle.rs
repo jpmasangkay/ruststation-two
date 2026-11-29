@@ -142,7 +142,9 @@ pub fn detect_channel_shuffle(
     if (tex0.tbp0() & (BLOCKS_PER_PAGE - 1)) != 0 {
         return None;
     }
-    if !level_mask.intersects(page_table.gpu_dirty_mask()) {
+    if !level_mask.intersects(page_table.gpu_dirty_mask())
+        || page_table.intersects_conflicting_depth_gpu_dirty(level_mask, tex_fmt)
+    {
         return None;
     }
     let src_fbp = tex0.tbp0() / BLOCKS_PER_PAGE;

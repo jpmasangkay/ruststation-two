@@ -1175,7 +1175,7 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
             let fb = telem.exact_feedback_reasons;
             let rb = telem.cpu_rb_reasons;
             println!(
-                "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, rt_copy={}, rp={}, cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], pipelines={}, disk_cache_hit={} ({}B)",
+                "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, rt_copy={}, z_clear={}, rp={}, cpu_rb={} [tex_rt={}, depth_tex={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], z32_lossy={}, pipelines={}, disk_cache_hit={} ({}B)",
                 telem.dual_src_draws_total,
                 telem.one_one_blend_draws_total,
                 telem.exact_feedback_draws_total,
@@ -1193,15 +1193,18 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
                 fb.forced_exact,
                 telem.channel_shuffles_folded,
                 telem.rt_fast_copies,
+                telem.depth_clear_fast_paths,
                 telem.render_passes_total,
                 telem.cpu_rt_readbacks,
                 rb.tex_in_rt,
+                rb.depth_as_tex,
                 rb.clut_from_rt,
                 rb.trxdir_0,
                 rb.trxdir_1_2,
                 rb.format_switch,
                 rb.pcrtc_fallback,
                 rb.surface_readout,
+                telem.psmz32_lossy_readbacks,
                 telem.pipelines_compiled,
                 telem.pipeline_cache_loaded_from_disk,
                 telem.pipeline_cache_loaded_bytes,
@@ -1269,7 +1272,7 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
         let fb = telem.exact_feedback_reasons;
         let rb = telem.cpu_rb_reasons;
         println!(
-            "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, rt_copy={}, rp={}, cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], pipelines={}, disk_cache_hit={} ({}B)",
+            "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, rt_copy={}, z_clear={}, rp={}, cpu_rb={} [tex_rt={}, depth_tex={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], z32_lossy={}, pipelines={}, disk_cache_hit={} ({}B)",
             telem.dual_src_draws_total,
             telem.one_one_blend_draws_total,
             telem.exact_feedback_draws_total,
@@ -1287,15 +1290,18 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
             fb.forced_exact,
             telem.channel_shuffles_folded,
             telem.rt_fast_copies,
+            telem.depth_clear_fast_paths,
             telem.render_passes_total,
             telem.cpu_rt_readbacks,
             rb.tex_in_rt,
+            rb.depth_as_tex,
             rb.clut_from_rt,
             rb.trxdir_0,
             rb.trxdir_1_2,
             rb.format_switch,
             rb.pcrtc_fallback,
             rb.surface_readout,
+            telem.psmz32_lossy_readbacks,
             telem.pipelines_compiled,
             telem.pipeline_cache_loaded_from_disk,
             telem.pipeline_cache_loaded_bytes,
@@ -1420,12 +1426,22 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
             .channel_shuffles_folded
             .saturating_sub(w.channel_shuffles_folded);
         let rt_copy = t.rt_fast_copies.saturating_sub(w.rt_fast_copies);
+        let z_clear = t
+            .depth_clear_fast_paths
+            .saturating_sub(w.depth_clear_fast_paths);
+        let z32_lossy = t
+            .psmz32_lossy_readbacks
+            .saturating_sub(w.psmz32_lossy_readbacks);
         let rp = t.render_passes_total.saturating_sub(w.render_passes_total);
         let cpu_rb = t.cpu_rt_readbacks.saturating_sub(w.cpu_rt_readbacks);
         let tex_rt = t
             .cpu_rb_reasons
             .tex_in_rt
             .saturating_sub(w.cpu_rb_reasons.tex_in_rt);
+        let depth_tex = t
+            .cpu_rb_reasons
+            .depth_as_tex
+            .saturating_sub(w.cpu_rb_reasons.depth_as_tex);
         let submits = t.vk_submits_total.saturating_sub(w.vk_submits_total);
         let sub_reasons = t.vk_submit_reasons.saturating_sub(w.vk_submit_reasons);
         let sub_ns = t.vk_queue_submit_ns.saturating_sub(w.vk_queue_submit_ns);
@@ -1457,7 +1473,7 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
             0.0
         };
         println!(
-            "BENCH-REPLAY-VK | measured_deltas: dual_src={dual_src} one_one={one_one} exact_feedback={exact_fb} [c_ad={c_ad}] shuffles={shuffles} rt_copy={rt_copy} rp={rp} cpu_rb={cpu_rb} [tex_rt={tex_rt}] | pipelines={} disk_cache_hit={} ({}B) | gpu_ts_supported={}",
+            "BENCH-REPLAY-VK | measured_deltas: dual_src={dual_src} one_one={one_one} exact_feedback={exact_fb} [c_ad={c_ad}] shuffles={shuffles} rt_copy={rt_copy} z_clear={z_clear} rp={rp} cpu_rb={cpu_rb} [tex_rt={tex_rt} depth_tex={depth_tex}] z32_lossy={z32_lossy} | pipelines={} disk_cache_hit={} ({}B) | gpu_ts_supported={}",
             t.pipelines_compiled,
             t.pipeline_cache_loaded_from_disk,
             t.pipeline_cache_loaded_bytes,

@@ -675,6 +675,12 @@ pub struct DepthTarget {
     pub z_psm: PixelFormat,
     /// `8 KiB` eDRAM pages written on the GPU since the last CPU readback/clear.
     pub dirty_pages: PageMask,
+    /// Conservative mask of `8 KiB` pages in this depth target that may hold non-zero (`> 0.0`)
+    /// depth values. Pages outside this mask are provably `0.0` (`0x0000_0000`).
+    pub non_zero_pages: PageMask,
+    /// `true` when any `PSMZ32` write/clear/upload may have placed a non-zero byte in bits `[31:24]`
+    /// (`z > 0x00FF_FFFF`), preventing lossless in-place `PSMZ32 -> PSMZ24` format retagging.
+    pub has_upper8_z: bool,
     /// Monotonic generation bumped on every GPU depth write/clear/upload/resize.
     pub write_gen: u64,
 }
@@ -771,6 +777,8 @@ impl DepthTarget {
             fbw,
             z_psm,
             dirty_pages: PageMask::EMPTY,
+            non_zero_pages: PageMask::EMPTY,
+            has_upper8_z: false,
             write_gen: 1,
         };
         if let Err(err) = target.record_clear_to_zero(ctx) {
@@ -890,6 +898,88 @@ impl DepthTarget {
             );
             Ok(())
         })
+    }
+
+    /// Record a batch of staging `f32` (`D32_SFLOAT`) buffer -> depth-image tile uploads into
+    /// `self.image` (outside render passes) with exact `DEPTH_STENCIL_ATTACHMENT_OPTIMAL <->
+    /// TRANSFER_DST_OPTIMAL` barriers.
+    pub fn cmd_upload_rects_from_buffer(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        src_buf: vk::Buffer,
+        base_buf_offset: u64,
+        rects: &[(u64, u32, u32, u32, u32)],
+    ) {
+        let mut regions: Vec<vk::BufferImageCopy> = Vec::with_capacity(rects.len());
+        for &(offset, dst_x, dst_y, copy_w, copy_h) in rects {
+            if copy_w == 0 || copy_h == 0 || dst_x >= self.width || dst_y >= self.height {
+                continue;
+            }
+            let w = copy_w.min(self.width - dst_x);
+            let h = copy_h.min(self.height - dst_y);
+            let buf_off = base_buf_offset.saturating_add(offset);
+            debug_assert!(buf_off.is_multiple_of(4));
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(buf_off)
+                    .buffer_row_length(copy_w)
+                    .buffer_image_height(copy_h)
+                    .image_subresource(depth_subresource_layers())
+                    .image_offset(vk::Offset3D {
+                        x: dst_x as i32,
+                        y: dst_y as i32,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    }),
+            );
+        }
+        if regions.is_empty() {
+            return;
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.image,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        // SAFETY: `self.image` is `D32_SFLOAT` in `TRANSFER_DST_OPTIMAL`, `buf_off` is 4-byte
+        // aligned, and caller verified `src_buf` holds `copy_w * copy_h * 4` bytes per tile.
+        unsafe {
+            device.cmd_copy_buffer_to_image(
+                cmd,
+                src_buf,
+                self.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &regions,
+            );
+        }
+        cmd_image_barrier(
+            device,
+            cmd,
+            self.image,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+        );
     }
 
     /// Preserve existing depth values when growing the target to `(new_w, new_h)`.
