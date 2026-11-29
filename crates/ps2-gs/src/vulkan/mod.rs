@@ -1421,7 +1421,9 @@ impl VulkanGsBackend {
                             };
                             match bounded {
                                 None => RtCopyPlan::FallbackEdram(TexInRtReason::DimExceedsRt),
-                                Some((copy_w, copy_h)) if copy_w <= t.width && copy_h <= t.height => {
+                                Some((copy_w, copy_h))
+                                    if copy_w <= t.width && copy_h <= t.height =>
+                                {
                                     let copy_mask = compute_page_mask(
                                         mip.tbp, mip.tbw, tex_fmt, 0, 0, copy_w, copy_h,
                                     );
@@ -1495,9 +1497,8 @@ impl VulkanGsBackend {
                                         }
                                     }
                                     if extra_w > 0 && extra_h > 0 {
-                                        sibling_mask.set(
-                                            ((sibling_fbp + fbw) as usize) & (VRAM_PAGES - 1),
-                                        );
+                                        sibling_mask
+                                            .set(((sibling_fbp + fbw) as usize) & (VRAM_PAGES - 1));
                                     }
                                     let copy_mask = primary_mask.union(sibling_mask);
                                     debug_assert_eq!(
@@ -1869,11 +1870,9 @@ impl VulkanGsBackend {
             self.tex_cache.tex_in_rt_reasons.record(tr);
             if let Some(d) = diag {
                 let all_gpu_owned = self.page_table.all_pages_gpu_owned_by(d.level_mask, fbp);
-                let all_gpu_or_virgin = self.page_table.pages_coherent_or_virgin_for_rt(
-                    d.level_mask,
-                    fbp,
-                    d.tex_fmt,
-                );
+                let all_gpu_or_virgin =
+                    self.page_table
+                        .pages_coherent_or_virgin_for_rt(d.level_mask, fbp, d.tex_fmt);
                 tracing::debug!(
                     target: "ps2_gs::tex_rt",
                     reason = ?tr,
@@ -5395,7 +5394,11 @@ mod tests {
             vk.reset();
             // Include non-zero TA1 (0x33) to confirm 24-bit ignores TA1 and uses TA0 only.
             let texa_val = u64::from(ta0) | (u64::from(aem) << 15) | (0x33u64 << 32);
-            let tex1_val = if bilinear { (1u64 << 5) | (1u64 << 6) } else { 0 };
+            let tex1_val = if bilinear {
+                (1u64 << 5) | (1u64 << 6)
+            } else {
+                0
+            };
 
             for b in [&mut sw, &mut vk] {
                 b.write_internal_reg(gs_reg::PRMODECONT, 1);
@@ -5524,15 +5527,9 @@ mod tests {
             b.write_internal_reg(gs_reg::TEX0_1, tex0_1024x256_ct32);
             b.write_internal_reg(gs_reg::PRIM, 0x0116);
             b.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
-            b.write_internal_reg(
-                gs_reg::UV,
-                ((161u64 * 16 + 4) << 16) | (578u64 * 16 + 4),
-            );
+            b.write_internal_reg(gs_reg::UV, ((161u64 * 16 + 4) << 16) | (578u64 * 16 + 4));
             b.write_internal_reg(gs_reg::XYZ2, 0);
-            b.write_internal_reg(
-                gs_reg::UV,
-                ((225u64 * 16 + 4) << 16) | (642u64 * 16 + 4),
-            );
+            b.write_internal_reg(gs_reg::UV, ((225u64 * 16 + 4) << 16) | (642u64 * 16 + 4));
             b.write_internal_reg(gs_reg::XYZ2, (64u64 << 20) | (64u64 << 4));
 
             // Draw 2 (F2-style `PSMCT24`, `REPEAT`, bilinear, full `640x224` span shifted right by
@@ -5541,15 +5538,9 @@ mod tests {
             b.write_internal_reg(gs_reg::TEXFLUSH, 0);
             b.write_internal_reg(gs_reg::CLAMP_1, 0x0);
             b.write_internal_reg(gs_reg::TEX0_1, tex0_1024x256_ct24);
-            b.write_internal_reg(
-                gs_reg::UV,
-                ((161u64 * 16 + 12) << 16) | (578u64 * 16 + 12),
-            );
+            b.write_internal_reg(gs_reg::UV, ((161u64 * 16 + 12) << 16) | (578u64 * 16 + 12));
             b.write_internal_reg(gs_reg::XYZ2, 0);
-            b.write_internal_reg(
-                gs_reg::UV,
-                ((225u64 * 16 + 12) << 16) | (642u64 * 16 + 12),
-            );
+            b.write_internal_reg(gs_reg::UV, ((225u64 * 16 + 12) << 16) | (642u64 * 16 + 12));
             b.write_internal_reg(gs_reg::XYZ2, (64u64 << 20) | (64u64 << 4));
         }
 
@@ -5602,15 +5593,9 @@ mod tests {
             b.write_internal_reg(gs_reg::CLAMP_1, 0x5);
             b.write_internal_reg(gs_reg::TEX0_1, tex0_1024x256_ct32);
             b.write_internal_reg(gs_reg::PRIM, 0x0116);
-            b.write_internal_reg(
-                gs_reg::UV,
-                ((161u64 * 16 + 4) << 16) | (578u64 * 16 + 4),
-            );
+            b.write_internal_reg(gs_reg::UV, ((161u64 * 16 + 4) << 16) | (578u64 * 16 + 4));
             b.write_internal_reg(gs_reg::XYZ2, 0);
-            b.write_internal_reg(
-                gs_reg::UV,
-                ((225u64 * 16 + 4) << 16) | (642u64 * 16 + 4),
-            );
+            b.write_internal_reg(gs_reg::UV, ((225u64 * 16 + 4) << 16) | (642u64 * 16 + 4));
             b.write_internal_reg(gs_reg::XYZ2, (64u64 << 20) | (64u64 << 4));
         }
         assert!(
@@ -5641,7 +5626,8 @@ mod tests {
 
         // Setup 128x64 (`FBW=2`, pages 0..4) primary RT + 128x64 (`FBW=2`, pages 4..8) sibling RT,
         // sampled as oversized `256x128` (`TW=8, TH=7, TBW=2`) into `FBP=16`.
-        let tex0_base: u64 = (2u64 << 14) | (8u64 << 26) | (7u64 << 30) | (1u64 << 34) | (1u64 << 35);
+        let tex0_base: u64 =
+            (2u64 << 14) | (8u64 << 26) | (7u64 << 30) | (1u64 << 34) | (1u64 << 35);
         let setup_rts = |b: &mut GsBackend| {
             b.write_internal_reg(gs_reg::PRMODECONT, 1);
             b.write_internal_reg(gs_reg::ZBUF_1, 32u64 | (1u64 << 32));
@@ -5704,7 +5690,11 @@ mod tests {
             let aem = u64::from((next_u32() & 1) != 0);
             let texa = ta0 | (aem << 15);
             let tex0 = tex0_base | if is_ct24 { 0x01u64 << 20 } else { 0 };
-            let tex1 = if bilinear { (1u64 << 5) | (1u64 << 6) } else { 0 };
+            let tex1 = if bilinear {
+                (1u64 << 5) | (1u64 << 6)
+            } else {
+                0
+            };
 
             // Include edge cases: case 0 forces negative REPEAT bilinear wrap (`u0=0, v0=0`),
             // case 1 forces exact corner `(128, 64)` page wrap, remaining sweep randomized UV windows!
@@ -5725,7 +5715,11 @@ mod tests {
                 wms | (wmt << 2) | (8u64 << 4) | (135u64 << 14) | (4u64 << 24) | (67u64 << 34)
             } else if wms == 3 || wmt == 3 {
                 // REGION_REPEAT within [0..127] x [0..63]
-                wms | (wmt << 2) | (0x3Fu64 << 4) | (0x40u64 << 14) | (0x1Fu64 << 24) | (0x20u64 << 34)
+                wms | (wmt << 2)
+                    | (0x3Fu64 << 4)
+                    | (0x40u64 << 14)
+                    | (0x1Fu64 << 24)
+                    | (0x20u64 << 34)
             } else {
                 wms | (wmt << 2)
             };
