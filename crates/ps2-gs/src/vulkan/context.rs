@@ -7,7 +7,7 @@ use ash::vk;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use gpu_allocator::{AllocationSizes, AllocatorDebugSettings};
 
-use crate::backend::{VkSubmitBreakdown, VkSubmitHistogram, VkSubmitReason};
+use crate::backend::{VkSubmitBreakdown, VkSubmitHistogram, VkSubmitReason, VulkanGpuInfo};
 
 use super::caps::{probe_physical_device, VulkanCaps, MIN_VULKAN_API_VERSION};
 use super::VulkanGsError;
@@ -27,6 +27,8 @@ pub struct VulkanContext {
     _entry: ash::Entry,
     pub instance: ash::Instance,
     _physical_device: vk::PhysicalDevice,
+    pub gpu_index: usize,
+    pub selected_by_default: bool,
     pub caps: VulkanCaps,
     pub device: ash::Device,
     pub queue: vk::Queue,
@@ -47,10 +49,10 @@ pub struct VulkanContext {
     allocator: Option<Allocator>,
 }
 
+type CompatibleDeviceList = (Vec<(vk::PhysicalDevice, VulkanCaps)>, Option<usize>);
+
 impl VulkanContext {
-    /// Dynamically load Vulkan 1.1, select the best compatible GPU, and initialize a headless
-    /// device, graphics queue, command buffer, fence, and `gpu-allocator` TLSF sub-allocator.
-    pub fn new() -> Result<Self, VulkanGsError> {
+    fn create_loader_and_instance() -> Result<(ash::Entry, ash::Instance), VulkanGsError> {
         // SAFETY: Dynamically loading the platform Vulkan ICD loader (`vulkan-1.dll`,
         // `libvulkan.so.1`, `libMoltenVK.dylib`) via `ash::Entry::load` is safe when checked.
         let entry =
@@ -77,7 +79,64 @@ impl VulkanContext {
         let instance = unsafe { entry.create_instance(&create_info, None) }
             .map_err(|err| VulkanGsError::VkCall("vkCreateInstance", err))?;
 
-        let result = Self::init_with_instance(entry, instance.clone());
+        Ok((entry, instance))
+    }
+
+    fn enumerate_compatible_devices(
+        instance: &ash::Instance,
+    ) -> Result<CompatibleDeviceList, VulkanGsError> {
+        // SAFETY: `instance` is a valid Vulkan 1.1 instance.
+        let pdevs = unsafe { instance.enumerate_physical_devices() }
+            .map_err(|err| VulkanGsError::VkCall("vkEnumeratePhysicalDevices", err))?;
+
+        let mut compatible: Vec<(vk::PhysicalDevice, VulkanCaps)> = Vec::new();
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = 0u64;
+        for pdev in pdevs {
+            if let Some(caps) = probe_physical_device(instance, pdev) {
+                if !caps.meets_min_limits() {
+                    continue;
+                }
+                let idx = compatible.len();
+                let score = caps.selection_score();
+                if best_idx.is_none() || score > best_score {
+                    best_idx = Some(idx);
+                    best_score = score;
+                }
+                compatible.push((pdev, caps));
+            }
+        }
+        Ok((compatible, best_idx))
+    }
+
+    /// Enumerate all Vulkan 1.1 compatible graphics GPUs in stable index order without creating a
+    /// logical device.
+    pub fn enumerate_gpus() -> Result<Vec<VulkanGpuInfo>, VulkanGsError> {
+        let (_entry, instance) = Self::create_loader_and_instance()?;
+        let res = Self::enumerate_compatible_devices(&instance).map(|(devs, best_idx)| {
+            devs.iter()
+                .enumerate()
+                .map(|(idx, (_, caps))| caps.to_gpu_info(idx, best_idx == Some(idx)))
+                .collect()
+        });
+        // SAFETY: Temporary enumeration instance created above has no live child objects.
+        unsafe {
+            instance.destroy_instance(None);
+        }
+        res
+    }
+
+    /// Dynamically load Vulkan 1.1, select the best compatible GPU (discrete-first), and
+    /// initialize a headless device, graphics queue, command buffer, fence, and TLSF allocator.
+    pub fn new() -> Result<Self, VulkanGsError> {
+        Self::new_with_gpu_index(None)
+    }
+
+    /// Dynamically load Vulkan 1.1 and initialize a headless device, optionally overriding the
+    /// default discrete-first selection with explicit compatible-device index `gpu_index`.
+    pub fn new_with_gpu_index(gpu_index: Option<usize>) -> Result<Self, VulkanGsError> {
+        let (entry, instance) = Self::create_loader_and_instance()?;
+        let result = Self::init_with_instance(entry, instance.clone(), gpu_index);
         if result.is_err() {
             // SAFETY: Initialization failed before `VulkanContext` took ownership of `instance`.
             unsafe {
@@ -90,31 +149,22 @@ impl VulkanContext {
     fn init_with_instance(
         entry: ash::Entry,
         instance: ash::Instance,
+        gpu_index: Option<usize>,
     ) -> Result<Self, VulkanGsError> {
-        // SAFETY: `instance` is a valid Vulkan 1.1 instance.
-        let pdevs = unsafe { instance.enumerate_physical_devices() }
-            .map_err(|err| VulkanGsError::VkCall("vkEnumeratePhysicalDevices", err))?;
-
-        let mut best: Option<(vk::PhysicalDevice, VulkanCaps)> = None;
-        for pdev in pdevs {
-            if let Some(caps) = probe_physical_device(&instance, pdev) {
-                let replace = match &best {
-                    None => true,
-                    Some((_, cur)) => caps.selection_score() > cur.selection_score(),
-                };
-                if replace {
-                    best = Some((pdev, caps));
-                }
+        let (mut compatible, best_idx) = Self::enumerate_compatible_devices(&instance)?;
+        let default_idx = best_idx.ok_or(VulkanGsError::NoSuitableDevice)?;
+        let chosen_idx = match gpu_index {
+            None => default_idx,
+            Some(idx) if idx < compatible.len() => idx,
+            Some(requested) => {
+                return Err(VulkanGsError::InvalidGpuIndex {
+                    requested,
+                    available: compatible.len(),
+                });
             }
-        }
-
-        let (physical_device, caps) = best.ok_or(VulkanGsError::NoSuitableDevice)?;
-        if caps.max_push_constants_size < 72
-            || caps.max_bound_descriptor_sets < 1
-            || caps.max_per_stage_descriptor_sampled_images < 8
-        {
-            return Err(VulkanGsError::NoSuitableDevice);
-        }
+        };
+        let selected_by_default = chosen_idx == default_idx;
+        let (physical_device, caps) = compatible.swap_remove(chosen_idx);
         let (maj, min, patch) = caps.api_version_tuple();
         tracing::info!(
             device = %caps.device_name,
@@ -240,6 +290,8 @@ impl VulkanContext {
             _entry: entry,
             instance,
             _physical_device: physical_device,
+            gpu_index: chosen_idx,
+            selected_by_default,
             caps,
             device,
             queue,

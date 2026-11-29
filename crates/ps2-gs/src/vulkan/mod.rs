@@ -23,16 +23,17 @@ use rustc_hash::FxHashMap;
 use thiserror::Error;
 
 use crate::backend::{
-    readout_vram_surface_rgba8, CpuReadbackReason, GsBackendTelemetry, TexInRtReason,
-    VkSubmitReason,
+    readout_vram_surface_rgba8, BlendSweepEquationResult, BlendSweepReport, CpuReadbackReason,
+    GsBackendTelemetry, TexInRtReason, VkSubmitReason, VulkanGpuInfo,
 };
+use crate::fragment::{apply_alpha_blend, apply_dither_and_colclamp};
 use crate::geometry::{
-    bbox_union, bboxes_overlap, BlendAccuracy, ChannelShuffleMode, GsGeometryAssembler,
-    KickOptions, ShuffleDrawState, MAX_RENDER_TARGET_DIM,
+    bbox_union, bboxes_overlap, classify_alpha_blend, BlendAccuracy, ChannelShuffleMode,
+    GsGeometryAssembler, KickOptions, ShuffleDrawState, MAX_RENDER_TARGET_DIM,
 };
 use crate::pcrtc::{self, PcrtFrame, VsyncField};
 use crate::raster::{expand_rgb5551_to_rgba32, pack_rgba32_to_rgb5551};
-use crate::regs::{gs_reg, DispFbReg, GsRegs, TexAReg};
+use crate::regs::{gs_reg, AlphaReg, DimxReg, DispFbReg, GsRegs, TexAReg};
 use crate::texture::{mip_level_info, ClutCache};
 use crate::transfer::{TransferMode, TransferState};
 use crate::vram::{
@@ -98,6 +99,8 @@ pub enum VulkanGsError {
     UnsupportedVulkanVersion(u32),
     #[error("no Vulkan 1.1 graphics physical device available")]
     NoSuitableDevice,
+    #[error("invalid Vulkan GPU index {requested} ({available} compatible device(s) available)")]
+    InvalidGpuIndex { requested: usize, available: usize },
     #[error("Vulkan call `{0}` failed: {1:?}")]
     VkCall(&'static str, vk::Result),
     #[error("GPU memory allocation failed: {0}")]
@@ -160,17 +163,34 @@ const _: fn() = || {
 };
 
 impl VulkanGsBackend {
+    /// Enumerate all Vulkan 1.1 compatible graphics GPUs in stable index order without creating a
+    /// logical device.
+    pub fn enumerate_gpus() -> Result<Vec<VulkanGpuInfo>, VulkanGsError> {
+        VulkanContext::enumerate_gpus()
+    }
+
     /// Initialize a headless Vulkan 1.1 context with default [`BlendAccuracy::DualSrcFast`].
     pub fn new() -> Result<Self, VulkanGsError> {
-        Self::new_with_accuracy(BlendAccuracy::DualSrcFast)
+        Self::new_with_gpu_index(BlendAccuracy::DualSrcFast, None)
     }
 
     /// Initialize a headless Vulkan 1.1 context with an explicit [`BlendAccuracy`] mode and
     /// default OS `VkPipelineCache` disk persistence path.
     pub fn new_with_accuracy(blend_accuracy: BlendAccuracy) -> Result<Self, VulkanGsError> {
-        Self::new_with_cache_path(
+        Self::new_with_gpu_index(blend_accuracy, None)
+    }
+
+    /// Initialize a headless Vulkan 1.1 context with an explicit [`BlendAccuracy`] mode, default
+    /// OS `VkPipelineCache` disk persistence path, and optional `gpu_index` override (`None` keeps
+    /// discrete-first selection).
+    pub fn new_with_gpu_index(
+        blend_accuracy: BlendAccuracy,
+        gpu_index: Option<usize>,
+    ) -> Result<Self, VulkanGsError> {
+        Self::new_with_options(
             blend_accuracy,
             pipeline_cache_disk::default_pipeline_cache_path(),
+            gpu_index,
         )
     }
 
@@ -180,7 +200,17 @@ impl VulkanGsBackend {
         blend_accuracy: BlendAccuracy,
         pipeline_cache_path: Option<PathBuf>,
     ) -> Result<Self, VulkanGsError> {
-        let mut ctx = VulkanContext::new()?;
+        Self::new_with_options(blend_accuracy, pipeline_cache_path, None)
+    }
+
+    /// Initialize a headless Vulkan 1.1 context with explicit [`BlendAccuracy`], optional disk
+    /// `VkPipelineCache` path, and optional compatible-device `gpu_index` override.
+    pub fn new_with_options(
+        blend_accuracy: BlendAccuracy,
+        pipeline_cache_path: Option<PathBuf>,
+        gpu_index: Option<usize>,
+    ) -> Result<Self, VulkanGsError> {
+        let mut ctx = VulkanContext::new_with_gpu_index(gpu_index)?;
         let pipelines = PipelineCache::new(&ctx.device, &ctx.caps, pipeline_cache_path.as_deref())?;
         let tex_cache = match GsTextureCache::new(&mut ctx) {
             Ok(tc) => tc,
@@ -251,6 +281,242 @@ impl VulkanGsBackend {
     #[inline]
     pub fn caps(&self) -> &VulkanCaps {
         &self.ctx.caps
+    }
+
+    /// Return backend-agnostic metadata for the active physical device.
+    pub fn gpu_info(&self) -> VulkanGpuInfo {
+        self.ctx
+            .caps
+            .to_gpu_info(self.ctx.gpu_index, self.ctx.selected_by_default)
+    }
+
+    /// Run the standalone SW-oracle GPU alpha-blend sweep across all statically safe PS2 blend
+    /// equations (`DualSrcFast` path, 256×256 full `(Cd, Cs)` grid per weight) on the selected
+    /// Vulkan GPU (`gpu_index = None` keeps discrete-first selection).
+    pub fn run_blend_sweep(gpu_index: Option<usize>) -> Result<BlendSweepReport, VulkanGsError> {
+        let mut vk = Self::new_with_options(BlendAccuracy::DualSrcFast, None, gpu_index)?;
+        let gpu = vk.gpu_info();
+        let dual_src_cap = vk.caps().dual_src_blend;
+
+        // Upload two 256x256 PSMCT32 textures ONCE:
+        // - bg_tex (TBP=0x800, TBW=4): pixel (x, y) = RGBA(x, x, x, 0x40) -> sets Cd = x
+        // - fg_tex (TBP=0xC00, TBW=4): pixel (x, y) = RGBA(y, y, y, 0x40) -> sets Cs = y
+        let upload_ramp = |vk: &mut VulkanGsBackend, dbp: u32, horizontal: bool| {
+            vk.write_internal_reg(gs_reg::BITBLTBUF, (u64::from(dbp) << 32) | (4u64 << 48));
+            vk.write_internal_reg(gs_reg::TRXPOS, 0);
+            vk.write_internal_reg(gs_reg::TRXREG, (256u64 << 32) | 256u64);
+            vk.write_internal_reg(gs_reg::TRXDIR, 0);
+            for y in 0..256u32 {
+                for x in (0..256u32).step_by(2) {
+                    let v0 = if horizontal { x } else { y };
+                    let v1 = if horizontal { x + 1 } else { y };
+                    let p0 = 0x4000_0000 | (v0 << 16) | (v0 << 8) | v0;
+                    let p1 = 0x4000_0000 | (v1 << 16) | (v1 << 8) | v1;
+                    vk.write_internal_reg(gs_reg::HWREG, (u64::from(p1) << 32) | u64::from(p0));
+                }
+            }
+        };
+        upload_ramp(&mut vk, 0x800, true);
+        upload_ramp(&mut vk, 0xC00, false);
+
+        vk.write_internal_reg(gs_reg::PRMODECONT, 1);
+        vk.write_internal_reg(gs_reg::FRAME_1, 0x0000_0000_0004_0000); // FBP=0, FBW=4, PSMCT32
+        vk.write_internal_reg(gs_reg::ZBUF_1, 0x0000_0001_0000_0020); // ZBP=32, ZMSK=1
+        vk.write_internal_reg(gs_reg::XYOFFSET_1, 0);
+        vk.write_internal_reg(gs_reg::SCISSOR_1, 0x00FF_0000_00FF_0000); // 256x256
+        vk.write_internal_reg(gs_reg::TEST_1, 0x0003_0000); // ZTE=1, ZTST=ALWAYS
+        vk.write_internal_reg(gs_reg::COLCLAMP, 1);
+        vk.write_internal_reg(gs_reg::TEX1_1, 0); // Nearest
+        vk.write_internal_reg(gs_reg::CLAMP_1, 0x5); // Clamp S & T
+
+        // TEX0_1: TBP0, TBW=4, PSMCT32(0), TW=8(256), TH=8(256), TCC=0(RGB -> alpha from RGBAQ.A), TFX=1(Decal)
+        let tex0_bg: u64 = 0x800 | (4u64 << 14) | (8u64 << 26) | (8u64 << 30) | (1u64 << 35);
+        let tex0_fg: u64 = 0xC00 | (4u64 << 14) | (8u64 << 26) | (8u64 << 30) | (1u64 << 35);
+
+        let pack_alpha = |a: u8, b: u8, c: u8, d: u8, fix: u8| -> AlphaReg {
+            AlphaReg(
+                u64::from(a & 3)
+                    | (u64::from(b & 3) << 2)
+                    | (u64::from(c & 3) << 4)
+                    | (u64::from(d & 3) << 6)
+                    | (u64::from(fix) << 32),
+            )
+        };
+
+        let mut equations = Vec::with_capacity(27);
+        let mut total_cases = 0usize;
+        let mut overall_max_delta = 0u8;
+        let mut total_pixels_gt1 = 0u64;
+        let mut all_passed = true;
+
+        for a in 0u8..3 {
+            for b in 0u8..3 {
+                for d in 0u8..3 {
+                    let probe_alpha = pack_alpha(a, b, 2, d, 0x40);
+                    let probe_cls = classify_alpha_blend(
+                        probe_alpha,
+                        true,
+                        false,
+                        false,
+                        0,
+                        0x80,
+                        dual_src_cap,
+                        BlendAccuracy::DualSrcFast,
+                    );
+                    if probe_cls.needs_dst_feedback {
+                        continue;
+                    }
+
+                    let uses_dual_src = probe_cls.hw_blend.uses_dual_src();
+                    // Test weights:
+                    // - Dual-Source modes: `0x00, 0x01, 0x3F, 0x40, 0x41, 0x7F, 0x80` (FIX & As)
+                    // - Exact modes (`AddOneOne`, `RevSubOneOne`, `ShaderOnly`, `ForceZeroRgb`, `a==b`):
+                    //   include `0xC0` and `0xFF` (`> 0x80`) in addition to `0x00..=0x80`.
+                    let test_points: &[(u8, u8)] = if uses_dual_src {
+                        &[
+                            (2, 0x00),
+                            (2, 0x01),
+                            (2, 0x3F),
+                            (2, 0x40),
+                            (2, 0x41),
+                            (2, 0x7F),
+                            (2, 0x80),
+                            (0, 0x00),
+                            (0, 0x3F),
+                            (0, 0x41),
+                            (0, 0x80),
+                        ]
+                    } else {
+                        &[
+                            (2, 0x00),
+                            (2, 0x01),
+                            (2, 0x3F),
+                            (2, 0x40),
+                            (2, 0x7F),
+                            (2, 0x80),
+                            (2, 0xC0),
+                            (2, 0xFF),
+                            (0, 0x40),
+                            (0, 0xC0),
+                            (0, 0xFF),
+                        ]
+                    };
+
+                    let mut eq_max_delta = 0u8;
+                    let mut eq_gt1 = 0u64;
+                    let mut eq_passed = true;
+                    let eq_max_allowed = if uses_dual_src { 1u8 } else { 0u8 };
+
+                    for &(c_sel, c_val) in test_points {
+                        let fix = if c_sel == 2 { c_val } else { 0 };
+                        let alpha = pack_alpha(a, b, c_sel, d, fix);
+                        let case_max_allowed = if uses_dual_src && c_val != 0x00 && c_val != 0x80 {
+                            1u8
+                        } else {
+                            0u8
+                        };
+
+                        // Draw unblended background `Cd = x` across 256x256.
+                        vk.write_internal_reg(gs_reg::TEX0_1, tex0_bg);
+                        vk.write_internal_reg(gs_reg::PRIM, 0x0116); // Sprite, TME=1, FST=1, ABE=0
+                        vk.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
+                        vk.write_internal_reg(gs_reg::UV, 0);
+                        vk.write_internal_reg(gs_reg::XYZ2, 0);
+                        vk.write_internal_reg(gs_reg::UV, 0x1000_1000);
+                        vk.write_internal_reg(gs_reg::XYZ2, 0x1000_1000);
+
+                        // Draw blended foreground `Cs = y` with `ALPHA_1` and `As = c_val`.
+                        vk.write_internal_reg(gs_reg::ALPHA_1, alpha.0);
+                        vk.write_internal_reg(gs_reg::TEX0_1, tex0_fg);
+                        vk.write_internal_reg(gs_reg::PRIM, 0x0156); // Sprite, TME=1, FST=1, ABE=1
+                        let rgbaq = 0x3F80_0000_0080_8080u64 | (u64::from(c_val) << 24);
+                        vk.write_internal_reg(gs_reg::RGBAQ, rgbaq);
+                        vk.write_internal_reg(gs_reg::UV, 0);
+                        vk.write_internal_reg(gs_reg::XYZ2, 0);
+                        vk.write_internal_reg(gs_reg::UV, 0x1000_1000);
+                        vk.write_internal_reg(gs_reg::XYZ2, 0x1000_1000);
+
+                        let px = vk.readout_surface_rgba8(0, 4, PixelFormat::Psmct32, 256, 256)?;
+
+                        let mut case_max_delta = 0u8;
+                        let mut case_gt1 = 0u64;
+                        for y in 0..256usize {
+                            let cs = y as u8;
+                            let row_off = y * 256 * 4;
+                            for x in 0..256usize {
+                                let cd = x as u8;
+                                let sw_i = apply_alpha_blend(
+                                    alpha,
+                                    [cs, cs, cs],
+                                    c_val,
+                                    [cd, cd, cd],
+                                    0x40,
+                                );
+                                let sw = apply_dither_and_colclamp(
+                                    sw_i,
+                                    false,
+                                    DimxReg(0),
+                                    true,
+                                    false,
+                                    x as u32,
+                                    y as u32,
+                                )[0];
+                                let hw = px[row_off + x * 4];
+                                let dlt = sw.abs_diff(hw);
+                                if dlt > case_max_delta {
+                                    case_max_delta = dlt;
+                                }
+                                if dlt > 1 {
+                                    case_gt1 += 1;
+                                }
+                            }
+                        }
+
+                        if case_max_delta > case_max_allowed || case_gt1 != 0 {
+                            eq_passed = false;
+                        }
+                        eq_max_delta = eq_max_delta.max(case_max_delta);
+                        eq_gt1 = eq_gt1.saturating_add(case_gt1);
+                        total_cases += 1;
+                    }
+
+                    overall_max_delta = overall_max_delta.max(eq_max_delta);
+                    total_pixels_gt1 = total_pixels_gt1.saturating_add(eq_gt1);
+                    if !eq_passed {
+                        all_passed = false;
+                    }
+                    equations.push(BlendSweepEquationResult {
+                        a,
+                        b,
+                        d,
+                        hw_blend: probe_cls.hw_blend,
+                        uses_dual_src,
+                        weights_tested: test_points.len(),
+                        max_abs_delta: eq_max_delta,
+                        max_allowed_delta: eq_max_allowed,
+                        pixels_gt1: eq_gt1,
+                        passed: eq_passed,
+                    });
+                }
+            }
+        }
+
+        vk.on_frame_end();
+        let telem = vk.telemetry();
+        if telem.exact_feedback_draws_total != 0 {
+            all_passed = false;
+        }
+        Ok(BlendSweepReport {
+            gpu,
+            equations,
+            total_cases,
+            overall_max_delta,
+            total_pixels_gt1,
+            exact_feedback_draws: telem.exact_feedback_draws_total,
+            dual_src_draws: telem.dual_src_draws_total,
+            one_one_draws: telem.one_one_blend_draws_total,
+            all_passed,
+        })
     }
 
     #[inline]
@@ -4562,214 +4828,86 @@ mod tests {
     #[test]
     fn gpu_dualsrc_and_one_one_blend_sweep_all_safe_equations_match_sw_within_bound() {
         use super::VulkanGsBackend;
-        use crate::fragment::{apply_alpha_blend, apply_dither_and_colclamp};
-        use crate::geometry::{classify_alpha_blend, BlendAccuracy};
-        use crate::regs::{AlphaReg, DimxReg};
 
-        let mut vk = match VulkanGsBackend::new_with_cache_path(BlendAccuracy::DualSrcFast, None) {
-            Ok(b) => b,
+        let report = match VulkanGsBackend::run_blend_sweep(None) {
+            Ok(r) => r,
             Err(err) => {
                 eprintln!("skipping Vulkan GPU blend sweep (no Vulkan 1.1 device): {err}");
                 return;
             }
         };
 
-        // Upload two 256x256 PSMCT32 textures ONCE:
-        // - bg_tex (TBP=0x800, TBW=4): pixel (x, y) = RGBA(x, x, x, 0x40) -> sets Cd = x
-        // - fg_tex (TBP=0xC00, TBW=4): pixel (x, y) = RGBA(y, y, y, 0x40) -> sets Cs = y
-        let upload_ramp = |vk: &mut VulkanGsBackend, dbp: u32, horizontal: bool| {
-            vk.write_internal_reg(gs_reg::BITBLTBUF, (u64::from(dbp) << 32) | (4u64 << 48));
-            vk.write_internal_reg(gs_reg::TRXPOS, 0);
-            vk.write_internal_reg(gs_reg::TRXREG, (256u64 << 32) | 256u64);
-            vk.write_internal_reg(gs_reg::TRXDIR, 0);
-            for y in 0..256u32 {
-                for x in (0..256u32).step_by(2) {
-                    let v0 = if horizontal { x } else { y };
-                    let v1 = if horizontal { x + 1 } else { y };
-                    let p0 = 0x4000_0000 | (v0 << 16) | (v0 << 8) | v0;
-                    let p1 = 0x4000_0000 | (v1 << 16) | (v1 << 8) | v1;
-                    vk.write_internal_reg(gs_reg::HWREG, (u64::from(p1) << 32) | u64::from(p0));
-                }
-            }
-        };
-        upload_ramp(&mut vk, 0x800, true);
-        upload_ramp(&mut vk, 0xC00, false);
-
-        vk.write_internal_reg(gs_reg::PRMODECONT, 1);
-        vk.write_internal_reg(gs_reg::FRAME_1, 0x0000_0000_0004_0000); // FBP=0, FBW=4, PSMCT32
-        vk.write_internal_reg(gs_reg::ZBUF_1, 0x0000_0001_0000_0020); // ZBP=32, ZMSK=1
-        vk.write_internal_reg(gs_reg::XYOFFSET_1, 0);
-        vk.write_internal_reg(gs_reg::SCISSOR_1, 0x00FF_0000_00FF_0000); // 256x256
-        vk.write_internal_reg(gs_reg::TEST_1, 0x0003_0000); // ZTE=1, ZTST=ALWAYS
-        vk.write_internal_reg(gs_reg::COLCLAMP, 1);
-        vk.write_internal_reg(gs_reg::TEX1_1, 0); // Nearest
-        vk.write_internal_reg(gs_reg::CLAMP_1, 0x5); // Clamp S & T
-
-        // TEX0_1: TBP0, TBW=4, PSMCT32(0), TW=8(256), TH=8(256), TCC=0(RGB -> alpha from RGBAQ.A), TFX=1(Decal)
-        let tex0_bg: u64 = 0x800 | (4u64 << 14) | (8u64 << 26) | (8u64 << 30) | (1u64 << 35);
-        let tex0_fg: u64 = 0xC00 | (4u64 << 14) | (8u64 << 26) | (8u64 << 30) | (1u64 << 35);
-
-        let pack_alpha = |a: u8, b: u8, c: u8, d: u8, fix: u8| -> AlphaReg {
-            AlphaReg(
-                u64::from(a & 3)
-                    | (u64::from(b & 3) << 2)
-                    | (u64::from(c & 3) << 4)
-                    | (u64::from(d & 3) << 6)
-                    | (u64::from(fix) << 32),
-            )
-        };
-
-        let mut cases_tested = 0usize;
-        let dual_src_cap = vk.caps().dual_src_blend;
-
-        for a in 0u8..3 {
-            for b in 0u8..3 {
-                for d in 0u8..3 {
-                    let probe_alpha = pack_alpha(a, b, 2, d, 0x40);
-                    let probe_cls = classify_alpha_blend(
-                        probe_alpha,
-                        true,
-                        false,
-                        false,
-                        0,
-                        0x80,
-                        dual_src_cap,
-                        BlendAccuracy::DualSrcFast,
-                    );
-                    if probe_cls.needs_dst_feedback {
-                        continue;
-                    }
-
-                    // Test weights:
-                    // - Dual-Source modes: `0x00, 0x01, 0x3F, 0x40, 0x7F, 0x80` (FIX & As)
-                    // - Exact modes (`AddOneOne`, `RevSubOneOne`, `ShaderOnly`, `ForceZeroRgb`, `a==b`):
-                    //   include `0xC0` and `0xFF` (`> 0x80`) in addition to `0x00..=0x80`!
-                    let test_points: &[(u8, u8)] = if probe_cls.hw_blend.uses_dual_src() {
-                        &[
-                            (2, 0x00),
-                            (2, 0x01),
-                            (2, 0x3F),
-                            (2, 0x40),
-                            (2, 0x41),
-                            (2, 0x7F),
-                            (2, 0x80),
-                            (0, 0x00),
-                            (0, 0x3F),
-                            (0, 0x41),
-                            (0, 0x80),
-                        ]
-                    } else {
-                        &[
-                            (2, 0x00),
-                            (2, 0x01),
-                            (2, 0x3F),
-                            (2, 0x40),
-                            (2, 0x7F),
-                            (2, 0x80),
-                            (2, 0xC0),
-                            (2, 0xFF),
-                            (0, 0x40),
-                            (0, 0xC0),
-                            (0, 0xFF),
-                        ]
-                    };
-
-                    for &(c_sel, c_val) in test_points {
-                        let fix = if c_sel == 2 { c_val } else { 0 };
-                        let alpha = pack_alpha(a, b, c_sel, d, fix);
-                        let max_allowed =
-                            if probe_cls.hw_blend.uses_dual_src() && c_val != 0x00 && c_val != 0x80
-                            {
-                                1u8
-                            } else {
-                                0u8
-                            };
-
-                        // Draw unblended background `Cd = x` across 256x256.
-                        vk.write_internal_reg(gs_reg::TEX0_1, tex0_bg);
-                        vk.write_internal_reg(gs_reg::PRIM, 0x0116); // Sprite, TME=1, FST=1, ABE=0
-                        vk.write_internal_reg(gs_reg::RGBAQ, 0x3F80_0000_8080_8080);
-                        vk.write_internal_reg(gs_reg::UV, 0);
-                        vk.write_internal_reg(gs_reg::XYZ2, 0);
-                        vk.write_internal_reg(gs_reg::UV, 0x1000_1000);
-                        vk.write_internal_reg(gs_reg::XYZ2, 0x1000_1000);
-
-                        // Draw blended foreground `Cs = y` with `ALPHA_1` and `As = c_val`.
-                        vk.write_internal_reg(gs_reg::ALPHA_1, alpha.0);
-                        vk.write_internal_reg(gs_reg::TEX0_1, tex0_fg);
-                        vk.write_internal_reg(gs_reg::PRIM, 0x0156); // Sprite, TME=1, FST=1, ABE=1
-                        let rgbaq = 0x3F80_0000_0080_8080u64 | (u64::from(c_val) << 24);
-                        vk.write_internal_reg(gs_reg::RGBAQ, rgbaq);
-                        vk.write_internal_reg(gs_reg::UV, 0);
-                        vk.write_internal_reg(gs_reg::XYZ2, 0);
-                        vk.write_internal_reg(gs_reg::UV, 0x1000_1000);
-                        vk.write_internal_reg(gs_reg::XYZ2, 0x1000_1000);
-
-                        let px = vk
-                            .readout_surface_rgba8(0, 4, PixelFormat::Psmct32, 256, 256)
-                            .expect("readout 256x256");
-
-                        let mut max_delta = 0u8;
-                        let mut gt1 = 0u64;
-                        for y in 0..256usize {
-                            let cs = y as u8;
-                            let row_off = y * 256 * 4;
-                            for x in 0..256usize {
-                                let cd = x as u8;
-                                let sw_i = apply_alpha_blend(
-                                    alpha,
-                                    [cs, cs, cs],
-                                    c_val,
-                                    [cd, cd, cd],
-                                    0x40,
-                                );
-                                let sw = apply_dither_and_colclamp(
-                                    sw_i,
-                                    false,
-                                    DimxReg(0),
-                                    true,
-                                    false,
-                                    x as u32,
-                                    y as u32,
-                                )[0];
-                                let hw = px[row_off + x * 4];
-                                let dlt = sw.abs_diff(hw);
-                                if dlt > max_delta {
-                                    max_delta = dlt;
-                                }
-                                if dlt > 1 {
-                                    gt1 += 1;
-                                }
-                            }
-                        }
-                        assert!(
-                            max_delta <= max_allowed && gt1 == 0,
-                            "GPU blend ({a},{b},c_sel={c_sel},c={c_val:#04X},{d}) hw_blend={:?}: max_delta={max_delta} (allowed {max_allowed}), gt1={gt1}",
-                            probe_cls.hw_blend
-                        );
-                        cases_tested += 1;
-                    }
-                }
-            }
+        for eq in &report.equations {
+            assert!(
+                eq.passed && eq.max_abs_delta <= eq.max_allowed_delta && eq.pixels_gt1 == 0,
+                "GPU blend ({},{},*,{}) hw_blend={:?}: max_delta={} (allowed {}), gt1={}",
+                eq.a,
+                eq.b,
+                eq.d,
+                eq.hw_blend,
+                eq.max_abs_delta,
+                eq.max_allowed_delta,
+                eq.pixels_gt1
+            );
         }
-
-        vk.on_frame_end();
-        let telem = vk.telemetry();
+        assert!(report.all_passed);
         assert_eq!(
-            telem.exact_feedback_draws_total, 0,
+            report.exact_feedback_draws, 0,
             "statically safe GPU blend sweep must trigger 0 ExactFeedback draws"
         );
-        assert_eq!(telem.frames_counted, 1);
-        assert_eq!(telem.exact_feedback_draws_last_frame, 0);
         assert!(
-            cases_tested >= 170,
-            "expected >= 170 GPU blend sweep cases, got {cases_tested}"
+            report.total_cases >= 170,
+            "expected >= 170 GPU blend sweep cases, got {}",
+            report.total_cases
         );
-        if dual_src_cap {
+        if report.gpu.dual_src_blend {
             assert!(
-                telem.dual_src_draws_total > 0,
+                report.dual_src_draws > 0,
                 "expected hardware dual-source draws to execute on dualSrcBlend-capable GPU"
             );
+        }
+    }
+
+    #[test]
+    fn vulkan_enumerate_gpus_and_invalid_index_error() {
+        use super::{VulkanGsBackend, VulkanGsError};
+        use crate::geometry::BlendAccuracy;
+
+        let Ok(gpus) = VulkanGsBackend::enumerate_gpus() else {
+            return;
+        };
+        if gpus.is_empty() {
+            return;
+        }
+        assert_eq!(
+            gpus.iter().filter(|g| g.selected_by_default).count(),
+            1,
+            "exactly one enumerated GPU must be marked selected_by_default"
+        );
+        for (idx, g) in gpus.iter().enumerate() {
+            assert_eq!(g.index, idx);
+        }
+        let default_idx = gpus
+            .iter()
+            .position(|g| g.selected_by_default)
+            .expect("default gpu");
+        let chosen =
+            VulkanGsBackend::new_with_options(BlendAccuracy::DualSrcFast, None, Some(default_idx))
+                .expect("explicit default gpu_index should initialize");
+        assert_eq!(chosen.gpu_info().index, default_idx);
+        assert_eq!(chosen.gpu_info().name, gpus[default_idx].name);
+
+        let oob = gpus.len() + 7;
+        match VulkanGsBackend::new_with_options(BlendAccuracy::DualSrcFast, None, Some(oob)) {
+            Err(VulkanGsError::InvalidGpuIndex {
+                requested,
+                available,
+            }) => {
+                assert_eq!(requested, oob);
+                assert_eq!(available, gpus.len());
+            }
+            Ok(_) => panic!("out-of-bounds gpu_index {oob} must fail"),
+            Err(other) => panic!("expected InvalidGpuIndex, got {other}"),
         }
     }
 

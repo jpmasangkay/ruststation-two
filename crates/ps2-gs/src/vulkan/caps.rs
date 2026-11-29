@@ -67,6 +67,49 @@ impl VulkanCaps {
             + u64::from(self.fragment_shader_pixel_interlock) * 5;
         type_rank * 1_000_000 + bonus * 1_000 + (self.device_local_vram_bytes >> 24).min(999)
     }
+
+    /// Human-readable device-type label for CLI GPU enumeration and telemetry.
+    #[inline]
+    pub const fn device_type_label(&self) -> &'static str {
+        match self.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => "Discrete",
+            vk::PhysicalDeviceType::INTEGRATED_GPU => "Integrated",
+            vk::PhysicalDeviceType::VIRTUAL_GPU => "Virtual",
+            vk::PhysicalDeviceType::CPU => "CPU",
+            _ => "Other",
+        }
+    }
+
+    /// Return `true` when the device satisfies minimum push-constant & descriptor limits required
+    /// by the Vulkan 1.1 HW GS shaders.
+    #[inline]
+    pub const fn meets_min_limits(&self) -> bool {
+        self.max_push_constants_size >= 72
+            && self.max_bound_descriptor_sets >= 1
+            && self.max_per_stage_descriptor_sampled_images >= 8
+    }
+
+    /// Convert to a backend-agnostic [`crate::backend::VulkanGpuInfo`] descriptor.
+    pub fn to_gpu_info(
+        &self,
+        index: usize,
+        selected_by_default: bool,
+    ) -> crate::backend::VulkanGpuInfo {
+        crate::backend::VulkanGpuInfo {
+            index,
+            name: self.device_name.clone(),
+            device_type: self.device_type_label(),
+            vendor_id: self.vendor_id,
+            device_id: self.device_id,
+            api_version: self.api_version_tuple(),
+            vram_mib: self.device_local_vram_bytes / (1024 * 1024),
+            dual_src_blend: self.dual_src_blend,
+            independent_blend: self.independent_blend,
+            pixel_interlock: self.fragment_shader_pixel_interlock,
+            gpu_timestamps: self.supports_gpu_timestamps(),
+            selected_by_default,
+        }
+    }
 }
 
 /// Probe a physical device for Vulkan 1.1 compliance, a graphics+transfer queue family, and

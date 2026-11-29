@@ -5,11 +5,58 @@
 use ps2_common::Reg128;
 use thiserror::Error;
 
-use crate::geometry::{BlendAccuracy, FeedbackReason};
+use crate::geometry::{BlendAccuracy, FeedbackReason, HwBlendMode};
 use crate::pcrtc::{PcrtFrame, VsyncField};
 use crate::regs::GsRegs;
 use crate::vram::PixelFormat;
 use crate::GsState;
+
+/// Metadata for a Vulkan 1.1 compatible physical device enumerated for headless HW GS execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VulkanGpuInfo {
+    /// Stable 0-based index passed to `--gpu-index <N>` (among compatible Vulkan 1.1 devices).
+    pub index: usize,
+    pub name: String,
+    pub device_type: &'static str,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub api_version: (u32, u32, u32),
+    pub vram_mib: u64,
+    pub dual_src_blend: bool,
+    pub independent_blend: bool,
+    pub pixel_interlock: bool,
+    pub gpu_timestamps: bool,
+    pub selected_by_default: bool,
+}
+
+/// Per-equation `(A, B, D)` summary produced by [`run_vulkan_blend_sweep`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlendSweepEquationResult {
+    pub a: u8,
+    pub b: u8,
+    pub d: u8,
+    pub hw_blend: HwBlendMode,
+    pub uses_dual_src: bool,
+    pub weights_tested: usize,
+    pub max_abs_delta: u8,
+    pub max_allowed_delta: u8,
+    pub pixels_gt1: u64,
+    pub passed: bool,
+}
+
+/// Aggregate result of the standalone SW-oracle Vulkan GPU alpha-blend sweep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlendSweepReport {
+    pub gpu: VulkanGpuInfo,
+    pub equations: Vec<BlendSweepEquationResult>,
+    pub total_cases: usize,
+    pub overall_max_delta: u8,
+    pub total_pixels_gt1: u64,
+    pub exact_feedback_draws: u64,
+    pub dual_src_draws: u64,
+    pub one_one_draws: u64,
+    pub all_passed: bool,
+}
 
 /// Selects which GS rendering implementation backs [`GsBackend`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -421,23 +468,53 @@ impl GsBackend {
         Self::Sw(state)
     }
 
+    /// Enumerate all Vulkan 1.1 compatible graphics physical devices suitable for HW GS execution.
+    pub fn enumerate_vulkan_gpus() -> Result<Vec<VulkanGpuInfo>, GsBackendError> {
+        #[cfg(feature = "vulkan")]
+        {
+            Ok(crate::vulkan::VulkanGsBackend::enumerate_gpus()?)
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            Err(GsBackendError::VulkanFeatureDisabled)
+        }
+    }
+
     /// Construct a headless Vulkan 1.1 hardware GS backend, failing fast if unavailable.
     pub fn new_vulkan() -> Result<Self, GsBackendError> {
-        Self::new_vulkan_with_accuracy(BlendAccuracy::DualSrcFast)
+        Self::new_vulkan_with_gpu_index(BlendAccuracy::DualSrcFast, None)
     }
 
     /// Construct a headless Vulkan 1.1 hardware GS backend with explicit [`BlendAccuracy`].
     pub fn new_vulkan_with_accuracy(accuracy: BlendAccuracy) -> Result<Self, GsBackendError> {
+        Self::new_vulkan_with_gpu_index(accuracy, None)
+    }
+
+    /// Construct a headless Vulkan 1.1 hardware GS backend with explicit [`BlendAccuracy`] and
+    /// optional physical-device override `gpu_index` (`None` keeps discrete-first selection).
+    pub fn new_vulkan_with_gpu_index(
+        accuracy: BlendAccuracy,
+        gpu_index: Option<usize>,
+    ) -> Result<Self, GsBackendError> {
         #[cfg(feature = "vulkan")]
         {
             Ok(Self::Vulkan(Box::new(
-                crate::vulkan::VulkanGsBackend::new_with_accuracy(accuracy)?,
+                crate::vulkan::VulkanGsBackend::new_with_gpu_index(accuracy, gpu_index)?,
             )))
         }
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = accuracy;
+            let _ = (accuracy, gpu_index);
             Err(GsBackendError::VulkanFeatureDisabled)
+        }
+    }
+
+    /// Metadata describing the active Vulkan GPU (`None` when running the reference SW GS).
+    pub fn vulkan_gpu_info(&self) -> Option<VulkanGpuInfo> {
+        match self {
+            Self::Sw(_) => None,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(vk) => Some(vk.gpu_info()),
         }
     }
 
@@ -668,6 +745,23 @@ impl GsBackend {
             #[cfg(feature = "vulkan")]
             Self::Vulkan(_) => None,
         }
+    }
+}
+
+/// Run the standalone SW-oracle GPU alpha-blend sweep across all statically safe PS2 blend
+/// equations (`DualSrcFast` path, full 256×256 `(Cd, Cs)` coverage per weight) on the selected
+/// Vulkan GPU (`gpu_index = None` keeps discrete-first selection).
+pub fn run_vulkan_blend_sweep(
+    gpu_index: Option<usize>,
+) -> Result<BlendSweepReport, GsBackendError> {
+    #[cfg(feature = "vulkan")]
+    {
+        Ok(crate::vulkan::VulkanGsBackend::run_blend_sweep(gpu_index)?)
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = gpu_index;
+        Err(GsBackendError::VulkanFeatureDisabled)
     }
 }
 

@@ -15,8 +15,9 @@ use std::str::FromStr;
 
 use clap::{Parser, ValueEnum};
 use ps2_gs::{
-    execute_gsp_script, execute_gsp_script_backend, parse_gsp_script, GsBackend, GsBackendError,
-    GsState, GspParseError, GspSurfaceHint, PcrtFrame, PixelFormat,
+    execute_gsp_script, execute_gsp_script_backend, parse_gsp_script, run_vulkan_blend_sweep,
+    BlendAccuracy, GsBackend, GsBackendError, GsState, GspParseError, GspSurfaceHint, PcrtFrame,
+    PixelFormat,
 };
 use thiserror::Error;
 
@@ -50,6 +51,18 @@ pub struct Cli {
     /// GS rendering backend (`sw` reference rasterizer or `vulkan` 1.1 headless HW GS).
     #[arg(long, value_enum, default_value_t = BackendArg::Sw)]
     pub backend: BackendArg,
+
+    /// List compatible Vulkan 1.1 physical devices (with `--gpu-index` indices) and exit.
+    #[arg(long)]
+    pub list_gpus: bool,
+
+    /// Optional compatible Vulkan GPU index (from `--list-gpus`) overriding discrete-first selection.
+    #[arg(long, value_name = "N")]
+    pub gpu_index: Option<usize>,
+
+    /// Run standalone SW-oracle GPU alpha-blend sweep (`0` BIOS files needed; requires `--backend vulkan`).
+    #[arg(long)]
+    pub blend_sweep: bool,
 
     /// Compare `--backend` output against the reference `sw` GS oracle on every `.gsp` input.
     #[arg(long)]
@@ -131,8 +144,8 @@ pub struct Cli {
     #[arg(long, default_value_t = 16, value_name = "N")]
     pub warmup_frames: usize,
 
-    /// One or more `.gsp` packet-stream script paths (omit when using `--replay-gs`, `--emit-bench-gs`, or `--bench-replay`).
-    #[arg(required_unless_present_any = ["replay_gs", "emit_bench_gs", "bench_replay"])]
+    /// One or more `.gsp` packet-stream script paths (omit when using `--replay-gs`, `--emit-bench-gs`, `--bench-replay`, `--list-gpus`, or `--blend-sweep`).
+    #[arg(required_unless_present_any = ["replay_gs", "emit_bench_gs", "bench_replay", "list_gpus", "blend_sweep"])]
     pub inputs: Vec<PathBuf>,
 }
 
@@ -217,8 +230,21 @@ pub enum RunnerError {
     CompareWithMultipleInputs,
     #[error("`--emit-elf` requires exactly one input `.gsp` script")]
     EmitWithMultipleInputs,
-    #[error("`--emit-elf`, `--compare-png`, `--replay-gs`, `--emit-bench-gs`, and `--bench-replay` cannot be combined")]
+    #[error("`--emit-elf`, `--compare-png`, `--replay-gs`, `--emit-bench-gs`, `--bench-replay`, `--list-gpus`, and `--blend-sweep` cannot be combined")]
     ConflictingModes,
+    #[error("`--blend-sweep` requires `--backend vulkan`")]
+    BlendSweepRequiresVulkan,
+    #[error("`--gpu-index` requires `--backend vulkan`")]
+    GpuIndexRequiresVulkan,
+    #[error(
+        "GPU alpha-blend sweep failed: {failed_equations} equation(s) exceeded tolerance (overall max |hw - sw| = {overall_max_delta}, gt1 = {total_pixels_gt1}, exact_feedback = {exact_feedback_draws})"
+    )]
+    BlendSweepFailed {
+        failed_equations: usize,
+        overall_max_delta: u8,
+        total_pixels_gt1: u64,
+        exact_feedback_draws: u64,
+    },
     #[error("`--out` cannot be combined with multiple exported frames ({0} frames)")]
     OutWithMultipleFrames(usize),
     #[error("no `--rect` supplied and '{0}' contains neither a valid `surface` directive nor an active FRAME_1/SCISSOR_1 rect")]
@@ -697,10 +723,18 @@ pub fn rgba8_to_rgb_image(rgba_buf: &[u8], width: u32, height: u32) -> RgbImage 
     }
 }
 
-fn create_backend(kind: BackendArg) -> Result<GsBackend, RunnerError> {
+fn create_backend(kind: BackendArg, gpu_index: Option<usize>) -> Result<GsBackend, RunnerError> {
     match kind {
-        BackendArg::Sw => Ok(GsBackend::new_sw()),
-        BackendArg::Vulkan => Ok(GsBackend::new_vulkan()?),
+        BackendArg::Sw => {
+            if gpu_index.is_some() {
+                return Err(RunnerError::GpuIndexRequiresVulkan);
+            }
+            Ok(GsBackend::new_sw())
+        }
+        BackendArg::Vulkan => Ok(GsBackend::new_vulkan_with_gpu_index(
+            BlendAccuracy::DualSrcFast,
+            gpu_index,
+        )?),
     }
 }
 
@@ -774,7 +808,7 @@ fn run_diff_sw(cli: &Cli) -> Result<(), RunnerError> {
     if cli.diff_out.is_some() && cli.inputs.len() > 1 {
         return Err(RunnerError::CompareWithMultipleInputs);
     }
-    let mut target_backend = create_backend(cli.backend)?;
+    let mut target_backend = create_backend(cli.backend, cli.gpu_index)?;
     let backend_label = match cli.backend {
         BackendArg::Sw => "sw",
         BackendArg::Vulkan => "vulkan",
@@ -869,7 +903,7 @@ fn run_render_pngs(cli: &Cli) -> Result<(), RunnerError> {
         return Err(RunnerError::OutWithMultipleInputs);
     }
 
-    let mut backend = create_backend(cli.backend)?;
+    let mut backend = create_backend(cli.backend, cli.gpu_index)?;
 
     for input_path in &cli.inputs {
         let input_str = input_path.display().to_string();
@@ -1029,7 +1063,7 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
         BackendArg::Sw => "sw",
         BackendArg::Vulkan => "vulkan",
     };
-    let mut target_backend = create_backend(cli.backend)?;
+    let mut target_backend = create_backend(cli.backend, cli.gpu_index)?;
     let file = File::open(gs_path).map_err(|source| RunnerError::ReadFile {
         path: path_str.clone(),
         source,
@@ -1314,7 +1348,7 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
         BackendArg::Sw => "sw",
         BackendArg::Vulkan => "vulkan",
     };
-    let mut backend = create_backend(cli.backend)?;
+    let mut backend = create_backend(cli.backend, cli.gpu_index)?;
     let file = File::open(gs_path).map_err(|source| RunnerError::ReadFile {
         path: path_str.clone(),
         source,
@@ -1339,6 +1373,22 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
         ("n/a".to_string(), "n/a".to_string(), "n/a".to_string())
     };
 
+    if let Some(gpu) = backend.vulkan_gpu_info() {
+        let (maj, min, patch) = gpu.api_version;
+        println!(
+            "BENCH-REPLAY-GPU | gpu_index={} | name=\"{}\" | type={} | id=0x{:04X}:0x{:04X} | vk={maj}.{min}.{patch} | vram={}MiB | dual_src={} | pixel_interlock={} | gpu_ts={} | default={}",
+            gpu.index,
+            gpu.name,
+            gpu.device_type,
+            gpu.vendor_id,
+            gpu.device_id,
+            gpu.vram_mib,
+            gpu.dual_src_blend,
+            gpu.pixel_interlock,
+            gpu.gpu_timestamps,
+            gpu.selected_by_default,
+        );
+    }
     println!(
         "BENCH-REPLAY | path={} | backend={backend_label} | crc=0x{:08X} | zstd={} | frames={} (warmup={}, total={}) | wall={:.1}ms | cpu_submit: P50={cpu_p50} P99={cpu_p99} P99.9={cpu_p999} | gpu_ts: P50={gpu_p50} P99={gpu_p99} P99.9={gpu_p999}",
         gs_path.display(),
@@ -1429,25 +1479,130 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
     Ok(())
 }
 
+fn run_list_gpus() -> Result<(), RunnerError> {
+    let gpus = GsBackend::enumerate_vulkan_gpus()?;
+    if gpus.is_empty() {
+        println!("No Vulkan 1.1 compatible graphics GPUs found.");
+        return Ok(());
+    }
+    println!("Compatible Vulkan 1.1 GPUs ({} found):", gpus.len());
+    for gpu in &gpus {
+        let (maj, min, patch) = gpu.api_version;
+        let def = if gpu.selected_by_default {
+            " [default]"
+        } else {
+            ""
+        };
+        println!(
+            "  [{idx}] {name}{def} | type={ty} | id=0x{vid:04X}:0x{did:04X} | vk={maj}.{min}.{patch} | vram={vram}MiB | dual_src={ds} | indep_blend={ib} | pixel_interlock={pi} | gpu_ts={ts}",
+            idx = gpu.index,
+            name = gpu.name,
+            ty = gpu.device_type,
+            vid = gpu.vendor_id,
+            did = gpu.device_id,
+            vram = gpu.vram_mib,
+            ds = gpu.dual_src_blend,
+            ib = gpu.independent_blend,
+            pi = gpu.pixel_interlock,
+            ts = gpu.gpu_timestamps,
+        );
+    }
+    Ok(())
+}
+
+fn run_blend_sweep(cli: &Cli) -> Result<(), RunnerError> {
+    if !matches!(cli.backend, BackendArg::Vulkan) {
+        return Err(RunnerError::BlendSweepRequiresVulkan);
+    }
+    let report = run_vulkan_blend_sweep(cli.gpu_index)?;
+    let (maj, min, patch) = report.gpu.api_version;
+    println!(
+        "BLEND-SWEEP-GPU | gpu_index={} | name=\"{}\" | type={} | id=0x{:04X}:0x{:04X} | vk={maj}.{min}.{patch} | vram={}MiB | dual_src={} | pixel_interlock={} | gpu_ts={}",
+        report.gpu.index,
+        report.gpu.name,
+        report.gpu.device_type,
+        report.gpu.vendor_id,
+        report.gpu.device_id,
+        report.gpu.vram_mib,
+        report.gpu.dual_src_blend,
+        report.gpu.pixel_interlock,
+        report.gpu.gpu_timestamps,
+    );
+    let mut failed_equations = 0usize;
+    for eq in &report.equations {
+        let status = if eq.passed { "PASS" } else { "FAIL" };
+        if !eq.passed {
+            failed_equations += 1;
+        }
+        println!(
+            "  eq(A={}, B={}, D={}) | hw_blend={:<15?} | weights={:>2} | max |hw - sw| = {} (allowed <= {}) | gt1={} | {}",
+            eq.a,
+            eq.b,
+            eq.d,
+            eq.hw_blend,
+            eq.weights_tested,
+            eq.max_abs_delta,
+            eq.max_allowed_delta,
+            eq.pixels_gt1,
+            status,
+        );
+    }
+    println!(
+        "BLEND-SWEEP-SUMMARY | equations={} | cases={} | overall_max |hw - sw| = {} | total_gt1={} | dual_src_draws={} | one_one_draws={} | exact_feedback_draws={} | status={}",
+        report.equations.len(),
+        report.total_cases,
+        report.overall_max_delta,
+        report.total_pixels_gt1,
+        report.dual_src_draws,
+        report.one_one_draws,
+        report.exact_feedback_draws,
+        if report.all_passed { "PASS" } else { "FAIL" },
+    );
+    if !report.all_passed {
+        return Err(RunnerError::BlendSweepFailed {
+            failed_equations,
+            overall_max_delta: report.overall_max_delta,
+            total_pixels_gt1: report.total_pixels_gt1,
+            exact_feedback_draws: report.exact_feedback_draws,
+        });
+    }
+    Ok(())
+}
+
 /// Dispatch CLI execution in render, `--diff-sw`, `--emit-elf`, `--compare-png`, `--replay-gs`,
-/// `--emit-bench-gs`, or `--bench-replay` mode.
+/// `--emit-bench-gs`, `--bench-replay`, `--list-gpus`, or `--blend-sweep` mode.
 pub fn run_cli(cli: Cli) -> Result<(), RunnerError> {
     let primary_modes = usize::from(cli.emit_elf)
         + usize::from(cli.compare_png.is_some())
         + usize::from(cli.replay_gs.is_some())
         + usize::from(cli.emit_bench_gs.is_some())
-        + usize::from(cli.bench_replay.is_some());
+        + usize::from(cli.bench_replay.is_some())
+        + usize::from(cli.list_gpus)
+        + usize::from(cli.blend_sweep);
     let diff_conflict = cli.diff_sw
         && (cli.emit_elf
             || cli.compare_png.is_some()
             || cli.emit_bench_gs.is_some()
-            || cli.bench_replay.is_some());
-    let standalone_mode =
-        cli.replay_gs.is_some() || cli.emit_bench_gs.is_some() || cli.bench_replay.is_some();
-    if primary_modes > 1 || diff_conflict || (standalone_mode && !cli.inputs.is_empty()) {
+            || cli.bench_replay.is_some()
+            || cli.list_gpus
+            || cli.blend_sweep);
+    let standalone_mode = cli.replay_gs.is_some()
+        || cli.emit_bench_gs.is_some()
+        || cli.bench_replay.is_some()
+        || cli.list_gpus
+        || cli.blend_sweep;
+    if primary_modes > 1
+        || diff_conflict
+        || (standalone_mode && !cli.inputs.is_empty())
+        || (cli.list_gpus && cli.gpu_index.is_some())
+    {
         return Err(RunnerError::ConflictingModes);
     }
-    if let Some(out_path) = &cli.emit_bench_gs {
+    if cli.list_gpus {
+        run_list_gpus()
+    } else if cli.blend_sweep {
+        run_blend_sweep(&cli)
+    } else if let Some(out_path) = &cli.emit_bench_gs {
         run_emit_bench_gs(&cli, out_path)
     } else if let Some(gs_path) = &cli.bench_replay {
         run_bench_replay(&cli, gs_path)
@@ -1674,15 +1829,56 @@ mod tests {
             "local/bench.gs.zst",
             "--backend",
             "vulkan",
+            "--gpu-index",
+            "1",
             "--warmup-frames",
             "16",
         ])
-        .expect("bench-replay cli");
+        .expect("bench-replay cli with gpu-index");
         assert_eq!(
             parsed_bench.bench_replay,
             Some(PathBuf::from("local/bench.gs.zst"))
         );
         assert_eq!(parsed_bench.backend, BackendArg::Vulkan);
+        assert_eq!(parsed_bench.gpu_index, Some(1));
         assert_eq!(parsed_bench.warmup_frames, 16);
+
+        let parsed_list = Cli::try_parse_from(["ps2-gs-runner", "--list-gpus"])
+            .expect("--list-gpus should parse without inputs");
+        assert!(parsed_list.list_gpus);
+        assert!(parsed_list.inputs.is_empty());
+
+        let parsed_sweep = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--blend-sweep",
+            "--backend",
+            "vulkan",
+            "--gpu-index",
+            "0",
+        ])
+        .expect("--blend-sweep --backend vulkan --gpu-index 0 should parse");
+        assert!(parsed_sweep.blend_sweep);
+        assert_eq!(parsed_sweep.backend, BackendArg::Vulkan);
+        assert_eq!(parsed_sweep.gpu_index, Some(0));
+
+        // Validation guards: --blend-sweep & --gpu-index require --backend vulkan; modes conflict.
+        let sw_sweep = Cli::try_parse_from(["ps2-gs-runner", "--blend-sweep"])
+            .expect("default sw --blend-sweep parses");
+        assert!(matches!(
+            run_cli(sw_sweep),
+            Err(RunnerError::BlendSweepRequiresVulkan)
+        ));
+        let sw_gpu_idx = Cli::try_parse_from(["ps2-gs-runner", "--gpu-index", "0", "dummy.gsp"])
+            .expect("sw --gpu-index parses");
+        assert!(matches!(
+            run_cli(sw_gpu_idx),
+            Err(RunnerError::GpuIndexRequiresVulkan)
+        ));
+        let conflict = Cli::try_parse_from(["ps2-gs-runner", "--list-gpus", "--blend-sweep"])
+            .expect("conflicting modes parse");
+        assert!(matches!(
+            run_cli(conflict),
+            Err(RunnerError::ConflictingModes)
+        ));
     }
 }
