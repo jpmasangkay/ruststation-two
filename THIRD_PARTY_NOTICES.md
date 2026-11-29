@@ -319,3 +319,13 @@ the express written permission of its copyright owner.
 - **Licenses**:
   - `loom` (`0.7.3`): `MIT`.
   - `generator` (`0.8.12`), `scoped-tls` (`1.0.1`), `cfg-if` (`1.0.5`), and `windows-*` helper crates: `MIT OR Apache-2.0`.
+
+---
+
+## Runtime `GameDb` / Per-Game TOML Configuration Crates (`crates/ps2-core`)
+
+- **Usage**: Clean-room runtime configuration parsing in `crates/ps2-core/src/gamedb.rs` (`serde = "1.0"` with `derive`, `toml = "0.9"` with `default-features = false, features = ["parse", "serde"]`) for optional user-supplied `GameDb` TOML files and per-game `<SERIAL>.toml` overrides. Zero GPL/AGPL compatibility databases (such as `GameIndex.yaml`) are bundled or parsed.
+- **Net-new crates added to `Cargo.lock` (`9` crates, all permissive, MSRV `<= 1.85`, `0` GPL/AGPL)**:
+  - `serde` (`1.0.229`), `serde_core` (`1.0.229`), `serde_derive` (`1.0.229`), `serde_spanned` (`1.1.3`): `MIT OR Apache-2.0`.
+  - `toml` (`0.9.12+spec-1.1.0`), `toml_datetime` (`0.7.5+spec-1.1.0`), `toml_parser` (`1.1.7+spec-1.1.0`): `MIT OR Apache-2.0`.
+  - `winnow` (`0.7.15`, `1.0.5`): `MIT`.

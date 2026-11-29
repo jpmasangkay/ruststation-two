@@ -7,6 +7,7 @@
 pub mod bus;
 pub mod ee;
 pub mod elf;
+pub mod gamedb;
 pub mod gif;
 pub mod gs_dump;
 pub mod iop;

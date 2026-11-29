@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use ps2_cdvd::{
     inspect_disc_boot_metadata, load_bios_companions, open_disc_image, BiosCompanions,
     DiscBootMetadata,
@@ -19,6 +20,10 @@ mod disc_synth;
 mod gs_elf_gate;
 mod gs_gate;
 use ps2_core::ee::{EeCpuState, EeHleState, HleStepResult};
+use ps2_core::gamedb::{
+    load_per_game_override_for_serial, GameDb, GameFpuMode, GameOverrides, GameSerial,
+    ResolvedGameConfig,
+};
 use ps2_core::iop::{
     is_irx_binary, load_irx, IopCpuState, IopHleState, IopStepResult, IrxError, LoadedIrx,
     UnimplementedIopImport,
@@ -482,6 +487,18 @@ struct Args {
     #[arg(long, default_value_t = 100, value_parser = parse_ee_cycle_rate, value_name = "PCT")]
     ee_cycle_rate: u16,
 
+    /// Optional clean-room external runtime `GameDb` TOML file (serial + `BOOT2` ELF CRC-32 overrides).
+    #[arg(long, value_name = "TOML_PATH")]
+    gamedb: Option<PathBuf>,
+
+    /// Optional directory for auto-discovered per-game `<SERIAL>.toml` overrides (strict `^[A-Z]{4}-[0-9]{5}$`).
+    #[arg(long, value_name = "DIR")]
+    config_dir: Option<PathBuf>,
+
+    /// Optional explicit per-game TOML override file (takes precedence over `--config-dir` auto-lookup).
+    #[arg(long, value_name = "TOML_PATH")]
+    game_config: Option<PathBuf>,
+
     /// Number of timed iterations for `--bench` (minimum 1).
     #[arg(long, default_value_t = 3)]
     bench_runs: usize,
@@ -570,6 +587,153 @@ fn parse_ee_cycle_rate(token: &str) -> Result<u16, String> {
         ));
     }
     Ok(val)
+}
+
+/// Optional runtime `GameDb` / per-game TOML sources and explicitly passed CLI overrides.
+#[derive(Clone, Debug, Default)]
+struct GameConfigSources<'a> {
+    gamedb: Option<&'a Path>,
+    config_dir: Option<&'a Path>,
+    game_config: Option<&'a Path>,
+    explicit_cli: GameOverrides,
+}
+
+impl GameConfigSources<'_> {
+    fn has_file_sources(&self) -> bool {
+        self.gamedb.is_some() || self.config_dir.is_some() || self.game_config.is_some()
+    }
+}
+
+fn extract_explicit_cli_overrides(args: &Args, matches: &clap::ArgMatches) -> GameOverrides {
+    let is_cli = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+    let mut ov = GameOverrides::default();
+    if is_cli("ee_cycle_rate") {
+        ov.ee_cycle_rate_pct = Some(args.ee_cycle_rate);
+    }
+    #[cfg(feature = "vulkan")]
+    if is_cli("vulkan_exact_blend") && args.vulkan_exact_blend {
+        ov.blend_accuracy = Some(ps2_core::gamedb::GameBlendAccuracy::ExactFeedback);
+    }
+    if is_cli("mtvu") && args.mtvu {
+        ov.mtvu = Some(true);
+    }
+    if is_cli("mtgs") && args.mtgs {
+        ov.mtgs = Some(true);
+    }
+    if is_cli("no_idle_skip") && args.no_idle_skip {
+        ov.idle_skip = Some(false);
+    }
+    if is_cli("jit_fast_fpu") && args.jit_fast_fpu {
+        ov.jit_fpu_mode = Some(GameFpuMode::FastHostClamp);
+    }
+    ov
+}
+
+fn resolve_session_game_config(
+    sources: &GameConfigSources<'_>,
+    disc_meta: Option<&DiscBootMetadata>,
+) -> Result<(ResolvedGameConfig, Option<PathBuf>), String> {
+    let db = match sources.gamedb {
+        Some(path) => GameDb::from_toml_file(path).map_err(|e| e.to_string())?,
+        None => GameDb::empty(),
+    };
+    let raw_serial = disc_meta
+        .and_then(|m| m.system_cnf.as_ref())
+        .and_then(|c| c.serial.as_deref());
+    let parsed_serial = raw_serial.and_then(|s| GameSerial::parse(s).ok());
+    let boot_crc = disc_meta.and_then(|m| m.boot_elf_crc32);
+
+    let (per_game_path, per_game_ov) = if let Some(explicit_path) = sources.game_config {
+        let ov = GameOverrides::from_toml_file(explicit_path).map_err(|e| e.to_string())?;
+        (Some(explicit_path.to_path_buf()), Some(ov))
+    } else if let (Some(dir), Some(serial_str)) = (sources.config_dir, raw_serial) {
+        match load_per_game_override_for_serial(dir, serial_str).map_err(|e| e.to_string())? {
+            Some((p, ov)) => (Some(p), Some(ov)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let resolved = db
+        .resolve(
+            parsed_serial.as_ref(),
+            boot_crc,
+            per_game_ov.as_ref(),
+            &sources.explicit_cli,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((resolved, per_game_path))
+}
+
+fn apply_resolved_game_config_to_mode(
+    mode: EeExecMode,
+    resolved: &ResolvedGameConfig,
+) -> Result<EeExecMode, &'static str> {
+    let fpu_mode = match resolved.jit_fpu_mode {
+        GameFpuMode::Exact => JitFpuMode::Exact,
+        GameFpuMode::FastHostClamp => JitFpuMode::FastHostClamp,
+    };
+    let exact_blend = matches!(
+        resolved.blend_accuracy,
+        ps2_gs::BlendAccuracy::ExactFeedback
+    );
+    match mode {
+        EeExecMode::Interpreter {
+            mtvu: _,
+            mtgs: _,
+            vulkan,
+            vulkan_exact_blend: _,
+        } => Ok(EeExecMode::Interpreter {
+            mtvu: resolved.mtvu,
+            mtgs: resolved.mtgs || vulkan,
+            vulkan,
+            vulkan_exact_blend: vulkan && exact_blend,
+        }),
+        EeExecMode::Jit {
+            fastmem,
+            idle_skip: _,
+            fpu_mode: _,
+            mtvu: _,
+            mtgs: _,
+            vulkan,
+            vulkan_exact_blend: _,
+        } => Ok(EeExecMode::Jit {
+            fastmem,
+            idle_skip: resolved.idle_skip,
+            fpu_mode,
+            mtvu: resolved.mtvu,
+            mtgs: resolved.mtgs || vulkan,
+            vulkan,
+            vulkan_exact_blend: vulkan && exact_blend,
+        }),
+        EeExecMode::DiffJit { fastmem, .. } => {
+            if fpu_mode == JitFpuMode::FastHostClamp {
+                return Err(
+                    "jit_fpu_mode = \"fast_host_clamp\" cannot be combined with --diff-jit",
+                );
+            }
+            Ok(EeExecMode::DiffJit {
+                fastmem,
+                idle_skip: resolved.idle_skip,
+            })
+        }
+        EeExecMode::DiffMtvu { fastmem, .. } => Ok(EeExecMode::DiffMtvu {
+            fastmem,
+            idle_skip: resolved.idle_skip,
+            fpu_mode,
+        }),
+        EeExecMode::DiffMtgs {
+            fastmem, vulkan, ..
+        } => Ok(EeExecMode::DiffMtgs {
+            fastmem,
+            idle_skip: resolved.idle_skip,
+            fpu_mode,
+            mtvu: resolved.mtvu,
+            vulkan,
+            vulkan_exact_blend: vulkan && exact_blend,
+        }),
+    }
 }
 
 /// Termination reason for an ELF test run.
@@ -4314,6 +4478,7 @@ fn run_bios_boot(
     steady_start_vblank: Option<u64>,
     max_ee_cycles: u64,
     ee_cycle_rate: ps2_core::ee::EeCycleRate,
+    game_cfg: GameConfigSources<'_>,
     mode: EeExecMode,
 ) -> ExitCode {
     let resolved_path = if bios_path.is_dir() {
@@ -4362,6 +4527,48 @@ fn run_bios_boot(
         }
     } else {
         None
+    };
+
+    let (mode, ee_cycle_rate, resolved_game_cfg_line) = if game_cfg.has_file_sources() {
+        let (resolved, per_game_path) =
+            match resolve_session_game_config(&game_cfg, disc_meta.as_ref()) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("ERROR: GameDb/config resolution failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        let eff_mode = match apply_resolved_game_config_to_mode(mode, &resolved) {
+            Ok(m) => m,
+            Err(err) => {
+                eprintln!("ERROR: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let pg_desc = per_game_path
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |p| p.display().to_string());
+        let line = format!(
+            "GameConfig: ee_rate={}% | blend={:?} | mtvu={} | mtgs={} | idle_skip={} | fpu={:?} | matched=[serial={}, crc32={}, per_game={}]",
+            resolved.ee_cycle_rate.pct(),
+            resolved.blend_accuracy,
+            resolved.mtvu,
+            resolved.mtgs,
+            resolved.idle_skip,
+            resolved.jit_fpu_mode,
+            resolved.matched_gamedb_serial,
+            resolved.matched_gamedb_crc32,
+            pg_desc,
+        );
+        (eff_mode, resolved.ee_cycle_rate, Some(line))
+    } else if ee_cycle_rate.pct() != ps2_core::ee::DEFAULT_EE_CYCLE_RATE_PCT {
+        (
+            mode,
+            ee_cycle_rate,
+            Some(format!("GameConfig: ee_rate={}%", ee_cycle_rate.pct())),
+        )
+    } else {
+        (mode, ee_cycle_rate, None)
     };
 
     let eff_guest_vblanks =
@@ -4586,6 +4793,9 @@ fn run_bios_boot(
     );
     if let Some(ref ds) = disc_summary {
         println!("Disc: {ds}");
+    }
+    if let Some(ref cfg_line) = resolved_game_cfg_line {
+        println!("{cfg_line}");
     }
     if let Some(ref fb) = report.bus.fast_boot {
         println!(
@@ -6095,7 +6305,15 @@ fn main() -> ExitCode {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let args = match Args::from_arg_matches(&matches) {
+        Ok(a) => a,
+        Err(err) => {
+            let _ = err.print();
+            return ExitCode::FAILURE;
+        }
+    };
+    let explicit_cli_overrides = extract_explicit_cli_overrides(&args, &matches);
     #[cfg(feature = "vulkan")]
     let (use_vulkan, vulkan_exact_blend) = (args.vulkan, args.vulkan_exact_blend);
     #[cfg(not(feature = "vulkan"))]
@@ -6204,6 +6422,14 @@ fn main() -> ExitCode {
         eprintln!("ERROR: --fast-boot requires --boot-disc <DISC_PATH>");
         return ExitCode::FAILURE;
     }
+    if (args.gamedb.is_some() || args.config_dir.is_some() || args.game_config.is_some())
+        && (args.boot_bios.is_none() || args.bench_browser)
+    {
+        eprintln!(
+            "ERROR: --gamedb, --config-dir, and --game-config are only supported with --boot-bios (not --bench-browser/--gate/--elf)"
+        );
+        return ExitCode::FAILURE;
+    }
 
     if args.bench_browser {
         let target_bios = args
@@ -6237,6 +6463,12 @@ fn main() -> ExitCode {
     if let Some(ref boot_arg) = args.boot_bios {
         let target_bios = boot_arg.as_deref().unwrap_or(args.bios.as_path());
         let ee_rate = ps2_core::ee::EeCycleRate::new(args.ee_cycle_rate).unwrap_or_default();
+        let game_cfg = GameConfigSources {
+            gamedb: args.gamedb.as_deref(),
+            config_dir: args.config_dir.as_deref(),
+            game_config: args.game_config.as_deref(),
+            explicit_cli: explicit_cli_overrides,
+        };
         return run_bios_boot(
             target_bios,
             args.boot_disc.as_deref(),
@@ -6251,6 +6483,7 @@ fn main() -> ExitCode {
             args.steady_start_vblank,
             args.max_cycles,
             ee_rate,
+            game_cfg,
             mode,
         );
     }
@@ -7171,6 +7404,173 @@ mod tests {
             Some(Path::new("local/test_homebrew.iso"))
         );
         assert_eq!(emit.synthetic_boot_name, "SLUS_000.01");
+    }
+
+    #[test]
+    fn cli_gamedb_and_cycle_rate_precedence_and_mode_mapping() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Out-of-range --ee-cycle-rate is rejected by CLI parser.
+        assert!(Args::try_parse_from(["ps2-autotest", "--ee-cycle-rate", "49"]).is_err());
+        assert!(Args::try_parse_from(["ps2-autotest", "--ee-cycle-rate", "301"]).is_err());
+
+        // Distinguish default ee_cycle_rate (None) from explicit --ee-cycle-rate 100 (Some(100)).
+        let m_def = Args::command()
+            .try_get_matches_from(["ps2-autotest", "--boot-bios", "local/bios/scph10000.bin"])
+            .expect("parse default");
+        let a_def = Args::from_arg_matches(&m_def).expect("args default");
+        assert_eq!(
+            extract_explicit_cli_overrides(&a_def, &m_def).ee_cycle_rate_pct,
+            None
+        );
+
+        let m_exp = Args::command()
+            .try_get_matches_from([
+                "ps2-autotest",
+                "--boot-bios",
+                "local/bios/scph10000.bin",
+                "--ee-cycle-rate",
+                "100",
+                "--no-idle-skip",
+                "--jit-fast-fpu",
+            ])
+            .expect("parse explicit");
+        let a_exp = Args::from_arg_matches(&m_exp).expect("args explicit");
+        let exp_ov = extract_explicit_cli_overrides(&a_exp, &m_exp);
+        assert_eq!(exp_ov.ee_cycle_rate_pct, Some(100));
+        assert_eq!(exp_ov.idle_skip, Some(false));
+        assert_eq!(exp_ov.jit_fpu_mode, Some(GameFpuMode::FastHostClamp));
+
+        // End-to-end temp files: gamedb (serial + crc32) < config_dir/<SERIAL>.toml < CLI.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "ps2_autotest_gamedb_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let gamedb_path = dir.join("gamedb.toml");
+        fs::write(
+            &gamedb_path,
+            r#"
+[games."SLUS-21782"]
+ee_cycle_rate_pct = 75
+mtvu = true
+mtgs = true
+blend_accuracy = "exact_feedback"
+
+[games."SLUS-21782".crc32."B2E0C1F3"]
+ee_cycle_rate_pct = 125
+"#,
+        )
+        .expect("write gamedb");
+        let per_game_path = dir.join("SLUS-21782.toml");
+        fs::write(&per_game_path, "ee_cycle_rate_pct = 150\nmtvu = false\n")
+            .expect("write per-game file");
+
+        let disc_meta = DiscBootMetadata {
+            disc_type: ps2_cdvd::DiscType::Ps2Dvd,
+            sector_count: 272,
+            layer1_start_lsn: None,
+            volume: None,
+            system_cnf: Some(ps2_cdvd::SystemCnf {
+                boot2: Some("cdrom0:\\SLUS_217.82;1".to_owned()),
+                boot: None,
+                ver: None,
+                vmode: Some("NTSC".to_owned()),
+                serial: Some("SLUS-21782".to_owned()),
+            }),
+            boot_elf_entry: None,
+            boot_elf_crc32: Some(0xB2E0_C1F3),
+            boot_elf_entry_pc: Some(0x0010_0008),
+        };
+
+        // Explicit CLI --ee-cycle-rate 100 overrides per-game 150 and gamedb 125/75.
+        let sources = GameConfigSources {
+            gamedb: Some(&gamedb_path),
+            config_dir: Some(&dir),
+            game_config: None,
+            explicit_cli: GameOverrides {
+                ee_cycle_rate_pct: Some(100),
+                ..GameOverrides::default()
+            },
+        };
+        let (resolved, found_pg) =
+            resolve_session_game_config(&sources, Some(&disc_meta)).expect("resolve config");
+        assert_eq!(found_pg.as_deref(), Some(per_game_path.as_path()));
+        assert_eq!(resolved.ee_cycle_rate.pct(), 100);
+        assert!(!resolved.mtvu);
+        assert!(resolved.mtgs);
+        assert_eq!(
+            resolved.blend_accuracy,
+            ps2_gs::BlendAccuracy::ExactFeedback
+        );
+        assert!(resolved.matched_gamedb_serial);
+        assert!(resolved.matched_gamedb_crc32);
+        assert!(resolved.applied_per_game_file);
+
+        let mapped = apply_resolved_game_config_to_mode(
+            EeExecMode::Jit {
+                fastmem: true,
+                idle_skip: true,
+                fpu_mode: JitFpuMode::Exact,
+                mtvu: false,
+                mtgs: false,
+                vulkan: true,
+                vulkan_exact_blend: false,
+            },
+            &resolved,
+        )
+        .expect("map Jit mode");
+        assert_eq!(
+            mapped,
+            EeExecMode::Jit {
+                fastmem: true,
+                idle_skip: true,
+                fpu_mode: JitFpuMode::Exact,
+                mtvu: false,
+                mtgs: true,
+                vulkan: true,
+                vulkan_exact_blend: true,
+            }
+        );
+
+        // Explicit --game-config takes precedence over --config-dir auto-lookup.
+        let explicit_pg_path = dir.join("custom_override.toml");
+        fs::write(
+            &explicit_pg_path,
+            "ee_cycle_rate_pct = 250\nidle_skip = false\n",
+        )
+        .expect("write explicit game-config");
+        let explicit_sources = GameConfigSources {
+            gamedb: Some(&gamedb_path),
+            config_dir: Some(&dir),
+            game_config: Some(&explicit_pg_path),
+            explicit_cli: GameOverrides::default(),
+        };
+        let (exp_resolved, exp_pg) =
+            resolve_session_game_config(&explicit_sources, Some(&disc_meta))
+                .expect("resolve explicit game-config");
+        assert_eq!(exp_pg.as_deref(), Some(explicit_pg_path.as_path()));
+        assert_eq!(exp_resolved.ee_cycle_rate.pct(), 250);
+        assert!(!exp_resolved.idle_skip);
+        assert!(exp_resolved.mtvu);
+
+        // --diff-jit must reject fast_host_clamp from GameDb/per-game config.
+        let mut fast_resolved = resolved;
+        fast_resolved.jit_fpu_mode = GameFpuMode::FastHostClamp;
+        assert!(apply_resolved_game_config_to_mode(
+            EeExecMode::DiffJit {
+                fastmem: true,
+                idle_skip: true,
+            },
+            &fast_resolved,
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
