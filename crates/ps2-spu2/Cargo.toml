@@ -6,5 +6,4 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-ps2-common = { path = "../ps2-common" }
 tracing.workspace = true
