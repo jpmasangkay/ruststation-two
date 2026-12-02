@@ -53,3 +53,4 @@
 - **GS Replay & Black-Box Compare:** Replay `.gsp`/`.gs` streams via `ps2-gs-runner` (`--emit-elf` and `--compare-png` per `docs/PCSX2_COMPARE.md`). Follow the 2-attempt cap on PCSX2 GUI troubleshooting.
 - **Performance:** Measure interpreter baselines with `cargo run --release -p ps2-autotest -- --bench --tests-dir local/ps2autotests`, and measure Phase 3+ game/GS benchmarks using deterministic save states or `.gs` dumps reporting `P50`, `P99`, and `P99.9` frame times (`docs/PERFORMANCE_TARGETS.md`).
 - Never claim a test or benchmark passes without running it and showing the output.
+- Before any commit or tag: `cargo fmt --check` passes and `git status --porcelain` is empty. Phase tags are verified from a clean `git worktree` checkout (fmt, clippy, tests) before being reported complete.
