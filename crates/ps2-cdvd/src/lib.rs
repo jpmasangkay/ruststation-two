@@ -36,7 +36,7 @@ pub use bios::{
 pub use chd::ChdImage;
 pub use controller::{
     CdvdController, CdvdDma3TraceKind, CdvdTraceEvent, CdvdTraceLog, CdvdWriteEffect,
-    MAX_CDVD_TRACE_ENTRIES,
+    NcmdStepOutcome, MAX_CDVD_TRACE_ENTRIES,
 };
 #[cfg(feature = "cso")]
 pub use cso::{CsoCompression, CsoImage};

@@ -2432,15 +2432,22 @@ impl Bus {
                 }
                 HardwareEventKind::CdvdNcmdComplete => {
                     self.cdvd.set_trace_cycle(event.trigger_cycle);
-                    if self.cdvd.complete_pending_ncmd() {
-                        if self.cdvd.last_error() != 0 {
-                            // Cleanly disarm any pre-armed Ch 3 transfer on NoDisc / read error so
-                            // `CHCR.24` never remains permanently wedged (`cdvdman.c` L4333, L5620).
-                            self.abort_cdvd_dma_if_armed();
-                        } else {
+                    match self.cdvd.complete_pending_ncmd() {
+                        ps2_cdvd::NcmdStepOutcome::Idle => {}
+                        ps2_cdvd::NcmdStepOutcome::Completed { has_error } => {
+                            if has_error {
+                                // Cleanly disarm any pre-armed Ch 3 transfer on NoDisc / read error so
+                                // `CHCR.24` never remains permanently wedged (`cdvdman.c` L4333, L5620).
+                                self.abort_cdvd_dma_if_armed();
+                            }
+                            self.iop_intc.raise_irq(IopIrqFlags::CDVD);
+                        }
+                        ps2_cdvd::NcmdStepOutcome::DataStaged => {
+                            // Data-read N-commands (`ReadCd`, `ReadDvd`, `GetToc`) keep `N_STATUS = BUSY`
+                            // and defer `IRQ2` (`CDVD`) until IOP DMA Ch 3 drains `staged_remaining()` to 0
+                            // inside `try_run_cdvd_dma()`.
                             let _ = self.try_run_cdvd_dma();
                         }
-                        self.iop_intc.raise_irq(IopIrqFlags::CDVD);
                     }
                 }
                 HardwareEventKind::Spu2Batch => {
@@ -2949,8 +2956,9 @@ impl Bus {
             self.iop_intc.raise_irq(IopIrqFlags::DMA);
         }
         let rem = self.cdvd.staged_remaining();
+        let now = self.scheduler.current_ee_cycle;
         self.cdvd.record_dma3_event(
-            self.scheduler.current_ee_cycle,
+            now,
             ps2_cdvd::CdvdDma3TraceKind::Transfer,
             ch3.madr,
             ch3.bcr,
@@ -2959,6 +2967,12 @@ impl Bus {
             rem,
             irq3,
         );
+        if rem == 0 {
+            self.cdvd.set_trace_cycle(now);
+            if self.cdvd.finish_data_ncmd_if_drained() {
+                self.iop_intc.raise_irq(IopIrqFlags::CDVD);
+            }
+        }
         true
     }
 
@@ -6686,12 +6700,16 @@ mod tests {
         bus.iop_write8(0xBF40_2004, 0x06); // ReadCd
         assert_ne!(bus.iop_read32(0xBF80_10B8) & (1 << 24), 0);
 
-        // Advance past N-cmd read latency (98,304 EE cycles): Sector 0 drains into 0x0003_1000!
+        // Advance past N-cmd read latency: Sector 0 drains into 0x0003_1000, raising DMA IRQ3 ONLY
+        // (no premature CDVD IRQ2 while Sector 1 remains staged).
         bus.step_timers(120_000);
         assert_eq!(bus.iop_read32(0xBF80_10B8) & (1 << 24), 0);
         assert_eq!(bus.iop_read32(0xBF80_10B0), 0x0003_1800);
         assert_ne!(bus.iop_read32(0xBF80_10F4) & (1 << 27), 0); // DICR Ch 3 flag
         assert_ne!(bus.iop_intc.read_stat() & IopIrqFlags::DMA.bits(), 0);
+        assert_eq!(bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(), 0);
+        assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x80); // Still BUSY awaiting Sector 1
+        assert_eq!(bus.iop_read8(0xBF40_2008), 0x00);
         assert_eq!(bus.iop_read32(0x0003_1000), 0xDEAD_C0DE);
         assert_eq!(bus.iop_read32(0x0003_17FC), 0x1111_2222);
         assert_eq!(bus.cdvd.staged_remaining(), 2048);
@@ -6706,21 +6724,247 @@ mod tests {
         assert_eq!(bus.iop_read32(0x0003_1FFC), 0x3333_4444);
         assert_eq!(bus.cdvd.staged_remaining(), 0);
         assert_ne!(bus.iop_read32(0xBF80_10F4) & (1 << 27), 0);
+        assert_ne!(bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(), 0);
+        assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x40); // READY after final chunk
+        assert_eq!(bus.iop_read8(0xBF40_2008), 0x03);
         assert_eq!(bus.pending_iop_mmio_error, None);
 
         // 3. Normal mode (`MOD=0`) drains `GetToc` (`2064` B = `516` words) cleanly; `DIR=1` fails fast.
         bus.iop_write8(0xBF40_2008, 0x1F);
+        bus.iop_intc.write_stat(!IopIrqFlags::CDVD.bits());
         bus.iop_write8(0xBF40_2004, 0x09); // GetToc on DVD -> 2064 B
         bus.step_timers(100_000);
         assert_eq!(bus.cdvd.staged_remaining(), 2064);
+        assert_eq!(bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(), 0);
         bus.iop_write32(0xBF80_10B0, 0x0003_2000);
         bus.iop_write32(0xBF80_10B4, 516); // Normal mode BA=516 words
         bus.iop_write32(0xBF80_10B8, 0x0100_0000); // MOD=0, DIR=0, STR=1
         assert_eq!(bus.iop_read32(0xBF80_10B8) & (1 << 24), 0);
         assert_eq!(bus.cdvd.staged_remaining(), 0);
+        assert_ne!(bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(), 0);
 
         bus.iop_write32(0xBF80_10B8, 0x0100_0001); // Invalid DIR=1 (RAM -> CDVD)
         assert!(bus.pending_iop_mmio_error.is_some());
+    }
+
+    #[test]
+    fn cdvd_multichunk_cnt17_readdvd_preserves_dicr19_until_final_chunk() {
+        // Regression test for Phase 5 Step 5.0 (`CDVDFSV` `cnt=17` = `16 + 1` sector `ReadDvd`):
+        // Premature `IRQ2` (`CDVD`) after chunk 0 caused `cdvdman_intr_cb` to call
+        // `DisableIntr(IOP_IRQ_DMA_CDVD)` (clearing `DICR.19`) before chunk 1's DMA3 re-arm,
+        // leaving chunk 1 with `irq3 = false` and stalling `CDVDFSV` in `sceCdSync(32)`.
+        const SECTORS: usize = 32;
+        const READ_LSN: u32 = 2;
+        const READ_CNT: u32 = 17;
+        const CHUNK0_SECTORS: u32 = 16;
+        const CHUNK1_SECTORS: u32 = 1;
+        const DVD_SECTOR_BYTES: usize = 2064;
+
+        let mut bus = Bus::new();
+        let mut raw = vec![0u8; SECTORS * 2048];
+        for s in 0..SECTORS {
+            let tag = 0x5034_0000u32 | (s as u32);
+            let off = s * 2048;
+            raw[off..off + 4].copy_from_slice(&tag.to_le_bytes());
+        }
+        bus.cdvd.attach_disc(Box::new(
+            ps2_cdvd::IsoImage::from_reader(std::io::Cursor::new(raw)).expect("iso"),
+        ));
+
+        // Enable IOP DMAC globally, Ch 3 in DPCR (bit 15), and Ch 3 IRQ mask in DICR (bit 19).
+        bus.iop_write32(0xBF80_1578, 1);
+        bus.iop_write32(0xBF80_157C, 1);
+        bus.iop_write32(0xBF80_10F0, 0x0777_7777 | (1 << 15));
+        bus.iop_write32(0xBF80_10F4, (1 << 23) | (1 << 19));
+
+        // Pre-arm DMA3 for chunk 0 (16 framed DVD sectors = 16 * 43 = 0x2B0 blocks * 12 words = 33,024 B)
+        // matching `cdvdman_setdma3` (`HOWTO = 0x8C`, `BCR = 0x02B0_000C`, `CHCR = 0x4100_0200`).
+        let buf_addr = 0x0003_46B8u32;
+        bus.iop_write8(0xBF40_2006, 0x8C);
+        bus.iop_write32(0xBF80_10B0, buf_addr);
+        bus.iop_write32(0xBF80_10B4, ((CHUNK0_SECTORS * 43) << 16) | 12);
+        bus.iop_write32(0xBF80_10B8, 0x4100_0200);
+
+        // Issue `N-cmd 0x08 (ReadDvd)` for `lsn = 2, cnt = 17`.
+        for &b in &READ_LSN.to_le_bytes() {
+            bus.iop_write8(0xBF40_2005, b);
+        }
+        for &b in &READ_CNT.to_le_bytes() {
+            bus.iop_write8(0xBF40_2005, b);
+        }
+        bus.iop_write8(0xBF40_2005, 0);
+        bus.iop_write8(0xBF40_2005, 0);
+        bus.iop_write8(0xBF40_2005, 0);
+        bus.iop_write8(0xBF40_2004, 0x08);
+
+        // Advance `NCMD_READ_EE_CYCLES`: chunk 0 (16 sectors) drains into IOP RAM.
+        bus.step_timers(ps2_cdvd::controller::NCMD_READ_EE_CYCLES as u32);
+        assert_eq!(bus.iop_read32(0xBF80_10B8) & (1 << 24), 0);
+        assert_eq!(
+            bus.cdvd.staged_remaining(),
+            (CHUNK1_SECTORS as usize) * DVD_SECTOR_BYTES
+        );
+        // Verify chunk 0 first and last framed DVD sectors (12-byte header + user payload).
+        assert_eq!(bus.iop_read32(buf_addr + 12), 0x5034_0000 | READ_LSN);
+        let last_c0 = buf_addr + (CHUNK0_SECTORS - 1) * (DVD_SECTOR_BYTES as u32) + 12;
+        assert_eq!(
+            bus.iop_read32(last_c0),
+            0x5034_0000 | (READ_LSN + CHUNK0_SECTORS - 1)
+        );
+        // DMA Ch 3 IRQ3 MUST fire for chunk 0, while CDVD IRQ2 MUST stay silent!
+        assert_ne!(bus.iop_read32(0xBF80_10F4) & (1 << 27), 0);
+        assert_ne!(bus.iop_intc.read_stat() & IopIrqFlags::DMA.bits(), 0);
+        assert_eq!(
+            bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(),
+            0,
+            "CDVD IRQ2 must NOT fire while 1 sector remains staged"
+        );
+        assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x80); // N_STATUS = BUSY
+        assert_eq!(bus.iop_read8(0xBF40_2008), 0x00); // CDVD I_STAT = 0
+        assert_eq!(bus.iop_read8(0xBF40_200A), 0x06); // DRIVE_STATUS = READ
+
+        // Model `intrh_dma_3` + `cdvdfsv_cb_read` (returns 0): ack DICR.27 + IRQ3 while keeping
+        // `DICR.19 == 1` (since premature `cdvdman_intr_cb` never ran to call `DisableIntr`).
+        bus.iop_write32(0xBF80_10F4, (1 << 27) | (1 << 23) | (1 << 19));
+        bus.iop_intc.write_stat(!IopIrqFlags::DMA.bits());
+        assert_ne!(bus.iop_read32(0xBF80_10F4) & (1 << 19), 0);
+
+        // `CDVDFSV` re-arms DMA3 for chunk 1 (`1` sector = `0x002B_000C`, `CHCR = 0x4100_0200`).
+        bus.iop_write32(0xBF80_10B8, 0);
+        bus.iop_write32(0xBF80_10B0, buf_addr);
+        bus.iop_write32(0xBF80_10B4, ((CHUNK1_SECTORS * 43) << 16) | 12);
+        bus.iop_write32(0xBF80_10B8, 0x4100_0200);
+
+        // Chunk 1 drains to 0 B -> BOTH DMA IRQ3 (`DICR.27`) and CDVD IRQ2 MUST now fire!
+        assert_eq!(bus.iop_read32(0xBF80_10B8) & (1 << 24), 0);
+        assert_eq!(bus.cdvd.staged_remaining(), 0);
+        assert_eq!(
+            bus.iop_read32(buf_addr + 12),
+            0x5034_0000 | (READ_LSN + CHUNK0_SECTORS)
+        );
+        assert_ne!(
+            bus.iop_read32(0xBF80_10F4) & (1 << 27),
+            0,
+            "chunk 1 must raise DICR.27 (irq3=true)"
+        );
+        assert_ne!(bus.iop_intc.read_stat() & IopIrqFlags::DMA.bits(), 0);
+        assert_ne!(
+            bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(),
+            0,
+            "CDVD IRQ2 must fire once final chunk drains staged_remaining to 0"
+        );
+        assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x40); // N_STATUS = READY
+        assert_eq!(bus.iop_read8(0xBF40_2008), 0x03); // DATA_READY | NCMD_COMPLETE
+        assert_eq!(bus.iop_read8(0xBF40_200A), 0x0A); // DRIVE_STATUS = PAUSE
+
+        // Model `cdvdman_intr_cb` disabling `DICR.19` AFTER final completion and acking IRQs.
+        bus.iop_write32(0xBF80_10F4, (1 << 27) | (1 << 23)); // W1C bit 27, clear mask bit 19
+        assert_eq!(bus.iop_read32(0xBF80_10F4) & (1 << 19), 0);
+        bus.iop_write8(0xBF40_2008, 0x03);
+        bus.iop_intc
+            .write_stat(!(IopIrqFlags::CDVD | IopIrqFlags::DMA).bits());
+        assert_eq!(bus.iop_read8(0xBF40_2008), 0x00);
+        assert_eq!(bus.pending_iop_mmio_error, None);
+    }
+
+    #[test]
+    fn cdvd_undrained_multichunk_read_recovers_via_break_new_ncmd_and_disarmed_dma3() {
+        // Verify that an undrained multi-chunk data read never leaves `N_STATUS` permanently wedged
+        // in `BUSY` across BREAK (`0x07`), a superseding N-command, disarmed DMA3 + re-arm / HOWTO,
+        // or disc eject.
+        let make_bus_with_undrained_2sec_read = |prearm_chunk0: bool| -> Bus {
+            let mut bus = Bus::new();
+            let raw = vec![0x5Au8; 4 * 2048];
+            bus.cdvd.attach_disc(Box::new(
+                ps2_cdvd::IsoImage::from_reader(std::io::Cursor::new(raw)).expect("iso"),
+            ));
+            bus.iop_write32(0xBF80_1578, 1);
+            bus.iop_write32(0xBF80_157C, 1);
+            bus.iop_write32(0xBF80_10F0, 0x0777_7777 | (1 << 15));
+            bus.iop_write32(0xBF80_10F4, (1 << 23) | (1 << 19));
+            if prearm_chunk0 {
+                bus.iop_write8(0xBF40_2006, 0x8C);
+                bus.iop_write32(0xBF80_10B0, 0x0003_4000);
+                bus.iop_write32(0xBF80_10B4, (43 << 16) | 12); // 1 DVD sector = 2064 B
+                bus.iop_write32(0xBF80_10B8, 0x4100_0200);
+            }
+            // ReadDvd LSN=0, cnt=2 (4128 B total).
+            for &b in &[0u8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0] {
+                bus.iop_write8(0xBF40_2005, b);
+            }
+            bus.iop_write8(0xBF40_2004, 0x08);
+            bus.step_timers(ps2_cdvd::controller::NCMD_READ_EE_CYCLES as u32);
+            assert!(bus.cdvd.staged_remaining() > 0);
+            assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x80); // BUSY
+            assert_eq!(bus.iop_read8(0xBF40_2008), 0x00); // I_STAT clear
+            assert_eq!(bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(), 0);
+            bus
+        };
+
+        // 1. Recovery via BREAK (`0x1F40_2007`): clears BUSY, sets READY + SCECdErABRT + NCMD_COMPLETE, raises IRQ2.
+        {
+            let mut bus = make_bus_with_undrained_2sec_read(true);
+            assert_eq!(bus.cdvd.staged_remaining(), 2064);
+            bus.iop_write8(0xBF40_2007, 1);
+            assert_eq!(bus.cdvd.staged_remaining(), 0);
+            assert!(!bus.cdvd.is_awaiting_dma_completion());
+            assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x40); // READY
+            assert_eq!(bus.iop_read8(0xBF40_2006), 0x01); // SCECdErABRT
+            assert_eq!(bus.iop_read8(0xBF40_2008), 0x02); // NCMD_COMPLETE
+            assert_eq!(bus.iop_read8(0xBF40_200A), 0x0A); // PAUSE
+            assert_ne!(bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(), 0);
+        }
+
+        // 2. Recovery via superseding N-command (`Pause` `0x04`): drops undrained stream and completes cleanly.
+        {
+            let mut bus = make_bus_with_undrained_2sec_read(true);
+            bus.iop_write8(0xBF40_2004, 0x04); // Pause
+            assert_eq!(bus.cdvd.staged_remaining(), 0);
+            assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x80); // BUSY for Pause
+            bus.step_timers(ps2_cdvd::controller::NCMD_QUICK_EE_CYCLES as u32);
+            assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x40); // READY
+            assert_eq!(bus.iop_read8(0xBF40_2006), 0x00); // SCECdErNO
+            assert_eq!(bus.iop_read8(0xBF40_2008), 0x02); // NCMD_COMPLETE
+            assert_eq!(bus.iop_read8(0xBF40_200A), 0x0A); // PAUSE
+            assert_ne!(bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(), 0);
+        }
+
+        // 3. Disarmed DMA3 (`CHCR = 0` before N-cmd completion): stays BUSY/I_STAT=0 while staged,
+        //    then recovers cleanly via (3a) later DMA3 arm, (3b) idle HOWTO, and (3c) eject_disc().
+        {
+            // 3a: Disarmed DMA3 -> later arm drains all 2 sectors and completes consistently.
+            let mut bus = make_bus_with_undrained_2sec_read(false);
+            assert_eq!(bus.cdvd.staged_remaining(), 4128);
+            bus.iop_write32(0xBF80_10B8, 0); // Explicit disarm write
+            assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x80); // Still BUSY awaiting drain/abort
+            assert_eq!(bus.iop_read8(0xBF40_2008), 0x00);
+            bus.iop_write32(0xBF80_10B0, 0x0003_4000);
+            bus.iop_write32(0xBF80_10B4, ((2 * 43) << 16) | 12);
+            bus.iop_write32(0xBF80_10B8, 0x4100_0200);
+            assert_eq!(bus.cdvd.staged_remaining(), 0);
+            assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x40); // READY
+            assert_eq!(bus.iop_read8(0xBF40_2008), 0x03); // DATA_READY | NCMD_COMPLETE
+            assert_ne!(bus.iop_intc.read_stat() & IopIrqFlags::CDVD.bits(), 0);
+
+            // 3b: Disarmed DMA3 -> idle HOWTO (`0x06`) drops abandoned stream and restores READY/PAUSE.
+            let mut bus = make_bus_with_undrained_2sec_read(false);
+            bus.iop_write32(0xBF80_10B8, 0);
+            bus.iop_write8(0xBF40_2006, 0x8C);
+            assert_eq!(bus.cdvd.staged_remaining(), 0);
+            assert!(!bus.cdvd.is_awaiting_dma_completion());
+            assert_eq!(bus.iop_read8(0xBF40_2005) & 0xC0, 0x40); // READY (no BUSY wedge)
+            assert_eq!(bus.iop_read8(0xBF40_2008), 0x00); // No spurious IRQ
+            assert_eq!(bus.iop_read8(0xBF40_200A), 0x0A); // PAUSE
+
+            // 3c: Disarmed DMA3 -> eject_disc() clears staged bytes and restores READY|ERROR/STOP.
+            let mut bus = make_bus_with_undrained_2sec_read(false);
+            bus.cdvd.eject_disc();
+            assert_eq!(bus.cdvd.staged_remaining(), 0);
+            assert!(!bus.cdvd.is_awaiting_dma_completion());
+            assert_eq!(bus.iop_read8(0xBF40_2005), 0x41); // READY | ERROR (no BUSY wedge)
+            assert_eq!(bus.iop_read8(0xBF40_2006), 0x12); // SCECdErNODISC
+            assert_eq!(bus.iop_read8(0xBF40_200A), 0x00); // STOP
+        }
     }
 
     #[test]

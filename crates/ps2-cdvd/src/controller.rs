@@ -402,6 +402,20 @@ mod s_status {
     pub const BUSY: u8 = 1 << 7;
 }
 
+/// Outcome of [`CdvdController::complete_pending_ncmd`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NcmdStepOutcome {
+    /// No asynchronous N-command was pending.
+    Idle,
+    /// The N-command completed immediately (non-data command, 0-sector read, or error);
+    /// caller should assert `IopIrqFlags::CDVD` (`IRQ2`) and abort any armed DMA3 on error.
+    Completed { has_error: bool },
+    /// A data-read N-command (`ReadCd`, `ReadDvd`, `GetToc`) staged sector payload and awaits
+    /// IOP DMA Channel 3 draining [`CdvdController::staged_remaining`] to `0` before
+    /// [`CdvdController::finish_data_ncmd_if_drained`] transitions `READY` and asserts `IRQ2`.
+    DataStaged,
+}
+
 /// Side-effects returned by [`CdvdController::write_reg`] so `ps2-core` schedules events and
 /// raises IOP `IRQ2` (`IopIrqFlags::CDVD`) cleanly without coupling `ps2-cdvd` to `Scheduler`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -510,6 +524,10 @@ pub struct CdvdController {
     dec_ctrl: u8,
     /// Active N-command awaiting scheduler completion.
     pending_ncmd: Option<PendingNcmd>,
+    /// Data-read N-command opcode (`0x06`/`0x08`/`0x09`) whose sectors are staged and awaiting
+    /// IOP DMA Channel 3 to drain [`Self::staged_remaining`] to `0` before raising `IRQ2`
+    /// (`ps2tek` `#cdvd` L3337–3340; `ps2sdk` `cdvdman.c` L4328–4350 & L5566–5614, `FETCHED`).
+    awaiting_dma_ncmd: Option<u8>,
     /// Current optical head LSN position.
     current_lsn: u32,
     /// Staged sector payload populated by `ReadCd`, `ReadDvd`, or `GetToc`.
@@ -572,6 +590,7 @@ impl CdvdController {
             key_xor: 0,
             dec_ctrl: 0,
             pending_ncmd: None,
+            awaiting_dma_ncmd: None,
             current_lsn: 0,
             sector_buffer: Vec::new(),
             sector_read_offset: 0,
@@ -660,6 +679,9 @@ impl CdvdController {
     /// Mount an optical disc image into the drive (closing the tray and updating `0x0F`).
     pub fn attach_disc(&mut self, mut disc: Box<dyn DiscImage>) {
         self.clear_staged_sectors();
+        if self.awaiting_dma_ncmd.take().is_some() {
+            self.n_status = n_status::READY;
+        }
         self.disc_type = disc.disc_type();
         self.disc_serial = crate::iso9660::read_disc_serial_components(disc.as_mut());
         self.disc = Some(disc);
@@ -692,6 +714,10 @@ impl CdvdController {
         self.key_state = 0;
         self.key_xor = 0;
         self.watched_lsn_hit = false;
+        if self.awaiting_dma_ncmd.take().is_some() {
+            self.error = 0x12; // SCECdErNODISC
+            self.n_status = n_status::READY | n_status::ERROR;
+        }
         self.clear_staged_sectors();
         self.set_drive_status(drive_stat::STOP);
     }
@@ -770,6 +796,48 @@ impl CdvdController {
     #[inline]
     pub const fn current_lsn(&self) -> u32 {
         self.current_lsn
+    }
+
+    /// Most recent N-command opcode (`0x1F40_2004`, pure non-mutating inspection).
+    #[inline]
+    pub const fn n_cmd(&self) -> u8 {
+        self.n_cmd
+    }
+
+    /// Current N-command status register (`0x1F40_2005`, pure non-mutating inspection).
+    #[inline]
+    pub const fn n_status(&self) -> u8 {
+        self.n_status
+    }
+
+    /// Current CDVD `I_STAT` register (`0x1F40_2008`, pure non-mutating inspection).
+    #[inline]
+    pub const fn i_stat(&self) -> u8 {
+        self.i_stat & cdvd_istat::VALID_MASK
+    }
+
+    /// Current live drive status register (`0x1F40_200A`, pure non-mutating inspection).
+    #[inline]
+    pub const fn drive_status(&self) -> u8 {
+        self.drive_status
+    }
+
+    /// Current detected disc type (`0x1F40_200F`, pure non-mutating inspection).
+    #[inline]
+    pub const fn disc_type(&self) -> DiscType {
+        self.disc_type
+    }
+
+    /// Current `CDVDreg_DEC` (`0x1F40_203A`) control byte (pure non-mutating inspection).
+    #[inline]
+    pub const fn dec_ctrl(&self) -> u8 {
+        self.dec_ctrl
+    }
+
+    /// Returns `true` if a staged data-read N-command is awaiting IOP DMA Ch 3 drain.
+    #[inline]
+    pub const fn is_awaiting_dma_completion(&self) -> bool {
+        self.awaiting_dma_ncmd.is_some()
     }
 
     /// Returns `true` if any unacknowledged CDVD interrupt flag is pending in `0x1F40_2008`.
@@ -872,6 +940,14 @@ impl CdvdController {
                     // `cdvdman_setdma3` (`cdvdman.c` L5640, `FETCHED`) writes `HOWTO` right before
                     // pre-arming Ch 3 for a new N-command; drop any unconsumed bytes from an older read.
                     self.clear_staged_sectors();
+                    if self.awaiting_dma_ncmd.take().is_some() {
+                        self.n_status = n_status::READY;
+                        if self.disc_type.is_present() {
+                            self.set_drive_status(drive_stat::PAUSE);
+                        } else {
+                            self.set_drive_status(drive_stat::STOP);
+                        }
+                    }
                 }
             }
             0x07 => {
@@ -885,6 +961,7 @@ impl CdvdController {
                     });
                 }
                 self.pending_ncmd = None;
+                self.awaiting_dma_ncmd = None;
                 self.n_param_len = 0;
                 self.clear_staged_sectors();
                 self.n_status = n_status::READY;
@@ -971,6 +1048,7 @@ impl CdvdController {
         let mut params = [0u8; CDVD_FIFO_CAPACITY];
         params[..params_len].copy_from_slice(&self.n_param_fifo[..params_len]);
         self.n_param_len = 0;
+        self.awaiting_dma_ncmd = None;
         self.clear_staged_sectors();
 
         self.error = 0;
@@ -1040,12 +1118,38 @@ impl CdvdController {
         delay
     }
 
+    fn record_ncmd_complete_trace(&mut self, cmd_opcode: u8, staged_bytes: usize) {
+        if self.trace.is_some() {
+            let error = self.error;
+            let i_stat = self.i_stat;
+            let drive_status = self.drive_status;
+            if let Some(ref mut log) = self.trace {
+                let ee_cycle = log.current_ee_cycle;
+                log.push(CdvdTraceEvent::NcmdComplete {
+                    ee_cycle,
+                    cmd: cmd_opcode,
+                    error,
+                    i_stat,
+                    drive_status,
+                    staged_bytes,
+                });
+            }
+        }
+    }
+
     /// Complete the scheduled asynchronous N-command (`HardwareEventKind::CdvdNcmdComplete`).
     ///
-    /// Returns `true` if `IopIrqFlags::CDVD` (`IRQ2`) should be asserted on IOP `INTC`.
-    pub fn complete_pending_ncmd(&mut self) -> bool {
+    /// For non-data commands, 0-sector reads, and errors, transitions `N_STATUS` to `READY`, sets
+    /// `CDVD I_STAT`, and returns [`NcmdStepOutcome::Completed`] so the bus raises IOP `IRQ2`.
+    ///
+    /// For successful data-read commands (`ReadCd`, `ReadDvd`, `GetToc`) with `staged_remaining() > 0`,
+    /// keeps `N_STATUS = BUSY` / `DRIVE_STATUS = READ` and returns [`NcmdStepOutcome::DataStaged`]
+    /// without raising `IRQ2` yet. Once IOP DMA Channel 3 drains the final chunk (`staged_remaining() == 0`),
+    /// [`Self::finish_data_ncmd_if_drained`] transitions `READY` / `PAUSE` and signals `IRQ2`
+    /// (`ps2tek` `#cdvd` L3337–3340; `ps2sdk` `cdvdman.c` L4328–4350 & L5566–5614, `FETCHED`).
+    pub fn complete_pending_ncmd(&mut self) -> NcmdStepOutcome {
         let Some(cmd) = self.pending_ncmd.take() else {
-            return false;
+            return NcmdStepOutcome::Idle;
         };
 
         let cmd_opcode = self.n_cmd;
@@ -1098,7 +1202,6 @@ impl CdvdController {
                     } else {
                         populate_cd_toc(&mut self.sector_buffer, sector_count);
                     }
-                    self.set_drive_status(drive_stat::PAUSE);
                     is_data_read = true;
                 } else {
                     self.error = 0x12; // SCECdErNODISC
@@ -1129,28 +1232,49 @@ impl CdvdController {
             }
         }
 
+        if is_data_read && self.error == 0 && self.staged_remaining() > 0 {
+            self.awaiting_dma_ncmd = Some(cmd_opcode);
+            debug_assert!((self.n_status & n_status::BUSY) != 0);
+            debug_assert!(self.staged_remaining() > 0);
+            return NcmdStepOutcome::DataStaged;
+        }
+
         self.n_status = n_status::READY | if self.error != 0 { n_status::ERROR } else { 0 };
         self.i_stat |= cdvd_istat::NCMD_COMPLETE;
         if is_data_read && self.error == 0 {
             self.i_stat |= cdvd_istat::DATA_READY;
         }
-        if self.trace.is_some() {
-            let staged_bytes = self.staged_remaining();
-            let error = self.error;
-            let i_stat = self.i_stat;
-            let drive_status = self.drive_status;
-            if let Some(ref mut log) = self.trace {
-                let ee_cycle = log.current_ee_cycle;
-                log.push(CdvdTraceEvent::NcmdComplete {
-                    ee_cycle,
-                    cmd: cmd_opcode,
-                    error,
-                    i_stat,
-                    drive_status,
-                    staged_bytes,
-                });
-            }
+        let staged_bytes = self.staged_remaining();
+        self.record_ncmd_complete_trace(cmd_opcode, staged_bytes);
+        debug_assert!((self.n_status & n_status::BUSY) == 0);
+        debug_assert!((self.n_status & n_status::READY) != 0);
+        NcmdStepOutcome::Completed {
+            has_error: self.error != 0,
         }
+    }
+
+    /// Finalize an active staged data-read N-command (`ReadCd`, `ReadDvd`, `GetToc`) once IOP DMA
+    /// Channel 3 has drained [`Self::staged_remaining`] to `0` (or a mid-stream disc error cleared
+    /// the stream).
+    ///
+    /// Returns `true` when the N-command transitioned to `READY` and `IopIrqFlags::CDVD` (`IRQ2`)
+    /// must be asserted on IOP `INTC`.
+    pub fn finish_data_ncmd_if_drained(&mut self) -> bool {
+        if self.staged_remaining() != 0 {
+            return false;
+        }
+        let Some(cmd_opcode) = self.awaiting_dma_ncmd.take() else {
+            return false;
+        };
+        if self.error == 0 {
+            self.set_drive_status(drive_stat::PAUSE);
+            self.n_status = n_status::READY;
+            self.i_stat |= cdvd_istat::NCMD_COMPLETE | cdvd_istat::DATA_READY;
+        } else {
+            self.n_status = n_status::READY | n_status::ERROR;
+            self.i_stat |= cdvd_istat::NCMD_COMPLETE;
+        }
+        self.record_ncmd_complete_trace(cmd_opcode, 0);
         debug_assert!((self.n_status & n_status::BUSY) == 0);
         debug_assert!((self.n_status & n_status::READY) != 0);
         true
@@ -1181,11 +1305,7 @@ impl CdvdController {
             block_mode,
             is_dvd,
         });
-        if !self.refill_stream_chunk() {
-            return false;
-        }
-        self.set_drive_status(drive_stat::PAUSE);
-        true
+        self.refill_stream_chunk()
     }
 
     fn refill_stream_chunk(&mut self) -> bool {
@@ -1830,13 +1950,26 @@ mod tests {
         assert!(eff.schedule_ncmd_ee_cycles.is_some());
         assert_eq!(ctrl.read_reg(0x05).unwrap() & 0xC0, 0x80); // Busy
 
-        // Complete via scheduler callback
-        assert!(ctrl.complete_pending_ncmd());
-        assert_eq!(ctrl.read_reg(0x05).unwrap() & 0xC0, 0x40); // Ready again
-        assert_eq!(ctrl.read_reg(0x08).unwrap(), 0x03); // DataReady | NcmdComplete
+        // Stage via scheduler callback: stays BUSY/READ until DMA drains all staged bytes.
+        assert_eq!(ctrl.complete_pending_ncmd(), NcmdStepOutcome::DataStaged);
+        assert_eq!(ctrl.read_reg(0x05).unwrap() & 0xC0, 0x80); // Still busy awaiting DMA3 drain
+        assert_eq!(ctrl.read_reg(0x0A).unwrap(), drive_stat::READ);
+        assert_eq!(ctrl.read_reg(0x08).unwrap(), 0x00); // No premature IRQ2 while staged_remaining > 0
+        assert!(!ctrl.finish_data_ncmd_if_drained());
         assert_eq!(ctrl.staged_sector_bytes().len(), DVD_FRAMED_SECTOR_SIZE);
         assert_eq!(ctrl.staged_sector_bytes()[12], 0xDE);
         assert_eq!(ctrl.staged_sector_bytes()[13], 0xAD);
+
+        // Drain full DVD sector via DMA3 word reads, then finalize N-command.
+        for _ in 0..(DVD_FRAMED_SECTOR_SIZE / 4) {
+            assert!(ctrl.read_dma_word().is_some());
+        }
+        assert_eq!(ctrl.staged_remaining(), 0);
+        assert!(ctrl.finish_data_ncmd_if_drained());
+        assert!(!ctrl.finish_data_ncmd_if_drained()); // Idempotent once finalized
+        assert_eq!(ctrl.read_reg(0x05).unwrap() & 0xC0, 0x40); // Ready again
+        assert_eq!(ctrl.read_reg(0x0A).unwrap(), drive_stat::PAUSE);
+        assert_eq!(ctrl.read_reg(0x08).unwrap(), 0x03); // DataReady | NcmdComplete
 
         // W1C acknowledge I_STAT
         ctrl.write_reg(0x08, 0x03).unwrap();
@@ -1866,7 +1999,10 @@ mod tests {
 
         // 1. GetToc with NoDisc reports SCECdErNODISC (0x12), N_STATUS = 0x41, and stages 0 bytes.
         let _ = ctrl.write_reg(0x04, 0x09).unwrap();
-        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(
+            ctrl.complete_pending_ncmd(),
+            NcmdStepOutcome::Completed { has_error: true }
+        );
         assert_eq!(ctrl.last_error(), 0x12);
         assert_eq!(ctrl.read_reg(0x05).unwrap(), 0x41);
         assert_eq!(ctrl.read_reg(0x08).unwrap(), cdvd_istat::NCMD_COMPLETE);
@@ -1881,7 +2017,7 @@ mod tests {
             IsoImage::from_reader(Cursor::new(raw)).expect("iso"),
         ));
         let _ = ctrl.write_reg(0x04, 0x09).unwrap();
-        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.complete_pending_ncmd(), NcmdStepOutcome::DataStaged);
         assert_eq!(ctrl.last_error(), 0);
         assert_eq!(ctrl.staged_remaining(), DVD_FRAMED_SECTOR_SIZE);
         ctrl.write_reg(0x06, 128).unwrap(); // HOWTO write before next pre-arm clears stale bytes
@@ -1892,18 +2028,24 @@ mod tests {
             ctrl.write_reg(0x05, b).unwrap();
         }
         let _ = ctrl.write_reg(0x04, 0x06).unwrap();
-        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.complete_pending_ncmd(), NcmdStepOutcome::DataStaged);
         assert_eq!(ctrl.staged_remaining(), 2 * USER_SECTOR_SIZE);
         assert_eq!(ctrl.read_dma_word(), Some(0xCAFE_BABE));
         for _ in 1..(USER_SECTOR_SIZE / 4) {
             assert!(ctrl.read_dma_word().is_some());
         }
         assert_eq!(ctrl.staged_remaining(), USER_SECTOR_SIZE);
+        assert!(
+            !ctrl.finish_data_ncmd_if_drained(),
+            "must NOT complete N-cmd while sector 1 remains"
+        );
         assert_eq!(ctrl.read_dma_word(), Some(0x1357_2468));
         for _ in 1..(USER_SECTOR_SIZE / 4) {
             assert!(ctrl.read_dma_word().is_some());
         }
         assert_eq!(ctrl.staged_remaining(), 0);
+        assert!(ctrl.finish_data_ncmd_if_drained());
+        assert_eq!(ctrl.read_reg(0x08).unwrap(), 0x03);
         assert_eq!(ctrl.read_dma_word(), None);
     }
 
@@ -1940,7 +2082,7 @@ mod tests {
             ctrl.write_reg(0x05, b).unwrap();
         }
         let _ = ctrl.write_reg(0x04, 0x06).unwrap();
-        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.complete_pending_ncmd(), NcmdStepOutcome::DataStaged);
         assert_eq!(ctrl.last_error(), 0);
         assert_eq!(
             ctrl.staged_remaining(),
@@ -1958,8 +2100,12 @@ mod tests {
             for _ in 1..words_per_cd_sector {
                 assert!(ctrl.read_dma_word().is_some());
             }
+            if s + 1 < SECTORS {
+                assert!(!ctrl.finish_data_ncmd_if_drained());
+            }
         }
         assert_eq!(ctrl.staged_remaining(), 0);
+        assert!(ctrl.finish_data_ncmd_if_drained());
         assert_eq!(ctrl.read_dma_word(), None);
 
         // 2. ReadDvd 300 sectors (> 256) streams framed 2064-byte sectors without truncation.
@@ -1976,7 +2122,7 @@ mod tests {
             ctrl.write_reg(0x05, b).unwrap();
         }
         let _ = ctrl.write_reg(0x04, 0x08).unwrap();
-        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.complete_pending_ncmd(), NcmdStepOutcome::DataStaged);
         assert_eq!(ctrl.last_error(), 0);
         assert_eq!(
             ctrl.staged_remaining(),
@@ -2005,8 +2151,12 @@ mod tests {
             for _ in 4..words_per_dvd_sector {
                 assert!(ctrl.read_dma_word().is_some());
             }
+            if s + 1 < SECTORS {
+                assert!(!ctrl.finish_data_ncmd_if_drained());
+            }
         }
         assert_eq!(ctrl.staged_remaining(), 0);
+        assert!(ctrl.finish_data_ncmd_if_drained());
         assert_eq!(ctrl.read_dma_word(), None);
 
         // 3. Aborting an active stream via BREAK, HOWTO (idle), start_ncmd, and eject_disc clears active_read_stream.
@@ -2024,7 +2174,7 @@ mod tests {
                 c.write_reg(0x05, b).unwrap();
             }
             let _ = c.write_reg(0x04, 0x08).unwrap();
-            assert!(c.complete_pending_ncmd());
+            assert_eq!(c.complete_pending_ncmd(), NcmdStepOutcome::DataStaged);
             assert!(c.read_dma_word().is_some());
             assert!(c.staged_remaining() > 0);
         };
@@ -2033,25 +2183,32 @@ mod tests {
         start_300_dvd(&mut ctrl);
         let _ = ctrl.write_reg(0x07, 1).unwrap();
         assert_eq!(ctrl.staged_remaining(), 0);
+        assert!(!ctrl.is_awaiting_dma_completion());
         assert_eq!(ctrl.read_dma_word(), None);
 
         // 3b. Idle HOWTO (0x06)
         start_300_dvd(&mut ctrl);
         let _ = ctrl.write_reg(0x06, 0x80).unwrap();
         assert_eq!(ctrl.staged_remaining(), 0);
+        assert!(!ctrl.is_awaiting_dma_completion());
         assert_eq!(ctrl.read_dma_word(), None);
 
         // 3c. New N-command (NOP 0x00)
         start_300_dvd(&mut ctrl);
         let _ = ctrl.write_reg(0x04, 0x00).unwrap();
         assert_eq!(ctrl.staged_remaining(), 0);
+        assert!(!ctrl.is_awaiting_dma_completion());
         assert_eq!(ctrl.read_dma_word(), None);
-        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(
+            ctrl.complete_pending_ncmd(),
+            NcmdStepOutcome::Completed { has_error: false }
+        );
 
         // 3d. eject_disc()
         start_300_dvd(&mut ctrl);
         ctrl.eject_disc();
         assert_eq!(ctrl.staged_remaining(), 0);
+        assert!(!ctrl.is_awaiting_dma_completion());
         assert_eq!(ctrl.read_dma_word(), None);
     }
 
@@ -2130,7 +2287,10 @@ mod tests {
         let _ = send_scmd(&mut ctrl, 0x05, &[]);
         ctrl.set_trace_cycle(200);
         let _ = ctrl.write_reg(0x04, 0x00).unwrap();
-        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(
+            ctrl.complete_pending_ncmd(),
+            NcmdStepOutcome::Completed { has_error: false }
+        );
         ctrl.record_dma3_event(
             250,
             CdvdDma3TraceKind::Arm,
@@ -2214,7 +2374,7 @@ mod tests {
         ctrl.write_reg(0x05, 0).unwrap();
         ctrl.write_reg(0x05, 0).unwrap();
         let _ = ctrl.write_reg(0x04, 0x06).unwrap();
-        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.complete_pending_ncmd(), NcmdStepOutcome::DataStaged);
         assert_eq!(ctrl.current_lsn(), 262);
         assert!(
             !ctrl.watched_lsn_hit(),
@@ -2232,7 +2392,7 @@ mod tests {
         ctrl.write_reg(0x05, 0).unwrap();
         ctrl.write_reg(0x05, 0).unwrap();
         let _ = ctrl.write_reg(0x04, 0x06).unwrap();
-        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(ctrl.complete_pending_ncmd(), NcmdStepOutcome::DataStaged);
         assert!(ctrl.watched_lsn_hit());
     }
 
@@ -2245,7 +2405,10 @@ mod tests {
                 ctrl.write_reg(0x05, b).unwrap();
             }
             let _ = ctrl.write_reg(0x04, 0x0C).unwrap(); // N-cmd ReadKey
-            assert!(ctrl.complete_pending_ncmd());
+            assert_eq!(
+                ctrl.complete_pending_ncmd(),
+                NcmdStepOutcome::Completed { has_error: false }
+            );
             assert_eq!(ctrl.read_reg(0x38).unwrap(), 0x05);
             let k0 = ctrl.read_reg(0x20).unwrap();
             let k1 = ctrl.read_reg(0x21).unwrap();
@@ -2373,7 +2536,7 @@ mod tests {
             ctrl.write_reg(0x05, 0).unwrap();
             ctrl.write_reg(0x05, 0).unwrap(); // 2048 B user sector
             let _ = ctrl.write_reg(0x04, 0x06).unwrap();
-            assert!(ctrl.complete_pending_ncmd());
+            assert_eq!(ctrl.complete_pending_ncmd(), NcmdStepOutcome::DataStaged);
             ctrl.staged_sector_bytes().to_vec()
         };
 
@@ -2388,7 +2551,10 @@ mod tests {
             ctrl.write_reg(0x05, b).unwrap();
         }
         let _ = ctrl.write_reg(0x04, 0x0C).unwrap();
-        assert!(ctrl.complete_pending_ncmd());
+        assert_eq!(
+            ctrl.complete_pending_ncmd(),
+            NcmdStepOutcome::Completed { has_error: false }
+        );
         assert_eq!(ctrl.read_reg(0x24).unwrap(), key4);
 
         // 1. DEC = 0x00 -> exact raw passthrough.

@@ -183,7 +183,10 @@ mod tests {
         let mut dvd_ctrl = CdvdController::new();
         dvd_ctrl.attach_disc(Box::new(iso_img));
         let _ = dvd_ctrl.write_reg(0x04, 0x09).expect("DVD GetToc");
-        assert!(dvd_ctrl.complete_pending_ncmd());
+        assert_eq!(
+            dvd_ctrl.complete_pending_ncmd(),
+            ps2_cdvd::NcmdStepOutcome::DataStaged
+        );
         assert_eq!(dvd_ctrl.last_error(), 0);
         assert_eq!(dvd_ctrl.staged_remaining(), 2064);
         assert_eq!(dvd_ctrl.staged_sector_bytes()[12], 0x01); // DVD-ROM v1
@@ -198,7 +201,10 @@ mod tests {
             dvd_ctrl.write_reg(0x05, b).unwrap();
         }
         let _ = dvd_ctrl.write_reg(0x04, 0x08).expect("ReadDvd");
-        assert!(dvd_ctrl.complete_pending_ncmd());
+        assert_eq!(
+            dvd_ctrl.complete_pending_ncmd(),
+            ps2_cdvd::NcmdStepOutcome::DataStaged
+        );
         assert_eq!(dvd_ctrl.last_error(), 0);
         assert_eq!(dvd_ctrl.staged_remaining(), (sectors as usize) * 2064);
         let mut dvd_elf_out = Vec::with_capacity((sectors as usize) * 2048);
@@ -238,7 +244,10 @@ mod tests {
         let mut cd_ctrl = CdvdController::new();
         cd_ctrl.attach_disc(cd_img);
         let _ = cd_ctrl.write_reg(0x04, 0x09).expect("CD GetToc");
-        assert!(cd_ctrl.complete_pending_ncmd());
+        assert_eq!(
+            cd_ctrl.complete_pending_ncmd(),
+            ps2_cdvd::NcmdStepOutcome::DataStaged
+        );
         assert_eq!(cd_ctrl.last_error(), 0);
         assert_eq!(cd_ctrl.staged_remaining(), 1024);
         let toc = cd_ctrl.staged_sector_bytes();
@@ -259,7 +268,10 @@ mod tests {
             cd_ctrl.write_reg(0x05, b).unwrap();
         }
         let _ = cd_ctrl.write_reg(0x04, 0x06).expect("ReadCd 2340");
-        assert!(cd_ctrl.complete_pending_ncmd());
+        assert_eq!(
+            cd_ctrl.complete_pending_ncmd(),
+            ps2_cdvd::NcmdStepOutcome::DataStaged
+        );
         assert_eq!(cd_ctrl.last_error(), 0);
         assert_eq!(cd_ctrl.staged_remaining(), (sectors as usize) * 2340);
         let mut cd_elf_out = Vec::with_capacity((sectors as usize) * 2048);
