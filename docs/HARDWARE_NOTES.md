@@ -1330,5 +1330,38 @@ All three retail *Persona 4* regions in gitignored `local/games/` now clear `OSD
 
 - Verified with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`, `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`, `VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true`, `VK_KHRONOS_VALIDATION_REPORT_FLAGS=error,warn` across both pre-4d baseline (`85/85` `ps2-gs` tests + `bench_synth.gs.zst` + `osdsys_39001.gs.zst`) and post-4d final (`94/94` `ps2-gs` tests incl. all 9 new depth tests + `bench_synth.gs.zst` + `osdsys_39001.gs.zst`): **`0` validation errors, `0` warnings, `0` synchronization hazards** (`0`-byte validation log).
 
+---
+
+## 39. Phase 5 Step 5.0 Pre-Implementation Diagnostic & `ps2-spu2` Audit
+
+### 39.1 Read-Only *Persona 4* (`SLUS-21782`, `SCPH-39001`) Init-Wait Diagnostic
+
+Bounded read-only diagnostic runs using existing `phase4-done` CLI flags (`--jit --mtvu --mtgs --vulkan --trace-cdvd`, traces written strictly to gitignored `local/`):
+
+1. **Unmodified LLE (`--max-cycles 6000000000`):** Reached `6,000,000,000` EE / `750,000,000` IOP cycles (`EE PC = 0x0046_8BD4`, `IOP PC = 0x0000_BEA0`, `PCRTC 640×223, non_black_px = 0, gs_writes = 2,580,464`, `CDVD 4,096` events with `dropped = 2,769`, `SIF mscom = 0x0000_0000, smcom = 0x0001_E740, msflg = 0x0001_0000, smflg = 0x0007_0000, ctrl = 0xF000_0062, sif0 = 0w, sif1 = 0w`).
+2. **`--fast-boot` (`--max-cycles 3000000000`):** Reached `3,000,000,000` EE / `375,000,000` IOP cycles (`EE PC = 0x0046_8A64`, `IOP PC = 0x0000_BEA0`, `PCRTC 640×223, non_black_px = 0, gs_writes = 116`, identical `SIF` register state, **`CDVD 3,629` events with `dropped = 0`**).
+3. **Observed CDVD / IOP DMA Ch 3 Sequence at Last Activity (`EE cycles 221,125,888..221,195,264` — `0` CDVD events for the remaining `2.78B` EE cycles):**
+   - Only read in the boot with `cnt > 8` (`cnt = 17` sectors = `35,088 B` DVD raw `2,064 B`/sector, split by guest into `16 + 1` sector DMA3 chunks):
+     1. `[221,125,888]` `DMA3_ARM` `madr = 0x0003_46B8`, `bcr = 0x02B0_000C` (`16` sectors = `33,024 B`), `chcr = 0x4100_0200`.
+     2. `[221,127,936]` `NCMD 0x08 (ReadDvd)` `lsn = 1202131`, `cnt = 17`.
+     3. `[221,144,320]` `NCMD_DONE 0x08` `err = 0x00`, `istat = 0x03`, `stat = 0x0A`, `staged = 35,088 B`.
+     4. `[221,144,320]` `DMA3_XFER` `words = 8,256 (33,024 B)`, `rem = 2,064 B`, `irq3 = true`.
+     5. `[221,152,256]` `REG_W 0x08 (I_STAT_W1C) = 0x01`, `0x02` (`CDVD` `IRQ2` handler runs).
+     6. `[221,195,264]` `DMA3_ARM` `madr = 0x0003_46B8`, `bcr = 0x002B_000C` (`1` sector = `2,064 B`), `rem = 2,064 B`.
+     7. `[221,195,264]` `DMA3_XFER` `words = 516 (2,064 B)`, `rem = 0 B`, **`irq3 = false`**.
+4. **Clean-Room Hypothesis (`FETCHED`, `ps2sdk` `AFL-2.0` commit `b04e8973c8a9839d0653d87a8d30cc67fd3c3f05` & `local/ps2tek/index.html` `#cdvd` L3337–3340):**
+   - `ps2-cdvd` (`controller.rs`) and `ps2-core` (`bus/mod.rs`) currently raise `NCMD_COMPLETE | DATA_READY` (`i_stat |= 0x03`, `IopIrqFlags::CDVD` `IRQ2`) and transition `drive_status = PAUSE` / `n_status = READY` as soon as `CdvdNcmdComplete` fires, even while `staged_remaining() > 0` (`rem = 2,064 B`).
+   - Per `ps2sdk` `iop/cdvd/cdvdfsv/src/cdvdfsv.c` (L482–486, L646–856) and `iop/cdvd/cdvdman/src/cdvdman.c` (L3920, L4328–4350, L5566–5614), chunk 0's `DMA3` `IRQ3` invokes `intrh_dma_3 -> cdvdfsv_cb_read`, which sets `g_cdvdman_intr_evfid |= 0x20` and returns `0` so `CDVDFSV` can transfer chunk 0 over `SIF0` before re-arming `DMA3`. Premature `IRQ2` observes `evfid & 0x20 != 0`, assumes the entire N-command completed, and calls `cdvdman_intr_cb -> DisableIntr(IOP_IRQ_DMA_CDVD)` (clearing `DICR.19 = 0`). When `CDVDFSV` re-arms `DMA3` for chunk 1 (`1` sector), `irq3` is `false` and `CDVDFSV` stalls indefinitely waiting on completion.
+   - Per `local/ps2tek/index.html` (`#cdvd`, L3337–3340): *"When all sectors have been read, a CDVD IRQ is raised."*
+   - **Status:** Treated strictly as a working hypothesis until Step `5.0` validates `IRQ2`/`IRQ3` ordering + `DATA_READY` wait semantics and confirms Sony's `IOPRP300.IMG` modules advance past `lsn = 1202131 cnt = 17`.
+
+### 39.2 Read-Only `crates/ps2-spu2` Audit (Pre-5c Baseline)
+
+- **Existing Implementation (`#![forbid(unsafe_code)]`, strictly zero dependencies, `8/8` passing tests):** Dual-core 48-voice SPU2 (`0x1F90_0000..=0x1F90_07FF`, 2 MiB Work RAM), 4-bit ADPCM decoder (`5` filters + loop flags), 512-entry 4-tap Gaussian interpolator (`psx-spx`), ADSR envelopes, 24 kHz reverb DSP (`ESA..=EEA` + `IRQA`), manual `STD` FIFO, `IOP DMA Ch 4/7` Voice + `ADMA` `MEMIN` streaming, `Spu2Batch` (`6,144` EE cyc/sample), `IopIrqFlags::SPU2` (`IRQ9`), and internal `4,096`-frame stereo ring.
+- **Identified Phase 5c Gaps (and Potential Step 5.0 Pull-Forward Trigger):**
+  1. **`ADMA` half-buffer pacing bug (`crates/ps2-core/src/bus/mod.rs` L3013–3040):** `try_run_spu2_dma` immediately consumes up to `2` `1,024`-byte `MEMIN` blocks upon `CHCR.24` arm; on a 2-block streaming transfer, `words_left` hits `0` at `t = 0` and raises DMA Ch 4/7 IRQ immediately instead of pacing IRQ delivery to `256` stereo samples (`5.33 ms`). **Pull-forward rule:** Leave in Step `5c` unless Step `5.0` `--dump-hw-state` shows *Persona 4* blocks on `SPU2` `ADMA` next.
+  2. **Mixing & Host Output (`5c`):** Core 0/1 master volume sweeps (`MVOL`), external/CDDA mix inputs, lock-free `ps2-common::spsc` audio output ring wired in `ps2-core` (keeping `crates/ps2-spu2` strictly zero-dependency), and DRC resampling (`48 kHz`).
+
+
 
 

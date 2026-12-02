@@ -222,4 +222,66 @@
   - **Core Fixes (`crates/ps2-core/src/{mtgs,mtvu,bus/mod}.rs`)**: Fixed real full-ring lost-wakeup deadlock in `MTGS` & `MTVU` workers (`popped_since_wake` every `64` pops + empty drain, regression-tested), wired `0x1D00_0000..=0x1D00_006F` EE SSBUS `SIF` mirror hit by `EELOAD`, and wired chronological `CdvdTraceLog` + IOP DMA Ch 3 tracing (`0` `unsafe`).
   - **Synthetic Disc Generator & `--boot-disc` CLI (`crates/ps2-autotest/src/{disc_synth,main}.rs`)**: Added `--boot-disc` / `--disc`, `--emit-synthetic-iso` (`04_sprite_flat.gsp` -> `TEST.ELF` `704` B, `e_entry = 0x0010_0000`, `CRC32 = 0xBF6CFD34`), `--trace-cdvd`, `--stop-on-guest-boot` (requiring boot ELF sector read before matching `e_entry`), `--stop-after-guest-vblanks`, plus unit tests covering bit-exact `TEST.ELF` SW GS render and both cooked `.iso` (`Ps2Dvd`) and synthetic Mode 2 / `2352` B `BIN+CUE` (`Ps2Cd`).
   - **4-BIOS LLE Result & One-Shot Serial Discriminator (`H-CDVD-08`)**: All 4 retail BIOSes (`scph10000.bin`, `SCPH-39001`, `SCPH-70004`, `SCPH-70012`) clear First-Time Setup, pass `ReadKey`, and read `LSN 16` (`PVD`), `257` (`PATH_L`), `259` (`ROOT`), and `SYSTEM.CNF;1` cleanly over IOP DMA Ch 3 (`512` words = `2048` B, `0` errors). With `TEST.ELF`, `OSDSYS` prints ` !!! !!! !!! !!!` and lands on the Browser `"PlayStation 2 DISC"` icon; with retail-formatted `SLUS_000.01;1` (`SCPH-39001`) and `SLPS_000.01;1` (`scph10000`), `OSDSYS` accepts `SYSTEM.CNF` and launches `rom0:PS2LOGO` (`scph10000` enables `DEC=0x53`, reads `LSN 0..11`, and exercises `GIF` `D2` Chain `TTE=1` `chcr=0x0145`, implemented in Step 4b.3 under `H-DMAC-GIF-TTE-01`). **Blueprint §10 Commercial-Game Gate is BLOCKED** until a user-owned retail disc image is tested from `local/`; clean-room synthetic ISO boot is verified via opt-in `--fast-boot` (`bcc98b3`) across 4/4 BIOSes at `0` diff pixels.
-- **Next (`Phase 5 — Desktop UI, Swapchain, Upscaling, Sustained Tier A EE/GPU Verification, & Commercial Compatibility`)**: Address the **Open Phase 5 / Early Follow-Up Items** `(a)`–`(f)` above (prioritizing sustained Tier A EE throughput and end-to-end `frame_total` P50/P99), build the desktop UI / live Vulkan swapchain (measuring Optimus present latency), add `1x–4x` resolution upscaling + live audio/input devices, and unblock post-`IOPRP` retail commercial-game rendering (*Persona 4* `0x0046_8D38` init wait).
+- **Next (`Phase 5 — Core Playable Desktop, Commercial Bring-Up & Tier A Perf` -> `tag: phase5-core-done`)**: See **Phase 5 Plan & Roadmap Amendment** below.
+
+---
+
+## Phase 5 Status: IN PROGRESS (`Step 5.0 Approved` — Roadmap Amended: `Phase 5 = 5.0–5e` -> `phase5-core-done`, `Phase 5.5 = Polish`)
+
+### Roadmap Amendment & Exact Blueprint §10 Phase 5 Gate
+
+- **Exact Blueprint §10 Phase 5 Gate (`docs/PS2_BLUEPRINT.md` §10, L606):**
+  > `Save/Load State completes in < 25 ms; UI cold launch in < 500 ms; zero frame drops below 58 FPS during 30-minute heavy-game soak tests.`
+- **Scope Split (Approved):**
+  - **Phase 5 (`Steps 5.0–5e`, exit tag `phase5-core-done`):** Headless commercial-game bring-up & real-frame Step 4d validation (`5.0`), Tier A measurement & BIOS-free sustained EE kernel benchmark (`5a`), live desktop window & Vulkan swapchain presentation (`5b`), real-time SPU2 audio & DualShock 2 / Memory Card input (`5c`), profile-driven EE JIT throughput optimization (`5d`), and `1x–4x` internal resolution upscaling (`5e`).
+  - **Phase 5.5 (`Step 5f` sub-tracks & polish):** Deferred Blueprint §10 Phase 5 UX/feature deliverables (save states, `.pnach` cheat/widescreen loader, deinterlacing & post-processing, async pipeline compilation / ubershaders, desktop settings/library UI, HD texture replacement, debugger, and RetroAchievements).
+  - **Step Gating:** Step `5.0` is approved first; each later step (`5a`–`5e`) requires its own plan approval informed by Step `5.0`'s real-frame results.
+
+### Blueprint §10 Phase 5 Deliverable Mapping
+
+| Blueprint §10 Phase 5 Deliverable | Target Step / Phase | Status / Deferral Rationale |
+|:---|:---|:---|
+| Commercial game rendering & real-frame HW GS validation (Phase 4 Deviation) | **Step 5.0** | Must precede live UI/perf tuning so real commercial frames guide `5a`–`5e`. |
+| Tier A GPU `frame_total` P50/P99, warm cache, blend-sweep `0x41`, BIOS-free EE kernel bench | **Step 5a** | Closes Phase 4 follow-ups `(a)`–`(e)` before optimizing JIT or adding swapchain. |
+| Live desktop window & Vulkan swapchain presentation (`ps2-ui-desktop` + `ps2-gs/src/vulkan/`) | **Step 5b** | Core interactive presentation + Optimus present latency measurement (`(f)`). |
+| Real-time 48 kHz SPU2 audio (DRC + lock-free SPSC) & DualShock 2 / Memory Card persistence | **Step 5c** | Required for interactive playability and real-time A/V pacing. |
+| Profile-driven EE JIT throughput optimization (Tier A `0.53x` risk) | **Step 5d** | Driven by Step 5a sustained EE kernel benchmark + Step 5.0 *Persona 4* profiles. |
+| `1x–4x` internal resolution upscaling (Phase 4 Deviation) | **Step 5e** | Paired with live Vulkan swapchain while preserving bit-identical `1x` parity. |
+| **LZ4 Save States (`< 25 ms` gate)** | **Phase 5.5 (`5f.1`)** | Deferred past `phase5-core-done`; `< 25 ms` defined as user-visible pause (fast snapshot copy + async LZ4 compression). |
+| **`.pnach` cheat / widescreen patch loader** | **Phase 5.5 (`5f.2`)** | Deferred to polish phase after stable gameplay and `GameDb` runtime config. |
+| **Deinterlacing & post-processing shaders** | **Phase 5.5 (`5f.3`)** | Deferred to polish phase after `1x–4x` upscaling and live swapchain settle. |
+| **Ubershaders + async pipeline compilation** | **Phase 5.5 (`5f.4`)** | Deferred to polish phase; existing header-validated disk `VkPipelineCache` covers warm runs during `5.0`–`5e`. |
+| **Global/Per-Game Settings UI & Game Library Grid + Cover Art scraper** | **Phase 5.5 (`5f.5`)** | Deferred to polish phase; `egui` decision deferred to `5f`; `5b`–`5e` use lightweight CLI/config-driven desktop launcher (`< 500 ms` cold launch). |
+| **HD Texture Replacement (`XXH3-64`)** | **Phase 5.5 (Deferred)** | Post-core feature requiring stable texture-cache hashing across commercial titles. |
+| **Interactive `egui` Debugger** | **Phase 5.5 (Deferred)** | Post-core developer tooling; CLI `--dump-hw-state` / `--trace-cdvd` / `--diff-jit` cover `5.0`–`5e`. |
+| **RetroAchievements** | **Phase 5.5 (Deferred)** | Networked third-party integration; out of scope for offline core playability milestone. |
+
+### Carried-Forward Phase 4 Known Gate Deviations & Concrete Owners
+
+| # | Phase 4 Known Gate Deviation | Concrete Phase 5 Acceptance / Target | Owner Step |
+|:---|:---|:---|:---|
+| **1** | Commercial game (*Persona 4*) blocked past `IOPRP` & 10-heaviest-games `3x` 60 FPS gate not yet met | **Concrete Phase 5 Gate:** *Persona 4* (all 3 regions: `SLUS-21782`, `SLES-55474`, `SLPM-66978`) renders in-game at `>= 1.0x` on Ryzen 9 8945HX, with the Tier A number recorded. Multi-title 10-heaviest-games `3x` 60 FPS soak remains tracked into Phase 5.5 as additional user-owned titles are tested. | **Step 5.0** (headless real frames) -> **Steps 5b/5c/5d** (live playable `>= 1.0x`) |
+| **2** | `1x–4x` internal resolution upscaling deferred | Vulkan `1x–4x` scaling across `ColorTarget`, `DepthTarget`, `rt_copy`, channel shuffles, and `edram` readbacks with bit-identical `1x` output. | **Step 5e** |
+| **3** | *Persona 4* paused at `0x0046_8D38` / `0x0000_C26C` init wait before guest frames | Unblock cleanly headless past `lsn=1202131 cnt=17` `ReadDvd`, capture bounded (`<= 60` frame) `.gs.zst` in gitignored `local/`, and verify Vulkan vs SW GS + Step 4d counters on real frames. | **Step 5.0** |
+| **4** | Tier A real-time EE throughput unverified (`154.91 EE Mcycles/s` = `0.53x` on `ps2autotests`; top Phase 5 perf risk) | Add BIOS-free sustained EE kernel benchmark (`5a`) and apply profile-driven EE JIT optimizations (`5d`) with Tier A before/after + `--diff-jit` exact parity. | **Step 5a** -> **Step 5d** |
+| **5** | Tier A steady-state GPU headroom unverified (`wall/120`, cold cache, missing `0x41`/`As` blend weights, no AMD coverage, Optimus present latency) | Add end-to-end `frame_total` P50/P99 excluding warmup/setup, verify warm `VkPipelineCache` hits, add `0x41`/`As` blend-sweep coverage, log CPU/AC/power/thermal metadata (`5a`), and measure Optimus present latency (`5b`). | **Step 5a** (`a`–`e`) & **Step 5b** (`f`) |
+
+### Architecture, Crate Boundary & License Invariants
+
+- **Core / Frontend Isolation:** `ps2-core` and core `ps2-gs` remain strictly platform-independent (zero windowing, audio device, or gamepad crates). Desktop window/audio/input integration lives strictly in `ps2-ui-desktop`.
+- **Zero-Dependency `ps2-spu2`:** Keep `crates/ps2-spu2` strictly zero-dependency (`#![forbid(unsafe_code)]`; do **not** add `ps2-common -> ps2-spu2`). Wire the lock-free `ps2-common::spsc` audio output ring in `ps2-core` during Step `5c`.
+- **Vulkan Swapchain `unsafe` Boundary:** All `unsafe` swapchain/surface code lives strictly inside `crates/ps2-gs/src/vulkan/` with a `// SAFETY:` comment on every block; `ps2-gs` may depend on `ash-window` and `raw-window-handle` only (opt-in behind `vulkan`), and `ps2-ui-desktop` passes raw window handles only.
+- **No New Crates in `5.0` or `5a`:** Zero external crate additions in Steps `5.0` and `5a`.
+- **License Enforcement Policy:** Add `deny.toml` allow-listing `MIT`, `Apache-2.0`, `BSD-*`, `Zlib`, `ISC`, `Unicode-3.0`, and `Apache-2.0 WITH LLVM-exception` plus a `cargo-deny` CI job; recompute licenses from `Cargo.lock` whenever a crate is added (MSRV `<= 1.89`, `0` GPL/AGPL crates).
+
+### Ordered Step Plan & Recorded Amendments for Later Steps (Pending Individual Approval)
+
+- **Step 5.0 (Active — Headless *Persona 4* Unblock & Real-Frame Step 4d Validation):**
+  - Verify final-chunk `IRQ2` (`CDVD`) vs `IRQ3` (`DMAC`) ordering and confirm no BIOS/retail path waits on `DATA_READY` before arming `DMA3`.
+  - Fix multi-chunk `ReadCd`/`ReadDvd`/`GetToc` completion in `ps2-cdvd` + `ps2-core`, add `CdvdTraceLog` ring-tail mode and opt-in `--dump-hw-state`, add a `Bus`-level regression test for `cnt=17` (`16+1`) + `DICR.19` disable semantics, diff before/after CDVD traces across synthetic ISO (LLE & `--fast-boot`) and all 4 BIOSes, verify the `>256`-sector streaming test and `4,210`-sector ELF read are unchanged, and test all 3 *Persona 4* regions under strict stop-on-blocker discipline (2-attempt cap per blocker; pull SPU2 `ADMA` half-buffer pacing forward from `5c` ONLY if `--dump-hw-state` shows `SPU2` `ADMA`). Capture bounded (`<= 60` frames) real-game `.gs.zst` strictly in gitignored `local/` once guest frames render, diff Vulkan vs SW GS, and report Step 4d counters.
+- **Step 5a (Measurement & Tier A EE Perf Foundation):** Phase 4 follow-ups `(a)`–`(e)` (`frame_total` P50/P99 excluding warmup/setup, warm `VkPipelineCache` verification, `0x41`/`As` blend-sweep weights, Tier A environment metadata, BIOS-free sustained EE kernel benchmark).
+- **Step 5b (Live Window & Vulkan Swapchain — Recorded Amendments):** `winit` runs on the main thread; the `MTGS` worker thread owns the Vulkan context, swapchain, and present; resize/shutdown flow via the command queue; strict teardown order `swapchain -> surface -> window` occurs strictly after joining the `MTGS` worker thread. Measure Optimus dGPU-to-iGPU present latency. Sign off on `ash-window 0.13.0`, `raw-window-handle 0.6.2`, and `winit 0.30.13` at the start of `5b`.
+- **Step 5c (Real-Time SPU2 Audio & DualShock 2 / Memory Card Input — Recorded Amendments):** Complete missing SPU2 mixer/`ADMA`/IRQ pieces while keeping `ps2-spu2` zero-dependency and feeding the audio callback via a lock-free `ps2-common::spsc` ring wired in `ps2-core`. Fix the DRC fill target (`1,792` frames is `~22%` of `8,192`, not `50%` — size the ring/target consistently, e.g., `4,096`-frame ring with `1,792–2,048` target or explicit `~22%` / `~37 ms` target); use drop-newest or consumer-side skip on overrun (never "drop oldest"); define sub-real-time audio behavior up front for Tier A (`0.7–0.9x`); write `.ps2` memory cards atomically (temp file + rename). Decide `cpal` vs `tinyaudio` and `gilrs` at the start of `5c`.
+- **Step 5d (Profile-Driven EE JIT Throughput Optimization — Recorded Amendments):** Driven by Step `5a`'s sustained kernel benchmark and Step `5.0`'s *Persona 4* profile. Prioritize items 1 (`fastmem` specialization), 3 (`cycle_countdown`/regalloc/constant folding), and 4 (inline `Exact` COP1 fast path) first; add item 5 (`COP2` macro lowering) only if `COP2` macro code appears in the profile, and write-protect SMC only if profiling justifies it. Land one commit per optimization with Tier A before/after measurements and `--diff-jit` exact parity.
+- **Step 5e (`1x–4x` Internal Resolution Upscaling):** Scale `ColorTarget`, `DepthTarget`, `rt_copy`, channel shuffles, and `edram` readbacks while keeping `1x` bit-identical.
+- **Phase 5.5 (`5f` Polish Sub-Tracks — Recorded Amendments):** Split into save states (`< 25 ms` user-visible pause via fast snapshot copy + async LZ4 compression), `.pnach`, deinterlacing, async pipeline/ubershader, and UI (`egui` decision deferred to `5f`).
