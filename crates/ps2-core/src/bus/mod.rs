@@ -35,8 +35,9 @@ use crate::gif::GifUnit;
 use crate::mmu::{Tlb, TlbEntry, TranslatedAddr, Vtlb, VtlbTarget};
 use crate::mtgs::{MtgsStats, MtgsSyncReason};
 use crate::mtvu::{
-    MtvuDmaSink, MtvuHandle, MtvuInitState, MtvuQuerySink, MtvuStats, MtvuSyncReason, GIF_FLAG_IMT,
-    GIF_FLAG_PATH3_ACTIVE, GIF_FLAG_PATH3_BUSY, GIF_FLAG_PATH3_IMAGE, GIF_FLAG_PAUSED,
+    MtvuDmaSink, MtvuHandle, MtvuInitState, MtvuNoProgressError, MtvuQuerySink, MtvuStats,
+    MtvuSyncReason, MtvuWaitPhase, GIF_FLAG_IMT, GIF_FLAG_PATH3_ACTIVE, GIF_FLAG_PATH3_BUSY,
+    GIF_FLAG_PATH3_IMAGE, GIF_FLAG_PAUSED,
 };
 use crate::scheduler::{
     HardwareEventKind, Scheduler, IOP_TIMESLICE_EE_CYCLES, SPU2_BATCH_EE_CYCLES,
@@ -652,6 +653,9 @@ pub struct Bus {
     pub pending_ee_mmio_error: Option<UnimplementedEeRegister>,
     /// Diagnostic error set if the IOP reads or writes an unimplemented IOP MMIO register.
     pub pending_iop_mmio_error: Option<UnimplementedIopRegister>,
+    /// Diagnostic error set if an `MTVU` push/sync/flush loop hits its no-progress ceiling
+    /// (e.g., `GIF` paused, `GS_CSR.SIGNAL` stall, or `MSKPATH3` / `D2` stall).
+    pub pending_mtvu_error: Option<MtvuNoProgressError>,
     /// Optional opt-in `--fast-boot` config (`EELOAD` `rom0:OSDSYS` -> `BOOT2` substitution).
     /// Default is `None` (OFF), preserving 100% unmodified retail LLE `OSDSYS` boot.
     pub fast_boot: Option<FastBootConfig>,
@@ -1037,6 +1041,7 @@ impl Bus {
             stdout_buffer: Vec::new(),
             pending_ee_mmio_error: None,
             pending_iop_mmio_error: None,
+            pending_mtvu_error: None,
             fast_boot: None,
             pending_fast_boot_error: None,
         }
@@ -1271,6 +1276,29 @@ impl Bus {
         }
     }
 
+    /// Perform a hard synchronization barrier with Thread 2, returning any diagnostic no-progress
+    /// error encountered instead of spinning indefinitely.
+    pub fn try_sync_mtvu(&mut self) -> Result<(), MtvuNoProgressError> {
+        if self.mtvu.is_some() {
+            self.sync_mtvu_reason_checked(MtvuSyncReason::Explicit)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Take and clear the first recorded `MTVU` no-progress diagnostic error, if any.
+    #[inline]
+    pub fn take_mtvu_error(&mut self) -> Option<MtvuNoProgressError> {
+        self.pending_mtvu_error.take()
+    }
+
+    #[inline]
+    fn record_mtvu_error(&mut self, err: MtvuNoProgressError) {
+        if self.pending_mtvu_error.is_none() {
+            self.pending_mtvu_error = Some(err);
+        }
+    }
+
     /// Synchronize Thread 2, shut it down cleanly, join the worker thread, and return final stats.
     pub fn detach_mtvu(&mut self) -> Option<MtvuStats> {
         self.mtvu.as_ref()?;
@@ -1320,7 +1348,8 @@ impl Bus {
         height: u32,
     ) -> Result<Vec<u8>, String> {
         if self.mtvu.is_some() {
-            self.sync_mtvu_reason(MtvuSyncReason::Explicit);
+            self.sync_mtvu_reason_checked(MtvuSyncReason::Explicit)
+                .map_err(|err| err.to_string())?;
         }
         self.gs
             .readout_surface_rgba8(bp_blocks, bw, format, width, height)
@@ -1411,37 +1440,59 @@ impl Bus {
         }
     }
 
-    /// Drain ready events from `mtvu`'s `MtvuGifRing` into `gif`, optionally stepping `gif` when
+    /// Drain ready events from `mtvu`'s `MtvuGifRing` into `gif`, optionally stepping `gif` (and
+    /// active `PATH3` `DMAC D2` strictly while `gif.is_path3_active()`, stopping at `EOP`) when
     /// blocked on the Packet-Boundary Barrier or queue backpressure (preventing circular wait).
+    ///
+    /// Returns `(any_progress, pushed_to_gif)`.
+    #[allow(clippy::too_many_arguments)]
     fn pump_mtvu_gif_fields(
         mtvu: &mut MtvuHandle,
         gif: &mut GifUnit,
         gs: &mut GsPrivilegedStub,
         intc: &mut EeIntc,
-        dmac: &EeDmac,
+        dmac: &mut EeDmac,
+        ram: &[u8],
+        scratchpad: &[u8],
         step_gif_on_block: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         if mtvu.take_vif1_irq() {
             intc.raise_irq(IntcFlags::VIF1);
         }
-        let mut any_pushed = false;
+        let mut any_progress = false;
+        let mut any_pushed_to_gif = false;
         let max_iters = if step_gif_on_block { 4096usize } else { 1usize };
         for _ in 0..max_iters {
-            let (pushed, blocked) = mtvu.drain_gif_events_into(gif);
-            any_pushed |= pushed;
-            if !step_gif_on_block || !blocked {
+            let drain = mtvu.drain_gif_events_into(gif);
+            any_progress |= drain.popped_any;
+            any_pushed_to_gif |= drain.pushed_to_gif;
+            if !step_gif_on_block || !drain.blocked {
                 break;
             }
             let outcome = gif.step_with_vu1_mem(None, gs, intc);
-            mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
-            if !outcome.progressed {
-                break;
+            if outcome.progressed {
+                any_progress = true;
+                mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
+                continue;
             }
+            // Blocker #3B fix: if `GIF` stalled because non-`IMT` `PATH3` is mid-packet with an
+            // empty `path3_queue` while `DMAC D2` is still active, step `D2` strictly while
+            // `gif.is_path3_active()` so the active `PATH3` packet completes to `EOP` (routing
+            // any `D2` completion `CHCR.STR`/`D_STAT.CIS2` updates through `step_gif_channel`).
+            if gif.is_path3_active() && dmac.is_channel_active(dmac::dmac_ch::GIF) {
+                let d2_prog = dmac.step_gif_channel(gif, ram, scratchpad);
+                mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
+                if d2_prog {
+                    any_progress = true;
+                    continue;
+                }
+            }
+            break;
         }
-        if any_pushed {
+        if any_progress {
             mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
         }
-        any_pushed
+        (any_progress, any_pushed_to_gif)
     }
 
     /// Opportunistically poll `MTVU` without blocking: forward any `VIF1` IRQ, drain ready
@@ -1452,16 +1503,18 @@ impl Bus {
             return;
         }
         let pushed = if let Some(mut mtvu) = self.mtvu.take() {
-            let any = Self::pump_mtvu_gif_fields(
+            let (_prog, pushed_to_gif) = Self::pump_mtvu_gif_fields(
                 &mut mtvu,
                 &mut self.gif,
                 &mut self.gs,
                 &mut self.intc,
-                &self.dmac,
+                &mut self.dmac,
+                &self.ram,
+                &self.scratchpad,
                 false,
             );
             self.mtvu = Some(mtvu);
-            any
+            pushed_to_gif
         } else {
             false
         };
@@ -1517,26 +1570,146 @@ impl Bus {
         }
     }
 
+    /// Unconditionally execute a hard lock-free `MTVU` sync barrier, recording any diagnostic
+    /// no-progress error into `self.pending_mtvu_error`.
+    #[inline]
+    fn sync_mtvu_reason(&mut self, reason: MtvuSyncReason) {
+        let _ = self.sync_mtvu_reason_checked(reason);
+    }
+
     /// Unconditionally execute a hard lock-free `MTVU` sync barrier, apply the architectural
     /// snapshot back to `self.vif1`/`self.vu1`/`self.vu_mem[0x8000..0x10000]`, and drain ready
     /// `MtvuGifRing` bursts into `GifUnit` (flushing `PATH1`/`PATH2` into `GS` for GS-visible barriers).
-    fn sync_mtvu_reason(&mut self, reason: MtvuSyncReason) {
+    fn sync_mtvu_reason_checked(
+        &mut self,
+        reason: MtvuSyncReason,
+    ) -> Result<(), MtvuNoProgressError> {
         let Some(mut mtvu) = self.mtvu.take() else {
-            return;
+            return Ok(());
         };
         let gif = &mut self.gif;
         let gs = &mut self.gs;
         let intc = &mut self.intc;
-        let dmac = &self.dmac;
+        let dmac = &mut self.dmac;
+        let ram = &self.ram;
+        let scratchpad = &self.scratchpad;
         let vif1_dst = &mut self.vif1;
         let vu1_dst = &mut self.vu1;
         let vu_mem_dst = &mut self.vu_mem;
         let vu1_epoch_dst = &mut self.vu1_code_epoch;
 
-        mtvu.sync_and_apply(
+        let sync_res = mtvu.sync_and_apply(
+            reason,
+            |m| Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, ram, scratchpad, true).0,
+            |snap| {
+                *vif1_dst = snap.vif1.clone();
+                *vu1_dst = snap.vu1.clone();
+                vu_mem_dst[0x8000..0xC000].copy_from_slice(&snap.vu1_code_mem);
+                vu_mem_dst[0xC000..0x10000].copy_from_slice(&snap.vu1_data_mem);
+                *vu1_epoch_dst = snap.vu1_code_epoch;
+            },
+        );
+        if let Err(err) = sync_res {
+            if mtvu.take_vif1_irq() {
+                intc.raise_irq(IntcFlags::VIF1);
+            }
+            mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
+            self.mtvu = Some(mtvu);
+            self.record_mtvu_error(err);
+            self.schedule_gif_tick_if_needed();
+            self.schedule_dmac_tick_if_needed();
+            return Err(err);
+        }
+
+        let flush_to_gs = matches!(
+            reason,
+            MtvuSyncReason::GsPrivileged
+                | MtvuSyncReason::D1Readback
+                | MtvuSyncReason::VBlank
+                | MtvuSyncReason::Explicit
+        );
+        // Drain all remaining `MtvuGifRing` events (stepping GIF across Packet-Boundary Barriers
+        // and pumping active `PATH3` `D2` strictly to `EOP`), and for GS-visible barriers flush
+        // `PATH1`/`PATH2` completely into `GS` unless paused or `SIGNAL`-stalled.
+        let mut flush_iters = 0usize;
+        let mut no_progress_iters = 0u32;
+        let mut flush_err: Option<MtvuNoProgressError> = None;
+        const MAX_SYNC_GIF_FLUSH_ITERS: usize = 65_536;
+        const MAX_FLUSH_NO_PROGRESS_ITERS: u32 = 4;
+        while flush_iters < MAX_SYNC_GIF_FLUSH_ITERS {
+            let (pumped, _) =
+                Self::pump_mtvu_gif_fields(&mut mtvu, gif, gs, intc, dmac, ram, scratchpad, true);
+            let need_step = mtvu.has_gif_events() || (flush_to_gs && gif.is_path1_or_path2_busy());
+            if !need_step {
+                break;
+            }
+            let outcome = gif.step_with_vu1_mem(None, gs, intc);
+            let mut stepped = outcome.progressed;
+            if !stepped && gif.is_path3_active() && dmac.is_channel_active(dmac::dmac_ch::GIF) {
+                stepped = dmac.step_gif_channel(gif, ram, scratchpad);
+            }
+            mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
+            if pumped || stepped {
+                no_progress_iters = 0;
+            } else {
+                no_progress_iters = no_progress_iters.saturating_add(1);
+                if no_progress_iters >= MAX_FLUSH_NO_PROGRESS_ITERS {
+                    if mtvu.has_gif_events() {
+                        let err = mtvu
+                            .make_no_progress_error(MtvuWaitPhase::SyncGifFlush, no_progress_iters);
+                        mtvu.last_error = Some(err);
+                        tracing::error!(
+                            %err,
+                            "MTVU post-sync GIF flush hit no-progress limit with unread MtvuGifRing events"
+                        );
+                        flush_err = Some(err);
+                    }
+                    break;
+                }
+            }
+            flush_iters += 1;
+        }
+        if flush_err.is_none() && flush_iters >= MAX_SYNC_GIF_FLUSH_ITERS && mtvu.has_gif_events() {
+            let err = mtvu.make_no_progress_error(MtvuWaitPhase::SyncGifFlush, flush_iters as u32);
+            mtvu.last_error = Some(err);
+            tracing::error!(%err, "MTVU post-sync GIF flush exceeded iteration bound");
+            flush_err = Some(err);
+        }
+        if mtvu.take_vif1_irq() {
+            intc.raise_irq(IntcFlags::VIF1);
+        }
+        mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
+        self.mtvu = Some(mtvu);
+        if let Some(err) = flush_err {
+            self.record_mtvu_error(err);
+            self.schedule_gif_tick_if_needed();
+            self.schedule_dmac_tick_if_needed();
+            return Err(err);
+        }
+        self.schedule_gif_tick_if_needed();
+        self.schedule_dmac_tick_if_needed();
+        Ok(())
+    }
+
+    /// Synchronize `MTVU` during `GIF_CTRL.RST = 1` on a paused/`SIGNAL`-stalled `GIF`, discarding
+    /// pre-reset `MtvuGifRing` events so Thread 2 unblocks without leaking pre-reset packets to `GS`.
+    fn sync_mtvu_discard_gif(&mut self, reason: MtvuSyncReason) -> Result<(), MtvuNoProgressError> {
+        let Some(mut mtvu) = self.mtvu.take() else {
+            return Ok(());
+        };
+        let intc = &mut self.intc;
+        let vif1_dst = &mut self.vif1;
+        let vu1_dst = &mut self.vu1;
+        let vu_mem_dst = &mut self.vu_mem;
+        let vu1_epoch_dst = &mut self.vu1_code_epoch;
+
+        let res = mtvu.sync_and_apply(
             reason,
             |m| {
-                let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                if m.take_vif1_irq() {
+                    intc.raise_irq(IntcFlags::VIF1);
+                }
+                m.discard_gif_events()
             },
             |snap| {
                 *vif1_dst = snap.vif1.clone();
@@ -1546,38 +1719,16 @@ impl Bus {
                 *vu1_epoch_dst = snap.vu1_code_epoch;
             },
         );
-
-        let flush_to_gs = matches!(
-            reason,
-            MtvuSyncReason::GsPrivileged
-                | MtvuSyncReason::D1Readback
-                | MtvuSyncReason::VBlank
-                | MtvuSyncReason::Explicit
-        );
-        // Drain all remaining `MtvuGifRing` events (stepping GIF across Packet-Boundary Barriers),
-        // and for GS-visible barriers flush `PATH1`/`PATH2` completely into `GS` unless paused.
-        let mut flush_iters = 0usize;
-        const MAX_SYNC_GIF_FLUSH_ITERS: usize = 65_536;
-        while flush_iters < MAX_SYNC_GIF_FLUSH_ITERS {
-            let _ = Self::pump_mtvu_gif_fields(&mut mtvu, gif, gs, intc, dmac, true);
-            let need_step = mtvu.has_gif_events() || (flush_to_gs && gif.is_path1_or_path2_busy());
-            if !need_step {
-                break;
-            }
-            let outcome = gif.step_with_vu1_mem(None, gs, intc);
-            mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
-            if !outcome.progressed {
-                break;
-            }
-            flush_iters += 1;
-        }
+        let _ = mtvu.discard_gif_events();
         if mtvu.take_vif1_irq() {
             intc.raise_irq(IntcFlags::VIF1);
         }
-        mtvu.publish_gif_flags(Self::encode_mtvu_gif_flags(gif, dmac));
         self.mtvu = Some(mtvu);
-        self.schedule_gif_tick_if_needed();
-        self.schedule_dmac_tick_if_needed();
+        if let Err(err) = res {
+            self.record_mtvu_error(err);
+            return Err(err);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1586,11 +1737,16 @@ impl Bus {
             let gif = &mut self.gif;
             let gs = &mut self.gs;
             let intc = &mut self.intc;
-            let dmac = &self.dmac;
-            mtvu.push_vu1_mem_write(offset, len, data, |m| {
-                let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+            let dmac = &mut self.dmac;
+            let ram = &self.ram;
+            let scratchpad = &self.scratchpad;
+            let res = mtvu.push_vu1_mem_write(offset, len, data, |m| {
+                Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, ram, scratchpad, true).0
             });
             self.mtvu = Some(mtvu);
+            if let Err(err) = res {
+                self.record_mtvu_error(err);
+            }
         }
     }
 
@@ -2178,11 +2334,19 @@ impl Bus {
                             let gif = &mut self.gif;
                             let gs = &mut self.gs;
                             let intc = &mut self.intc;
-                            let dmac = &self.dmac;
-                            mtvu.push_vif1_qwc(val, |m| {
-                                let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                            let dmac = &mut self.dmac;
+                            let ram = &self.ram;
+                            let scratchpad = &self.scratchpad;
+                            let res = mtvu.push_vif1_qwc(val, |m| {
+                                Self::pump_mtvu_gif_fields(
+                                    m, gif, gs, intc, dmac, ram, scratchpad, true,
+                                )
+                                .0
                             });
                             self.mtvu = Some(mtvu);
+                            if let Err(err) = res {
+                                self.record_mtvu_error(err);
+                            }
                             self.poll_mtvu_nonblocking();
                             self.schedule_gif_tick_if_needed();
                         } else {
@@ -3337,11 +3501,19 @@ impl Bus {
                         let gif = &mut self.gif;
                         let gs = &mut self.gs;
                         let intc = &mut self.intc;
-                        let dmac = &self.dmac;
-                        mtvu.push_vu1_fbrst(val as u16, |m| {
-                            let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                        let dmac = &mut self.dmac;
+                        let ram = &self.ram;
+                        let scratchpad = &self.scratchpad;
+                        let res = mtvu.push_vu1_fbrst(val as u16, |m| {
+                            Self::pump_mtvu_gif_fields(
+                                m, gif, gs, intc, dmac, ram, scratchpad, true,
+                            )
+                            .0
                         });
                         self.mtvu = Some(mtvu);
+                        if let Err(err) = res {
+                            self.record_mtvu_error(err);
+                        }
                         self.sync_mtvu_reason(MtvuSyncReason::Vif1Control);
                     } else {
                         if (val & 0x0100) != 0 {
@@ -3364,11 +3536,16 @@ impl Bus {
                     let gif = &mut self.gif;
                     let gs = &mut self.gs;
                     let intc = &mut self.intc;
-                    let dmac = &self.dmac;
-                    mtvu.push_start_vu1_cmsar1(val as u16, |m| {
-                        let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                    let dmac = &mut self.dmac;
+                    let ram = &self.ram;
+                    let scratchpad = &self.scratchpad;
+                    let res = mtvu.push_start_vu1_cmsar1(val as u16, |m| {
+                        Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, ram, scratchpad, true).0
                     });
                     self.mtvu = Some(mtvu);
+                    if let Err(err) = res {
+                        self.record_mtvu_error(err);
+                    }
                 } else if !self.vu1.running {
                     self.start_vu1_micro(val as u16);
                 }
@@ -3771,15 +3948,41 @@ impl Bus {
                 _ => {}
             },
             0x1000_3000..=0x1000_30FF => {
-                if self.mtvu.is_some() {
-                    self.sync_mtvu_if_inflight(MtvuSyncReason::GifPath3OrReg);
-                }
-                if (paddr & 0xFF) == 0 && (val & 1) != 0 {
-                    self.vu1.xgkick_stall = false;
-                }
+                let is_ctrl = (paddr & 0xFF) == 0;
+                let is_reset = is_ctrl && (val & 1) != 0;
+                let is_unpause = is_ctrl && !is_reset && (val & (1 << 3)) == 0;
+                let was_paused = self.gif.is_paused();
                 let path3_dma_ongoing = self.dmac.is_channel_active(dmac::dmac_ch::GIF);
-                self.gif.write32(paddr, val, path3_dma_ongoing);
-                self.publish_mtvu_gif_flags();
+
+                if self.mtvu.is_some() && was_paused && is_unpause {
+                    // Blocker #3B fix: clear `GIF_CTRL.PSE` before syncing `MTVU` so a saturated
+                    // `MtvuGifRing` accumulated while `GIF` was paused drains instead of deadlocking.
+                    self.gif.write32(paddr, val, path3_dma_ongoing);
+                    self.publish_mtvu_gif_flags();
+                    self.sync_mtvu_if_inflight(MtvuSyncReason::GifPath3OrReg);
+                } else if self.mtvu.is_some()
+                    && (was_paused || self.gs.signal_stalled())
+                    && is_reset
+                {
+                    // Blocker #3B fix: `GIF_CTRL.RST = 1` on a paused or `SIGNAL`-stalled `GIF`
+                    // resets `GIF` first and discards pre-reset `MtvuGifRing` events during sync
+                    // so Thread 2 unblocks without leaking pre-reset packets to `GS`.
+                    self.gif.write32(paddr, val, path3_dma_ongoing);
+                    self.publish_mtvu_gif_flags();
+                    let _ = self.sync_mtvu_discard_gif(MtvuSyncReason::GifPath3OrReg);
+                    self.vu1.xgkick_stall = false;
+                    self.gif.reset();
+                    self.publish_mtvu_gif_flags();
+                } else {
+                    if self.mtvu.is_some() {
+                        self.sync_mtvu_if_inflight(MtvuSyncReason::GifPath3OrReg);
+                    }
+                    if is_reset {
+                        self.vu1.xgkick_stall = false;
+                    }
+                    self.gif.write32(paddr, val, path3_dma_ongoing);
+                    self.publish_mtvu_gif_flags();
+                }
                 self.step_vifs();
                 self.schedule_dmac_tick_if_needed();
                 self.schedule_gif_tick_if_needed();
@@ -3796,11 +3999,16 @@ impl Bus {
                     let gif = &mut self.gif;
                     let gs = &mut self.gs;
                     let intc = &mut self.intc;
-                    let dmac = &self.dmac;
-                    mtvu.push_vif1_reg(paddr, val, true, |m| {
-                        let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                    let dmac = &mut self.dmac;
+                    let ram = &self.ram;
+                    let scratchpad = &self.scratchpad;
+                    let res = mtvu.push_vif1_reg(paddr, val, true, |m| {
+                        Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, ram, scratchpad, true).0
                     });
                     self.mtvu = Some(mtvu);
+                    if let Err(err) = res {
+                        self.record_mtvu_error(err);
+                    }
                     if needs_sync {
                         self.sync_mtvu_reason(MtvuSyncReason::Vif1Control);
                     } else {
@@ -3825,11 +4033,16 @@ impl Bus {
                     let gif = &mut self.gif;
                     let gs = &mut self.gs;
                     let intc = &mut self.intc;
-                    let dmac = &self.dmac;
-                    mtvu.push_vif1_word(val, |m| {
-                        let _ = Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, true);
+                    let dmac = &mut self.dmac;
+                    let ram = &self.ram;
+                    let scratchpad = &self.scratchpad;
+                    let res = mtvu.push_vif1_word(val, |m| {
+                        Self::pump_mtvu_gif_fields(m, gif, gs, intc, dmac, ram, scratchpad, true).0
                     });
                     self.mtvu = Some(mtvu);
+                    if let Err(err) = res {
+                        self.record_mtvu_error(err);
+                    }
                     self.poll_mtvu_nonblocking();
                     self.schedule_gif_tick_if_needed();
                 } else {

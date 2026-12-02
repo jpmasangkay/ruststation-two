@@ -92,6 +92,62 @@ const MTVU_VU1_CHUNK_CYCLES: u32 = 4096;
 const WORKER_SPIN_ITERS: u32 = 256;
 /// Bounded step iterations per command in Thread 2's `step_vif1_and_vu1`.
 const MAX_VIF_VU_STEP_ITERS: usize = 4096;
+/// No-progress round bound when Thread 2 is parked on a full `MtvuGifRing` and Thread 1's pump
+/// cannot drain any event (e.g., `GIF` paused, `GS_CSR.SIGNAL` stall, or `MSKPATH3`/`D2` stall).
+const MAX_BLOCKED_NO_PROGRESS_ROUNDS: u32 = 16;
+/// Hard no-progress round bound when `MtvuGifRing` is non-empty and un-drainable even if Thread 2
+/// has not yet parked on `MtvuGifRing`.
+const MAX_UNBLOCKED_NO_PROGRESS_ROUNDS: u32 = 4_096;
+/// Hard bound on consecutive full park cycles with zero forward progress on Thread 1.
+const MAX_PARK_NO_PROGRESS_ROUNDS: u32 = 16_384;
+
+/// Phase in which an `MTVU` wait or flush loop exhausted its no-progress budget.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MtvuWaitPhase {
+    PushCmd,
+    SyncAck,
+    SyncGifFlush,
+}
+
+/// Diagnostic error returned when an `MTVU` push/sync/flush loop hits its bounded no-progress
+/// ceiling instead of spinning indefinitely (e.g., under `GIF` pause, `GS_CSR.SIGNAL` stall,
+/// `MSKPATH3` / `D2` stall, or disconnected worker).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MtvuNoProgressError {
+    pub phase: MtvuWaitPhase,
+    pub no_progress_rounds: u32,
+    pub gif_ring_non_empty: bool,
+    pub cmd_ring_free: usize,
+    pub gif_flags: u8,
+    pub worker_alive: bool,
+    pub worker_blocked_on_gif_ring: bool,
+}
+
+impl core::fmt::Display for MtvuNoProgressError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "MTVU no-progress error in {:?} after {} rounds (gif_non_empty={}, cmd_free={}, gif_flags=0x{:02X}, worker_alive={}, worker_blocked_on_gif={})",
+            self.phase,
+            self.no_progress_rounds,
+            self.gif_ring_non_empty,
+            self.cmd_ring_free,
+            self.gif_flags,
+            self.worker_alive,
+            self.worker_blocked_on_gif_ring,
+        )
+    }
+}
+
+impl std::error::Error for MtvuNoProgressError {}
+
+/// Result of a single non-blocking `MtvuGifRing -> GifUnit` drain batch.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GifDrainOutcome {
+    pub popped_any: bool,
+    pub pushed_to_gif: bool,
+    pub blocked: bool,
+}
 
 /// Bit flags published by Thread 1 describing `GifUnit` state visible to Thread 2's `VifGifSink`.
 pub(crate) const GIF_FLAG_PAUSED: u8 = 1 << 0;
@@ -247,6 +303,7 @@ struct MtvuShared {
     completed_work_seq: CachePadded<AtomicU64>,
     vif1_irq_pending: CachePadded<AtomicBool>,
     gif_thread1_flags: CachePadded<AtomicU8>,
+    worker_blocked_on_gif_ring: CachePadded<AtomicBool>,
     worker_alive: CachePadded<AtomicBool>,
     shutdown_requested: CachePadded<AtomicBool>,
 }
@@ -301,11 +358,18 @@ impl<'a> MtvuGifSink<'a> {
                         spins += 1;
                         core::hint::spin_loop();
                     } else {
+                        self.shared
+                            .worker_blocked_on_gif_ring
+                            .store(true, Ordering::Release);
+                        self.shared.wake_main.wake_if_parked();
                         self.shared.wake_worker.park_if_still_idle(|| {
                             !self.shared.shutdown_requested.load(Ordering::Acquire)
                                 && !self.gif_tx.is_disconnected()
                                 && self.gif_tx.free_slots() == 0
                         });
+                        self.shared
+                            .worker_blocked_on_gif_ring
+                            .store(false, Ordering::Release);
                         spins = 0;
                     }
                 }
@@ -1043,6 +1107,7 @@ pub struct MtvuHandle {
     /// `true` while draining an active `PATH2` (`DIRECT`/`DIRECTHL`) burst from `gif_rx`.
     in_path2_burst: bool,
     producer_spin_iters: u32,
+    pub last_error: Option<MtvuNoProgressError>,
     pub stats: MtvuStats,
 }
 
@@ -1170,6 +1235,7 @@ impl MtvuHandle {
             completed_work_seq: CachePadded::new(AtomicU64::new(0)),
             vif1_irq_pending: CachePadded::new(AtomicBool::new(false)),
             gif_thread1_flags: CachePadded::new(AtomicU8::new(0)),
+            worker_blocked_on_gif_ring: CachePadded::new(AtomicBool::new(false)),
             worker_alive: CachePadded::new(AtomicBool::new(true)),
             shutdown_requested: CachePadded::new(AtomicBool::new(false)),
         });
@@ -1207,6 +1273,7 @@ impl MtvuHandle {
             in_path1_burst: false,
             in_path2_burst: false,
             producer_spin_iters,
+            last_error: None,
             stats: MtvuStats::default(),
         })
     }
@@ -1310,36 +1377,111 @@ impl MtvuHandle {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn is_worker_blocked_on_gif_ring(&self) -> bool {
+        self.shared
+            .worker_blocked_on_gif_ring
+            .load(Ordering::Acquire)
+    }
+
+    pub(crate) fn make_no_progress_error(
+        &mut self,
+        phase: MtvuWaitPhase,
+        no_progress_rounds: u32,
+    ) -> MtvuNoProgressError {
+        MtvuNoProgressError {
+            phase,
+            no_progress_rounds,
+            gif_ring_non_empty: !self.gif_rx.is_empty(),
+            cmd_ring_free: self.cmd_tx.free_slots(),
+            gif_flags: self.shared.gif_thread1_flags.load(Ordering::Acquire),
+            worker_alive: self.is_worker_alive(),
+            worker_blocked_on_gif_ring: self
+                .shared
+                .worker_blocked_on_gif_ring
+                .load(Ordering::Acquire),
+        }
+    }
+
+    /// Discard all currently queued `MtvuGifRing` events and wake Thread 2 if any were popped.
+    /// Used strictly when `GIF_CTRL.RST = 1` resets a paused/stalled `GIF` so pre-reset packets
+    /// drain cleanly without leaking to `GS`.
+    pub(crate) fn discard_gif_events(&mut self) -> bool {
+        let mut popped = 0u32;
+        while self.gif_rx.try_pop().is_some() {
+            popped += 1;
+        }
+        self.in_path1_burst = false;
+        self.in_path2_burst = false;
+        if popped > 0 {
+            self.shared.wake_worker.wake_if_parked();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Push a command into `MtvuCmdRing`, pumping `drain_gif` on any backpressure so circular wait
-    /// with `MtvuGifRing` is impossible, and aborting cleanly if Thread 2 disconnects.
+    /// with `MtvuGifRing` is impossible, and returning a diagnostic [`MtvuNoProgressError`] if the
+    /// pump/wait loop exhausts its no-progress budget instead of spinning indefinitely.
     pub(crate) fn push_cmd_with_drain(
         &mut self,
         cmd: MtvuCmd,
         _wake_burst: bool,
-        mut pump_gif: impl FnMut(&mut Self),
-    ) -> bool {
+        mut pump_gif: impl FnMut(&mut Self) -> bool,
+    ) -> Result<(), MtvuNoProgressError> {
         if !matches!(cmd, MtvuCmd::Sync { .. } | MtvuCmd::Shutdown) {
             self.idle_at_last_sync = false;
         }
         let mut pending = cmd;
         let mut spins = 0u32;
+        let mut no_progress_rounds = 0u32;
         loop {
             match self.cmd_tx.try_push(pending) {
                 Ok(_was_empty_hint) => {
                     // Exact Dekker Producer -> Consumer wakeup after `head.store(Release)`.
                     self.shared.wake_worker.wake_if_parked();
-                    return true;
+                    return Ok(());
                 }
                 Err(PushError::Full(item)) => {
                     pending = item;
                     self.shared.wake_worker.wake_if_parked();
-                    pump_gif(self);
+                    let pumped = pump_gif(self);
                     if !self.is_worker_alive() {
-                        return false;
+                        let err =
+                            self.make_no_progress_error(MtvuWaitPhase::PushCmd, no_progress_rounds);
+                        self.last_error = Some(err);
+                        return Err(err);
+                    }
+                    if pumped {
+                        spins = 0;
+                        no_progress_rounds = 0;
+                        continue;
                     }
                     if spins < self.producer_spin_iters {
                         spins += 1;
                         core::hint::spin_loop();
+                    } else if !self.gif_rx.is_empty() {
+                        no_progress_rounds = no_progress_rounds.saturating_add(1);
+                        let worker_stalled = self.is_worker_blocked_on_gif_ring();
+                        if !worker_stalled {
+                            self.shared.wake_worker.wake_if_parked();
+                        }
+                        if (worker_stalled && no_progress_rounds >= MAX_BLOCKED_NO_PROGRESS_ROUNDS)
+                            || no_progress_rounds >= MAX_UNBLOCKED_NO_PROGRESS_ROUNDS
+                        {
+                            let mut err = self
+                                .make_no_progress_error(MtvuWaitPhase::PushCmd, no_progress_rounds);
+                            err.worker_blocked_on_gif_ring |= worker_stalled;
+                            self.last_error = Some(err);
+                            tracing::error!(
+                                %err,
+                                "MTVU push_cmd_with_drain hit no-progress limit"
+                            );
+                            return Err(err);
+                        }
+                        thread::yield_now();
+                        spins = 0;
                     } else {
                         let shared = Arc::clone(&self.shared);
                         let cmd_tx = &self.cmd_tx;
@@ -1350,24 +1492,48 @@ impl MtvuHandle {
                                 && cmd_tx.free_slots() == 0
                                 && gif_rx.is_empty()
                         });
+                        no_progress_rounds = no_progress_rounds.saturating_add(1);
+                        if no_progress_rounds >= MAX_PARK_NO_PROGRESS_ROUNDS {
+                            let err = self
+                                .make_no_progress_error(MtvuWaitPhase::PushCmd, no_progress_rounds);
+                            self.last_error = Some(err);
+                            tracing::error!(
+                                %err,
+                                "MTVU push_cmd_with_drain hit park no-progress limit"
+                            );
+                            return Err(err);
+                        }
                         spins = 0;
                     }
                 }
-                Err(PushError::Disconnected(_)) => return false,
+                Err(PushError::Disconnected(_)) => {
+                    let err =
+                        self.make_no_progress_error(MtvuWaitPhase::PushCmd, no_progress_rounds);
+                    self.last_error = Some(err);
+                    return Err(err);
+                }
             }
         }
     }
 
     /// Enqueue a 128-bit `VIF1_FIFO` write asynchronously.
-    pub(crate) fn push_vif1_qwc(&mut self, qwc: Reg128, pump_gif: impl FnMut(&mut Self)) {
+    pub(crate) fn push_vif1_qwc(
+        &mut self,
+        qwc: Reg128,
+        pump_gif: impl FnMut(&mut Self) -> bool,
+    ) -> Result<(), MtvuNoProgressError> {
         let work_seq = self.next_work_seq();
-        let _ = self.push_cmd_with_drain(MtvuCmd::PushVif1Qwc { qwc, work_seq }, false, pump_gif);
+        self.push_cmd_with_drain(MtvuCmd::PushVif1Qwc { qwc, work_seq }, false, pump_gif)
     }
 
     /// Enqueue a 32-bit `VIF1_FIFO` write asynchronously.
-    pub(crate) fn push_vif1_word(&mut self, word: u32, pump_gif: impl FnMut(&mut Self)) {
+    pub(crate) fn push_vif1_word(
+        &mut self,
+        word: u32,
+        pump_gif: impl FnMut(&mut Self) -> bool,
+    ) -> Result<(), MtvuNoProgressError> {
         let work_seq = self.next_work_seq();
-        let _ = self.push_cmd_with_drain(MtvuCmd::PushVif1Word { word, work_seq }, false, pump_gif);
+        self.push_cmd_with_drain(MtvuCmd::PushVif1Word { word, work_seq }, false, pump_gif)
     }
 
     /// Enqueue a `VIF1` register write (`ERR`/`MARK`/`FBRST.STC`) asynchronously in stream order.
@@ -1376,10 +1542,10 @@ impl MtvuHandle {
         paddr: u32,
         val: u32,
         wake_burst: bool,
-        pump_gif: impl FnMut(&mut Self),
-    ) {
+        pump_gif: impl FnMut(&mut Self) -> bool,
+    ) -> Result<(), MtvuNoProgressError> {
         let work_seq = self.next_work_seq();
-        let _ = self.push_cmd_with_drain(
+        self.push_cmd_with_drain(
             MtvuCmd::WriteVif1Reg {
                 paddr,
                 val,
@@ -1387,7 +1553,7 @@ impl MtvuHandle {
             },
             wake_burst,
             pump_gif,
-        );
+        )
     }
 
     /// Enqueue an EE direct write to `VU1` Micro/Data Memory (`offset` in `0..0x8000`) asynchronously.
@@ -1396,10 +1562,10 @@ impl MtvuHandle {
         offset: u16,
         len: u8,
         data: Reg128,
-        pump_gif: impl FnMut(&mut Self),
-    ) {
+        pump_gif: impl FnMut(&mut Self) -> bool,
+    ) -> Result<(), MtvuNoProgressError> {
         let work_seq = self.next_work_seq();
-        let _ = self.push_cmd_with_drain(
+        self.push_cmd_with_drain(
             MtvuCmd::WriteVu1Mem {
                 offset,
                 len,
@@ -1408,27 +1574,33 @@ impl MtvuHandle {
             },
             false,
             pump_gif,
-        );
+        )
     }
 
     /// Enqueue `CTC2 $31` (`CMSAR1`) `VU1` start asynchronously and wake Thread 2 immediately.
-    pub(crate) fn push_start_vu1_cmsar1(&mut self, tpc: u16, pump_gif: impl FnMut(&mut Self)) {
+    pub(crate) fn push_start_vu1_cmsar1(
+        &mut self,
+        tpc: u16,
+        pump_gif: impl FnMut(&mut Self) -> bool,
+    ) -> Result<(), MtvuNoProgressError> {
         let work_seq = self.next_work_seq();
-        let _ = self.push_cmd_with_drain(MtvuCmd::StartVu1Cmsar1 { tpc, work_seq }, true, pump_gif);
+        self.push_cmd_with_drain(MtvuCmd::StartVu1Cmsar1 { tpc, work_seq }, true, pump_gif)
     }
 
     /// Enqueue `CTC2 $28` (`VU1` force-break/reset) and wake Thread 2 immediately.
-    pub(crate) fn push_vu1_fbrst(&mut self, val: u16, pump_gif: impl FnMut(&mut Self)) {
+    pub(crate) fn push_vu1_fbrst(
+        &mut self,
+        val: u16,
+        pump_gif: impl FnMut(&mut Self) -> bool,
+    ) -> Result<(), MtvuNoProgressError> {
         let work_seq = self.next_work_seq();
-        let _ = self.push_cmd_with_drain(MtvuCmd::Vu1Fbrst { val, work_seq }, true, pump_gif);
+        self.push_cmd_with_drain(MtvuCmd::Vu1Fbrst { val, work_seq }, true, pump_gif)
     }
 
     /// Drain ready events from `MtvuGifRing` into `gif` while enforcing the **Packet-Boundary
     /// Barrier** (`PATH1` <-> `PATH2` <-> `MSKPATH3` strict causal ordering).
-    ///
-    /// Returns `(any_pushed_to_gif, blocked_on_barrier_or_full)`.
-    pub(crate) fn drain_gif_events_into(&mut self, gif: &mut GifUnit) -> (bool, bool) {
-        let mut pushed_any = false;
+    pub(crate) fn drain_gif_events_into(&mut self, gif: &mut GifUnit) -> GifDrainOutcome {
+        let mut pushed_to_gif = false;
         let mut blocked = false;
         let mut popped_count = 0u32;
 
@@ -1450,7 +1622,7 @@ impl MtvuHandle {
                     }
                     let _ = self.gif_rx.try_pop();
                     let _ = gif.push_path1_qwc(qwc);
-                    pushed_any = true;
+                    pushed_to_gif = true;
                     popped_count += 1;
                 }
                 MtvuGifEvent::Path1End { aborted } => {
@@ -1472,7 +1644,7 @@ impl MtvuHandle {
                     let _ = self.gif_rx.try_pop();
                     gif.begin_vif1_direct(declared_qwc, is_hl);
                     self.in_path2_burst = true;
-                    pushed_any = true;
+                    pushed_to_gif = true;
                     popped_count += 1;
                 }
                 MtvuGifEvent::Path2Qwc(qwc) => {
@@ -1482,7 +1654,7 @@ impl MtvuHandle {
                     }
                     let _ = self.gif_rx.try_pop();
                     gif.push_vif1_direct_qwc(qwc);
-                    pushed_any = true;
+                    pushed_to_gif = true;
                     popped_count += 1;
                 }
                 MtvuGifEvent::Path2End => {
@@ -1498,7 +1670,7 @@ impl MtvuHandle {
                     }
                     let _ = self.gif_rx.try_pop();
                     gif.m3p_vif1 = masked;
-                    pushed_any = true;
+                    pushed_to_gif = true;
                     popped_count += 1;
                 }
             }
@@ -1508,7 +1680,11 @@ impl MtvuHandle {
             // Wake Thread 2 in case it was parked waiting on `MtvuGifRing` free slots.
             self.shared.wake_worker.wake_if_parked();
         }
-        (pushed_any, blocked)
+        GifDrainOutcome {
+            popped_any: popped_count > 0,
+            pushed_to_gif,
+            blocked,
+        }
     }
 
     /// Execute a hard lock-free synchronization barrier with Thread 2, continuously pumping
@@ -1517,12 +1693,12 @@ impl MtvuHandle {
     pub(crate) fn sync_and_apply(
         &mut self,
         reason: MtvuSyncReason,
-        mut pump_gif: impl FnMut(&mut Self),
+        mut pump_gif: impl FnMut(&mut Self) -> bool,
         apply: impl FnOnce(&MtvuSnapshot),
-    ) {
+    ) -> Result<(), MtvuNoProgressError> {
         if !self.is_worker_alive() {
-            pump_gif(self);
-            return;
+            let _ = pump_gif(self);
+            return Ok(());
         }
 
         let start = Instant::now();
@@ -1565,14 +1741,16 @@ impl MtvuHandle {
             .take()
             .unwrap_or_else(MtvuSnapshot::new_zeroed);
 
-        if !self.push_cmd_with_drain(MtvuCmd::Sync { seq, buf }, true, &mut pump_gif) {
-            pump_gif(self);
-            return;
+        if let Err(err) = self.push_cmd_with_drain(MtvuCmd::Sync { seq, buf }, true, &mut pump_gif)
+        {
+            let _ = pump_gif(self);
+            return Err(err);
         }
 
         let mut spins = 0u32;
+        let mut no_progress_rounds = 0u32;
         loop {
-            pump_gif(self);
+            let pumped = pump_gif(self);
             if let Some((ack_seq, snap)) = self.ack_rx.try_pop() {
                 if ack_seq == seq {
                     self.stats.xgkicks_sent = snap.xgkicks_sent;
@@ -1593,15 +1771,42 @@ impl MtvuHandle {
                     break;
                 }
                 self.recycle_snapshot = Some(snap);
+                spins = 0;
+                no_progress_rounds = 0;
+                continue;
             }
 
             if !self.is_worker_alive() && self.ack_rx.is_empty() {
                 break;
             }
 
+            if pumped {
+                spins = 0;
+                no_progress_rounds = 0;
+                continue;
+            }
+
             if spins < self.producer_spin_iters.saturating_mul(2) {
                 spins += 1;
                 core::hint::spin_loop();
+            } else if !self.gif_rx.is_empty() {
+                no_progress_rounds = no_progress_rounds.saturating_add(1);
+                let worker_stalled = self.is_worker_blocked_on_gif_ring();
+                if !worker_stalled {
+                    self.shared.wake_worker.wake_if_parked();
+                }
+                if (worker_stalled && no_progress_rounds >= MAX_BLOCKED_NO_PROGRESS_ROUNDS)
+                    || no_progress_rounds >= MAX_UNBLOCKED_NO_PROGRESS_ROUNDS
+                {
+                    let mut err =
+                        self.make_no_progress_error(MtvuWaitPhase::SyncAck, no_progress_rounds);
+                    err.worker_blocked_on_gif_ring |= worker_stalled;
+                    self.last_error = Some(err);
+                    tracing::error!(%err, "MTVU sync_and_apply hit no-progress limit");
+                    return Err(err);
+                }
+                thread::yield_now();
+                spins = 0;
             } else {
                 self.shared.wake_worker.wake_if_parked();
                 let shared = Arc::clone(&self.shared);
@@ -1614,15 +1819,24 @@ impl MtvuHandle {
                         && ack_rx.is_empty()
                         && gif_rx.is_empty()
                 });
+                no_progress_rounds = no_progress_rounds.saturating_add(1);
+                if no_progress_rounds >= MAX_PARK_NO_PROGRESS_ROUNDS {
+                    let err =
+                        self.make_no_progress_error(MtvuWaitPhase::SyncAck, no_progress_rounds);
+                    self.last_error = Some(err);
+                    tracing::error!(%err, "MTVU sync_and_apply hit park no-progress limit");
+                    return Err(err);
+                }
                 spins = 0;
             }
         }
 
-        pump_gif(self);
+        let _ = pump_gif(self);
         self.stats.sync_wait_ns = self
             .stats
             .sync_wait_ns
             .saturating_add(start.elapsed().as_nanos() as u64);
+        Ok(())
     }
 }
 
@@ -2301,14 +2515,17 @@ mod tests {
         let mut gs = crate::bus::gs_stub::GsPrivilegedStub::new();
         let mut intc = crate::bus::EeIntc::new();
 
-        let mut pump = |m: &mut MtvuHandle| {
+        let mut pump = |m: &mut MtvuHandle| -> bool {
+            let mut any_prog = false;
             for _ in 0..256 {
-                let (_pushed, blocked) = m.drain_gif_events_into(&mut gif);
+                let drain = m.drain_gif_events_into(&mut gif);
                 let out = gif.step_with_vu1_mem(None, &mut gs, &mut intc);
-                if !blocked && !out.progressed {
+                any_prog |= drain.popped_any || out.progressed;
+                if !drain.blocked && !out.progressed {
                     break;
                 }
             }
+            any_prog
         };
 
         // Upload a tiny 3-LIW VU1 microprogram that XGKICKs QWC 0 (GIFtag NLOOP=2, A+D FOGCOL).
@@ -2318,15 +2535,21 @@ mod tests {
             (VU_LOWER_NOP, VU_UPPER_NOP),
         ];
         for (i, &(lo, hi)) in prog.iter().enumerate() {
-            handle.push_vu1_mem_write(
-                (i as u16) * 8,
-                8,
-                Reg128::from_u64_pair(u64::from(lo) | (u64::from(hi) << 32), 0),
-                &mut pump,
-            );
+            handle
+                .push_vu1_mem_write(
+                    (i as u16) * 8,
+                    8,
+                    Reg128::from_u64_pair(u64::from(lo) | (u64::from(hi) << 32), 0),
+                    &mut pump,
+                )
+                .expect("push vu1 code");
         }
-        handle.push_vu1_mem_write(0x4000, 16, make_giftag_ad(2, true), &mut pump);
-        handle.push_vu1_mem_write(0x4010, 16, ad_reg(gs_reg::FOGCOL, 0x00AA_BBCC), &mut pump);
+        handle
+            .push_vu1_mem_write(0x4000, 16, make_giftag_ad(2, true), &mut pump)
+            .expect("push giftag");
+        handle
+            .push_vu1_mem_write(0x4010, 16, ad_reg(gs_reg::FOGCOL, 0x00AA_BBCC), &mut pump)
+            .expect("push fogcol");
 
         let mut expected_kicks = 0u64;
         for round in 0..ROUNDS {
@@ -2334,20 +2557,26 @@ mod tests {
             // so `MtvuCmdRing` and `MtvuGifRing` both repeatedly hit full-ring backpressure AND empty.
             for slot in 0..(SMALL_CAP as u64) {
                 if slot % 8 == 7 {
-                    handle.push_vu1_mem_write(
-                        0x4020,
-                        16,
-                        ad_reg(gs_reg::FOGCOL, (round << 8) | slot),
-                        &mut pump,
-                    );
-                    handle.push_start_vu1_cmsar1(0, &mut pump);
+                    handle
+                        .push_vu1_mem_write(
+                            0x4020,
+                            16,
+                            ad_reg(gs_reg::FOGCOL, (round << 8) | slot),
+                            &mut pump,
+                        )
+                        .expect("push fogcol update");
+                    handle
+                        .push_start_vu1_cmsar1(0, &mut pump)
+                        .expect("push cmsar1");
                     expected_kicks += 1;
                 } else {
-                    handle.push_vif1_word(0, &mut pump);
+                    handle.push_vif1_word(0, &mut pump).expect("push vif nop");
                 }
             }
             if round % 64 == 0 {
-                handle.sync_and_apply(MtvuSyncReason::Explicit, &mut pump, |_| {});
+                handle
+                    .sync_and_apply(MtvuSyncReason::Explicit, &mut pump, |_| {})
+                    .expect("periodic sync");
             } else if round % 19 == 0 {
                 // Yield so Thread 2 drains `cmd_rx` and parks on `wake_worker`.
                 thread::yield_now();
@@ -2355,9 +2584,11 @@ mod tests {
         }
 
         let mut final_kicks = 0u64;
-        handle.sync_and_apply(MtvuSyncReason::Explicit, &mut pump, |snap| {
-            final_kicks = snap.xgkicks_sent;
-        });
+        handle
+            .sync_and_apply(MtvuSyncReason::Explicit, &mut pump, |snap| {
+                final_kicks = snap.xgkicks_sent;
+            })
+            .expect("final sync");
         while gif.step_with_vu1_mem(None, &mut gs, &mut intc).progressed {}
         assert_eq!(final_kicks, expected_kicks);
         assert_eq!(gs.internal_write_count, expected_kicks * 2);
@@ -2522,14 +2753,17 @@ mod tests {
             let mut gs = crate::bus::gs_stub::GsPrivilegedStub::new();
             let mut intc = crate::bus::EeIntc::new();
 
-            let mut pump = |m: &mut MtvuHandle| {
+            let mut pump = |m: &mut MtvuHandle| -> bool {
+                let mut any_prog = false;
                 for _ in 0..256 {
-                    let (_pushed, blocked) = m.drain_gif_events_into(&mut gif);
+                    let drain = m.drain_gif_events_into(&mut gif);
                     let out = gif.step_with_vu1_mem(None, &mut gs, &mut intc);
-                    if !blocked && !out.progressed {
+                    any_prog |= drain.popped_any || out.progressed;
+                    if !drain.blocked && !out.progressed {
                         break;
                     }
                 }
+                any_prog
             };
 
             // Upload a short 24-iteration VU1 loop followed by `XGKICK vi00` (QWC 0, 2 A+D writes):
@@ -2546,30 +2780,40 @@ mod tests {
                 (VU_LOWER_NOP, VU_UPPER_NOP),
             ];
             for (i, &(lo, hi)) in prog.iter().enumerate() {
-                handle.push_vu1_mem_write(
-                    (i as u16) * 8,
-                    8,
-                    Reg128::from_u64_pair(u64::from(lo) | (u64::from(hi) << 32), 0),
-                    &mut pump,
-                );
+                handle
+                    .push_vu1_mem_write(
+                        (i as u16) * 8,
+                        8,
+                        Reg128::from_u64_pair(u64::from(lo) | (u64::from(hi) << 32), 0),
+                        &mut pump,
+                    )
+                    .expect("push code");
             }
-            handle.push_vu1_mem_write(0x4000, 16, make_giftag_ad(2, true), &mut pump);
-            handle.push_vu1_mem_write(0x4010, 16, ad_reg(gs_reg::FOGCOL, 0x0011_2233), &mut pump);
+            handle
+                .push_vu1_mem_write(0x4000, 16, make_giftag_ad(2, true), &mut pump)
+                .expect("push giftag");
+            handle
+                .push_vu1_mem_write(0x4010, 16, ad_reg(gs_reg::FOGCOL, 0x0011_2233), &mut pump)
+                .expect("push fogcol");
 
             let mut expected_kicks = 0u64;
             for round in 0..400u64 {
-                handle.push_vu1_mem_write(
-                    0x4020,
-                    16,
-                    ad_reg(gs_reg::FOGCOL, 0x0020_0000 | round),
-                    &mut pump,
-                );
-                handle.push_start_vu1_cmsar1(0, &mut pump);
+                handle
+                    .push_vu1_mem_write(
+                        0x4020,
+                        16,
+                        ad_reg(gs_reg::FOGCOL, 0x0020_0000 | round),
+                        &mut pump,
+                    )
+                    .expect("push fogcol round");
+                handle
+                    .push_start_vu1_cmsar1(0, &mut pump)
+                    .expect("push cmsar1");
                 expected_kicks += 1;
                 // Overfill `cmd_tx` immediately behind the running VU1 loop so Thread 1 parks on
                 // `wake_main` (`free_slots() == 0 && gif_rx.is_empty()`).
                 for _ in 0..(cap * 4) {
-                    handle.push_vif1_word(0, &mut pump);
+                    handle.push_vif1_word(0, &mut pump).expect("push vif nop");
                 }
                 if round % 2 == 0 {
                     thread::yield_now();
@@ -2580,9 +2824,11 @@ mod tests {
             }
 
             let mut final_kicks = 0u64;
-            handle.sync_and_apply(MtvuSyncReason::Explicit, &mut pump, |snap| {
-                final_kicks = snap.xgkicks_sent;
-            });
+            handle
+                .sync_and_apply(MtvuSyncReason::Explicit, &mut pump, |snap| {
+                    final_kicks = snap.xgkicks_sent;
+                })
+                .expect("final sync");
             while gif.step_with_vu1_mem(None, &mut gs, &mut intc).progressed {}
             drop(handle);
 
@@ -2702,5 +2948,408 @@ mod tests {
         let mtvu_res = run_case(true);
         assert_eq!(sync_res, (0x00AA_BBCC, 0x55));
         assert_eq!(mtvu_res, sync_res);
+    }
+
+    fn run_with_hard_timeout<T: Send + 'static>(
+        timeout: std::time::Duration,
+        name: &'static str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::Builder::new()
+            .name(format!("timeout-{name}"))
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+                let _ = tx.send(res);
+            })
+            .expect("spawn timeout guard thread");
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(val)) => {
+                let _ = handle.join();
+                val
+            }
+            Ok(Err(payload)) => {
+                let _ = handle.join();
+                std::panic::resume_unwind(payload);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("{name} exceeded hard timeout ({timeout:?}) — likely MTVU deadlock");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("{name} worker thread exited unexpectedly");
+            }
+        }
+    }
+
+    /// Upload a valid synthetic `VU1` microprogram that loops `kicks` times issuing `XGKICK` of a
+    /// valid `512`-QWC `A+D` `EOP = 1` packet (`kicks = 150` emits `77,100` `MtvuGifEvent`s,
+    /// deterministically saturating `PATH1_QUEUE_CAPACITY (4,096) + MTVU_GIF_RING_CAP (65,536)`
+    /// without any malformed packets or JIT garbage).
+    fn load_synthetic_large_path1_vu1_program(
+        bus: &mut Bus,
+        kicks: u16,
+        first_ad: Reg128,
+        rest_ad: Reg128,
+    ) {
+        let prog: [(u32, u32); 7] = [
+            (vu_iaddiu(1, 0, kicks), VU_UPPER_NOP),
+            (vu_xgkick(0), VU_UPPER_NOP),
+            (vu_isubiu(1, 1, 1), VU_UPPER_NOP),
+            (vu_ibne(1, 0, -3), VU_UPPER_NOP),
+            (VU_LOWER_NOP, VU_UPPER_NOP),
+            (VU_LOWER_NOP, VU_UPPER_NOP_E),
+            (VU_LOWER_NOP, VU_UPPER_NOP),
+        ];
+        for (i, &(lo, hi)) in prog.iter().enumerate() {
+            bus.write64(
+                0xB100_8000 + (i as u32) * 8,
+                u64::from(lo) | (u64::from(hi) << 32),
+            );
+        }
+        bus.write128(0xB100_C000, make_giftag_ad(511, true));
+        bus.write128(0xB100_C010, first_ad);
+        for q in 2..512u32 {
+            bus.write128(0xB100_C000 + q * 16, rest_ad);
+        }
+    }
+
+    fn wait_until_mtvu_blocked_on_gif_ring(bus: &Bus, timeout: std::time::Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if bus
+                .mtvu_ref()
+                .is_some_and(MtvuHandle::is_worker_blocked_on_gif_ring)
+            {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("MTVU worker did not saturate MtvuGifRing within {timeout:?}");
+    }
+
+    fn step_bus_to_next_vblank(bus: &mut Bus) {
+        bus.intc.write_stat(IntcFlags::VBLANK_START.bits());
+        let mut guard = 0u32;
+        while (bus.intc.read_stat() & IntcFlags::VBLANK_START.bits()) == 0 {
+            bus.step_timers(256);
+            guard += 1;
+            assert!(
+                guard < 100_000,
+                "failed to reach VBlank within bounded steps"
+            );
+        }
+    }
+
+    /// Blocker #3B regression (a): `D2` (`PATH3`, non-`IMT`) mid-packet + overflowing synthetic
+    /// valid `PATH1` burst + `sync_mtvu` must pump `D2` strictly to Packet 1's `EOP` (leaving
+    /// Packet 2 for normal `DmacTick` pacing), never deadlock, and match synchronous state at the
+    /// VBlank boundary (`ee_cycle`, `iop_cycle`, `D2 CHCR/QWC/MADR/D_STAT`, `GS` regs/writes).
+    #[test]
+    fn mtvu_path3_d2_mid_packet_with_overflowing_path1_burst_completes_with_parity() {
+        run_with_hard_timeout(
+            std::time::Duration::from_secs(15),
+            "mtvu_path3_d2_mid_packet_overflow",
+            || {
+                #[derive(Debug, PartialEq, Eq)]
+                struct VBlankSnapshot {
+                    ee_cycle: u64,
+                    iop_cycle: u64,
+                    d2_chcr: u32,
+                    d2_qwc: u32,
+                    d2_madr: u32,
+                    d_stat: u32,
+                    tex0_1: u64,
+                    fogcol: u64,
+                    clamp_1: u64,
+                    gs_writes: u64,
+                }
+
+                let run_case = |use_mtvu: bool| -> VBlankSnapshot {
+                    let mut bus = Bus::new();
+                    bus.write32(0xB000_E000, 1); // D_CTRL.DMAE = 1
+                    load_synthetic_large_path1_vu1_program(
+                        &mut bus,
+                        150,
+                        ad_reg(gs_reg::FOGCOL, 0x0012_3456),
+                        ad_reg(gs_reg::FOGCOL, 0x0012_3456),
+                    );
+                    if use_mtvu {
+                        bus.attach_mtvu(VuInterpreterRunner::default)
+                            .expect("attach MTVU");
+                    }
+
+                    // Build a 40-QWC 2-packet `D2` (`PATH3`, non-`IMT`) Normal transfer:
+                    // - Packet 1: 24 QWC (> 16-QWC PATH3 FIFO), EOP=1, ends with TEX0_1 = 0x1111_2222
+                    // - Packet 2: 16 QWC, EOP=1, ends with CLAMP_1 = 0x55
+                    let mut d2_words: Vec<u32> = Vec::with_capacity(40 * 4);
+                    push_qwc_words(&mut d2_words, make_giftag_ad(23, true));
+                    for i in 0..22u64 {
+                        push_qwc_words(&mut d2_words, ad_reg(gs_reg::TEX0_1, i));
+                    }
+                    push_qwc_words(&mut d2_words, ad_reg(gs_reg::TEX0_1, 0x1111_2222));
+                    push_qwc_words(&mut d2_words, make_giftag_ad(15, true));
+                    for i in 0..14u64 {
+                        push_qwc_words(&mut d2_words, ad_reg(gs_reg::CLAMP_1, i));
+                    }
+                    push_qwc_words(&mut d2_words, ad_reg(gs_reg::CLAMP_1, 0x55));
+                    write_ram_words(&mut bus, 0x8004_0000, &d2_words);
+
+                    // Arm `D2` and step enough cycles for `GIF` to enter `active_path = Path3`
+                    // mid-Packet-1 while `D2` still holds remaining QWCs in RDRAM.
+                    bus.write32(0xB000_A010, 0x0004_0000); // D2_MADR
+                    bus.write32(0xB000_A020, 40); // D2_QWC = 40
+                    bus.write32(0xB000_A000, chcr_bits::DIR | chcr_bits::STR);
+                    bus.step_timers(40);
+                    assert!(
+                        bus.gif.is_path3_active(),
+                        "GIF must be mid-Packet-1 on PATH3 before VU1 kick (use_mtvu={use_mtvu})"
+                    );
+                    assert_ne!(
+                        bus.read32(0xB000_A000) & chcr_bits::STR,
+                        0,
+                        "D2 must still be active mid-Packet-1"
+                    );
+
+                    // Kick synthetic `150 x 512`-QWC `PATH1` burst on `VU1`.
+                    bus.write_ctc2(31, 0);
+                    if use_mtvu {
+                        wait_until_mtvu_blocked_on_gif_ring(
+                            &bus,
+                            std::time::Duration::from_secs(5),
+                        );
+                        bus.try_sync_mtvu().expect(
+                            "try_sync_mtvu must pump active PATH3 D2 to EOP without deadlock",
+                        );
+                        // Verify Packet 1 completed to EOP, PATH1 drained, and D2 was NOT pumped
+                        // past Packet 1 into Packet 2!
+                        assert_eq!(bus.gs.internal_reg(gs_reg::TEX0_1), 0x1111_2222);
+                        assert_eq!(bus.gs.internal_reg(gs_reg::FOGCOL), 0x0012_3456);
+                        assert_ne!(
+                            bus.read32(0xB000_A000) & chcr_bits::STR,
+                            0,
+                            "D2 pumping must stop strictly at Packet 1 EOP, leaving Packet 2 pending"
+                        );
+                        assert_ne!(
+                            bus.gs.internal_reg(gs_reg::CLAMP_1),
+                            0x55,
+                            "Packet 2 must not execute before PATH1 burst"
+                        );
+                    }
+
+                    // Advance to VBlank boundary so Packet 2 (and sync PATH1) finish through normal
+                    // scheduler/DMAC pacing, then compare full state parity at VBlank.
+                    step_bus_to_next_vblank(&mut bus);
+                    if use_mtvu {
+                        assert_eq!(bus.pending_mtvu_error, None);
+                        let _ = bus.detach_mtvu();
+                    }
+
+                    VBlankSnapshot {
+                        ee_cycle: bus.scheduler.current_ee_cycle,
+                        iop_cycle: bus.scheduler.current_ee_cycle / 8,
+                        d2_chcr: bus.read32(0xB000_A000),
+                        d2_qwc: bus.read32(0xB000_A020),
+                        d2_madr: bus.read32(0xB000_A010),
+                        d_stat: bus.read32(0xB000_E010),
+                        tex0_1: bus.gs.internal_reg(gs_reg::TEX0_1),
+                        fogcol: bus.gs.internal_reg(gs_reg::FOGCOL),
+                        clamp_1: bus.gs.internal_reg(gs_reg::CLAMP_1),
+                        gs_writes: bus.gs.internal_write_count,
+                    }
+                };
+
+                let sync_snap = run_case(false);
+                let mtvu_snap = run_case(true);
+                assert_eq!(mtvu_snap, sync_snap);
+                assert_eq!(mtvu_snap.d2_chcr & chcr_bits::STR, 0);
+                assert_eq!(mtvu_snap.d2_qwc, 0);
+                assert_ne!(mtvu_snap.d_stat & (1 << crate::bus::dmac::dmac_ch::GIF), 0);
+                assert_eq!(mtvu_snap.tex0_1, 0x1111_2222);
+                assert_eq!(mtvu_snap.fogcol, 0x0012_3456);
+                assert_eq!(mtvu_snap.clamp_1, 0x55);
+                assert_eq!(mtvu_snap.gs_writes, 23 + 15 + 150 * 511);
+            },
+        );
+    }
+
+    /// Blocker #3B regression (b): `GIF_CTRL` unpause (`PSE = 0`) and reset (`RST = 1`) while
+    /// `MtvuGifRing` is saturated under `GIF_CTRL.PSE = 1` must never deadlock and must match
+    /// synchronous GS/VBlank state bit-for-bit.
+    #[test]
+    fn mtvu_gif_ctrl_unpause_and_reset_under_saturated_ring_never_deadlocks() {
+        run_with_hard_timeout(
+            std::time::Duration::from_secs(15),
+            "mtvu_gif_ctrl_unpause_and_reset",
+            || {
+                let run_unpause = |use_mtvu: bool| -> (u64, u64, u32, u32, u32, u64, u64) {
+                    let mut bus = Bus::new();
+                    load_synthetic_large_path1_vu1_program(
+                        &mut bus,
+                        150,
+                        ad_reg(gs_reg::FOGCOL, 0x00AB_CDEF),
+                        ad_reg(gs_reg::FOGCOL, 0x00AB_CDEF),
+                    );
+                    if use_mtvu {
+                        bus.attach_mtvu(VuInterpreterRunner::default)
+                            .expect("attach MTVU");
+                    }
+
+                    // Pause GIF (`GIF_CTRL.PSE = 1`), kick overflowing synthetic PATH1 burst.
+                    bus.write32(0xB000_3000, 1 << 3);
+                    assert!(bus.gif.is_paused());
+                    bus.write_ctc2(31, 0);
+                    if use_mtvu {
+                        wait_until_mtvu_blocked_on_gif_ring(
+                            &bus,
+                            std::time::Duration::from_secs(5),
+                        );
+                    }
+                    bus.step_timers(64);
+                    assert_eq!(bus.gs.internal_write_count, 0);
+
+                    // Unpause GIF (`GIF_CTRL.PSE = 0`) — must unpause BEFORE syncing MTVU.
+                    bus.write32(0xB000_3000, 0);
+                    assert!(!bus.gif.is_paused());
+                    step_bus_to_next_vblank(&mut bus);
+                    if use_mtvu {
+                        assert_eq!(bus.pending_mtvu_error, None);
+                        let _ = bus.detach_mtvu();
+                    }
+
+                    (
+                        bus.scheduler.current_ee_cycle,
+                        bus.scheduler.current_ee_cycle / 8,
+                        bus.read32(0xB000_A000),
+                        bus.read32(0xB000_A020),
+                        bus.read32(0xB000_E010),
+                        bus.gs.internal_reg(gs_reg::FOGCOL),
+                        bus.gs.internal_write_count,
+                    )
+                };
+
+                let sync_unpause = run_unpause(false);
+                let mtvu_unpause = run_unpause(true);
+                assert_eq!(mtvu_unpause, sync_unpause);
+                assert_eq!(mtvu_unpause.5, 0x00AB_CDEF);
+                assert_eq!(mtvu_unpause.6, 150 * 511);
+
+                // Also verify `GIF_CTRL.RST = 1` under the same paused + saturated ring discards
+                // pre-reset packets cleanly without deadlocking or leaking writes to GS.
+                let run_reset = |use_mtvu: bool| -> (u64, u64) {
+                    let mut bus = Bus::new();
+                    load_synthetic_large_path1_vu1_program(
+                        &mut bus,
+                        150,
+                        ad_reg(gs_reg::FOGCOL, 0x00DE_AD01),
+                        ad_reg(gs_reg::FOGCOL, 0x00DE_AD01),
+                    );
+                    if use_mtvu {
+                        bus.attach_mtvu(VuInterpreterRunner::default)
+                            .expect("attach MTVU");
+                    }
+                    bus.write32(0xB000_3000, 1 << 3); // PSE = 1
+                    bus.write_ctc2(31, 0);
+                    if use_mtvu {
+                        wait_until_mtvu_blocked_on_gif_ring(
+                            &bus,
+                            std::time::Duration::from_secs(5),
+                        );
+                    } else {
+                        bus.step_timers(64);
+                    }
+                    bus.write32(0xB000_3000, 1); // RST = 1
+                    assert!(!bus.gif.is_paused());
+                    assert_eq!(bus.gs.internal_write_count, 0);
+                    // Stop VU1 cleanly before stepping timers so synchronous mode doesn't keep
+                    // issuing post-reset iterations of the 150-kick loop after RST=1.
+                    bus.write_ctc2(28, 0x0100);
+                    bus.step_timers(1024);
+                    if use_mtvu {
+                        assert_eq!(bus.pending_mtvu_error, None);
+                        let _ = bus.detach_mtvu();
+                    }
+                    (
+                        bus.gs.internal_reg(gs_reg::FOGCOL),
+                        bus.gs.internal_write_count,
+                    )
+                };
+                assert_eq!(run_reset(true), run_reset(false));
+                assert_eq!(run_reset(true), (0, 0));
+            },
+        );
+    }
+
+    /// Blocker #3B no-progress guard test: when `GIF` cannot drain `MtvuGifRing` (due to
+    /// `GS_CSR.SIGNAL` stall or `GIF` pause + `MSKPATH3`), `try_sync_mtvu` must return a
+    /// diagnostic [`MtvuNoProgressError`] instead of spinning indefinitely, and teardown must join
+    /// Thread 2 cleanly.
+    #[test]
+    fn mtvu_no_progress_guard_returns_diagnostic_error_under_signal_stall_and_mskpath3() {
+        run_with_hard_timeout(
+            std::time::Duration::from_secs(15),
+            "mtvu_no_progress_signal_and_mskpath3",
+            || {
+                // Case 1: `GS_CSR.SIGNAL` already set -> second `SIGNAL` at QWC 1 of PATH1 stalls
+                // `GifUnit` while `MtvuGifRing` saturates.
+                {
+                    let mut bus = Bus::new();
+                    assert!(bus.gs.write_internal_reg(
+                        gs_reg::SIGNAL,
+                        (0xFFu64 << 32) | 0x5A,
+                        &mut bus.intc
+                    ));
+                    assert!(bus.gs.signal_stalled());
+                    load_synthetic_large_path1_vu1_program(
+                        &mut bus,
+                        150,
+                        ad_reg(gs_reg::SIGNAL, (0xFFu64 << 32) | 0xA5),
+                        ad_reg(gs_reg::FOGCOL, 0x0011_2233),
+                    );
+                    bus.attach_mtvu(VuInterpreterRunner::default)
+                        .expect("attach MTVU");
+                    bus.write_ctc2(31, 0);
+                    wait_until_mtvu_blocked_on_gif_ring(&bus, std::time::Duration::from_secs(5));
+                    let err = bus.try_sync_mtvu().expect_err(
+                        "SIGNAL stall + saturated MtvuGifRing must return diagnostic error",
+                    );
+                    assert_eq!(err.phase, MtvuWaitPhase::SyncAck);
+                    assert!(err.gif_ring_non_empty);
+                    assert!(err.no_progress_rounds > 0);
+                    assert!(
+                        err.worker_blocked_on_gif_ring
+                            || err.no_progress_rounds >= MAX_UNBLOCKED_NO_PROGRESS_ROUNDS
+                    );
+                    assert_eq!(bus.take_mtvu_error(), Some(err));
+                    drop(bus);
+                }
+
+                // Case 2: `GIF_CTRL.PSE = 1` + `MSKPATH3(1)` + saturated `MtvuGifRing`.
+                {
+                    let mut bus = Bus::new();
+                    load_synthetic_large_path1_vu1_program(
+                        &mut bus,
+                        150,
+                        ad_reg(gs_reg::FOGCOL, 0x0044_5566),
+                        ad_reg(gs_reg::FOGCOL, 0x0044_5566),
+                    );
+                    bus.attach_mtvu(VuInterpreterRunner::default)
+                        .expect("attach MTVU");
+                    bus.write32(0xB000_5000, 0x0600_8000); // VIF1 MSKPATH3(1)
+                    bus.try_sync_mtvu().expect("initial MSKPATH3 sync");
+                    assert!(bus.gif.m3p_vif1);
+                    bus.write32(0xB000_3000, 1 << 3); // GIF_CTRL.PSE = 1
+                    bus.write_ctc2(31, 0);
+                    wait_until_mtvu_blocked_on_gif_ring(&bus, std::time::Duration::from_secs(5));
+                    let err = bus.try_sync_mtvu().expect_err(
+                        "paused GIF + MSKPATH3 + saturated ring must return diagnostic error",
+                    );
+                    assert_eq!(err.phase, MtvuWaitPhase::SyncAck);
+                    assert!(err.gif_ring_non_empty);
+                    assert_ne!(err.gif_flags & GIF_FLAG_PAUSED, 0);
+                    assert_eq!(bus.take_mtvu_error(), Some(err));
+                    drop(bus);
+                }
+            },
+        );
     }
 }
