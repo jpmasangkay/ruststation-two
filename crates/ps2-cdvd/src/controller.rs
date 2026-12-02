@@ -9,6 +9,7 @@
 //!   FIFO (correcting `ps2tek` L3348 typo), `0x40..=0x43` 15-byte + checksum config blocks, and
 //!   key/decryption registers `0x20..=0x3A`.
 
+use std::collections::VecDeque;
 use std::fmt;
 
 use crate::bios::{BiosCompanions, BiosInfo, BiosRegion};
@@ -277,20 +278,23 @@ impl fmt::Display for CdvdTraceEvent {
     }
 }
 
-/// Bounded chronological trace log for CDVD MMIO & IOP DMA Ch 3 activity (opt-in only).
+/// Bounded ring-tail chronological trace log for CDVD MMIO & IOP DMA Ch 3 activity (opt-in only).
+///
+/// Retains the most recent [`MAX_CDVD_TRACE_ENTRIES`] events in chronological order while counting
+/// evicted head entries in [`Self::dropped`], ensuring long LLE boots keep post-`IOPRP` activity.
 #[derive(Clone, Debug, Default)]
 pub struct CdvdTraceLog {
-    events: Vec<CdvdTraceEvent>,
+    events: VecDeque<CdvdTraceEvent>,
     dropped: u64,
     current_ee_cycle: u64,
     last_polled: [(u8, Option<u8>); 4],
 }
 
 impl CdvdTraceLog {
-    /// Construct a new empty bounded trace log.
+    /// Construct a new empty bounded ring-tail trace log.
     pub fn new() -> Self {
         Self {
-            events: Vec::new(),
+            events: VecDeque::new(),
             dropped: 0,
             current_ee_cycle: 0,
             last_polled: [(0x0A, None), (0x0B, None), (0x0F, None), (0x38, None)],
@@ -303,13 +307,14 @@ impl CdvdTraceLog {
         self.current_ee_cycle = ee_cycle;
     }
 
-    /// Push one trace event, enforcing [`MAX_CDVD_TRACE_ENTRIES`].
+    /// Push one trace event, evicting the oldest entry once [`MAX_CDVD_TRACE_ENTRIES`] is reached.
     pub fn push(&mut self, event: CdvdTraceEvent) {
-        if self.events.len() < MAX_CDVD_TRACE_ENTRIES {
-            self.events.push(event);
-        } else {
+        if self.events.len() >= MAX_CDVD_TRACE_ENTRIES {
+            let _ = self.events.pop_front();
             self.dropped = self.dropped.saturating_add(1);
         }
+        self.events.push_back(event);
+        debug_assert!(self.events.len() <= MAX_CDVD_TRACE_ENTRIES);
     }
 
     fn record_polled_status(&mut self, offset: u8, val: u8) {
@@ -331,13 +336,13 @@ impl CdvdTraceLog {
         }
     }
 
-    /// Captured events in chronological order (at most [`MAX_CDVD_TRACE_ENTRIES`]).
+    /// Captured tail events in chronological order (at most [`MAX_CDVD_TRACE_ENTRIES`]).
     #[inline]
-    pub fn events(&self) -> &[CdvdTraceEvent] {
+    pub fn events(&self) -> &VecDeque<CdvdTraceEvent> {
         &self.events
     }
 
-    /// Number of events dropped after reaching [`MAX_CDVD_TRACE_ENTRIES`].
+    /// Number of oldest events evicted after exceeding [`MAX_CDVD_TRACE_ENTRIES`].
     #[inline]
     pub const fn dropped(&self) -> u64 {
         self.dropped
@@ -2310,7 +2315,7 @@ mod tests {
         assert!(rendered[3].contains("NCMD 0x00 (NOP)"));
         assert!(rendered[5].contains("DMA3_ARM"));
 
-        // Pushing beyond MAX_CDVD_TRACE_ENTRIES increments dropped instead of growing unboundedly.
+        // Pushing beyond MAX_CDVD_TRACE_ENTRIES retains the newest ring-tail while counting dropped head entries.
         for i in 0..(MAX_CDVD_TRACE_ENTRIES + 5) {
             ctrl.record_dma3_event(
                 1000 + i as u64,
@@ -2326,6 +2331,15 @@ mod tests {
         let log = ctrl.trace_log().unwrap();
         assert_eq!(log.events().len(), MAX_CDVD_TRACE_ENTRIES);
         assert_eq!(log.dropped(), 11);
+        assert!(matches!(
+            log.events().front(),
+            Some(CdvdTraceEvent::Dma3 { ee_cycle: 1005, .. })
+        ));
+        let expected_last_cycle = 1000 + (MAX_CDVD_TRACE_ENTRIES as u64) + 4;
+        assert!(matches!(
+            log.events().back(),
+            Some(CdvdTraceEvent::Dma3 { ee_cycle, .. }) if *ee_cycle == expected_last_cycle
+        ));
     }
 
     #[test]

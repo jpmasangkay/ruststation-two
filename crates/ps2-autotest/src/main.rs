@@ -529,6 +529,10 @@ struct Args {
     #[arg(long)]
     trace_cdvd: bool,
 
+    /// Dump post-mortem EE/IOP INTC, EE/IOP DMAC, CDVD, SIO2, SPU2, and IPU hardware register state at `--boot-bios` stop.
+    #[arg(long)]
+    dump_hw_state: bool,
+
     /// Stop `--boot-bios --boot-disc` deterministically once the guest `BOOT2` ELF launches and completes its first VBlank.
     #[arg(long)]
     stop_on_guest_boot: bool,
@@ -4464,6 +4468,121 @@ fn run_bench_browser(
     ExitCode::SUCCESS
 }
 
+fn print_hw_state_dump(bus: &Bus) {
+    println!("--- HW State Dump (--dump-hw-state) ---");
+    println!(
+        "  EE INTC:  stat=0x{:04X} mask=0x{:04X} int0_pending={}",
+        bus.intc.read_stat(),
+        bus.intc.read_mask(),
+        bus.intc.int0_pending()
+    );
+    println!(
+        "  EE DMAC:  ctrl=0x{:08X} stat=0x{:08X} pcr=0x{:08X} sqwc=0x{:08X} enable=0x{:08X}",
+        bus.dmac.d_ctrl, bus.dmac.d_stat, bus.dmac.d_pcr, bus.dmac.d_sqwc, bus.dmac.d_enable
+    );
+    const EE_CH_NAMES: [&str; 10] = [
+        "VIF0", "VIF1", "GIF", "fromIPU", "toIPU", "SIF0", "SIF1", "SIF2", "fromSPR", "toSPR",
+    ];
+    for (idx, ch) in bus.dmac.channels.iter().enumerate() {
+        if (ch.chcr & (1 << 8)) != 0 || ch.qwc != 0 {
+            println!(
+                "    EE_DMA[{idx}:{}]: chcr=0x{:08X} madr=0x{:08X} qwc=0x{:04X} tadr=0x{:08X}",
+                EE_CH_NAMES[idx], ch.chcr, ch.madr, ch.qwc, ch.tadr
+            );
+        }
+    }
+    println!(
+        "  IOP INTC: stat=0x{:08X} mask=0x{:08X} ctrl=0x{:X} irq_pending={}",
+        bus.iop_intc.read_stat(),
+        bus.iop_intc.read_mask(),
+        bus.iop_intc.peek_ctrl(),
+        bus.iop_intc.irq_pending()
+    );
+    println!(
+        "  IOP DMAC: dpcr=0x{:08X} dpcr2=0x{:08X} dicr=0x{:08X} dicr2=0x{:08X} dmacen=0x{:X} dmacinten=0x{:X} spu2_words_left={:?}",
+        bus.iop_dmac.dpcr,
+        bus.iop_dmac.dpcr2,
+        bus.iop_dmac.dicr,
+        bus.iop_dmac.dicr2,
+        bus.iop_dmac.dmacen,
+        bus.iop_dmac.dmacinten,
+        bus.iop_dmac.spu2_words_left
+    );
+    println!(
+        "    IOP_SIF: sif0={:?} sif1={:?}",
+        bus.iop_dmac.sif0_state, bus.iop_dmac.sif1_state
+    );
+    const IOP_CH_NAMES: [&str; 13] = [
+        "MDECin", "MDECout", "SIF2", "CDVD", "SPU0", "PIO", "OTC", "SPU1", "DEV9", "SIF0", "SIF1",
+        "SIO2in", "SIO2out",
+    ];
+    for (idx, ch) in bus.iop_dmac.channels.iter().enumerate() {
+        if (ch.chcr & (1 << 24)) != 0 || matches!(idx, 3 | 4 | 7 | 9 | 10 | 11 | 12) {
+            println!(
+                "    IOP_DMA[{idx:>2}:{}]: chcr=0x{:08X} madr=0x{:08X} bcr=0x{:08X} tadr=0x{:08X}",
+                IOP_CH_NAMES[idx], ch.chcr, ch.madr, ch.bcr, ch.tadr
+            );
+        }
+    }
+    println!(
+        "  CDVD:     ncmd=0x{:02X} nstat=0x{:02X} err=0x{:02X} istat=0x{:02X} stat=0x{:02X} type=0x{:02X} lsn={} staged={}B awaiting_dma={} dec=0x{:02X}",
+        bus.cdvd.n_cmd(),
+        bus.cdvd.n_status(),
+        bus.cdvd.last_error(),
+        bus.cdvd.i_stat(),
+        bus.cdvd.drive_status(),
+        bus.cdvd.disc_type().as_u8(),
+        bus.cdvd.current_lsn(),
+        bus.cdvd.staged_remaining(),
+        bus.cdvd.is_awaiting_dma_completion(),
+        bus.cdvd.dec_ctrl()
+    );
+    println!(
+        "  SIO2:     ctrl=0x{:08X} recv1=0x{:08X} recv2=0x{:08X} recv3=0x{:08X} istat=0x{:08X} rx_avail={}",
+        bus.sio2.ctrl,
+        bus.sio2.recv1,
+        bus.sio2.recv2,
+        bus.sio2.recv3,
+        bus.sio2.istat,
+        bus.sio2.rx_available()
+    );
+    println!(
+        "  SPU2:     samples={} spdif_irqinfo=0x{:04X} pcm_ring_len={}",
+        bus.spu2.samples_generated,
+        bus.spu2.spdif_irqinfo,
+        bus.spu2.pcm_out.len()
+    );
+    for (ci, core) in bus.spu2.cores.iter().enumerate() {
+        let active_voices = core.voices.iter().filter(|v| v.adsr.level > 0).count();
+        println!(
+            "    SPU2_C{ci}: attr=0x{:04X} admas=0x{:04X} statx=0x{:04X} tsa=0x{:05X} irqa=0x{:05X} irq={} io_fifo={} active_voices={} adma(play={},fill={},cur={},rdy={:?})",
+            core.attr,
+            core.admas,
+            core.statx,
+            core.tsa,
+            core.irqa,
+            core.irq_pending,
+            core.io_fifo_len,
+            active_voices,
+            core.adma.play_buf,
+            core.adma.fill_buf,
+            core.adma.sample_cursor,
+            core.adma.buf_ready
+        );
+    }
+    println!(
+        "  IPU:      ctrl_cfg=0x{:08X} busy={} ifc={} ofc={} bp={} fp={} ecd={} scd={}",
+        bus.ipu.ctrl_config,
+        bus.ipu.busy,
+        bus.ipu.ifc,
+        bus.ipu.ofc,
+        bus.ipu.bp,
+        bus.ipu.fp,
+        bus.ipu.ecd,
+        bus.ipu.scd
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_bios_boot(
     bios_path: &Path,
@@ -4471,6 +4590,7 @@ fn run_bios_boot(
     fast_boot: bool,
     no_companions: bool,
     trace_cdvd: bool,
+    dump_hw_state: bool,
     stop_on_guest_boot: bool,
     stop_after_guest_vblanks: Option<u64>,
     dump_frame: Option<&Path>,
@@ -4954,6 +5074,9 @@ fn run_bios_boot(
         report.bus.sif.sif0_len(),
         report.bus.sif.sif1_len()
     );
+    if dump_hw_state {
+        print_hw_state_dump(&report.bus);
+    }
     let gif_tte_total = report.bus.dmac.gif_tte_tags_total();
     if gif_tte_total > 0 {
         let recorded = report.bus.dmac.gif_tte_tags();
@@ -5064,7 +5187,7 @@ fn run_bios_boot(
 
     if let Some(trace) = report.bus.cdvd.trace_log() {
         println!(
-            "CDVD + IOP DMA Ch 3 Trace ({} events, dropped={}):",
+            "CDVD + IOP DMA Ch 3 Trace ({} tail events, dropped={}):",
             trace.events().len(),
             trace.dropped()
         );
@@ -6476,6 +6599,7 @@ fn main() -> ExitCode {
             args.fast_boot,
             args.no_companions,
             args.trace_cdvd,
+            args.dump_hw_state,
             args.stop_on_guest_boot,
             args.stop_after_guest_vblanks,
             args.dump_frame.as_deref(),
@@ -7346,6 +7470,7 @@ mod tests {
             "--boot-disc",
             "local/test_homebrew.iso",
             "--trace-cdvd",
+            "--dump-hw-state",
             "--stop-on-guest-boot",
             "--stop-after-guest-vblanks",
             "3",
@@ -7359,6 +7484,7 @@ mod tests {
             Some(Path::new("local/test_homebrew.iso"))
         );
         assert!(parsed.trace_cdvd);
+        assert!(parsed.dump_hw_state);
         assert!(parsed.stop_on_guest_boot);
         assert_eq!(parsed.stop_after_guest_vblanks, Some(3));
         assert_eq!(parsed.steady_start_vblank, Some(60));
@@ -7373,6 +7499,7 @@ mod tests {
             "--fast-boot",
         ])
         .expect("parse --fast-boot");
+        assert!(!fb_parsed.dump_hw_state, "--dump-hw-state must default OFF");
         assert!(fb_parsed.fast_boot);
 
         // `validate_bios_for_fast_boot` must fail fast on non-PS2/truncated ROM images.
