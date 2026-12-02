@@ -1362,6 +1362,17 @@ Bounded read-only diagnostic runs using existing `phase4-done` CLI flags (`--jit
   1. **`ADMA` half-buffer pacing bug (`crates/ps2-core/src/bus/mod.rs` L3013–3040):** `try_run_spu2_dma` immediately consumes up to `2` `1,024`-byte `MEMIN` blocks upon `CHCR.24` arm; on a 2-block streaming transfer, `words_left` hits `0` at `t = 0` and raises DMA Ch 4/7 IRQ immediately instead of pacing IRQ delivery to `256` stereo samples (`5.33 ms`). **Pull-forward rule:** Leave in Step `5c` unless Step `5.0` `--dump-hw-state` shows *Persona 4* blocks on `SPU2` `ADMA` next.
   2. **Mixing & Host Output (`5c`):** Core 0/1 master volume sweeps (`MVOL`), external/CDDA mix inputs, lock-free `ps2-common::spsc` audio output ring wired in `ps2-core` (keeping `crates/ps2-spu2` strictly zero-dependency), and DRC resampling (`48 kHz`).
 
+### 39.3 Step 5.0 Verified Clean-Room Hardware Rules (Unconfirmed on Real Hardware)
+
+1. **`CDVD` Multi-Chunk Data-Read Completion & `IRQ2` Deferral (`FETCHED`, unconfirmed on real PS2 hardware):**
+   - **Paraphrased primary-source behavior:** Per `ps2tek` (`local/ps2tek/index.html` `#cdvd` L3337–3340, `FETCHED`), the optical controller asserts its completion interrupt (`IRQ2`) only once every sector requested by the data-read N-command has been transferred. Per `ps2sdk` (`AFL-2.0`, commit `b04e8973c8a9839d0653d87a8d30cc67fd3c3f05`, `cdvdman.c` L4267–4357 & L5566–5648, `cdvdfsv.c` L482–486 & L646–856, `intrman.c` L856–867, `FETCHED`), all data-read N-commands pre-arm IOP DMA Channel 3 before issuing `N_CMD` (none poll `DATA_READY` first); on multi-chunk reads, intermediate chunks signal DMA Channel 3 (`IRQ3`) alone while `N_STATUS` stays `BUSY` and `DRIVE_STATUS` stays `READ`, and final-chunk drain transitions `READY`/`PAUSE` and asserts `IRQ2` (handling both `IRQ2 -> IRQ3` and `IRQ3 -> IRQ2` dispatch orderings cleanly via `CDVDMAN`'s deferred interrupt handshake).
+   - **Undrained-read recovery:** `BREAK` (`0x1F40_2007`), a superseding N-command (`0x1F40_2004`), idle `HOWTO` (`0x1F40_2006`), and `eject_disc()`/`attach_disc()` clear any undrained staged payload and leave `N_STATUS`/`I_STAT`/`DRIVE_STATUS` consistent without wedging `BUSY` (covered by `Bus` regression tests in `crates/ps2-core/src/bus/mod.rs`).
+   - **Retail confirmation:** Confirmed across all 3 *Persona 4* regions (`SLUS-21782`, `SLES-55474`, `SLPM-66978`, unmodified LLE and USA `--fast-boot`), clearing `cnt=17`, `cnt=26`, and `cnt=37` multi-chunk `ReadDvd` transfers with `0` diff lines across all 4 retail BIOSes. Unconfirmed against a physical PS2 console.
+
+2. **EE `DMAC` Channel 2 (`GIF`) `CHCR.DIR` Ignored (`FETCHED`, unconfirmed on real PS2 hardware):**
+   - **Paraphrased primary-source behavior:** Per `ps2tek` (`local/ps2tek/index.html` `#dmacio` L1554–1555, `FETCHED`) and `Play!` (`BSD-2-Clause`, commit `1f272327`, `Source/ee/Dmac_Channel.cpp` L138/L242/L314, `FETCHED`), `CHCR.DIR` (bit 0) selects transfer direction only on the two bidirectional channels (`VIF1` and `SIF2`); unidirectional Channel 2 (`GIF`, `0x1000_A000`) always transfers `EE -> GS` in Normal (`MOD = 0`) and Source Chain (`MOD = 1`) modes regardless of bit 0 (retail *Persona 4* writes `D2_CHCR = 0x0000_0104` across all 3 regions), while Interleave (`MOD = 2`) remains fail-fast. Covered by unit test `dmac_gif_ignores_chcr_dir_in_normal_and_chain_modes_and_rejects_interleave`. Unconfirmed against a physical PS2 console.
+
+
 
 
 

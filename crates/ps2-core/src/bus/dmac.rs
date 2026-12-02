@@ -894,9 +894,12 @@ impl EeDmac {
         if (ch.chcr & chcr_bits::STR) == 0 {
             return false;
         }
+        // On PS2 hardware `D2` (`GIF`) is unidirectional `EE -> GS`; `CHCR.DIR` is ignored
+        // (effective only on `VIF1` and `SIF2` per `ps2tek` `#dmacio` L1554–1555; `Play!`
+        // `Dmac_Channel.cpp`, `FETCHED`).
         // `H-DMAC-GIF-TTE-01` (`GUESS`; matches `Play!` `GIF.cpp` L494–498): `D2` allows `TTE = 1`
         // in Source Chain mode and ignores DMAtag bits `64..127` (`GifUnit::supports_tte() == false`).
-        if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 {
+        if ch.mode() > 1 {
             return false;
         }
         self.fifo_channel_can_step_inner(dmac_ch::GIF, gif)
@@ -1272,9 +1275,12 @@ impl EeDmac {
             self.fifo_dma[dmac_ch::GIF] = FifoDmaState::default();
             return false;
         }
+        // On PS2 hardware `D2` (`GIF`) is unidirectional `EE -> GS`; `CHCR.DIR` is ignored
+        // (effective only on `VIF1` and `SIF2` per `ps2tek` `#dmacio` L1554–1555; `Play!`
+        // `Dmac_Channel.cpp`, `FETCHED`).
         // `H-DMAC-GIF-TTE-01` (`GUESS`; matches `Play!` `GIF.cpp` L494–498): `D2` allows `TTE = 1`
         // in Source Chain mode and ignores DMAtag bits `64..127` (`GifUnit::supports_tte() == false`).
-        if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 {
+        if ch.mode() > 1 {
             return false;
         }
         gif.on_path3_dma_start();
@@ -1493,12 +1499,13 @@ impl EeDmac {
             }
             dmac_ch::GIF => {
                 let ch = &self.channels[ch_idx];
-                // On real PS2 hardware, `D2` (`GIF`) is unidirectional `EE -> GS` (`ps2tek` `#dmacio`:
-                // `CHCR.DIR` is only effective for `VIF1` and `SIF2`; `GS -> EE` VRAM readback uses `D1`).
+                // On PS2 hardware `D2` (`GIF`) is unidirectional `EE -> GS`: `CHCR.DIR` is ignored
+                // (effective only on `VIF1` and `SIF2` per `ps2tek` `#dmacio` L1554–1555 and `Play!`
+                // `Dmac_Channel.cpp`, `FETCHED`; `GS -> EE` readback uses `D1`).
                 // `H-DMAC-GIF-TTE-01` (`GUESS`; matches `Play!` `GIF.cpp` L494–498): `TTE = 1` in
                 // Source Chain mode (`chcr = 0x0000_0145`, issued by retail `PS2LOGO`) is permitted
                 // and ignores DMAtag bits `64..127` while logging them for verification.
-                if (ch.chcr & chcr_bits::DIR) == 0 || ch.mode() > 1 {
+                if ch.mode() > 1 {
                     self.fifo_dma[ch_idx] = FifoDmaState::default();
                     self.unimplemented_transfer = Some(UnimplementedDmaTransfer {
                         channel: ch_idx as u8,
@@ -2260,9 +2267,116 @@ mod tests {
         assert!(!dmac.step_gif_channel(&mut gif, &ram, &spr));
         assert_ne!(dmac.channels[dmac_ch::GIF].chcr & chcr_bits::STR, 0);
 
-        // Starting D2 with `DIR=0` (GS->EE) must record explicit unimplemented error.
-        dmac.write32(0x1000_A000, chcr_bits::STR, &mut ram, &mut spr, &mut sched);
+        // Starting D2 in Interleave mode (`MOD == 2`) stays fail-fast.
+        dmac.write32(
+            0x1000_A000,
+            (2 << 2) | chcr_bits::STR,
+            &mut ram,
+            &mut spr,
+            &mut sched,
+        );
         assert_eq!(dmac.unimplemented_transfer.map(|u| u.channel), Some(2));
+    }
+
+    #[test]
+    fn dmac_gif_ignores_chcr_dir_in_normal_and_chain_modes_and_rejects_interleave() {
+        use crate::bus::gs_stub::GsPrivilegedStub;
+        use crate::bus::intc::EeIntc;
+        use crate::gif::GifUnit;
+
+        // Helper: run a D2 (`GIF`) transfer with the requested `(mode, dir)` and return
+        // `(final_madr, final_tadr, final_qwc, d_stat_cis2, gs_writes)`.
+        let run_d2_case = |mode: u32, dir: u32| -> (u32, u32, u32, bool, u64) {
+            let mut dmac = EeDmac::new();
+            let mut ram = vec![0u8; EE_RAM_SIZE];
+            let mut spr = vec![0u8; SCRATCHPAD_SIZE];
+            let mut sched = Scheduler::new();
+            let mut gif = GifUnit::new();
+            let mut gs = GsPrivilegedStub::new();
+            let mut intc = EeIntc::new();
+
+            // Build a 2-QWC PACKED A+D GIF packet setting `TEXFLUSH` (`0x3F`).
+            let gif_tag_lo: u64 = 1 | (1 << 15) | (1 << 60); // NLOOP=1, EOP=1, NREG=1, PACKED
+            let gif_tag_hi: u64 = 0x0E; // A+D
+            let ad_data_lo: u64 = 0x1234_5678_9ABC_DEF0;
+            let ad_data_hi: u64 = 0x3F; // TEXFLUSH
+
+            let base = 0x2000usize;
+            if mode == 0 {
+                // Normal mode: 2 QWCs directly at `MADR = 0x2000`.
+                ram[base..base + 8].copy_from_slice(&gif_tag_lo.to_le_bytes());
+                ram[base + 8..base + 16].copy_from_slice(&gif_tag_hi.to_le_bytes());
+                ram[base + 16..base + 24].copy_from_slice(&ad_data_lo.to_le_bytes());
+                ram[base + 24..base + 32].copy_from_slice(&ad_data_hi.to_le_bytes());
+
+                dmac.write32(0x1000_A010, base as u32, &mut ram, &mut spr, &mut sched);
+                dmac.write32(0x1000_A020, 2, &mut ram, &mut spr, &mut sched);
+            } else {
+                // Source Chain mode: `END` DMAtag (`id=7, qwc=2`) at `TADR = 0x2000`, followed by 2 QWCs.
+                let tag_lo: u32 = 2 | (7 << 28);
+                ram[base..base + 4].copy_from_slice(&tag_lo.to_le_bytes());
+                ram[base + 16..base + 24].copy_from_slice(&gif_tag_lo.to_le_bytes());
+                ram[base + 24..base + 32].copy_from_slice(&gif_tag_hi.to_le_bytes());
+                ram[base + 32..base + 40].copy_from_slice(&ad_data_lo.to_le_bytes());
+                ram[base + 40..base + 48].copy_from_slice(&ad_data_hi.to_le_bytes());
+
+                dmac.write32(0x1000_A030, base as u32, &mut ram, &mut spr, &mut sched);
+                dmac.write32(0x1000_A020, 0, &mut ram, &mut spr, &mut sched);
+            }
+
+            let chcr = (dir & 1) | ((mode & 3) << 2) | chcr_bits::STR;
+            dmac.write32(0x1000_A000, chcr, &mut ram, &mut spr, &mut sched);
+            assert!(
+                dmac.unimplemented_transfer.is_none(),
+                "D2 mode={mode} dir={dir} must not fail fast"
+            );
+            assert!(dmac.gif_channel_can_step(&gif));
+
+            for _ in 0..16 {
+                if !dmac.is_channel_active(dmac_ch::GIF) {
+                    break;
+                }
+                assert!(dmac.step_gif_channel(&mut gif, &ram, &spr));
+            }
+            assert!(!dmac.is_channel_active(dmac_ch::GIF));
+            for _ in 0..16 {
+                let _ = gif.step(&mut gs, &mut intc);
+            }
+            let ch = &dmac.channels[dmac_ch::GIF];
+            (
+                ch.madr,
+                ch.tadr,
+                ch.qwc,
+                (dmac.d_stat & (1 << dmac_ch::GIF)) != 0,
+                gs.internal_write_count,
+            )
+        };
+
+        // 1. Normal mode (`MOD = 0`): `DIR = 0` (`0x0100`) and `DIR = 1` (`0x0101`) behave identically.
+        let norm_dir0 = run_d2_case(0, 0);
+        let norm_dir1 = run_d2_case(0, 1);
+        assert_eq!(norm_dir0, norm_dir1);
+        assert_eq!(norm_dir0, (0x2020, 0, 0, true, 1));
+
+        // 2. Source Chain mode (`MOD = 1`): `DIR = 0` (`0x0104`, retail *Persona 4*) and `DIR = 1` (`0x0105`) behave identically.
+        let chain_dir0 = run_d2_case(1, 0);
+        let chain_dir1 = run_d2_case(1, 1);
+        assert_eq!(chain_dir0, chain_dir1);
+        assert_eq!(chain_dir0, (0x2030, 0x2000, 0, true, 1));
+
+        // 3. Interleave mode (`MOD = 2`): stays fail-fast for both `DIR = 0` and `DIR = 1`.
+        for dir in [0u32, 1u32] {
+            let mut dmac = EeDmac::new();
+            let mut ram = vec![0u8; EE_RAM_SIZE];
+            let mut spr = vec![0u8; SCRATCHPAD_SIZE];
+            let mut sched = Scheduler::new();
+            let chcr = dir | (2 << 2) | chcr_bits::STR;
+            dmac.write32(0x1000_A000, chcr, &mut ram, &mut spr, &mut sched);
+            assert_eq!(
+                dmac.unimplemented_transfer.map(|u| (u.channel, u.chcr)),
+                Some((2, chcr))
+            );
+        }
     }
 
     #[test]
