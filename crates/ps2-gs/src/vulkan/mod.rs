@@ -1343,15 +1343,12 @@ impl VulkanGsBackend {
                         (old_z_psm, z_psm),
                         (PixelFormat::Psmz32, PixelFormat::Psmz24)
                             | (PixelFormat::Psmz24, PixelFormat::Psmz32)
-                    ) && self
-                        .depth_targets
-                        .get(&zbp)
-                        .is_none_or(|dt| {
-                            !dt.has_upper8_z
-                                && !dt
-                                    .dirty_pages
-                                    .intersects(self.page_table.non_depth_written_mask())
-                        })
+                    ) && self.depth_targets.get(&zbp).is_none_or(|dt| {
+                        !dt.has_upper8_z
+                            && !dt
+                                .dirty_pages
+                                .intersects(self.page_table.non_depth_written_mask())
+                    })
                 };
                 must_flush = self
                     .depth_targets
@@ -3901,7 +3898,8 @@ impl VulkanGsBackend {
                             && draw.frag_state.scanmsk.msk() == 0
                             && !draw.frag_state.test.ate()
                             && !draw.frag_state.test.date()
-                            && draw.pipeline.topology == crate::geometry::GeomTopology::TriangleList
+                            && draw.pipeline.topology
+                                == crate::geometry::GeomTopology::TriangleList
                             && draw.scissor.x <= 0
                             && draw.scissor.y <= 0
                             && draw.scissor.x.saturating_add(draw.scissor.width as i32)
