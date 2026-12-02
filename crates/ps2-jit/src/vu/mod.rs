@@ -969,9 +969,454 @@ mod tests {
             VuMicroIo::default(),
             64,
         );
+        assert_eq!(vu_fast.vf[3], vu_ref.vf[3]); // MADD dest=0xD (3-lane partial mask)
+        assert_eq!(vu_fast.vf[4], vu_ref.vf[4]); // MSUB dest=0x7 (3-lane partial mask)
         assert_eq!(vu_fast.vf[5], vu_ref.vf[5]); // ABS exact
         assert_eq!(vu_fast.vf[7], vu_ref.vf[7]); // MAX exact (+0.0 > -0.0)
         assert_eq!(vu_fast.vf[8], vu_ref.vf[8]); // MINI exact
         assert_eq!(vu_fast.clip_flag, vu_ref.clip_flag);
+    }
+
+    #[test]
+    fn vu_jit_exhaustive_16_dest_masks_across_simd_tiers() {
+        let tiers = [
+            HostCpuFeatures::SSE2_ONLY,
+            HostCpuFeatures {
+                sse2: true,
+                ssse3: true,
+                sse4_1: true,
+                avx2: false,
+                fma: false,
+            },
+            HostCpuFeatures {
+                sse2: true,
+                ssse3: true,
+                sse4_1: true,
+                avx2: true,
+                fma: true,
+            },
+        ];
+
+        let init_dst = vf_lanes([
+            10.5f32.to_bits(),
+            (-20.25f32).to_bits(),
+            30.75f32.to_bits(),
+            (-40.125f32).to_bits(),
+        ]);
+        let src_a = vf_lanes([
+            (-1.25f32).to_bits(),
+            2.5f32.to_bits(),
+            (-3.75f32).to_bits(),
+            4.125f32.to_bits(),
+        ]);
+        let src_b = vf_lanes([
+            0.5f32.to_bits(),
+            (-1.5f32).to_bits(),
+            2.25f32.to_bits(),
+            (-0.75f32).to_bits(),
+        ]);
+        let mem_val = [
+            100.25f32.to_bits(),
+            (-200.5f32).to_bits(),
+            300.75f32.to_bits(),
+            (-400.125f32).to_bits(),
+        ];
+
+        let mut data_init = vec![0u8; 16 * 1024];
+        for (lane, &bits) in mem_val.iter().enumerate() {
+            data_init[lane * 4..lane * 4 + 4].copy_from_slice(&bits.to_le_bytes());
+        }
+        let io = VuMicroIo {
+            is_vu1: true,
+            ..VuMicroIo::default()
+        };
+
+        for dest in 0u32..=0xF {
+            let mut code = vec![0u8; 16 * 1024];
+            let liws = [
+                // Exercise all four requested ops (`LQ`, `MOVE`, `MR32`, `ABS`) plus `ADD`/`MADD`
+                // (so `FastHostClamp` also hits `emit_store_xmm0_masked` after VEX `vaddps`/`vmulps`).
+                (u_abs(dest, 10, 1), l_lq(dest, 11, 0, 0)),
+                (u_adda(0xF, 1, 2), l_move(dest, 12, 1)),
+                (u_add(dest, 13, 1, 2), l_mr32(dest, 14, 1)),
+                (u_madd(dest, 15, 1, 2), LOWER_NOP),
+                (UPPER_NOP_E, LOWER_NOP),
+                (UPPER_NOP, LOWER_NOP),
+            ];
+            write_vu_liws(&mut code, &liws);
+
+            let init_vu = || {
+                let mut vu = VuState::new();
+                vu.vf[1] = src_a;
+                vu.vf[2] = src_b;
+                vu.vf[10..=15].fill(init_dst);
+                vu.running = true;
+                vu
+            };
+
+            let mut vu_ref = init_vu();
+            let mut data_ref = data_init.clone();
+            let mut interp = VuInterpreterRunner;
+            let (c_ref, o_ref) =
+                interp.run_vu_cycles(VuUnit::Vu1, &mut vu_ref, &code, &mut data_ref, 1, io, 64);
+
+            for fpu_mode in [JitFpuMode::Exact, JitFpuMode::FastHostClamp] {
+                for tier in tiers {
+                    let mut vu_j = init_vu();
+                    let mut data_j = data_init.clone();
+                    let mut jit = VuJit::new(VuJitConfig {
+                        fpu_mode,
+                        feature_clamp: Some(tier),
+                        exact_vu1_exit_flags: true,
+                    });
+                    let (c_j, o_j) =
+                        jit.run_vu_cycles(VuUnit::Vu1, &mut vu_j, &code, &mut data_j, 1, io, 64);
+                    assert_eq!(
+                        (c_j, o_j),
+                        (c_ref, o_ref),
+                        "dest=0x{dest:X} mode={fpu_mode:?} tier={}",
+                        tier.tier_label()
+                    );
+                    assert_vu_state_parity(
+                        &vu_ref,
+                        &vu_j,
+                        &data_ref,
+                        &data_j,
+                        fpu_mode == JitFpuMode::Exact,
+                        &format!(
+                            "dest=0x{dest:X} mode={fpu_mode:?} tier={}",
+                            tier.tier_label()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vu_jit_seeded_random_vu1_differential() {
+        struct XorShift64(u64);
+        impl XorShift64 {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                self.0 = x;
+                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+            fn next_u32(&mut self) -> u32 {
+                (self.next_u64() >> 32) as u32
+            }
+            fn range(&mut self, n: u32) -> u32 {
+                self.next_u32() % n
+            }
+        }
+
+        const fn u_bc(funct_base: u32, bc: u32, dest: u32, fd: u32, fs: u32, ft: u32) -> u32 {
+            (dest << 21) | (ft << 16) | (fs << 11) | (fd << 6) | (funct_base + (bc & 3))
+        }
+        const fn u_acc_bc(op11_base: u32, bc: u32, dest: u32, fs: u32, ft: u32) -> u32 {
+            (dest << 21) | (ft << 16) | (fs << 11) | (op11_base + (bc & 3))
+        }
+        const fn u_acc_vec(op11: u32, dest: u32, fs: u32, ft: u32) -> u32 {
+            (dest << 21) | (ft << 16) | (fs << 11) | op11
+        }
+        const fn u_vec_scalar(funct6: u32, dest: u32, fd: u32, fs: u32) -> u32 {
+            (dest << 21) | (fs << 11) | (fd << 6) | funct6
+        }
+        const fn l_iadd(id: u32, is: u32, it: u32) -> u32 {
+            (1u32 << 31) | (it << 16) | (is << 11) | (id << 6) | 0x30
+        }
+        const fn l_isub(id: u32, is: u32, it: u32) -> u32 {
+            (1u32 << 31) | (it << 16) | (is << 11) | (id << 6) | 0x31
+        }
+        const fn l_iand(id: u32, is: u32, it: u32) -> u32 {
+            (1u32 << 31) | (it << 16) | (is << 11) | (id << 6) | 0x34
+        }
+        const fn l_ior(id: u32, is: u32, it: u32) -> u32 {
+            (1u32 << 31) | (it << 16) | (is << 11) | (id << 6) | 0x35
+        }
+        const fn l_lqi(dest: u32, ft: u32, is: u32) -> u32 {
+            (1u32 << 31) | (dest << 21) | (ft << 16) | (is << 11) | 0x37C
+        }
+        const fn l_sqi(dest: u32, fs: u32, it: u32) -> u32 {
+            (1u32 << 31) | (dest << 21) | (it << 16) | (fs << 11) | 0x37D
+        }
+        const fn l_lqd(dest: u32, ft: u32, is: u32) -> u32 {
+            (1u32 << 31) | (dest << 21) | (ft << 16) | (is << 11) | 0x37E
+        }
+        const fn l_sqd(dest: u32, fs: u32, it: u32) -> u32 {
+            (1u32 << 31) | (dest << 21) | (it << 16) | (fs << 11) | 0x37F
+        }
+        const fn l_mfir(dest: u32, ft: u32, is: u32) -> u32 {
+            (1u32 << 31) | (dest << 21) | (ft << 16) | (is << 11) | 0x3FD
+        }
+        const fn l_mtir(it: u32, fs: u32, fsf: u32) -> u32 {
+            (1u32 << 31) | ((fsf & 3) << 21) | (it << 16) | (fs << 11) | 0x3FC
+        }
+        const fn l_rnext(dest: u32, ft: u32) -> u32 {
+            (1u32 << 31) | (dest << 21) | (ft << 16) | 0x43C
+        }
+        const fn l_rget(dest: u32, ft: u32) -> u32 {
+            (1u32 << 31) | (dest << 21) | (ft << 16) | 0x43D
+        }
+
+        // Clean finite binary-fraction pool so `Exact` and `FastHostClamp` stay free of overflow
+        // and subnormal edge divergence when checking finite parity.
+        let finite_pool: [f32; 12] = [
+            -4.0, -2.5, -1.25, -0.5, -0.25, 0.25, 0.5, 0.75, 1.0, 1.5, 2.25, 3.0,
+        ];
+        let tiers = [
+            HostCpuFeatures::SSE2_ONLY,
+            HostCpuFeatures {
+                sse2: true,
+                ssse3: true,
+                sse4_1: true,
+                avx2: false,
+                fma: false,
+            },
+            HostCpuFeatures {
+                sse2: true,
+                ssse3: true,
+                sse4_1: true,
+                avx2: true,
+                fma: true,
+            },
+        ];
+
+        let mut rng = XorShift64(0x5EED_50A0_0001_2026);
+        let io = VuMicroIo {
+            vif_top: 0x0010,
+            vif_itop: 0x0024,
+            is_vu1: true,
+        };
+
+        const NUM_PROGRAMS: usize = 256;
+        const BODY_LIWS: usize = 24;
+
+        for prog_idx in 0..NUM_PROGRAMS {
+            // First 64 programs avoid `RNEXT`/`FTOI0`/`FMAND`/`FSAND` so `FastHostClamp` also
+            // asserts direct finite-result parity against `VuInterpreterRunner`.
+            let exact_fast_oracle = prog_idx < 64;
+            let mut liws = Vec::with_capacity(BODY_LIWS + 2);
+            for _ in 0..BODY_LIWS {
+                let dest = rng.range(16);
+                let fd = rng.range(12);
+                let fs = rng.range(12);
+                let ft = rng.range(12);
+                let bc = rng.range(4);
+
+                let upper = match rng.range(if exact_fast_oracle { 29 } else { 30 }) {
+                    0 => u_add(dest, fd, fs, ft),
+                    1 => u_sub(dest, fd, fs, ft),
+                    2 => u_mul(dest, fd, fs, ft),
+                    3 => u_madd(dest, fd, fs, ft),
+                    4 => u_msub(dest, fd, fs, ft),
+                    5 => u_bc(0x00, bc, dest, fd, fs, ft), // ADDbc
+                    6 => u_bc(0x04, bc, dest, fd, fs, ft), // SUBbc
+                    7 => u_bc(0x08, bc, dest, fd, fs, ft), // MADDbc
+                    8 => u_bc(0x0C, bc, dest, fd, fs, ft), // MSUBbc
+                    9 => u_bc(0x18, bc, dest, fd, fs, ft), // MULbc
+                    10 => u_vec_scalar(0x22, dest, fd, fs), // ADDi
+                    11 => u_vec_scalar(0x23, dest, fd, fs), // MADDi
+                    12 => u_vec_scalar(0x26, dest, fd, fs), // SUBi
+                    13 => u_vec_scalar(0x27, dest, fd, fs), // MSUBi
+                    14 => u_vec_scalar(0x1E, dest, fd, fs), // MULi
+                    15 => u_vec_scalar(0x20, dest, fd, fs), // ADDq
+                    16 => u_vec_scalar(0x21, dest, fd, fs), // MADDq
+                    17 => u_vec_scalar(0x24, dest, fd, fs), // SUBq
+                    18 => u_vec_scalar(0x1C, dest, fd, fs), // MULq
+                    19 => u_abs(dest, ft, fs),
+                    20 => u_max(dest, fd, fs, ft),
+                    21 => u_mini(dest, fd, fs, ft),
+                    22 => u_bc(0x10, bc, dest, fd, fs, ft), // MAXbc
+                    23 => u_bc(0x14, bc, dest, fd, fs, ft), // MINIbc
+                    24 => u_acc_vec(0x2BC, dest, fs, ft),   // ADDA
+                    25 => u_acc_vec(0x2FC, dest, fs, ft),   // SUBA
+                    26 => u_acc_vec(0x2BE, dest, fs, ft),   // MULA
+                    27 => u_acc_bc(0x0BC, bc, dest, fs, ft), // MADDAbc
+                    28 => u_acc_vec(0x2FE, 0xE, fs, ft),    // OPMULA
+                    _ => match rng.range(4) {
+                        0 => (dest << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x2E, // OPMSUB
+                        1 => u_clip(fs, ft),
+                        2 => u_ftoi0(dest, ft, fs),
+                        _ => u_itof0(dest, ft, fs),
+                    },
+                };
+
+                // 10% chance of `I`-bit `LOI`, otherwise random lower op (deliberately reusing
+                // `vf[0..12]` and `vi[0..8]` to stress VLIW upper/lower register conflicts!).
+                let (upper, lower) = if rng.range(10) == 0 {
+                    let imm = finite_pool[rng.range(finite_pool.len() as u32) as usize].to_bits();
+                    (upper | 0x8000_0000, imm)
+                } else {
+                    let ldest = rng.range(16);
+                    let lfs = rng.range(12);
+                    let lft = rng.range(12);
+                    let lis = rng.range(8);
+                    let lit = rng.range(8);
+                    let lid = rng.range(8);
+                    let imm11 = (rng.range(32) as i16) - 16;
+                    let lower = match rng.range(if exact_fast_oracle { 14 } else { 20 }) {
+                        0 => l_lq(ldest, lft, lis, imm11),
+                        1 => l_sq(ldest, lfs, lit, imm11),
+                        2 => l_lqi(ldest, lft, lis),
+                        3 => l_sqi(ldest, lfs, lit),
+                        4 => l_lqd(ldest, lft, lis),
+                        5 => l_sqd(ldest, lfs, lit),
+                        6 => l_move(ldest, lft, lfs),
+                        7 => l_mr32(ldest, lft, lfs),
+                        8 => l_iadd(lid, lis, lit),
+                        9 => l_isub(lid, lis, lit),
+                        10 => l_iand(lid, lis, lit),
+                        11 => l_ior(lid, lis, lit),
+                        12 => l_xtop(lit),
+                        13 => l_xitop(lit),
+                        14 => l_mfir(ldest, lft, lis),
+                        15 => l_mtir(lit, lfs, rng.range(4)),
+                        16 => l_rnext(ldest, lft),
+                        17 => l_rget(ldest, lft),
+                        18 => l_fmand(lit, lis),
+                        _ => l_fsand(lit, rng.range(0x1000)),
+                    };
+                    (upper, lower)
+                };
+                liws.push((upper, lower));
+            }
+            liws.push((UPPER_NOP_E, LOWER_NOP));
+            liws.push((UPPER_NOP, LOWER_NOP));
+
+            let mut code = vec![0u8; 16 * 1024];
+            write_vu_liws(&mut code, &liws);
+
+            let mut vu_init = VuState::new();
+            for dst_reg in &mut vu_init.vf[1..12] {
+                let mut lanes = [0u32; 4];
+                for lane in &mut lanes {
+                    *lane = finite_pool[rng.range(finite_pool.len() as u32) as usize].to_bits();
+                }
+                *dst_reg = vf_lanes(lanes);
+            }
+            vu_init.acc = vf_lanes([
+                finite_pool[rng.range(finite_pool.len() as u32) as usize].to_bits(),
+                finite_pool[rng.range(finite_pool.len() as u32) as usize].to_bits(),
+                finite_pool[rng.range(finite_pool.len() as u32) as usize].to_bits(),
+                finite_pool[rng.range(finite_pool.len() as u32) as usize].to_bits(),
+            ]);
+            for dst_vi in &mut vu_init.vi[1..8] {
+                *dst_vi = rng.range(64) as u16;
+            }
+            vu_init.i = finite_pool[rng.range(finite_pool.len() as u32) as usize].to_bits();
+            vu_init.q = finite_pool[rng.range(finite_pool.len() as u32) as usize].to_bits();
+            vu_init.r = rng.next_u32() & 0x007F_FFFF;
+            vu_init.running = true;
+
+            let mut data_init = vec![0u8; 16 * 1024];
+            for qwc in 0..128usize {
+                for lane in 0..4usize {
+                    let bits = finite_pool[rng.range(finite_pool.len() as u32) as usize].to_bits();
+                    let off = qwc * 16 + lane * 4;
+                    data_init[off..off + 4].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+
+            let mut vu_ref = vu_init.clone();
+            let mut data_ref = data_init.clone();
+            let mut interp = VuInterpreterRunner;
+            let (c_ref, o_ref) =
+                interp.run_vu_cycles(VuUnit::Vu1, &mut vu_ref, &code, &mut data_ref, 1, io, 256);
+            assert!(!vu_ref.running, "prog {prog_idx}: interpreter did not halt");
+
+            // 1. `JitFpuMode::Exact`: bit-exact parity vs `VuInterpreterRunner` across all 3 tiers.
+            for tier in tiers {
+                let mut vu_j = vu_init.clone();
+                let mut data_j = data_init.clone();
+                let mut jit = VuJit::new(VuJitConfig {
+                    fpu_mode: JitFpuMode::Exact,
+                    feature_clamp: Some(tier),
+                    exact_vu1_exit_flags: true,
+                });
+                let (c_j, o_j) =
+                    jit.run_vu_cycles(VuUnit::Vu1, &mut vu_j, &code, &mut data_j, 1, io, 256);
+                assert_eq!(
+                    (c_j, o_j),
+                    (c_ref, o_ref),
+                    "prog {prog_idx} Exact tier={} cycle/outcome mismatch",
+                    tier.tier_label()
+                );
+                assert_vu_state_parity(
+                    &vu_ref,
+                    &vu_j,
+                    &data_ref,
+                    &data_j,
+                    true,
+                    &format!("prog={prog_idx} Exact tier={}", tier.tier_label()),
+                );
+            }
+
+            // 2. `JitFpuMode::FastHostClamp`: all 3 SIMD tiers must be 100% bit-identical to each
+            // other (catching any tier-specific encoding bugs like AVX2 `vblendps`), and finite
+            // non-overflowing lanes must track `VuInterpreterRunner` tightly.
+            let mut fast_baseline: Option<(VuState, Vec<u8>, u32, VuMicroStepOutcome)> = None;
+            for tier in tiers {
+                let mut vu_j = vu_init.clone();
+                let mut data_j = data_init.clone();
+                let mut jit = VuJit::new(VuJitConfig {
+                    fpu_mode: JitFpuMode::FastHostClamp,
+                    feature_clamp: Some(tier),
+                    exact_vu1_exit_flags: true,
+                });
+                let (c_j, o_j) =
+                    jit.run_vu_cycles(VuUnit::Vu1, &mut vu_j, &code, &mut data_j, 1, io, 256);
+                assert_eq!(
+                    (c_j, o_j),
+                    (c_ref, o_ref),
+                    "prog {prog_idx} FastHostClamp tier={} cycle/outcome mismatch",
+                    tier.tier_label()
+                );
+                if let Some((ref base_vu, ref base_data, base_c, base_o)) = fast_baseline {
+                    assert_eq!((c_j, o_j), (base_c, base_o));
+                    assert_vu_state_parity(
+                        base_vu,
+                        &vu_j,
+                        base_data,
+                        &data_j,
+                        true,
+                        &format!(
+                            "prog={prog_idx} FastHostClamp tier={} vs SSE2",
+                            tier.tier_label()
+                        ),
+                    );
+                } else {
+                    if exact_fast_oracle {
+                        assert_eq!(
+                            vu_j.vi, vu_ref.vi,
+                            "prog {prog_idx} FastHostClamp VI mismatch"
+                        );
+                        for reg in 0..32 {
+                            let ref_lanes = vu_ref.vf[reg].u32_lanes();
+                            let j_lanes = vu_j.vf[reg].u32_lanes();
+                            for lane in 0..4 {
+                                let rb = ref_lanes[lane];
+                                let jb = j_lanes[lane];
+                                if rb == jb || (rb & 0x7FFF_FFFF) == 0x7F7F_FFFF {
+                                    continue;
+                                }
+                                let rf = f32::from_bits(rb);
+                                let jf = f32::from_bits(jb);
+                                let diff = (rf - jf).abs();
+                                let scale = rf.abs().max(jf.abs()).max(1.0);
+                                assert!(
+                                    diff <= scale * 1e-5,
+                                    "prog {prog_idx} FastHostClamp vf[{reg}][{lane}] diverged: ref=0x{rb:08X} ({rf}) vs jit=0x{jb:08X} ({jf})"
+                                );
+                            }
+                        }
+                    }
+                    fast_baseline = Some((vu_j, data_j, c_j, o_j));
+                }
+            }
+        }
     }
 }

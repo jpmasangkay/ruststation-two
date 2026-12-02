@@ -248,15 +248,14 @@ impl<'a> VuEmitter<'a> {
         }
 
         // Multi-lane partial mask (`blendps` on SSE4.1/AVX2, scalar extract on SSE2).
+        // Note: Intentionally emit legacy SSE4.1 `blendps` rather than VEX `vblendps` on AVX2
+        // hosts. `dynasm-5.1.0` (`gen_opmap.rs` `vblendps` with `ENC_MR`) encodes 3-register
+        // `vblendps dst, src1, src2, imm8` as `(r, m, v)` instead of Intel `RVMI` `(r, v, m)`,
+        // swapping `src1`/`src2` and inverting the blend mask. Because all JIT VEX ops use 128-bit
+        // `xmm` (`VEX.L = 0`), upper `ymm` halves remain zeroed with no AVX/SSE transition stall.
+        // Re-verify upstream `vblendps` encoding before switching if upgrading `dynasm`.
         let x86_mask = vu_dest_to_x86_blend_mask(dest) as i8;
-        if self.features.avx2 {
-            dynasm!(self.ops
-                ; .arch x64
-                ; vmovaps xmm1, OWORD [rbp + base_off]
-                ; vblendps xmm1, xmm1, xmm0, x86_mask
-                ; vmovaps OWORD [rbp + base_off], xmm1
-            );
-        } else if self.features.sse4_1 {
+        if self.features.sse4_1 {
             dynasm!(self.ops
                 ; .arch x64
                 ; movaps xmm1, OWORD [rbp + base_off]
