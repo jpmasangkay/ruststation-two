@@ -668,4 +668,67 @@ mod tests {
         assert_eq!(n2, RAW_CD_SECTOR_SIZE);
         assert_eq!(&audio_raw[0..4], &[0x35, 0x13, 0x35, 0x13]);
     }
+
+    #[test]
+    #[ignore = "local-only compressed CHD vs source ISO parity test; set PS2_TEST_CHD_PATH and PS2_TEST_ISO_PATH pointing into gitignored local/ and run with --release -- --ignored"]
+    fn local_compressed_chd_matches_source_iso_sector_by_sector() {
+        let chd_path = std::env::var_os("PS2_TEST_CHD_PATH")
+            .expect("PS2_TEST_CHD_PATH must point to a local chdman-converted .chd file");
+        let iso_path = std::env::var_os("PS2_TEST_ISO_PATH")
+            .expect("PS2_TEST_ISO_PATH must point to the corresponding source .iso file");
+
+        let mut chd_img = ChdImage::open(Path::new(&chd_path)).expect("open local compressed CHD");
+        let mut iso_img = IsoImage::open(Path::new(&iso_path)).expect("open local source ISO");
+
+        assert_eq!(chd_img.disc_type(), iso_img.disc_type());
+        assert_eq!(chd_img.sector_size(), iso_img.sector_size());
+        assert_eq!(chd_img.sector_count(), iso_img.sector_count());
+
+        let total_sectors = iso_img.sector_count();
+        assert!(total_sectors > 0, "source ISO must contain >= 1 sector");
+        let max_sectors = std::env::var("PS2_TEST_CHD_MAX_SECTORS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .map_or(total_sectors, |n| n.min(total_sectors));
+
+        let mut chd_sec = [0u8; USER_SECTOR_SIZE];
+        let mut iso_sec = [0u8; USER_SECTOR_SIZE];
+        for lsn in 0..max_sectors {
+            iso_img
+                .read_user_sector(lsn, &mut iso_sec)
+                .unwrap_or_else(|e| panic!("ISO read_user_sector({lsn}) failed: {e}"));
+            chd_img
+                .read_user_sector(lsn, &mut chd_sec)
+                .unwrap_or_else(|e| panic!("CHD read_user_sector({lsn}) failed: {e}"));
+            assert_eq!(
+                chd_sec, iso_sec,
+                "compressed CHD user sector {lsn} diverged from source ISO"
+            );
+        }
+
+        // Spot-check raw framed DVD/CD reads at start, PVD (LSN 16), and final checked sector.
+        let mut chd_raw = [0u8; RAW_CD_SECTOR_SIZE];
+        let mut iso_raw = [0u8; RAW_CD_SECTOR_SIZE];
+        for lsn in [0u32, 16.min(max_sectors - 1), max_sectors - 1] {
+            let n_iso = iso_img
+                .read_raw_sector(lsn, &mut iso_raw)
+                .unwrap_or_else(|e| panic!("ISO read_raw_sector({lsn}) failed: {e}"));
+            let n_chd = chd_img
+                .read_raw_sector(lsn, &mut chd_raw)
+                .unwrap_or_else(|e| panic!("CHD read_raw_sector({lsn}) failed: {e}"));
+            assert_eq!(n_chd, n_iso, "raw sector byte count mismatch at LSN {lsn}");
+            assert_eq!(
+                &chd_raw[..n_chd],
+                &iso_raw[..n_iso],
+                "compressed CHD raw sector {lsn} diverged from source ISO"
+            );
+        }
+
+        // Verify ISO9660 boot metadata + boot ELF entry/CRC-32 parity.
+        let iso_meta = crate::iso9660::inspect_disc_boot_metadata(&mut iso_img);
+        let chd_meta = crate::iso9660::inspect_disc_boot_metadata(&mut chd_img);
+        assert_eq!(chd_meta.boot_elf_entry_pc, iso_meta.boot_elf_entry_pc);
+        assert_eq!(chd_meta.boot_elf_crc32, iso_meta.boot_elf_crc32);
+    }
 }
