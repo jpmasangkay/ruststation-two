@@ -57,7 +57,10 @@ pub use iop_timers::IopTimers;
 pub use ipu::{IpuCmdOutcome, IpuStepResult, IpuUnit};
 pub use rdram_mch::RdramMch;
 pub use sif::SifRegs;
-pub use sio2::{DualShock2State, MemCardError, Sio2Controller, Sio2MemCardSlot, MC_IMAGE_SIZE};
+pub use sio2::{
+    Ds2Button, DualShock2InputSnapshot, DualShock2State, MemCardError, Sio2Controller,
+    Sio2MemCardSlot, DS2_STICK_CENTER, MC_IMAGE_SIZE,
+};
 pub use timers::EeTimers;
 
 /// 32 MB Main RDRAM size in bytes (`ps2tek` `#memorymap`, `FETCHED`).
@@ -1064,6 +1067,13 @@ impl Bus {
             pending_fast_boot_error: None,
             guest_entry_watch: None,
         }
+    }
+
+    /// Apply an active-high (`1 = pressed`) [`DualShock2InputSnapshot`] to `SIO2` controller
+    /// `port` (`0` or `1`), inverting button polarity to active-low at the `SIO2` wire boundary.
+    #[inline]
+    pub fn set_pad_input(&mut self, port: usize, snapshot: DualShock2InputSnapshot) {
+        self.sio2.set_pad_input(port, snapshot);
     }
 
     /// Arm an exact EE exec-at-entry watchpoint for `entry_pc`.

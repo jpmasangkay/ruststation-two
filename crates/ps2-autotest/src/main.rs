@@ -19,6 +19,7 @@ use ps2_core::bus::{
 mod disc_synth;
 mod gs_elf_gate;
 mod gs_gate;
+mod pad_script;
 use ps2_core::ee::{EeCpuState, EeHleState, HleStepResult};
 use ps2_core::gamedb::{
     load_per_game_override_for_serial, GameDb, GameFpuMode, GameOverrides, GameSerial,
@@ -552,6 +553,10 @@ struct Args {
     /// Optional local output path to log per-VBlank PCRTC RGB frame FNV-1a64 hashes during `--boot-bios` (keep under gitignored `local/`).
     #[arg(long, value_name = "LOG_PATH")]
     frame_hash_log: Option<PathBuf>,
+
+    /// Optional local-only VBlank-scheduled DualShock 2 input script for `--boot-bios` (bounded `256 KiB` / `4,096` events; keep under gitignored `local/`).
+    #[arg(long, value_name = "FILE")]
+    pad_script: Option<PathBuf>,
 
     /// Record a clean-room Blueprint §7 binary `.gs` or Zstd-compressed `.gs.zst` GS stream during `--boot-bios` or single-ELF execution (keep under gitignored `local/`).
     #[arg(long, value_name = "GS_PATH")]
@@ -3734,6 +3739,7 @@ struct BiosBootExtra<'a> {
     gs_dump_crc_override: Option<u32>,
     record_gs: Option<&'a Path>,
     frame_hash_log: Option<&'a Path>,
+    pad_script: Option<&'a pad_script::PadScript>,
     fast_boot_target: Option<(&'a str, &'a str, u32, u32, u32)>,
     ee_cycle_rate: ps2_core::ee::EeCycleRate,
 }
@@ -3961,6 +3967,11 @@ fn run_bios_boot_with_options(
     let mut iop_cycles = 0u64;
     let mut last_iop_sync_ee_cycle = bus.scheduler.current_ee_cycle;
     let mut last_vblank_count = bus.gs.vblank_count;
+    if let Some(script) = extra.pad_script {
+        for port in 0..pad_script::MAX_PAD_PORTS {
+            bus.set_pad_input(port, script.snapshot_for_vblank(port, last_vblank_count));
+        }
+    }
     let mut pcrtc_active_vblanks = 0u64;
     let mut guest_vblanks = 0u64;
     let mut steady_snap: Option<SteadyStateSnapshot> = None;
@@ -4007,6 +4018,11 @@ fn run_bios_boot_with_options(
 
         if bus.gs.vblank_count != last_vblank_count {
             last_vblank_count = bus.gs.vblank_count;
+            if let Some(script) = extra.pad_script {
+                for port in 0..pad_script::MAX_PAD_PORTS {
+                    bus.set_pad_input(port, script.snapshot_for_vblank(port, last_vblank_count));
+                }
+            }
             let guest_boot_detected = bus.guest_entry_triggered();
             if guest_boot_detected {
                 guest_vblanks += 1;
@@ -4817,6 +4833,7 @@ fn run_bios_boot(
     stop_after_guest_vblanks: Option<u64>,
     dump_frame: Option<&Path>,
     frame_hash_log: Option<&Path>,
+    pad_script_path: Option<&Path>,
     record_gs: Option<&Path>,
     stop_after_pcrtc_vblanks: Option<u64>,
     steady_start_vblank: Option<u64>,
@@ -4972,6 +4989,18 @@ fn run_bios_boot(
                 )
             });
 
+    let loaded_pad_script = if let Some(script_path) = pad_script_path {
+        match pad_script::PadScript::load_file(script_path) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("ERROR: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     let mut diff_sync_report: Option<(&'static str, BiosBootReport, f64)> = None;
     let diff_sync_mode = match mode {
         EeExecMode::DiffMtvu {
@@ -5045,6 +5074,7 @@ fn run_bios_boot(
                 gs_dump_crc_override,
                 record_gs: None,
                 frame_hash_log: None,
+                pad_script: loaded_pad_script.as_ref(),
                 fast_boot_target,
                 ee_cycle_rate,
             },
@@ -5076,6 +5106,7 @@ fn run_bios_boot(
             gs_dump_crc_override,
             record_gs,
             frame_hash_log,
+            pad_script: loaded_pad_script.as_ref(),
             fast_boot_target,
             ee_cycle_rate,
         },
@@ -5288,6 +5319,13 @@ fn run_bios_boot(
             rst.registers_opcodes,
             rst.truncated_by_limit
         );
+    }
+    if let (Some(script_path), Some(script)) = (pad_script_path, loaded_pad_script.as_ref()) {
+        let script_name = script_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("<pad-script>");
+        println!("Pad-Script {script_name}: events={}", script.len());
     }
     if let (Some(log_path), Some(fhs)) = (frame_hash_log, report.frame_hash_summary) {
         println!(
@@ -6730,6 +6768,17 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if args.pad_script.is_some()
+        && (args.boot_bios.is_none()
+            || args.gate
+            || args.bench
+            || args.bench_mtvu
+            || args.bench_mtgs
+            || args.bench_browser)
+    {
+        eprintln!("ERROR: --pad-script is only supported with --boot-bios");
+        return ExitCode::FAILURE;
+    }
     if args.bench_mtvu {
         let fpu_mode = if args.jit_fast_fpu {
             JitFpuMode::FastHostClamp
@@ -6858,6 +6907,7 @@ fn main() -> ExitCode {
             args.stop_after_guest_vblanks,
             args.dump_frame.as_deref(),
             args.frame_hash_log.as_deref(),
+            args.pad_script.as_deref(),
             args.record_gs.as_deref(),
             args.stop_after_pcrtc_vblanks,
             args.steady_start_vblank,
@@ -7827,11 +7877,17 @@ mod tests {
             "local/bios/SCPH-39001.BIN",
             "--frame-hash-log",
             "local/test_hashes.tsv",
+            "--pad-script",
+            "local/test_pad.pad",
         ])
-        .expect("parse --frame-hash-log");
+        .expect("parse --frame-hash-log and --pad-script");
         assert_eq!(
             hash_log.frame_hash_log.as_deref(),
             Some(Path::new("local/test_hashes.tsv"))
+        );
+        assert_eq!(
+            hash_log.pad_script.as_deref(),
+            Some(Path::new("local/test_pad.pad"))
         );
     }
 

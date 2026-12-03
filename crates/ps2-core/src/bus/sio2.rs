@@ -61,6 +61,186 @@ const DS2_ACTUATOR_COMB: [u8; 5] = [0x00, 0x02, 0x00, 0x01, 0x00];
 const DS2_MODE_0: [u8; 5] = [0x00, 0x00, 0x04, 0x00, 0x00];
 const DS2_MODE_1: [u8; 5] = [0x00, 0x00, 0x07, 0x00, 0x00];
 
+/// Neutral center value for DualShock 2 analog stick axes (`0x7F`/`0x80` = center).
+pub const DS2_STICK_CENTER: u8 = 0x7F;
+
+/// DualShock 2 digital button indices matching the 16-bit `SIO2` button bitfield
+/// (`local/ps2tek/index.html` `#sio2standardcontrollers` L3888–3904, `FETCHED`).
+///
+/// Bit numbering matches the `SIO2` wire layout (`0..=7` in `Buttons_lo`, `8..=15` in
+/// `Buttons_hi`). In [`DualShock2InputSnapshot`], bits are **active-high (`1 = pressed`)**
+/// and are inverted to **active-low (`0 = pressed`)** at the `SIO2` wire boundary inside
+/// [`DualShock2State::apply_input_snapshot`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Ds2Button {
+    Select = 0,
+    L3 = 1,
+    R3 = 2,
+    Start = 3,
+    Up = 4,
+    Right = 5,
+    Down = 6,
+    Left = 7,
+    L2 = 8,
+    R2 = 9,
+    L1 = 10,
+    R1 = 11,
+    Triangle = 12,
+    Circle = 13,
+    Cross = 14,
+    Square = 15,
+}
+
+impl Ds2Button {
+    /// All 16 DualShock 2 buttons in ascending bit order (`0..=15`).
+    pub const ALL: [Self; 16] = [
+        Self::Select,
+        Self::L3,
+        Self::R3,
+        Self::Start,
+        Self::Up,
+        Self::Right,
+        Self::Down,
+        Self::Left,
+        Self::L2,
+        Self::R2,
+        Self::L1,
+        Self::R1,
+        Self::Triangle,
+        Self::Circle,
+        Self::Cross,
+        Self::Square,
+    ];
+
+    /// 12 pressure-sensitive DualShock 2 buttons paired with their byte index in `pressures[0..12]`
+    /// (`local/ps2tek/index.html` `#sio2standardcontrollers` L3875–3886, `FETCHED`).
+    pub const PRESSURE_BUTTONS: [(Self, usize); 12] = [
+        (Self::Right, 0),
+        (Self::Left, 1),
+        (Self::Up, 2),
+        (Self::Down, 3),
+        (Self::Triangle, 4),
+        (Self::Circle, 5),
+        (Self::Cross, 6),
+        (Self::Square, 7),
+        (Self::L1, 8),
+        (Self::R1, 9),
+        (Self::L2, 10),
+        (Self::R2, 11),
+    ];
+
+    /// Active-high bit mask (`1 << bit_index`) for this button in [`DualShock2InputSnapshot::buttons`].
+    #[inline]
+    pub const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    /// Byte index (`0..12`) in DualShock 2 `0x79` pressure replies, or `None` for digital-only
+    /// buttons (`Select`, `L3`, `R3`, `Start`) (`local/ps2tek/index.html` L3875–3886, `FETCHED`).
+    #[inline]
+    pub const fn pressure_index(self) -> Option<usize> {
+        match self {
+            Self::Right => Some(0),
+            Self::Left => Some(1),
+            Self::Up => Some(2),
+            Self::Down => Some(3),
+            Self::Triangle => Some(4),
+            Self::Circle => Some(5),
+            Self::Cross => Some(6),
+            Self::Square => Some(7),
+            Self::L1 => Some(8),
+            Self::R1 => Some(9),
+            Self::L2 => Some(10),
+            Self::R2 => Some(11),
+            Self::Select | Self::L3 | Self::R3 | Self::Start => None,
+        }
+    }
+}
+
+/// Frontend-facing DualShock 2 controller input snapshot (shared across headless scripts and
+/// Step 5c live desktop input).
+///
+/// **API Polarity Invariant:**
+/// - [`Self::buttons`] is strictly **active-high (`pressed = 1`, `released = 0`)**; `0x0000`
+///   means all buttons released.
+/// - At the `SIO2` wire boundary ([`DualShock2State::apply_input_snapshot`]), `buttons` is
+///   inverted (`!snapshot.buttons`) to the PS2 hardware **active-low (`0 = pressed`,
+///   `1 = released`)** encoding documented in `ps2tek` (`local/ps2tek/index.html`
+///   `#sio2standardcontrollers` L3888–3904, `FETCHED`).
+/// - [`Self::sticks`] stores `[RX, RY, LX, LY]` (`0x00` = leftmost/upmost,
+///   [`DS2_STICK_CENTER`] = neutral center, `0xFF` = rightmost/downmost; order per `ps2sdk`
+///   `libpad.h` & `Play!` `Source/iop/Iop_Sio2.cpp`, `FETCHED`).
+/// - [`Self::pressures`] stores the 12 analog button pressures (`0x00` = released, `0xFF` = full
+///   pressure) in `ps2tek` L3875–3886 order (`Right, Left, Up, Down, Triangle, Circle, Cross,
+///   Square, L1, R1, L2, R2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DualShock2InputSnapshot {
+    /// Active-high (`1 = pressed`, `0 = released`) 16-bit button bitmask (`Ds2Button::bit`).
+    pub buttons: u16,
+    /// Analog stick axes `[RX, RY, LX, LY]` (`0x7F` = neutral center).
+    pub sticks: [u8; 4],
+    /// 12 analog button pressure bytes (`0x00` = released, `0xFF` = full pressure).
+    pub pressures: [u8; 12],
+}
+
+impl Default for DualShock2InputSnapshot {
+    fn default() -> Self {
+        Self::neutral()
+    }
+}
+
+impl DualShock2InputSnapshot {
+    /// Neutral idle snapshot: all buttons released (`buttons = 0x0000`, active-high), sticks
+    /// centered (`[0x7F; 4]`), and all button pressures `0x00`.
+    #[inline]
+    pub const fn neutral() -> Self {
+        Self {
+            buttons: 0x0000,
+            sticks: [DS2_STICK_CENTER; 4],
+            pressures: [0; 12],
+        }
+    }
+
+    /// Set or clear a button in active-high polarity, updating its corresponding DS2 pressure
+    /// byte (`0xFF` when pressed, `0x00` when released) if the button is pressure-sensitive.
+    #[inline]
+    pub fn set_button(&mut self, button: Ds2Button, pressed: bool) {
+        if pressed {
+            self.buttons |= button.bit();
+            if let Some(idx) = button.pressure_index() {
+                self.pressures[idx] = 0xFF;
+            }
+        } else {
+            self.buttons &= !button.bit();
+            if let Some(idx) = button.pressure_index() {
+                self.pressures[idx] = 0x00;
+            }
+        }
+    }
+
+    /// Set a pressure-sensitive button's analog pressure (`0x00` = released, `1..=0xFF` = pressed),
+    /// synchronizing the corresponding active-high bit in [`Self::buttons`]. For digital-only
+    /// buttons (`Select`, `L3`, `R3`, `Start`), sets/clears the digital bit via `pressure > 0`.
+    #[inline]
+    pub fn set_button_pressure(&mut self, button: Ds2Button, pressure: u8) {
+        if pressure > 0 {
+            self.buttons |= button.bit();
+        } else {
+            self.buttons &= !button.bit();
+        }
+        if let Some(idx) = button.pressure_index() {
+            self.pressures[idx] = pressure;
+        }
+    }
+
+    /// Return `true` when `button` is pressed (`1`) in this active-high snapshot.
+    #[inline]
+    pub const fn is_pressed(&self, button: Ds2Button) -> bool {
+        (self.buttons & button.bit()) != 0
+    }
+}
+
 /// Clean-room DualShock 2 controller state for a single SIO2 port.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DualShock2State {
@@ -110,6 +290,42 @@ impl DualShock2State {
         let mut s = Self::new_connected();
         s.connected = false;
         s
+    }
+
+    /// Apply an active-high (`1 = pressed`) [`DualShock2InputSnapshot`] to this controller,
+    /// inverting `buttons` to the PS2 `SIO2` wire active-low (`0 = pressed`) representation
+    /// (`local/ps2tek/index.html` `#sio2standardcontrollers` L3888–3904, `FETCHED`).
+    ///
+    /// For any pressure-sensitive button whose active-high bit is set while `snapshot.pressures[i]`
+    /// is left at `0`, the wire pressure byte defaults to `0xFF` so digital-only callers work in
+    /// DS2 `0x79` pressure mode without requiring manual pressure array construction.
+    #[inline]
+    pub fn apply_input_snapshot(&mut self, snapshot: DualShock2InputSnapshot) {
+        self.buttons = !snapshot.buttons;
+        self.sticks = snapshot.sticks;
+        let mut wire_pressures = [0u8; 12];
+        for (button, idx) in Ds2Button::PRESSURE_BUTTONS {
+            let explicit = snapshot.pressures[idx];
+            wire_pressures[idx] = if explicit != 0 {
+                explicit
+            } else if snapshot.is_pressed(button) {
+                0xFF
+            } else {
+                0x00
+            };
+        }
+        self.pressures = wire_pressures;
+    }
+
+    /// Read the current controller inputs back as an active-high (`1 = pressed`)
+    /// [`DualShock2InputSnapshot`] (inverting the internal active-low wire mask).
+    #[inline]
+    pub const fn input_snapshot(&self) -> DualShock2InputSnapshot {
+        DualShock2InputSnapshot {
+            buttons: !self.buttons,
+            sticks: self.sticks,
+            pressures: self.pressures,
+        }
     }
 
     /// Process a single SIO2 controller packet (`0x01`, `cmd`, ...), writing `out.len()` reply bytes.
@@ -769,6 +985,15 @@ impl Sio2Controller {
         }
     }
 
+    /// Apply an active-high [`DualShock2InputSnapshot`] to controller `port` (`0` or `1`).
+    /// Ports `>= 2` are ignored cleanly.
+    #[inline]
+    pub fn set_pad_input(&mut self, port: usize, snapshot: DualShock2InputSnapshot) {
+        if let Some(pad) = self.pads.get_mut(port) {
+            pad.apply_input_snapshot(snapshot);
+        }
+    }
+
     /// Number of unread bytes currently waiting in the RX FIFO.
     #[inline]
     pub const fn rx_available(&self) -> usize {
@@ -981,6 +1206,171 @@ mod tests {
         let (r1, rep) = send_single_packet(&mut sio2, 1, &[0x01, 0x42, 0x00, 0x00, 0x00]);
         assert_eq!(r1, SIO2_RECV1_DISCONNECTED);
         assert_eq!(rep, vec![0xFF; 5]);
+    }
+
+    #[test]
+    fn dualshock2_input_snapshot_polarity_wire_replies_and_neutral_roundtrip() {
+        let mut sio2 = Sio2Controller::new();
+
+        // 1. Neutral snapshot: active-high 0x0000 -> active-low wire 0xFFFF in digital (0x41) mode.
+        let neutral = DualShock2InputSnapshot::neutral();
+        assert_eq!(neutral.buttons, 0x0000);
+        assert_eq!(neutral.sticks, [DS2_STICK_CENTER; 4]);
+        assert_eq!(neutral.pressures, [0u8; 12]);
+        sio2.set_pad_input(0, neutral);
+        assert_eq!(sio2.pads[0].buttons, 0xFFFF);
+        assert_eq!(sio2.pads[0].input_snapshot(), neutral);
+
+        let (r1, rep) = send_single_packet(&mut sio2, 0, &[0x01, 0x42, 0x00, 0x00, 0x00]);
+        assert_eq!(r1, SIO2_RECV1_CONNECTED);
+        assert_eq!(rep, vec![0xFF, DS2_ID_DIGITAL, 0x5A, 0xFF, 0xFF]);
+
+        // 2. Digital mode (0x41): active-high bits (Select bit 0, Left bit 7, L2 bit 8, Cross bit 14)
+        // invert to active-low 0 bits on wire (`Buttons_lo = !(0x01 | 0x80) = 0x7E`,
+        // `Buttons_hi = !(0x01 | 0x40) = 0xBE`).
+        let mut digital_snap = DualShock2InputSnapshot::neutral();
+        digital_snap.set_button(Ds2Button::Select, true);
+        digital_snap.set_button(Ds2Button::Left, true);
+        digital_snap.set_button(Ds2Button::L2, true);
+        digital_snap.set_button(Ds2Button::Cross, true);
+        assert_eq!(digital_snap.buttons, 0x4181);
+        assert!(digital_snap.is_pressed(Ds2Button::Cross));
+        assert!(!digital_snap.is_pressed(Ds2Button::Circle));
+
+        sio2.set_pad_input(0, digital_snap);
+        assert_eq!(sio2.pads[0].buttons, !0x4181u16);
+        assert_eq!(sio2.pads[0].input_snapshot(), digital_snap);
+
+        let (r1, rep) = send_single_packet(&mut sio2, 0, &[0x01, 0x42, 0x00, 0x00, 0x00]);
+        assert_eq!(r1, SIO2_RECV1_CONNECTED);
+        assert_eq!(rep, vec![0xFF, DS2_ID_DIGITAL, 0x5A, 0x7E, 0xBE]);
+
+        // Verify every single one of the 16 Ds2Button variants inverts its exact wire bit.
+        for button in Ds2Button::ALL {
+            let mut one = DualShock2InputSnapshot::neutral();
+            one.set_button(button, true);
+            assert_eq!(one.buttons, 1u16 << (button as u8));
+            sio2.set_pad_input(0, one);
+            let (_, rep) = send_single_packet(&mut sio2, 0, &[0x01, 0x42, 0x00, 0x00, 0x00]);
+            let wire_u16 = u16::from_le_bytes([rep[3], rep[4]]);
+            assert_eq!(
+                wire_u16,
+                !(1u16 << (button as u8)),
+                "wire bit for {button:?}"
+            );
+            assert_eq!(sio2.pads[0].input_snapshot().buttons, one.buttons);
+        }
+
+        // 3. Analog mode (0x73): switch via 0x43 enter -> 0x44 analog -> 0x43 exit.
+        let _ = send_single_packet(&mut sio2, 0, &[0x01, 0x43, 0x00, 0x01, 0x00]);
+        let _ = send_single_packet(
+            &mut sio2,
+            0,
+            &[0x01, 0x44, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00],
+        );
+        let _ = send_single_packet(
+            &mut sio2,
+            0,
+            &[0x01, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        );
+
+        let mut analog_snap = DualShock2InputSnapshot {
+            buttons: Ds2Button::Start.bit() | Ds2Button::Triangle.bit(),
+            sticks: [0x10, 0x20, 0xE0, 0xF0],
+            pressures: [0; 12],
+        };
+        sio2.set_pad_input(0, analog_snap);
+        let (r1, rep) = send_single_packet(
+            &mut sio2,
+            0,
+            &[0x01, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        );
+        assert_eq!(r1, SIO2_RECV1_CONNECTED);
+        assert_eq!(
+            rep,
+            vec![
+                0xFF,
+                DS2_ID_ANALOG,
+                0x5A,
+                !0x08u8, // Start (bit 3) active-low
+                !0x10u8, // Triangle (bit 12 -> hi bit 4) active-low
+                0x10,
+                0x20,
+                0xE0,
+                0xF0,
+            ]
+        );
+        // Active-high readback preserves sticks and button bits; digital-only struct init drives
+        // 0xFF pressure for Triangle (`pressures[4]`).
+        let mut expected_analog_readback = analog_snap;
+        expected_analog_readback.pressures[4] = 0xFF;
+        assert_eq!(sio2.pads[0].input_snapshot(), expected_analog_readback);
+
+        // 4. DualShock 2 pressure mode (0x79): switch via 0x43 enter -> 0x4F -> 0x43 exit.
+        let _ = send_single_packet(&mut sio2, 0, &[0x01, 0x43, 0x00, 0x01, 0x00, 0, 0, 0, 0]);
+        let _ = send_single_packet(
+            &mut sio2,
+            0,
+            &[0x01, 0x4F, 0x00, 0xFF, 0xFF, 0x03, 0x00, 0x00, 0x00],
+        );
+        let _ = send_single_packet(&mut sio2, 0, &[0x01, 0x43, 0x00, 0x00, 0x00, 0, 0, 0, 0]);
+
+        analog_snap = DualShock2InputSnapshot::neutral();
+        analog_snap.set_button(Ds2Button::Left, true); // pressure[1] = 0xFF, lo bit 7 = 0
+        analog_snap.set_button_pressure(Ds2Button::Cross, 0x9A); // pressure[6] = 0x9A, hi bit 6 = 0
+        analog_snap.set_button(Ds2Button::R1, true); // pressure[9] = 0xFF, hi bit 3 = 0
+        analog_snap.sticks = [0x80, 0x7F, 0x00, 0xFF];
+        sio2.set_pad_input(0, analog_snap);
+
+        let mut poll21 = [0u8; 21];
+        poll21[0] = 0x01;
+        poll21[1] = 0x42;
+        let (r1, rep) = send_single_packet(&mut sio2, 0, &poll21);
+        assert_eq!(r1, SIO2_RECV1_CONNECTED);
+        assert_eq!(
+            &rep[0..9],
+            &[
+                0xFF,
+                DS2_ID_ANALOG_PRESSURE,
+                0x5A,
+                !0x80u8,          // Left (bit 7)
+                !(0x40u8 | 0x08), // Cross (bit 14) + R1 (bit 11)
+                0x80,
+                0x7F,
+                0x00,
+                0xFF,
+            ]
+        );
+        let mut expected_pressures = [0u8; 12];
+        expected_pressures[1] = 0xFF; // Left
+        expected_pressures[6] = 0x9A; // Cross (custom analog pressure preserved)
+        expected_pressures[9] = 0xFF; // R1
+        assert_eq!(&rep[9..21], &expected_pressures);
+        assert_eq!(sio2.pads[0].input_snapshot(), analog_snap);
+
+        // 5. Releasing back to neutral clears all wire bits to 0xFFFF, centers sticks, and zeroes pressures.
+        sio2.set_pad_input(0, DualShock2InputSnapshot::neutral());
+        let (r1, rep) = send_single_packet(&mut sio2, 0, &poll21);
+        assert_eq!(r1, SIO2_RECV1_CONNECTED);
+        assert_eq!(
+            &rep[0..9],
+            &[
+                0xFF,
+                DS2_ID_ANALOG_PRESSURE,
+                0x5A,
+                0xFF,
+                0xFF,
+                DS2_STICK_CENTER,
+                DS2_STICK_CENTER,
+                DS2_STICK_CENTER,
+                DS2_STICK_CENTER,
+            ]
+        );
+        assert_eq!(&rep[9..21], &[0u8; 12]);
+        assert_eq!(
+            sio2.pads[0].input_snapshot(),
+            DualShock2InputSnapshot::neutral()
+        );
     }
 
     #[test]
