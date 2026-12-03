@@ -49,7 +49,8 @@
 
 ## Verification
 
-- **Hardware & GS Gates:** Run `cargo run --release -p ps2-autotest -- --gate` (Phase 1 `35/35` + Phase 2a `51/52, 1 DEFERRED` + Phase 2b GS render/ELF gates; exits nonzero on any failure).
+- **Hardware & GS Gates:** Run `cargo run --release -p ps2-autotest -- --gate` (runs the hardware `ps2autotests` suites plus GS render and ELF self-check gates; exits nonzero on any failure).
+- **Loom Concurrency Model Checks:** Run `CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg loom" cargo test -p ps2-common --lib --release` (`loom` is gated under `[target.'cfg(loom)'.dev-dependencies]` so plain `cargo test` and MSRV `1.89` checks do not require `loom`/`generator`).
 - **GS Replay & Black-Box Compare:** Replay `.gsp`/`.gs` streams via `ps2-gs-runner` (`--emit-elf` and `--compare-png` per `docs/PCSX2_COMPARE.md`). Follow the 2-attempt cap on PCSX2 GUI troubleshooting.
 - **Performance:** Measure interpreter baselines with `cargo run --release -p ps2-autotest -- --bench --tests-dir local/ps2autotests`, and measure Phase 3+ game/GS benchmarks using deterministic save states or `.gs` dumps reporting `P50`, `P99`, and `P99.9` frame times (`docs/PERFORMANCE_TARGETS.md`).
 - Never claim a test or benchmark passes without running it and showing the output.

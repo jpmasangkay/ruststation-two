@@ -942,8 +942,8 @@ mod tests {
 
 /// Loom 0.7 Dekker `fence(Ordering::SeqCst)` verification & mutation tests.
 ///
-/// Runs under both standard `cargo test` and `RUSTFLAGS="--cfg loom" cargo test -p ps2-common --lib`.
-#[cfg(test)]
+/// Runs under `CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg loom" cargo test -p ps2-common --lib --release`.
+#[cfg(all(test, loom))]
 mod loom_dekker_mutation_tests {
     use loom::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
     use loom::sync::Arc;
@@ -1024,7 +1024,8 @@ mod loom_dekker_mutation_tests {
 }
 
 /// Exhaustive `loom 0.7` model checks directly over production `SpscProducer`, `SpscConsumer`,
-/// and `ThreadWakeSignal` (`RUSTFLAGS="--cfg loom" cargo test -p ps2-common --lib`).
+/// and `ThreadWakeSignal`
+/// (`CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg loom" cargo test -p ps2-common --lib --release`).
 #[cfg(all(test, loom))]
 mod loom_spsc_tests {
     use super::*;
