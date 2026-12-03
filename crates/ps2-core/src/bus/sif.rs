@@ -14,8 +14,24 @@
 //!   confirms `0xBD00_0000` IOP register map, `0x20`/`0x40`/`0x80` toggle/enable discipline on
 //!   `controlreg`, and `unk60` (`SIF_BD6`) check during `SIFMAN._start`.
 
+use std::collections::VecDeque;
+use std::fmt;
+use std::io;
+
 /// Fixed 32-word (128-byte = 8 QWC) hardware capacity of each SIF DMA FIFO (`SIF0` and `SIF1`).
 pub const SIF_FIFO_WORDS: usize = 32;
+
+/// Maximum chronological entries retained in the opt-in `SIF` ring-tail trace (`--trace-sif`).
+pub const MAX_SIF_TRACE_ENTRIES: usize = 4_096;
+
+/// Number of preceding trace events snapshotted before the first anomalous IOP `SIF1` `ReadTag`.
+pub const SIF_ANOMALY_PRE_CONTEXT: usize = 64;
+
+/// Number of following trace events captured after the first anomalous IOP `SIF1` `ReadTag`.
+pub const SIF_ANOMALY_POST_CONTEXT: usize = 32;
+
+/// Upper bound on valid IOP `SIF1` word count (`2 MiB` IOP RAM = `524,288` 32-bit words).
+pub const MAX_VALID_IOP_SIF1_WORDS: u32 = 524_288;
 
 /// Fixed-capacity allocation-free 32-bit word ring buffer for `SIF0` / `SIF1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,6 +281,440 @@ impl SifRegs {
     }
 }
 
+/// CPU side originating a `SIF` register write.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SifSide {
+    Ee,
+    Iop,
+}
+
+/// Single chronological event recorded by opt-in [`SifTraceLog`] (`--trace-sif`).
+///
+/// Strictly records register values, DMA tag metadata, and FIFO fill counts (never payload bytes).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SifTraceKind {
+    /// EE write to `D6` (`SIF1`, `0x1000_C400..=0x1000_C430`).
+    EeD6RegWrite {
+        offset: u8,
+        val: u32,
+        chcr: u32,
+        madr: u32,
+        qwc: u32,
+        tadr: u32,
+        sif1_fifo: u8,
+    },
+    /// EE `D6` (`SIF1`) Source Chain DMAtag decoded during `step_sif1_channel`.
+    EeD6ChainTag {
+        tadr: u32,
+        tag_id: u8,
+        qwc: u16,
+        madr: u32,
+        next_tadr: u32,
+        tte: bool,
+        tag_irq: bool,
+        end_chain: bool,
+        tte_lo: u32,
+        tte_hi: u32,
+        sif1_fifo: u8,
+    },
+    /// EE `D6` (`SIF1`) pushed 2-word `TTE` tag metadata (`[lo, hi, 0, 0]`) into `sif1_fifo`.
+    EeD6PushTte {
+        lo: u32,
+        hi: u32,
+        sif1_fifo_after: u8,
+    },
+    /// EE `D6` (`SIF1`) channel completed (`CHCR.STR` cleared to `0`).
+    EeD6Complete {
+        madr: u32,
+        tadr: u32,
+        chcr: u32,
+        sif1_fifo: u8,
+    },
+    /// IOP write to `DMA Ch 10` (`SIF1`, `0x1F80_1530..=0x1F80_153C`) or aux `0x1F80_1564`.
+    IopCh10RegWrite {
+        paddr: u32,
+        val: u32,
+        madr: u32,
+        bcr: u32,
+        chcr: u32,
+        tadr: u32,
+        sif1_fifo: u8,
+        prev_phase: u8,
+        prev_words_left: u32,
+        prev_pad_left: u8,
+    },
+    /// IOP `Ch 10` (`SIF1`) popped a 4-word tag in `IopSifDmaPhase::ReadTag`.
+    IopSif1ReadTag {
+        w0: u32,
+        w1: u32,
+        w2: u32,
+        w3: u32,
+        madr: u32,
+        words_left: u32,
+        pad_left: u8,
+        tag_irq: bool,
+        tag_end: bool,
+        sif1_fifo_before: u8,
+        sif1_fifo_after: u8,
+        anomalous: bool,
+    },
+    /// IOP `Ch 10` (`SIF1`) finished a tag (`words_left == 0 && pad_left == 0`).
+    IopSif1TagDone {
+        madr: u32,
+        tag_irq: bool,
+        tag_end: bool,
+        chcr_after: u32,
+        sif1_fifo: u8,
+    },
+    /// Write to `SIF` mailbox/flag/control registers (`MSCOM`/`SMCOM`/`MSFLG`/`SMFLG`/`CTRL`).
+    SifRegWrite {
+        side: SifSide,
+        offset: u8,
+        val: u32,
+        mscom: u32,
+        smcom: u32,
+        msflg: u32,
+        smflg: u32,
+        ctrl: u32,
+        sif1_fifo: u8,
+    },
+}
+
+/// Timestamped, monotonically sequenced entry in [`SifTraceLog`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SifTraceEvent {
+    pub seq: u64,
+    pub ee_cycle: u64,
+    pub kind: SifTraceKind,
+}
+
+fn ee_d6_reg_name(offset: u8) -> &'static str {
+    match offset {
+        0x00 => "CHCR",
+        0x10 => "MADR",
+        0x20 => "QWC",
+        0x30 => "TADR",
+        0x40 => "ASR0",
+        0x50 => "ASR1",
+        0x80 => "SADR",
+        _ => "REG",
+    }
+}
+
+fn iop_ch10_reg_name(paddr: u32) -> &'static str {
+    if paddr == 0x1F80_1564 {
+        return "AUX_A";
+    }
+    match paddr & 0xF {
+        0x0 => "MADR",
+        0x4 => "BCR",
+        0x8 => "CHCR",
+        0xC => "TADR",
+        _ => "REG",
+    }
+}
+
+fn sif_reg_name(offset: u8) -> &'static str {
+    match offset {
+        0x00 => "MSCOM",
+        0x10 => "SMCOM",
+        0x20 => "MSFLG",
+        0x30 => "SMFLG",
+        0x40 => "CTRL",
+        0x60 => "BD6",
+        _ => "REG",
+    }
+}
+
+fn iop_phase_name(phase: u8) -> &'static str {
+    match phase {
+        0 => "Idle",
+        1 => "ReadTag",
+        2 => "TransferData",
+        _ => "Unknown",
+    }
+}
+
+impl fmt::Display for SifTraceEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:<8} [{:>12}] ", self.seq, self.ee_cycle)?;
+        match self.kind {
+            SifTraceKind::EeD6RegWrite {
+                offset,
+                val,
+                chcr,
+                madr,
+                qwc,
+                tadr,
+                sif1_fifo,
+            } => write!(
+                f,
+                "EE_D6_W {:<4}=0x{val:08X} (chcr=0x{chcr:08X} madr=0x{madr:08X} qwc=0x{qwc:04X} tadr=0x{tadr:08X} sif1={sif1_fifo}w)",
+                ee_d6_reg_name(offset)
+            ),
+            SifTraceKind::EeD6ChainTag {
+                tadr,
+                tag_id,
+                qwc,
+                madr,
+                next_tadr,
+                tte,
+                tag_irq,
+                end_chain,
+                tte_lo,
+                tte_hi,
+                sif1_fifo,
+            } => write!(
+                f,
+                "EE_D6_TAG tadr=0x{tadr:08X} id={tag_id} qwc={qwc} madr=0x{madr:08X} next=0x{next_tadr:08X} tte={tte} irq={tag_irq} end={end_chain} tte64=[0x{tte_lo:08X},0x{tte_hi:08X}] sif1={sif1_fifo}w"
+            ),
+            SifTraceKind::EeD6PushTte {
+                lo,
+                hi,
+                sif1_fifo_after,
+            } => write!(
+                f,
+                "EE_D6_TTE [0x{lo:08X}, 0x{hi:08X}, 0, 0] sif1={sif1_fifo_after}w"
+            ),
+            SifTraceKind::EeD6Complete {
+                madr,
+                tadr,
+                chcr,
+                sif1_fifo,
+            } => write!(
+                f,
+                "EE_D6_DONE madr=0x{madr:08X} tadr=0x{tadr:08X} chcr=0x{chcr:08X} sif1={sif1_fifo}w"
+            ),
+            SifTraceKind::IopCh10RegWrite {
+                paddr,
+                val,
+                madr,
+                bcr,
+                chcr,
+                tadr,
+                sif1_fifo,
+                prev_phase,
+                prev_words_left,
+                prev_pad_left,
+            } => write!(
+                f,
+                "IOP_CH10_W {:<5}=0x{val:08X} (madr=0x{madr:08X} bcr=0x{bcr:08X} chcr=0x{chcr:08X} tadr=0x{tadr:08X} sif1={sif1_fifo}w prev={}[w={prev_words_left},p={prev_pad_left}])",
+                iop_ch10_reg_name(paddr),
+                iop_phase_name(prev_phase)
+            ),
+            SifTraceKind::IopSif1ReadTag {
+                w0,
+                w1,
+                w2,
+                w3,
+                madr,
+                words_left,
+                pad_left,
+                tag_irq,
+                tag_end,
+                sif1_fifo_before,
+                sif1_fifo_after,
+                anomalous,
+            } => {
+                let flag = if anomalous { " [ANOMALOUS]" } else { "" };
+                write!(
+                    f,
+                    "IOP_SIF1_TAG w=[0x{w0:08X},0x{w1:08X},0x{w2:08X},0x{w3:08X}] -> madr=0x{madr:08X} words={words_left} pad={pad_left} irq={tag_irq} end={tag_end} sif1={sif1_fifo_before}w->{sif1_fifo_after}w{flag}"
+                )
+            }
+            SifTraceKind::IopSif1TagDone {
+                madr,
+                tag_irq,
+                tag_end,
+                chcr_after,
+                sif1_fifo,
+            } => write!(
+                f,
+                "IOP_SIF1_DONE madr=0x{madr:08X} irq={tag_irq} end={tag_end} chcr=0x{chcr_after:08X} sif1={sif1_fifo}w"
+            ),
+            SifTraceKind::SifRegWrite {
+                side,
+                offset,
+                val,
+                mscom,
+                smcom,
+                msflg,
+                smflg,
+                ctrl,
+                sif1_fifo,
+            } => {
+                let tag = match side {
+                    SifSide::Ee => "EE",
+                    SifSide::Iop => "IOP",
+                };
+                write!(
+                    f,
+                    "SIF_{tag}_W {:<5}=0x{val:08X} (mscom=0x{mscom:08X} smcom=0x{smcom:08X} msflg=0x{msflg:08X} smflg=0x{smflg:08X} ctrl=0x{ctrl:08X} sif1={sif1_fifo}w)",
+                    sif_reg_name(offset)
+                )
+            }
+        }
+    }
+}
+
+/// Latched first anomalous IOP `SIF1` `ReadTag` (`(madr & 3) != 0 || words > 524_288`) together
+/// with its surrounding pre/post context window so a busy ring tail cannot evict the origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstSifAnomaly {
+    pub trigger: SifTraceEvent,
+    pub pre_context: Vec<SifTraceEvent>,
+    pub post_context: Vec<SifTraceEvent>,
+}
+
+/// Summary statistics returned after flushing [`SifTraceLog`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SifTraceSummary {
+    pub total_events: u64,
+    pub tail_retained: usize,
+    pub tail_dropped: u64,
+    pub first_anomaly_seq: Option<u64>,
+    pub first_anomaly_cycle: Option<u64>,
+}
+
+/// Bounded ring-tail chronological trace log for `SIF` / `EE D6` / `IOP Ch 10` (opt-in only).
+///
+/// Retains the most recent [`MAX_SIF_TRACE_ENTRIES`] (`4,096`) entries in chronological order
+/// while permanently latching the first anomalous IOP `SIF1` `ReadTag` plus its preceding
+/// [`SIF_ANOMALY_PRE_CONTEXT`] (`64`) and following [`SIF_ANOMALY_POST_CONTEXT`] (`32`) events.
+#[derive(Clone, Debug, Default)]
+pub struct SifTraceLog {
+    events: VecDeque<SifTraceEvent>,
+    next_seq: u64,
+    dropped: u64,
+    first_anomaly: Option<FirstSifAnomaly>,
+}
+
+impl SifTraceLog {
+    /// Construct a new empty bounded `SIF` trace log.
+    pub fn new() -> Self {
+        Self {
+            events: VecDeque::with_capacity(MAX_SIF_TRACE_ENTRIES.min(256)),
+            next_seq: 1,
+            dropped: 0,
+            first_anomaly: None,
+        }
+    }
+
+    /// Return `true` if a decoded IOP `SIF1` `ReadTag` is anomalous (unaligned `madr` or
+    /// `words > MAX_VALID_IOP_SIF1_WORDS`).
+    #[inline(always)]
+    pub const fn is_anomalous_read_tag(madr: u32, words: u32) -> bool {
+        (madr & 3) != 0 || words > MAX_VALID_IOP_SIF1_WORDS
+    }
+
+    /// Record one event with a monotonic sequence number, latching the first anomalous
+    /// `IopSif1ReadTag` and its pre/post context window.
+    pub fn record(&mut self, ee_cycle: u64, kind: SifTraceKind) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let ev = SifTraceEvent {
+            seq,
+            ee_cycle,
+            kind,
+        };
+
+        let is_trigger = matches!(
+            kind,
+            SifTraceKind::IopSif1ReadTag {
+                anomalous: true,
+                ..
+            }
+        );
+        if is_trigger && self.first_anomaly.is_none() {
+            let skip = self.events.len().saturating_sub(SIF_ANOMALY_PRE_CONTEXT);
+            let pre_context = self.events.iter().skip(skip).copied().collect();
+            self.first_anomaly = Some(FirstSifAnomaly {
+                trigger: ev,
+                pre_context,
+                post_context: Vec::with_capacity(SIF_ANOMALY_POST_CONTEXT),
+            });
+        } else if let Some(ref mut anomaly) = self.first_anomaly {
+            if anomaly.post_context.len() < SIF_ANOMALY_POST_CONTEXT {
+                anomaly.post_context.push(ev);
+            }
+        }
+
+        if self.events.len() >= MAX_SIF_TRACE_ENTRIES {
+            let _ = self.events.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.events.push_back(ev);
+    }
+
+    /// Return summary counters for this trace log.
+    pub fn summary(&self) -> SifTraceSummary {
+        SifTraceSummary {
+            total_events: self.next_seq.saturating_sub(1),
+            tail_retained: self.events.len(),
+            tail_dropped: self.dropped,
+            first_anomaly_seq: self.first_anomaly.as_ref().map(|a| a.trigger.seq),
+            first_anomaly_cycle: self.first_anomaly.as_ref().map(|a| a.trigger.ee_cycle),
+        }
+    }
+
+    /// Borrow the latched first anomaly, if any.
+    pub fn first_anomaly(&self) -> Option<&FirstSifAnomaly> {
+        self.first_anomaly.as_ref()
+    }
+
+    /// Borrow retained ring-tail events in chronological order.
+    pub fn events(&self) -> &VecDeque<SifTraceEvent> {
+        &self.events
+    }
+
+    /// Write the full human-readable trace report (latched anomaly + ring tail) to `writer`.
+    pub fn write_report<W: io::Write>(&self, writer: &mut W) -> io::Result<SifTraceSummary> {
+        let sum = self.summary();
+        writeln!(
+            writer,
+            "# ps2-autotest --trace-sif (LLE register/tag/FIFO trace only; no payload bytes; SIF RPC bind/call IDs omitted in LLE)"
+        )?;
+        writeln!(
+            writer,
+            "# summary: total_events={} tail_retained={} tail_dropped={} first_anomaly_seq={:?} first_anomaly_cycle={:?}",
+            sum.total_events,
+            sum.tail_retained,
+            sum.tail_dropped,
+            sum.first_anomaly_seq,
+            sum.first_anomaly_cycle
+        )?;
+        if let Some(ref anomaly) = self.first_anomaly {
+            writeln!(
+                writer,
+                "\n=== FIRST ANOMALOUS IOP SIF1 ReadTag (seq={}, ee_cycle={}, pre={}, post={}) ===",
+                anomaly.trigger.seq,
+                anomaly.trigger.ee_cycle,
+                anomaly.pre_context.len(),
+                anomaly.post_context.len()
+            )?;
+            for ev in &anomaly.pre_context {
+                writeln!(writer, "    {ev}")?;
+            }
+            writeln!(writer, ">>> {}", anomaly.trigger)?;
+            for ev in &anomaly.post_context {
+                writeln!(writer, "    {ev}")?;
+            }
+        }
+        writeln!(
+            writer,
+            "\n=== RING TAIL (retained={} of cap={}, dropped={}) ===",
+            self.events.len(),
+            MAX_SIF_TRACE_ENTRIES,
+            self.dropped
+        )?;
+        for ev in &self.events {
+            writeln!(writer, "    {ev}")?;
+        }
+        writer.flush()?;
+        Ok(sum)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +774,117 @@ mod tests {
         }
         assert_eq!(sif.sif0_pop_word(), None);
         assert_eq!(sif.sif1_pop_word(), None);
+    }
+
+    #[test]
+    fn sif_trace_log_bounds_ring_tail_and_preserves_first_anomaly_context() {
+        let mut log = SifTraceLog::new();
+        assert!(!SifTraceLog::is_anomalous_read_tag(0x0001_E740, 4));
+        assert!(!SifTraceLog::is_anomalous_read_tag(
+            0x0000_0000,
+            MAX_VALID_IOP_SIF1_WORDS
+        ));
+        assert!(SifTraceLog::is_anomalous_read_tag(0x0001_E743, 4));
+        assert!(SifTraceLog::is_anomalous_read_tag(
+            0x0001_E740,
+            MAX_VALID_IOP_SIF1_WORDS + 1
+        ));
+
+        // Push 100 normal events before the first anomaly.
+        for i in 0..100u64 {
+            log.record(
+                i * 10,
+                SifTraceKind::SifRegWrite {
+                    side: SifSide::Ee,
+                    offset: 0x20,
+                    val: i as u32,
+                    mscom: 0,
+                    smcom: 0x0001_E740,
+                    msflg: 0,
+                    smflg: 0,
+                    ctrl: 0xF000_0062,
+                    sif1_fifo: 0,
+                },
+            );
+        }
+
+        // Record first anomalous ReadTag (seq=101).
+        log.record(
+            1_010,
+            SifTraceKind::IopSif1ReadTag {
+                w0: 0xC049_0003,
+                w1: 0x0075_0001,
+                w2: 0,
+                w3: 0,
+                madr: 0x0049_0003,
+                words_left: 0x0075_0001,
+                pad_left: 3,
+                tag_irq: true,
+                tag_end: true,
+                sif1_fifo_before: 4,
+                sif1_fifo_after: 0,
+                anomalous: true,
+            },
+        );
+
+        // Push a second anomalous ReadTag plus 5,000 trailing events so the 4,096-entry ring tail
+        // completely evicts seq 1..101.
+        log.record(
+            1_020,
+            SifTraceKind::IopSif1ReadTag {
+                w0: 0xC000_0001,
+                w1: 0x0080_0000,
+                w2: 0,
+                w3: 0,
+                madr: 0x0000_0001,
+                words_left: 0x0080_0000,
+                pad_left: 0,
+                tag_irq: true,
+                tag_end: true,
+                sif1_fifo_before: 4,
+                sif1_fifo_after: 0,
+                anomalous: true,
+            },
+        );
+        for i in 0..5_000u64 {
+            log.record(
+                2_000 + i,
+                SifTraceKind::EeD6Complete {
+                    madr: 0x0010_0000,
+                    tadr: 0x0010_0010,
+                    chcr: 0x0000_0084,
+                    sif1_fifo: 0,
+                },
+            );
+        }
+
+        let sum = log.summary();
+        assert_eq!(sum.total_events, 5_102);
+        assert_eq!(sum.tail_retained, MAX_SIF_TRACE_ENTRIES);
+        assert_eq!(sum.tail_dropped, 5_102 - MAX_SIF_TRACE_ENTRIES as u64);
+        assert_eq!(sum.first_anomaly_seq, Some(101));
+        assert_eq!(sum.first_anomaly_cycle, Some(1_010));
+        assert_eq!(
+            log.events().front().map(|e| e.seq),
+            Some(sum.tail_dropped + 1)
+        );
+        assert_eq!(log.events().back().map(|e| e.seq), Some(5_102));
+
+        let anomaly = log.first_anomaly().expect("first anomaly latched");
+        assert_eq!(anomaly.trigger.seq, 101);
+        assert_eq!(anomaly.pre_context.len(), SIF_ANOMALY_PRE_CONTEXT);
+        assert_eq!(anomaly.pre_context.first().map(|e| e.seq), Some(37));
+        assert_eq!(anomaly.pre_context.last().map(|e| e.seq), Some(100));
+        assert_eq!(anomaly.post_context.len(), SIF_ANOMALY_POST_CONTEXT);
+        assert_eq!(anomaly.post_context.first().map(|e| e.seq), Some(102));
+
+        let mut report = Vec::new();
+        let written_sum = log.write_report(&mut report).expect("write report");
+        assert_eq!(written_sum, sum);
+        let text = String::from_utf8(report).expect("utf8");
+        assert!(text.contains("FIRST ANOMALOUS IOP SIF1 ReadTag (seq=101"));
+        assert!(text.contains(">>> #101"));
+        assert!(text.contains("[ANOMALOUS]"));
+        assert!(text.contains("RING TAIL (retained=4096"));
     }
 }

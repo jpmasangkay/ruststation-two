@@ -530,6 +530,10 @@ struct Args {
     #[arg(long)]
     trace_cdvd: bool,
 
+    /// Optional local output path for the opt-in bounded `SIF` / `EE D6` / `IOP Ch 10` ring-tail trace log (`4,096` entries + first anomalous `ReadTag` latch; keep under gitignored `local/`).
+    #[arg(long, value_name = "LOG_PATH")]
+    trace_sif: Option<PathBuf>,
+
     /// Dump post-mortem EE/IOP INTC, EE/IOP DMAC, CDVD, SIO2, SPU2, and IPU hardware register state at `--boot-bios` stop.
     #[arg(long)]
     dump_hw_state: bool,
@@ -3731,6 +3735,7 @@ impl<W: std::io::Write> FrameHashLogger<W> {
 #[derive(Copy, Clone, Debug, Default)]
 struct BiosBootExtra<'a> {
     trace_cdvd: bool,
+    trace_sif: bool,
     profile_wall: bool,
     expected_guest_entry_pc: Option<u32>,
     expected_guest_elf_lba_range: Option<(u32, u32)>,
@@ -3919,6 +3924,9 @@ fn run_bios_boot_with_options(
     }
     if extra.trace_cdvd {
         bus.cdvd.enable_trace();
+    }
+    if extra.trace_sif {
+        bus.enable_sif_trace();
     }
 
     bus.enable_iop_timeslice();
@@ -4828,6 +4836,7 @@ fn run_bios_boot(
     fast_boot: bool,
     no_companions: bool,
     trace_cdvd: bool,
+    trace_sif: Option<&Path>,
     dump_hw_state: bool,
     stop_on_guest_boot: bool,
     stop_after_guest_vblanks: Option<u64>,
@@ -5066,6 +5075,7 @@ fn run_bios_boot(
             sync_mode,
             BiosBootExtra {
                 trace_cdvd: false,
+                trace_sif: false,
                 profile_wall: false,
                 expected_guest_entry_pc,
                 expected_guest_elf_lba_range,
@@ -5098,6 +5108,7 @@ fn run_bios_boot(
         mode,
         BiosBootExtra {
             trace_cdvd,
+            trace_sif: trace_sif.is_some(),
             profile_wall: false,
             expected_guest_entry_pc,
             expected_guest_elf_lba_range,
@@ -5350,6 +5361,53 @@ fn run_bios_boot(
     );
     if dump_hw_state {
         print_hw_state_dump(&report.bus);
+    }
+    if let (Some(sif_log_path), Some(sif_trace)) = (trace_sif, report.bus.sif_trace.as_deref()) {
+        if let Some(parent) = sif_log_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(err) = fs::create_dir_all(parent) {
+                    eprintln!(
+                        "ERROR: failed to create directory {}: {err}",
+                        parent.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let sif_file = match fs::File::create(sif_log_path) {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!(
+                    "ERROR: failed to create SIF trace log {}: {err}",
+                    sif_log_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut writer = std::io::BufWriter::new(sif_file);
+        match sif_trace.write_report(&mut writer) {
+            Ok(sum) => {
+                let log_name = sif_log_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("<sif-trace>");
+                println!(
+                    "SIF-Trace {log_name}: total_events={}, tail_retained={}, tail_dropped={}, first_anomaly_seq={:?}, first_anomaly_cycle={:?}",
+                    sum.total_events,
+                    sum.tail_retained,
+                    sum.tail_dropped,
+                    sum.first_anomaly_seq,
+                    sum.first_anomaly_cycle,
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "ERROR: failed to write SIF trace log {}: {err}",
+                    sif_log_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
     }
     let gif_tte_total = report.bus.dmac.gif_tte_tags_total();
     if gif_tte_total > 0 {
@@ -6768,6 +6826,22 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if args.trace_sif.is_some()
+        && (args.boot_bios.is_none()
+            || args.gate
+            || args.bench
+            || args.bench_mtvu
+            || args.bench_mtgs
+            || args.bench_browser
+            || args.diff_jit
+            || args.diff_mtvu
+            || args.diff_mtgs)
+    {
+        eprintln!(
+            "ERROR: --trace-sif is only supported with --boot-bios (not --gate/--bench*/--diff-*)"
+        );
+        return ExitCode::FAILURE;
+    }
     if args.pad_script.is_some()
         && (args.boot_bios.is_none()
             || args.gate
@@ -6902,6 +6976,7 @@ fn main() -> ExitCode {
             args.fast_boot,
             args.no_companions,
             args.trace_cdvd,
+            args.trace_sif.as_deref(),
             args.dump_hw_state,
             args.stop_on_guest_boot,
             args.stop_after_guest_vblanks,
@@ -7879,8 +7954,10 @@ mod tests {
             "local/test_hashes.tsv",
             "--pad-script",
             "local/test_pad.pad",
+            "--trace-sif",
+            "local/test_sif.log",
         ])
-        .expect("parse --frame-hash-log and --pad-script");
+        .expect("parse --frame-hash-log, --pad-script, and --trace-sif");
         assert_eq!(
             hash_log.frame_hash_log.as_deref(),
             Some(Path::new("local/test_hashes.tsv"))
@@ -7888,6 +7965,14 @@ mod tests {
         assert_eq!(
             hash_log.pad_script.as_deref(),
             Some(Path::new("local/test_pad.pad"))
+        );
+        assert_eq!(
+            hash_log.trace_sif.as_deref(),
+            Some(Path::new("local/test_sif.log"))
+        );
+        assert!(
+            fb_parsed.trace_sif.is_none(),
+            "--trace-sif must default OFF"
         );
     }
 

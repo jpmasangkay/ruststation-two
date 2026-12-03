@@ -50,13 +50,16 @@ use crate::vu::{
 };
 
 pub use dev9::{Dev9Controller, EarlyDveI2c};
-pub use dmac::{DmaChannel, EeDmac, GifTteTagRecord, UnimplementedDmaTransfer};
+pub use dmac::{DmaChannel, EeDmac, GifTteTagRecord, Sif1EeStepTrace, UnimplementedDmaTransfer};
 pub use gs_stub::GsPrivilegedStub;
 pub use intc::{EeIntc, IntcFlags, IopIntc, IopIrqFlags};
 pub use iop_timers::IopTimers;
 pub use ipu::{IpuCmdOutcome, IpuStepResult, IpuUnit};
 pub use rdram_mch::RdramMch;
-pub use sif::SifRegs;
+pub use sif::{
+    FirstSifAnomaly, SifRegs, SifSide, SifTraceEvent, SifTraceKind, SifTraceLog, SifTraceSummary,
+    MAX_SIF_TRACE_ENTRIES, MAX_VALID_IOP_SIF1_WORDS,
+};
 pub use sio2::{
     Ds2Button, DualShock2InputSnapshot, DualShock2State, MemCardError, Sio2Controller,
     Sio2MemCardSlot, DS2_STICK_CENTER, MC_IMAGE_SIZE,
@@ -668,6 +671,9 @@ pub struct Bus {
     /// Optional exact guest `BOOT2` ELF entry-PC watchpoint (`--stop-on-guest-boot` /
     /// `--stop-after-guest-vblanks`).
     pub guest_entry_watch: Option<GuestEntryWatch>,
+    /// Optional opt-in bounded ring-tail `SIF` / `D6` / `IOP Ch 10` trace log (`--trace-sif`).
+    /// `None` by default (zero allocation and zero overhead when disabled).
+    pub sif_trace: Option<Box<SifTraceLog>>,
 }
 
 /// Opt-in exact guest `BOOT2` ELF entry-PC watchpoint.
@@ -1066,6 +1072,162 @@ impl Bus {
             fast_boot: None,
             pending_fast_boot_error: None,
             guest_entry_watch: None,
+            sif_trace: None,
+        }
+    }
+
+    /// Enable the opt-in bounded ring-tail `SIF` / `EE D6` / `IOP Ch 10` trace log (`--trace-sif`).
+    pub fn enable_sif_trace(&mut self) {
+        if self.sif_trace.is_none() {
+            self.sif_trace = Some(Box::new(SifTraceLog::new()));
+        }
+        self.dmac.set_sif1_trace_enabled(true);
+    }
+
+    #[cold]
+    fn record_sif_reg_write(&mut self, side: SifSide, paddr: u32, val: u32) {
+        let Some(ref mut trace) = self.sif_trace else {
+            return;
+        };
+        let off = (paddr & 0xFF) as u8;
+        if matches!(off, 0x00 | 0x10 | 0x20 | 0x30 | 0x40) {
+            trace.record(
+                self.scheduler.current_ee_cycle,
+                SifTraceKind::SifRegWrite {
+                    side,
+                    offset: off,
+                    val,
+                    mscom: self.sif.mscom,
+                    smcom: self.sif.smcom,
+                    msflg: self.sif.msflg,
+                    smflg: self.sif.smflg,
+                    ctrl: self.sif.ctrl,
+                    sif1_fifo: self.sif.sif1_len() as u8,
+                },
+            );
+        }
+    }
+
+    #[cold]
+    fn record_ee_d6_reg_write(&mut self, paddr: u32, val: u32) {
+        let Some(ref mut trace) = self.sif_trace else {
+            return;
+        };
+        let ch = &self.dmac.channels[dmac::dmac_ch::SIF1];
+        trace.record(
+            self.scheduler.current_ee_cycle,
+            SifTraceKind::EeD6RegWrite {
+                offset: (paddr & 0xFF) as u8,
+                val,
+                chcr: ch.chcr,
+                madr: ch.madr,
+                qwc: ch.qwc,
+                tadr: ch.tadr,
+                sif1_fifo: self.sif.sif1_len() as u8,
+            },
+        );
+    }
+
+    #[cold]
+    fn record_iop_ch10_reg_write(&mut self, paddr: u32, val: u32, prev_state: IopSifDmaState) {
+        let Some(ref mut trace) = self.sif_trace else {
+            return;
+        };
+        let prev_phase = match prev_state.phase {
+            IopSifDmaPhase::Idle => 0,
+            IopSifDmaPhase::ReadTag => 1,
+            IopSifDmaPhase::TransferData => 2,
+        };
+        let ch = &self.iop_dmac.channels[10];
+        trace.record(
+            self.scheduler.current_ee_cycle,
+            SifTraceKind::IopCh10RegWrite {
+                paddr,
+                val,
+                madr: ch.madr,
+                bcr: ch.bcr,
+                chcr: ch.chcr,
+                tadr: ch.tadr,
+                sif1_fifo: self.sif.sif1_len() as u8,
+                prev_phase,
+                prev_words_left: prev_state.words_left,
+                prev_pad_left: prev_state.pad_left,
+            },
+        );
+    }
+
+    #[cold]
+    fn record_ee_d6_step_trace(&mut self, d6_was_active: bool) {
+        let Some(ref mut trace) = self.sif_trace else {
+            return;
+        };
+        let cycle = self.scheduler.current_ee_cycle;
+        let fifo = self.sif.sif1_len() as u8;
+        if let Some(ev) = self.dmac.take_last_sif1_trace() {
+            match ev {
+                Sif1EeStepTrace::ChainTag {
+                    tadr,
+                    tag_id,
+                    qwc,
+                    madr,
+                    next_tadr,
+                    tte,
+                    tag_irq,
+                    end_chain,
+                    tte_lo,
+                    tte_hi,
+                    pushed_tte_inline,
+                } => {
+                    trace.record(
+                        cycle,
+                        SifTraceKind::EeD6ChainTag {
+                            tadr,
+                            tag_id,
+                            qwc,
+                            madr,
+                            next_tadr,
+                            tte,
+                            tag_irq,
+                            end_chain,
+                            tte_lo,
+                            tte_hi,
+                            sif1_fifo: fifo,
+                        },
+                    );
+                    if pushed_tte_inline {
+                        trace.record(
+                            cycle,
+                            SifTraceKind::EeD6PushTte {
+                                lo: tte_lo,
+                                hi: tte_hi,
+                                sif1_fifo_after: fifo,
+                            },
+                        );
+                    }
+                }
+                Sif1EeStepTrace::PushTte { lo, hi } => {
+                    trace.record(
+                        cycle,
+                        SifTraceKind::EeD6PushTte {
+                            lo,
+                            hi,
+                            sif1_fifo_after: fifo,
+                        },
+                    );
+                }
+            }
+        }
+        if d6_was_active && !self.dmac.is_channel_active(dmac::dmac_ch::SIF1) {
+            let ch = &self.dmac.channels[dmac::dmac_ch::SIF1];
+            trace.record(
+                cycle,
+                SifTraceKind::EeD6Complete {
+                    madr: ch.madr,
+                    tadr: ch.tadr,
+                    chcr: ch.chcr,
+                    sif1_fifo: fifo,
+                },
+            );
         }
     }
 
@@ -2946,7 +3108,8 @@ impl Bus {
                 if self.sif.sif1_len() < 4 {
                     return false;
                 }
-                let (Some(w0), Some(w1), Some(_w2), Some(_w3)) = (
+                let sif1_fifo_before = self.sif.sif1_len() as u8;
+                let (Some(w0), Some(w1), Some(w2), Some(w3)) = (
                     self.sif.sif1_pop_word(),
                     self.sif.sif1_pop_word(),
                     self.sif.sif1_pop_word(),
@@ -2959,6 +3122,25 @@ impl Bus {
                 let tag_end = (w0 & (1 << 31)) != 0;
                 let words = w1 & 0x00FF_FFFF;
                 let pad = ((4 - (words & 3)) & 3) as u8;
+                if let Some(ref mut trace) = self.sif_trace {
+                    trace.record(
+                        self.scheduler.current_ee_cycle,
+                        SifTraceKind::IopSif1ReadTag {
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                            madr: addr,
+                            words_left: words,
+                            pad_left: pad,
+                            tag_irq,
+                            tag_end,
+                            sif1_fifo_before,
+                            sif1_fifo_after: self.sif.sif1_len() as u8,
+                            anomalous: SifTraceLog::is_anomalous_read_tag(addr, words),
+                        },
+                    );
+                }
                 self.iop_dmac.channels[10].madr = addr;
                 self.iop_dmac.sif1_state = IopSifDmaState {
                     phase: IopSifDmaPhase::TransferData,
@@ -3032,6 +3214,21 @@ impl Bus {
             self.iop_dmac.sif0_state.phase = IopSifDmaPhase::ReadTag;
         } else {
             self.iop_dmac.sif1_state.phase = IopSifDmaPhase::ReadTag;
+        }
+        if ch == 10 {
+            if let Some(ref mut trace) = self.sif_trace {
+                let ch10 = &self.iop_dmac.channels[10];
+                trace.record(
+                    self.scheduler.current_ee_cycle,
+                    SifTraceKind::IopSif1TagDone {
+                        madr: ch10.madr,
+                        tag_irq: st.tag_irq,
+                        tag_end: st.tag_end,
+                        chcr_after: ch10.chcr,
+                        sif1_fifo: self.sif.sif1_len() as u8,
+                    },
+                );
+            }
         }
     }
 
@@ -3420,9 +3617,14 @@ impl Bus {
         progressed |=
             self.dmac
                 .step_sif0_channel(&mut self.sif, &mut self.ram, &mut self.scratchpad);
+        let d6_was_active =
+            self.sif_trace.is_some() && self.dmac.is_channel_active(dmac::dmac_ch::SIF1);
         progressed |= self
             .dmac
             .step_sif1_channel(&mut self.sif, &self.ram, &self.scratchpad);
+        if self.sif_trace.is_some() {
+            self.record_ee_d6_step_trace(d6_was_active);
+        }
         progressed |= self.step_iop_sif1();
         self.step_vifs();
         progressed
@@ -4156,6 +4358,9 @@ impl Bus {
                     &mut self.scratchpad,
                     &mut self.scheduler,
                 );
+                if self.sif_trace.is_some() && matches!(paddr, 0x1000_C400..=0x1000_C480) {
+                    self.record_ee_d6_reg_write(paddr, val);
+                }
                 if paddr == 0x1000_A000 && self.mtvu.is_some() {
                     self.publish_mtvu_gif_flags();
                 }
@@ -4188,6 +4393,9 @@ impl Bus {
             0x1000_F1C0 => self.sio.rxfifo = val,
             0x1000_F200..=0x1000_F260 => {
                 self.sif.write32_ee(paddr, val);
+                if self.sif_trace.is_some() {
+                    self.record_sif_reg_write(SifSide::Ee, paddr, val);
+                }
                 self.sif_wakeup_iop = true;
                 if paddr == 0x1000_F240 {
                     self.schedule_dmac_tick_if_needed();
@@ -4207,6 +4415,9 @@ impl Bus {
             }
             0x1D00_0000..=0x1D00_006F => {
                 self.sif.write32_iop(paddr, val);
+                if self.sif_trace.is_some() {
+                    self.record_sif_reg_write(SifSide::Ee, paddr, val);
+                }
                 self.sif_wakeup_iop = true;
                 if (paddr & 0xFF) == 0x40 {
                     self.schedule_dmac_tick_if_needed();
@@ -5091,6 +5302,9 @@ impl Bus {
             }
             0x1D00_0000..=0x1D00_006F => {
                 self.sif.write32_iop(paddr, val);
+                if self.sif_trace.is_some() {
+                    self.record_sif_reg_write(SifSide::Iop, paddr, val);
+                }
                 if (paddr & 0xFF) == 0x40 {
                     self.schedule_dmac_tick_if_needed();
                 }
@@ -5203,7 +5417,12 @@ impl Bus {
             }
             0x1F80_1500..=0x1F80_155C => {
                 let ch = 7 + (((paddr - 0x1F80_1500) >> 4) as usize);
-                if self.iop_dmac.write_channel_reg(ch, paddr & 0xF, val) {
+                let prev_sif1_state = self.iop_dmac.sif1_state;
+                let started = self.iop_dmac.write_channel_reg(ch, paddr & 0xF, val);
+                if ch == 10 && self.sif_trace.is_some() {
+                    self.record_iop_ch10_reg_write(paddr, val, prev_sif1_state);
+                }
+                if started {
                     match ch {
                         7 => {
                             self.sync_spu2();
@@ -5226,6 +5445,10 @@ impl Bus {
             }
             0x1F80_1560..=0x1F80_1568 => {
                 self.iop_dmac.ch_aux_4_9_a[((paddr - 0x1F80_1560) >> 2) as usize] = val;
+                if paddr == 0x1F80_1564 && self.sif_trace.is_some() {
+                    let st = self.iop_dmac.sif1_state;
+                    self.record_iop_ch10_reg_write(paddr, val, st);
+                }
             }
             0x1F80_1570 => {
                 self.iop_dmac.dpcr2 = val;
@@ -7316,6 +7539,114 @@ mod tests {
         assert_eq!(bus.iop_read32(0x0001_9500), 0x0000_0010); // pkt->psize intact!
         assert_eq!(bus.iop_read32(0x0001_9508), 0x8000_0002); // SIF_CMD_INIT_CMD intact!
         assert_eq!(bus.iop_read32(0x0001_950C), 0x2008_C240);
+    }
+
+    #[test]
+    fn sif_trace_captures_d6_ch10_and_sif_regs_with_zero_behavior_change() {
+        let run_transfer = |enable_trace: bool| -> Bus {
+            let mut bus = Bus::new();
+            if enable_trace {
+                bus.enable_sif_trace();
+            }
+            bus.write32(0xB000_F200, 0x0001_2340); // EE MSCOM
+            bus.iop_write32(0xBD00_0010, 0x0001_9500); // IOP SMCOM
+
+            bus.iop_write32(0xBF80_1578, 1); // DMACEN = 1
+            bus.iop_write32(0xBF80_1570, 0x0000_8000); // DPCR2 enable Ch 10 (SIF1)
+            bus.iop_write32(0xBF80_1574, 0x0088_0000); // DICR2 enable Ch 10 IRQ
+            bus.iop_write32(0xBF80_1534, 0x0000_0020); // Ch 10 BCR
+            bus.iop_write32(0xBF80_1538, 0x4100_0300); // Ch 10 CHCR: START | chain
+
+            // Payload at 0x0002_E340: 16-byte IOP SIF1 tag + 16-byte payload (4 words).
+            bus.write32(0x8002_E340, 0xC001_9500);
+            bus.write32(0x8002_E344, 4);
+            bus.write32(0x8002_E348, 0);
+            bus.write32(0x8002_E34C, 0);
+            bus.write32(0x8002_E350, 0x1111_2222);
+            bus.write32(0x8002_E354, 0x3333_4444);
+            bus.write32(0x8002_E358, 0x5555_6666);
+            bus.write32(0x8002_E35C, 0x7777_8888);
+
+            // EE D6 REFE chain tag at 0x0002_E140 (`qwc=2, TTE=0`).
+            bus.write32(0x8002_E140, 2);
+            bus.write32(0x8002_E144, 0x0002_E340);
+            bus.write32(0xB000_E000, 1); // D_CTRL.DMAE = 1
+            bus.write32(0xB000_C430, 0x0002_E140);
+            bus.write32(0xB000_C400, 0x0000_0184);
+            for _ in 0..10 {
+                bus.step_timers(2);
+            }
+            bus
+        };
+
+        let plain = run_transfer(false);
+        let traced = run_transfer(true);
+
+        // Zero emulation behavior change when `--trace-sif` is enabled.
+        assert_eq!(
+            plain.iop_ram[0x19500..0x19510],
+            traced.iop_ram[0x19500..0x19510]
+        );
+        assert_eq!(plain.sif.mscom, traced.sif.mscom);
+        assert_eq!(plain.sif.smcom, traced.sif.smcom);
+        assert_eq!(plain.iop_dmac.channels[10], traced.iop_dmac.channels[10]);
+        assert_eq!(
+            plain.dmac.channels[dmac::dmac_ch::SIF1],
+            traced.dmac.channels[dmac::dmac_ch::SIF1]
+        );
+
+        let log = traced.sif_trace.as_ref().expect("sif_trace enabled");
+        assert!(log.first_anomaly().is_none());
+        let kinds = log.events();
+        assert!(kinds.iter().any(|e| matches!(
+            e.kind,
+            SifTraceKind::SifRegWrite {
+                side: SifSide::Ee,
+                offset: 0x00,
+                ..
+            }
+        )));
+        assert!(kinds.iter().any(|e| matches!(
+            e.kind,
+            SifTraceKind::SifRegWrite {
+                side: SifSide::Iop,
+                offset: 0x10,
+                ..
+            }
+        )));
+        assert!(kinds.iter().any(|e| matches!(
+            e.kind,
+            SifTraceKind::IopCh10RegWrite {
+                paddr: 0x1F80_1538,
+                ..
+            }
+        )));
+        assert!(kinds
+            .iter()
+            .any(|e| matches!(e.kind, SifTraceKind::EeD6RegWrite { offset: 0x00, .. })));
+        assert!(kinds.iter().any(|e| matches!(
+            e.kind,
+            SifTraceKind::EeD6ChainTag {
+                qwc: 2,
+                end_chain: true,
+                ..
+            }
+        )));
+        assert!(kinds
+            .iter()
+            .any(|e| matches!(e.kind, SifTraceKind::EeD6Complete { .. })));
+        assert!(kinds.iter().any(|e| matches!(
+            e.kind,
+            SifTraceKind::IopSif1ReadTag {
+                madr: 0x0001_9500,
+                words_left: 4,
+                anomalous: false,
+                ..
+            }
+        )));
+        assert!(kinds
+            .iter()
+            .any(|e| matches!(e.kind, SifTraceKind::IopSif1TagDone { tag_end: true, .. })));
     }
 
     #[test]

@@ -373,6 +373,28 @@ pub struct GifTteTagRecord {
     pub upper64: u64,
 }
 
+/// Optional single-beat trace record emitted by `D6` (`SIF1`) when `--trace-sif` is enabled.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Sif1EeStepTrace {
+    ChainTag {
+        tadr: u32,
+        tag_id: u8,
+        qwc: u16,
+        madr: u32,
+        next_tadr: u32,
+        tte: bool,
+        tag_irq: bool,
+        end_chain: bool,
+        tte_lo: u32,
+        tte_hi: u32,
+        pushed_tte_inline: bool,
+    },
+    PushTte {
+        lo: u32,
+        hi: u32,
+    },
+}
+
 /// Emotion Engine 10-Channel DMA Controller (`DMAC`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EeDmac {
@@ -420,6 +442,10 @@ pub struct EeDmac {
     gif_tte_tags: [GifTteTagRecord; MAX_RECORDED_GIF_TTE_TAGS],
     gif_tte_tags_len: usize,
     gif_tte_tags_total: u64,
+    /// Opt-in flag set by `Bus::enable_sif_trace()` so `D6` (`SIF1`) tags/TTE beats are captured
+    /// with zero overhead when tracing is off.
+    sif1_trace_enabled: bool,
+    last_sif1_trace: Option<Sif1EeStepTrace>,
 }
 
 impl Default for EeDmac {
@@ -469,7 +495,24 @@ impl EeDmac {
             }; MAX_RECORDED_GIF_TTE_TAGS],
             gif_tte_tags_len: 0,
             gif_tte_tags_total: 0,
+            sif1_trace_enabled: false,
+            last_sif1_trace: None,
         }
+    }
+
+    /// Enable or disable single-beat `D6` (`SIF1`) tag/TTE capture for opt-in `--trace-sif`.
+    #[inline]
+    pub fn set_sif1_trace_enabled(&mut self, enabled: bool) {
+        self.sif1_trace_enabled = enabled;
+        if !enabled {
+            self.last_sif1_trace = None;
+        }
+    }
+
+    /// Take the latest `D6` (`SIF1`) tag/TTE step trace event, if any.
+    #[inline]
+    pub fn take_last_sif1_trace(&mut self) -> Option<Sif1EeStepTrace> {
+        self.last_sif1_trace.take()
     }
 
     /// Return the bounded inline slice of observed `D2` (`GIF`) Source-Chain `TTE = 1` tags.
@@ -1332,9 +1375,11 @@ impl EeDmac {
                         self.fifo_dma[ch_idx].stalled = false;
                         self.fifo_dma[ch_idx].chain_end = end_chain;
                         self.fifo_dma[ch_idx].madr_in_mfifo = madr_in_mfifo;
+                        let mut pushed_tte_inline = false;
                         if sink.supports_tte() && self.channels[ch_idx].tte() {
                             if sink.can_accept_tte() {
                                 sink.push_dma_tte(tte_lo, tte_hi);
+                                pushed_tte_inline = true;
                                 self.finish_or_advance_after_tag(ch_idx, qwc, end_chain);
                             } else {
                                 self.fifo_dma[ch_idx].phase = FifoDmaPhase::SendTte {
@@ -1366,6 +1411,24 @@ impl EeDmac {
                             }
                             self.finish_or_advance_after_tag(ch_idx, qwc, end_chain);
                         }
+                        if ch_idx == dmac_ch::SIF1 && self.sif1_trace_enabled {
+                            let ch = &self.channels[ch_idx];
+                            let tag_id = ((ch.chcr >> 28) & 0x7) as u8;
+                            let tag_irq = (ch.chcr & (1 << 31)) != 0;
+                            self.last_sif1_trace = Some(Sif1EeStepTrace::ChainTag {
+                                tadr: tag_tadr,
+                                tag_id,
+                                qwc: qwc as u16,
+                                madr: ch.madr,
+                                next_tadr: ch.tadr,
+                                tte: ch.tte(),
+                                tag_irq,
+                                end_chain,
+                                tte_lo,
+                                tte_hi,
+                                pushed_tte_inline,
+                            });
+                        }
                         true
                     }
                 }
@@ -1375,6 +1438,9 @@ impl EeDmac {
                     return false;
                 }
                 sink.push_dma_tte(lo, hi);
+                if ch_idx == dmac_ch::SIF1 && self.sif1_trace_enabled {
+                    self.last_sif1_trace = Some(Sif1EeStepTrace::PushTte { lo, hi });
+                }
                 let qwc = self.channels[ch_idx].qwc;
                 let end_chain = self.fifo_dma[ch_idx].chain_end;
                 self.finish_or_advance_after_tag(ch_idx, qwc, end_chain);
