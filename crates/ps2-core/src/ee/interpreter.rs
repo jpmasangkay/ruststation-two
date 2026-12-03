@@ -790,6 +790,9 @@ impl EeCpuState {
         bus: &mut Bus,
         vu_runner: &mut R,
     ) -> StepOutcome {
+        if bus.armed_guest_entry_pc() == Some(instr_pc) {
+            bus.note_ee_exec_pc(instr_pc);
+        }
         let opcode = instr >> 26;
         let rs = ((instr >> 21) & 0x1F) as usize;
         let rt = ((instr >> 16) & 0x1F) as usize;

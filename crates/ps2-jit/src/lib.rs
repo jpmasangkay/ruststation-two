@@ -1856,6 +1856,89 @@ mod x64_tests {
     }
 
     #[test]
+    fn jit_guest_entry_watch_ignores_ps2logo_and_catches_mid_batch_entry_jump() {
+        // Program at `0x0010_0000`:
+        //   0x0010_0000: addiu $t0, $zero, 1
+        //   0x0010_0004: addiu $t1, $zero, 2
+        //   0x0010_0008: j 0x0010_1000         <-- exact watched `e_entry` (`0x0010_0008`)
+        //   0x0010_000C: addiu $t2, $zero, 3   (delay slot)
+        // Target at `0x0010_1000`:
+        //   0x0010_1000: addiu $t3, $t3, 1
+        //   0x0010_1004: beq $zero, $zero, -2  (loops at 0x0010_1000..0x0010_1008, far past +0x400)
+        //   0x0010_1008: nop
+        let setup_prog = |cpu: &mut EeCpuState, bus: &mut Bus| {
+            let entry_code = [
+                asm_itype(0x09, 0, 8, 1), // 0x0010_0000: addiu $t0, $zero, 1
+                asm_itype(0x09, 0, 9, 2), // 0x0010_0004: addiu $t1, $zero, 2
+                0x0800_0000 | ((0x0010_1000 >> 2) & 0x03FF_FFFF), // 0x0010_0008: j 0x0010_1000
+                asm_itype(0x09, 0, 10, 3), // 0x0010_000C: addiu $t2, $zero, 3
+            ];
+            load_program(cpu, bus, 0x0010_0000, &entry_code);
+            let spin_code = [
+                asm_itype(0x09, 11, 11, 1), // 0x0010_1000: addiu $t3, $t3, 1
+                0x1000_FFFE,                // 0x0010_1004: beq $zero, $zero, 0x0010_1000
+                0x0000_0000,                // 0x0010_1008: nop
+            ];
+            for (i, &w) in spin_code.iter().enumerate() {
+                bus.write32(0x0010_1000 + (i as u32) * 4, w);
+            }
+        };
+
+        // Case 1 (`PS2LOGO` stage): `require_watched_lsn = true` with `watched_lsn_hit() == false`.
+        // Executing `0x0010_0008` MUST NOT latch `guest_entry_triggered()` on either interpreter or JIT.
+        let mut cpu_i = EeCpuState::new();
+        let mut bus_i = Bus::new();
+        setup_prog(&mut cpu_i, &mut bus_i);
+        bus_i.cdvd.watch_lsn_range(260, 1);
+        bus_i.watch_guest_entry_pc(0x0010_0008, true);
+
+        let mut cpu_j = EeCpuState::new();
+        let mut bus_j = Bus::new_with_vmem(VmemConfig {
+            enable_os_fastmem: true,
+        });
+        setup_prog(&mut cpu_j, &mut bus_j);
+        bus_j.cdvd.watch_lsn_range(260, 1);
+        bus_j.watch_guest_entry_pc(0x0010_0008, true);
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
+
+        let ran_i = cpu_i.run_batch(&mut bus_i, 64);
+        let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, 64);
+        assert_eq!(ran_i, ran_j);
+        assert_cpu_parity(&cpu_i, &cpu_j);
+        assert!(!bus_i.guest_entry_triggered());
+        assert!(
+            !bus_j.guest_entry_triggered(),
+            "PS2LOGO execution at 0x0010_0008 while watched_lsn_hit == false must not trigger"
+        );
+        assert_eq!(bus_j.armed_guest_entry_pc(), Some(0x0010_0008));
+
+        // Case 2 (`BOOT2` stage): once sector requirement is satisfied, jumping through `0x0010_0008`
+        // mid-batch into `0x0010_1000` (far past `entry_pc + 0x400`) MUST latch on both interpreter
+        // and `EeJit` and disarm `armed_guest_entry_pc()`.
+        cpu_i.pc = 0x0010_0000;
+        cpu_i.next_pc = 0x0010_0004;
+        cpu_i.in_delay_slot = false;
+        bus_i.watch_guest_entry_pc(0x0010_0008, false);
+
+        cpu_j.pc = 0x0010_0000;
+        cpu_j.next_pc = 0x0010_0004;
+        cpu_j.in_delay_slot = false;
+        bus_j.watch_guest_entry_pc(0x0010_0008, false);
+
+        let ran_i2 = cpu_i.run_batch(&mut bus_i, 64);
+        let ran_j2 = jit.run_batch(&mut cpu_j, &mut bus_j, 64);
+        assert_eq!(ran_i2, ran_j2);
+        assert_cpu_parity(&cpu_i, &cpu_j);
+        assert!(cpu_j.pc >= 0x0010_1000, "batch must end past 0x0010_1000");
+        assert!(bus_i.guest_entry_triggered());
+        assert!(
+            bus_j.guest_entry_triggered(),
+            "EeJit must latch exact guest entry mid-batch at 0x0010_0008"
+        );
+        assert_eq!(bus_j.armed_guest_entry_pc(), None);
+    }
+
+    #[test]
     fn jit_granule_smc_isolates_same_4k_page_siblings_and_invalidates_unaligned_dma_range() {
         // Place four 2-instruction blocks inside ONE 4 KB page (`0x0010_0000..0x0010_0FFF`) on
         // four distinct 256-byte (`1 << SMC_GRANULE_SHIFT`) granules:

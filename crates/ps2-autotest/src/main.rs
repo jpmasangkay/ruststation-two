@@ -549,6 +549,10 @@ struct Args {
     #[arg(long, value_name = "PNG_PATH")]
     dump_frame: Option<PathBuf>,
 
+    /// Optional local output path to log per-VBlank PCRTC RGB frame FNV-1a64 hashes during `--boot-bios` (keep under gitignored `local/`).
+    #[arg(long, value_name = "LOG_PATH")]
+    frame_hash_log: Option<PathBuf>,
+
     /// Record a clean-room Blueprint §7 binary `.gs` or Zstd-compressed `.gs.zst` GS stream during `--boot-bios` or single-ELF execution (keep under gitignored `local/`).
     #[arg(long, value_name = "GS_PATH")]
     record_gs: Option<PathBuf>,
@@ -3615,8 +3619,108 @@ struct BiosBootReport {
     mtgs_stats: Option<MtgsStats>,
     steady_state: Option<SteadyStateDelta>,
     gs_record_stats: Option<ps2_core::gs_dump::GsDumpRecordStats>,
+    frame_hash_summary: Option<FrameHashLogSummary>,
     fastmem_active: bool,
     bus: Bus,
+}
+
+/// Summary statistics emitted by [`FrameHashLogger`] at the end of a `--frame-hash-log` run.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct FrameHashLogSummary {
+    total_vblanks: u64,
+    active_vblanks: u64,
+    unique_hashes: usize,
+    hash_transitions: u64,
+    first_active_vblank: Option<u64>,
+    last_active_hash: Option<u64>,
+}
+
+/// Streaming per-VBlank PCRTC RGB FNV-1a64 hash logger (`--frame-hash-log`).
+struct FrameHashLogger<W: std::io::Write> {
+    writer: W,
+    seen_hashes: std::collections::HashSet<u64>,
+    summary: FrameHashLogSummary,
+}
+
+#[inline]
+fn fnv1a64_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+impl<W: std::io::Write> FrameHashLogger<W> {
+    fn new(mut writer: W) -> std::io::Result<Self> {
+        writeln!(
+            writer,
+            "# vblank\tpcrtc_vblank\tguest_vblank\tee_cycles\tfield\tdims\tnon_black_px\tfnv1a64_rgb"
+        )?;
+        Ok(Self {
+            writer,
+            seen_hashes: std::collections::HashSet::new(),
+            summary: FrameHashLogSummary::default(),
+        })
+    }
+
+    fn log_vblank(
+        &mut self,
+        vblank: u64,
+        pcrtc_vblank: u64,
+        guest_vblank: u64,
+        ee_cycles: u64,
+        field: ps2_gs::VsyncField,
+        frame: Option<&ps2_gs::PcrtFrame>,
+    ) -> std::io::Result<()> {
+        self.summary.total_vblanks = self.summary.total_vblanks.saturating_add(1);
+        if let Some(f) = frame {
+            let non_black = f
+                .rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+                .count();
+            let hash = fnv1a64_bytes(&f.rgb);
+            self.summary.active_vblanks = self.summary.active_vblanks.saturating_add(1);
+            if self.summary.first_active_vblank.is_none() {
+                self.summary.first_active_vblank = Some(vblank);
+            }
+            if let Some(prev) = self.summary.last_active_hash {
+                if prev != hash {
+                    self.summary.hash_transitions = self.summary.hash_transitions.saturating_add(1);
+                }
+            }
+            self.summary.last_active_hash = Some(hash);
+            self.seen_hashes.insert(hash);
+            self.summary.unique_hashes = self.seen_hashes.len();
+            writeln!(
+                self.writer,
+                "{vblank}\t{pcrtc_vblank}\t{guest_vblank}\t{ee_cycles}\t{field:?}\t{}x{}\t{non_black}\t0x{hash:016X}",
+                f.width, f.height
+            )
+        } else {
+            writeln!(
+                self.writer,
+                "{vblank}\t{pcrtc_vblank}\t{guest_vblank}\t{ee_cycles}\t{field:?}\t0x0\t0\tinactive"
+            )
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<FrameHashLogSummary> {
+        writeln!(
+            self.writer,
+            "# summary: total_vblanks={} active_vblanks={} unique_hashes={} hash_transitions={}",
+            self.summary.total_vblanks,
+            self.summary.active_vblanks,
+            self.summary.unique_hashes,
+            self.summary.hash_transitions,
+        )?;
+        self.writer.flush()?;
+        Ok(self.summary)
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -3629,6 +3733,7 @@ struct BiosBootExtra<'a> {
     steady_start_vblank: Option<u64>,
     gs_dump_crc_override: Option<u32>,
     record_gs: Option<&'a Path>,
+    frame_hash_log: Option<&'a Path>,
     fast_boot_target: Option<(&'a str, &'a str, u32, u32, u32)>,
     ee_cycle_rate: ps2_core::ee::EeCycleRate,
 }
@@ -3800,6 +3905,9 @@ fn run_bios_boot_with_options(
     if let Some((lba, sectors)) = extra.expected_guest_elf_lba_range {
         bus.cdvd.watch_lsn_range(lba, sectors);
     }
+    if let Some(entry_pc) = extra.expected_guest_entry_pc {
+        bus.watch_guest_entry_pc(entry_pc, extra.expected_guest_elf_lba_range.is_some());
+    }
     if let Some((target, romver, args_addr, main_pc, slot_addr)) = extra.fast_boot_target {
         bus.enable_fast_boot(target, romver, args_addr, main_pc, slot_addr)?;
     }
@@ -3824,13 +3932,36 @@ fn run_bios_boot_with_options(
             .map_err(|e| format!("failed to write GS dump header {}: {e}", rec_path.display()))?;
     }
 
+    let mut frame_hash_logger = if let Some(log_path) = extra.frame_hash_log {
+        if let Some(parent) = log_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+            }
+        }
+        let file = fs::File::create(log_path).map_err(|e| {
+            format!(
+                "failed to create frame hash log {}: {e}",
+                log_path.display()
+            )
+        })?;
+        Some(
+            FrameHashLogger::new(std::io::BufWriter::new(file)).map_err(|e| {
+                format!(
+                    "failed to write frame hash log header {}: {e}",
+                    log_path.display()
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+
     let mut ee_cycles = 0u64;
     let mut iop_cycles = 0u64;
     let mut last_iop_sync_ee_cycle = bus.scheduler.current_ee_cycle;
     let mut last_vblank_count = bus.gs.vblank_count;
     let mut pcrtc_active_vblanks = 0u64;
-    let mut guest_elf_sector_read = extra.expected_guest_elf_lba_range.is_none();
-    let mut guest_boot_detected = false;
     let mut guest_vblanks = 0u64;
     let mut steady_snap: Option<SteadyStateSnapshot> = None;
     let mut steady_ee_batch_ns = 0u64;
@@ -3873,21 +4004,37 @@ fn run_bios_boot_with_options(
         if let Some(fb_err) = bus.pending_fast_boot_error.take() {
             break 'outer ("EE", ee.last_error_pc, RunStopReason::FastBootError(fb_err));
         }
-        if !guest_elf_sector_read && bus.cdvd.watched_lsn_hit() {
-            guest_elf_sector_read = true;
-        }
-        if !guest_boot_detected && guest_elf_sector_read {
-            if let Some(entry_pc) = extra.expected_guest_entry_pc {
-                if ee.pc >= entry_pc && ee.pc < entry_pc.saturating_add(0x400) {
-                    guest_boot_detected = true;
-                }
-            }
-        }
 
         if bus.gs.vblank_count != last_vblank_count {
             last_vblank_count = bus.gs.vblank_count;
+            let guest_boot_detected = bus.guest_entry_triggered();
             if guest_boot_detected {
                 guest_vblanks += 1;
+            }
+            let pcrtc_active = bus.gs.is_pcrtc_active();
+            if pcrtc_active {
+                pcrtc_active_vblanks += 1;
+            }
+            if let Some(ref mut logger) = frame_hash_logger {
+                let field = ps2_gs::VsyncField::from_raw(((bus.gs.csr >> 13) & 1) as u8);
+                let frame = if pcrtc_active {
+                    bus.sync_mtvu();
+                    bus.gs.readout_pcrtc_frame(field)
+                } else {
+                    None
+                };
+                logger
+                    .log_vblank(
+                        last_vblank_count,
+                        pcrtc_active_vblanks,
+                        guest_vblanks,
+                        ee_cycles,
+                        field,
+                        frame.as_ref(),
+                    )
+                    .map_err(|e| format!("failed to write frame hash log entry: {e}"))?;
+            }
+            if guest_boot_detected {
                 if let Some(target_guest) = extra.stop_after_guest_vblanks {
                     if guest_vblanks >= target_guest.max(1) {
                         break 'outer (
@@ -3902,8 +4049,7 @@ fn run_bios_boot_with_options(
                     }
                 }
             }
-            if bus.gs.is_pcrtc_active() {
-                pcrtc_active_vblanks += 1;
+            if pcrtc_active {
                 if steady_snap.is_some() {
                     if let Some(prev_t) = last_steady_frame_t {
                         if steady_frame_times_ms.len() < MAX_STEADY_FRAME_SAMPLES {
@@ -4036,6 +4182,14 @@ fn run_bios_boot_with_options(
     let gs_record_stats = match bus.finish_gs_recorder() {
         Some(Ok(st)) => Some(st),
         Some(Err(err)) => return Err(format!("failed to finalize GS dump: {err}")),
+        None => None,
+    };
+    let frame_hash_summary = match frame_hash_logger {
+        Some(logger) => Some(
+            logger
+                .finish()
+                .map_err(|e| format!("failed to finalize frame hash log: {e}"))?,
+        ),
         None => None,
     };
     let mtgs_stats = bus.detach_mtgs();
@@ -4273,7 +4427,7 @@ fn run_bios_boot_with_options(
         ee_cop0_count: ee.cop0_regs[ps2_core::ee::cop0_reg::COUNT],
         iop_pc: iop.pc,
         pcrtc_active_vblanks,
-        guest_boot_detected,
+        guest_boot_detected: bus.guest_entry_triggered(),
         guest_vblanks,
         final_pcrtc_frame,
         jit_stats,
@@ -4283,6 +4437,7 @@ fn run_bios_boot_with_options(
         mtgs_stats,
         steady_state,
         gs_record_stats,
+        frame_hash_summary,
         fastmem_active,
         bus,
     })
@@ -4661,6 +4816,7 @@ fn run_bios_boot(
     stop_on_guest_boot: bool,
     stop_after_guest_vblanks: Option<u64>,
     dump_frame: Option<&Path>,
+    frame_hash_log: Option<&Path>,
     record_gs: Option<&Path>,
     stop_after_pcrtc_vblanks: Option<u64>,
     steady_start_vblank: Option<u64>,
@@ -4888,6 +5044,7 @@ fn run_bios_boot(
                 steady_start_vblank: None,
                 gs_dump_crc_override,
                 record_gs: None,
+                frame_hash_log: None,
                 fast_boot_target,
                 ee_cycle_rate,
             },
@@ -4918,6 +5075,7 @@ fn run_bios_boot(
             steady_start_vblank,
             gs_dump_crc_override,
             record_gs,
+            frame_hash_log,
             fast_boot_target,
             ee_cycle_rate,
         },
@@ -5129,6 +5287,17 @@ fn run_bios_boot(
             rst.read_fifo2_qwcs,
             rst.registers_opcodes,
             rst.truncated_by_limit
+        );
+    }
+    if let (Some(log_path), Some(fhs)) = (frame_hash_log, report.frame_hash_summary) {
+        println!(
+            "Frame-Hash-Log {}: total_vblanks={}, active_vblanks={}, unique_hashes={}, hash_transitions={}, first_active_vblank={:?}",
+            log_path.display(),
+            fhs.total_vblanks,
+            fhs.active_vblanks,
+            fhs.unique_hashes,
+            fhs.hash_transitions,
+            fhs.first_active_vblank,
         );
     }
     println!(
@@ -6545,6 +6714,22 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if args.frame_hash_log.is_some()
+        && (args.boot_bios.is_none()
+            || args.gate
+            || args.bench
+            || args.bench_mtvu
+            || args.bench_mtgs
+            || args.bench_browser
+            || args.diff_jit
+            || args.diff_mtvu
+            || args.diff_mtgs)
+    {
+        eprintln!(
+            "ERROR: --frame-hash-log is only supported with --boot-bios (not --gate/--bench*/--diff-*)"
+        );
+        return ExitCode::FAILURE;
+    }
     if args.bench_mtvu {
         let fpu_mode = if args.jit_fast_fpu {
             JitFpuMode::FastHostClamp
@@ -6672,6 +6857,7 @@ fn main() -> ExitCode {
             args.stop_on_guest_boot,
             args.stop_after_guest_vblanks,
             args.dump_frame.as_deref(),
+            args.frame_hash_log.as_deref(),
             args.record_gs.as_deref(),
             args.stop_after_pcrtc_vblanks,
             args.steady_start_vblank,
@@ -7634,6 +7820,165 @@ mod tests {
             Some(Path::new("local/test_homebrew.iso"))
         );
         assert_eq!(emit.synthetic_boot_name, "SLUS_000.01");
+
+        let hash_log = Args::try_parse_from([
+            "ps2-autotest",
+            "--boot-bios",
+            "local/bios/SCPH-39001.BIN",
+            "--frame-hash-log",
+            "local/test_hashes.tsv",
+        ])
+        .expect("parse --frame-hash-log");
+        assert_eq!(
+            hash_log.frame_hash_log.as_deref(),
+            Some(Path::new("local/test_hashes.tsv"))
+        );
+    }
+
+    #[test]
+    fn frame_hash_logger_tracks_unique_hashes_transitions_and_inactive_rows() {
+        let mut buf = Vec::new();
+        let mut logger = FrameHashLogger::new(&mut buf).expect("create logger");
+
+        logger
+            .log_vblank(1, 0, 0, 1000, ps2_gs::VsyncField::Odd, None)
+            .expect("log inactive");
+
+        let frame_a = ps2_gs::PcrtFrame {
+            width: 2,
+            height: 1,
+            rgb: vec![0, 0, 0, 10, 20, 30],
+        };
+        let frame_b = ps2_gs::PcrtFrame {
+            width: 2,
+            height: 1,
+            rgb: vec![40, 50, 60, 10, 20, 30],
+        };
+        logger
+            .log_vblank(2, 1, 1, 2000, ps2_gs::VsyncField::Even, Some(&frame_a))
+            .expect("log a1");
+        logger
+            .log_vblank(3, 2, 2, 3000, ps2_gs::VsyncField::Odd, Some(&frame_a))
+            .expect("log a2");
+        logger
+            .log_vblank(4, 3, 3, 4000, ps2_gs::VsyncField::Even, Some(&frame_b))
+            .expect("log b1");
+        logger
+            .log_vblank(5, 4, 4, 5000, ps2_gs::VsyncField::Odd, Some(&frame_a))
+            .expect("log a3");
+
+        let summary = logger.finish().expect("finish logger");
+        assert_eq!(summary.total_vblanks, 5);
+        assert_eq!(summary.active_vblanks, 4);
+        assert_eq!(summary.unique_hashes, 2);
+        assert_eq!(summary.hash_transitions, 2);
+        assert_eq!(summary.first_active_vblank, Some(2));
+        assert_eq!(summary.last_active_hash, Some(fnv1a64_bytes(&frame_a.rgb)));
+
+        let text = String::from_utf8(buf).expect("utf8");
+        assert!(text.contains("1\t0\t0\t1000\tOdd\t0x0\t0\tinactive"));
+        assert!(text.contains(&format!(
+            "2\t1\t1\t2000\tEven\t2x1\t1\t0x{:016X}",
+            fnv1a64_bytes(&frame_a.rgb)
+        )));
+        assert!(text.contains(
+            "# summary: total_vblanks=5 active_vblanks=4 unique_hashes=2 hash_transitions=2"
+        ));
+    }
+
+    #[test]
+    fn guest_entry_watch_ignores_ps2logo_before_sector_read_and_latches_after_cdvd_read() {
+        use std::io::Cursor;
+
+        // Build a minimal ISO where BOOT2 ELF lives at LSN 260 and PS2LOGO shares 0x0010_0008.
+        let mut raw = vec![0u8; 272 * 2048];
+        raw[260 * 2048] = 0x7F;
+        let setup_bus = |use_fastmem: bool| -> (EeCpuState, Bus) {
+            let mut cpu = EeCpuState::new();
+            let mut bus = if use_fastmem {
+                Bus::new_with_vmem(VmemConfig {
+                    enable_os_fastmem: true,
+                })
+            } else {
+                Bus::new()
+            };
+            let img = ps2_cdvd::IsoImage::from_reader(Cursor::new(raw.clone())).expect("iso");
+            bus.cdvd.attach_disc(Box::new(img));
+            bus.cdvd.watch_lsn_range(260, 1);
+            bus.watch_guest_entry_pc(0x0010_0008, true);
+
+            // Code at 0x0010_0000 -> 0x0010_0008 (j 0x0010_1000) -> 0x0010_1000 (spin loop).
+            bus.write32(0x0010_0000, 0x0000_0000);
+            bus.write32(0x0010_0004, 0x0000_0000);
+            bus.write32(
+                0x0010_0008,
+                0x0800_0000 | ((0x0010_1000 >> 2) & 0x03FF_FFFF),
+            );
+            bus.write32(0x0010_000C, 0x0000_0000);
+            bus.write32(0x0010_1000, 0x1000_FFFF); // beq $zero, $zero, -1
+            bus.write32(0x0010_1004, 0x0000_0000);
+            cpu.pc = 0x0010_0000;
+            cpu.next_pc = 0x0010_0004;
+            (cpu, bus)
+        };
+
+        let trigger_cdvd_read = |bus: &mut Bus, lsn: u32| {
+            for &b in &lsn.to_le_bytes() {
+                bus.cdvd.write_reg(0x05, b).expect("lsn param");
+            }
+            for &b in &1u32.to_le_bytes() {
+                bus.cdvd.write_reg(0x05, b).expect("cnt param");
+            }
+            bus.cdvd.write_reg(0x05, 0).expect("spindle");
+            bus.cdvd.write_reg(0x05, 0).expect("mode");
+            bus.cdvd.write_reg(0x05, 0).expect("pad");
+            bus.cdvd.write_reg(0x04, 0x08).expect("ReadDvd");
+            let _ = bus.cdvd.complete_pending_ncmd();
+        };
+
+        // Test both interpreter and (on x86_64) EeJit.
+        let (mut cpu_i, mut bus_i) = setup_bus(false);
+        // Stage 1: PS2LOGO executes at 0x0010_0008 while LSN 260 has NOT been read (only LSN 0..11 read).
+        trigger_cdvd_read(&mut bus_i, 0);
+        assert!(!bus_i.cdvd.watched_lsn_hit());
+        cpu_i.run_batch(&mut bus_i, 64);
+        assert!(
+            !bus_i.guest_entry_triggered(),
+            "PS2LOGO at 0x0010_0008 must not trigger guest_boot_detected before BOOT2 sector read"
+        );
+        // Stage 2: EELOAD reads BOOT2 at LSN 260 and jumps to 0x0010_0008, immediately branching to 0x0010_1000.
+        trigger_cdvd_read(&mut bus_i, 260);
+        assert!(bus_i.cdvd.watched_lsn_hit());
+        cpu_i.pc = 0x0010_0000;
+        cpu_i.next_pc = 0x0010_0004;
+        cpu_i.in_delay_slot = false;
+        cpu_i.run_batch(&mut bus_i, 64);
+        assert!(bus_i.guest_entry_triggered());
+        assert_eq!(bus_i.armed_guest_entry_pc(), None);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (mut cpu_j, mut bus_j) = setup_bus(true);
+            let mut jit = EeJit::new(JitConfig::default()).expect("EeJit");
+            trigger_cdvd_read(&mut bus_j, 0);
+            assert!(!bus_j.cdvd.watched_lsn_hit());
+            jit.run_batch(&mut cpu_j, &mut bus_j, 64);
+            assert!(
+                !bus_j.guest_entry_triggered(),
+                "EeJit PS2LOGO at 0x0010_0008 must not trigger guest_boot_detected before BOOT2 sector read"
+            );
+            trigger_cdvd_read(&mut bus_j, 260);
+            assert!(bus_j.cdvd.watched_lsn_hit());
+            cpu_j.pc = 0x0010_0000;
+            cpu_j.next_pc = 0x0010_0004;
+            cpu_j.in_delay_slot = false;
+            jit.run_batch(&mut cpu_j, &mut bus_j, 64);
+            assert!(
+                bus_j.guest_entry_triggered(),
+                "EeJit must latch exact guest entry at 0x0010_0008 even when batch finishes at 0x0010_1000"
+            );
+            assert_eq!(bus_j.armed_guest_entry_pc(), None);
+        }
     }
 
     #[test]

@@ -207,6 +207,10 @@ pub fn decode_block(bus: &Bus, entry_pc: u32, hle_mode: bool) -> Option<DecodedB
     if hle_mode && (entry_pc == EE_HLE_THREAD_EXIT_RA || entry_pc == EE_HLE_IRQ_RETURN_RA) {
         return None;
     }
+    let watch_pc = bus.armed_guest_entry_pc();
+    if watch_pc == Some(entry_pc) {
+        return None;
+    }
 
     let entry_page = entry_pc >> GUEST_PAGE_SHIFT;
     let (_, ram_phys_addr) = peek_executable_word(bus, entry_pc)?;
@@ -218,6 +222,9 @@ pub fn decode_block(bus: &Bus, entry_pc: u32, hle_mode: bool) -> Option<DecodedB
             break;
         }
         if hle_mode && (cur_pc == EE_HLE_THREAD_EXIT_RA || cur_pc == EE_HLE_IRQ_RETURN_RA) {
+            break;
+        }
+        if watch_pc == Some(cur_pc) {
             break;
         }
         let Some((raw, _)) = peek_executable_word(bus, cur_pc) else {
@@ -250,9 +257,10 @@ pub fn decode_block(bus: &Bus, entry_pc: u32, hle_mode: bool) -> Option<DecodedB
                 let delay_same_page = (delay_pc >> GUEST_PAGE_SHIFT) == entry_page;
                 let delay_not_sentinel = !hle_mode
                     || (delay_pc != EE_HLE_THREAD_EXIT_RA && delay_pc != EE_HLE_IRQ_RETURN_RA);
+                let delay_not_watch = watch_pc != Some(delay_pc);
                 let room_for_pair = body.len() + 2 <= MAX_BLOCK_INSNS;
 
-                if delay_same_page && delay_not_sentinel && room_for_pair {
+                if delay_same_page && delay_not_sentinel && delay_not_watch && room_for_pair {
                     if let Some((delay_raw, _)) = peek_executable_word(bus, delay_pc) {
                         let delay_class = classify_instr(delay_raw);
                         // Fuse delay slot when it is a non-branch linear instruction (never fuse

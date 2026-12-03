@@ -662,6 +662,24 @@ pub struct Bus {
     /// Fail-fast diagnostic error latched if `--fast-boot` encounters an unrecognized `EELOAD`
     /// CRT0 layout at runtime (no silent fallback).
     pub pending_fast_boot_error: Option<String>,
+    /// Optional exact guest `BOOT2` ELF entry-PC watchpoint (`--stop-on-guest-boot` /
+    /// `--stop-after-guest-vblanks`).
+    pub guest_entry_watch: Option<GuestEntryWatch>,
+}
+
+/// Opt-in exact guest `BOOT2` ELF entry-PC watchpoint.
+///
+/// Latches [`Self::triggered`] on the exact EE instruction execution at [`Self::entry_pc`],
+/// optionally requiring [`ps2_cdvd::CdvdController::watched_lsn_hit`] so earlier BIOS stages
+/// (such as `OSDSYS` or `PS2LOGO`) executing at the same virtual address never false-trigger.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GuestEntryWatch {
+    /// Expected `e_entry` virtual PC of the guest `BOOT2` ELF (4-byte aligned).
+    pub entry_pc: u32,
+    /// When `true`, ignore executions at `entry_pc` until `bus.cdvd.watched_lsn_hit()` is `true`.
+    pub require_watched_lsn: bool,
+    /// Latches `true` on the first qualifying execution of `entry_pc`.
+    pub triggered: bool,
 }
 
 /// Virtual load address of retail `rom0:EELOAD` in EE `KUSEG` user memory.
@@ -1044,6 +1062,49 @@ impl Bus {
             pending_mtvu_error: None,
             fast_boot: None,
             pending_fast_boot_error: None,
+            guest_entry_watch: None,
+        }
+    }
+
+    /// Arm an exact EE exec-at-entry watchpoint for `entry_pc`.
+    ///
+    /// When `require_watched_lsn` is `true`, executions at `entry_pc` are ignored until
+    /// [`ps2_cdvd::CdvdController::watched_lsn_hit`] has latched (preventing `PS2LOGO` / `OSDSYS`
+    /// false triggers at shared user-RAM load addresses such as `0x0010_0008`).
+    pub fn watch_guest_entry_pc(&mut self, entry_pc: u32, require_watched_lsn: bool) {
+        self.guest_entry_watch = Some(GuestEntryWatch {
+            entry_pc,
+            require_watched_lsn,
+            triggered: false,
+        });
+    }
+
+    /// Return `Some(entry_pc)` while a guest entry watchpoint is armed and has not yet triggered.
+    #[inline(always)]
+    pub const fn armed_guest_entry_pc(&self) -> Option<u32> {
+        match self.guest_entry_watch {
+            Some(watch) if !watch.triggered => Some(watch.entry_pc),
+            _ => None,
+        }
+    }
+
+    /// Return `true` once the armed [`GuestEntryWatch`] has latched.
+    #[inline(always)]
+    pub const fn guest_entry_triggered(&self) -> bool {
+        matches!(self.guest_entry_watch, Some(watch) if watch.triggered)
+    }
+
+    /// Observe an EE instruction executing at `instr_pc` and latch [`Self::guest_entry_watch`]
+    /// if `instr_pc == entry_pc` and its optional CDVD boot-ELF sector watchpoint has hit.
+    #[cold]
+    pub fn note_ee_exec_pc(&mut self, instr_pc: u32) {
+        if let Some(ref mut watch) = self.guest_entry_watch {
+            if !watch.triggered
+                && instr_pc == watch.entry_pc
+                && (!watch.require_watched_lsn || self.cdvd.watched_lsn_hit())
+            {
+                watch.triggered = true;
+            }
         }
     }
 
