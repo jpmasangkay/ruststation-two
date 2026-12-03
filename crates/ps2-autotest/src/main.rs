@@ -33,7 +33,7 @@ use ps2_core::mtvu::MtvuStats;
 use ps2_core::vu::{VuInterpreterRunner, VuState};
 use ps2_core::{load_elf32, ElfError, LoadedElf};
 use ps2_jit::{
-    EeJit, HostCpuFeatures, IopJit, IopJitStats, JitConfig, JitFpuMode, JitStats, VuJit,
+    EeJit, HostCpuFeatures, IopJit, IopJitStats, JitConfig, JitError, JitFpuMode, JitStats, VuJit,
     VuJitConfig, VuJitStats,
 };
 use similar::TextDiff;
@@ -864,20 +864,44 @@ struct DetailedIrxRun {
 /// Load and execute an IOP `.irx` binary image headlessly for up to `max_ee_cycles` EE cycles
 /// (`1` IOP cycle = `8` EE cycles on the central `Scheduler`) using the reference interpreter.
 pub fn run_irx_bytes(irx_bytes: &[u8], max_ee_cycles: u64) -> Result<IrxRunReport, IrxError> {
-    run_irx_bytes_detailed(irx_bytes, max_ee_cycles, false).map(|d| d.report)
+    run_irx_bytes_detailed(irx_bytes, max_ee_cycles, false)
+        .map(|d| d.report)
+        .map_err(|err| match err {
+            IrxRunError::Irx(e) => e,
+            IrxRunError::Jit(_) => unreachable!("use_jit was false"),
+        })
+}
+
+#[derive(Debug)]
+enum IrxRunError {
+    Irx(IrxError),
+    Jit(JitError),
+}
+
+impl std::fmt::Display for IrxRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Irx(err) => err.fmt(f),
+            Self::Jit(err) => err.fmt(f),
+        }
+    }
 }
 
 fn run_irx_bytes_detailed(
     irx_bytes: &[u8],
     max_ee_cycles: u64,
     use_jit: bool,
-) -> Result<DetailedIrxRun, IrxError> {
+) -> Result<DetailedIrxRun, IrxRunError> {
     let mut iop = IopCpuState::new();
     let mut bus = Bus::new();
     let mut hle = IopHleState::new();
-    let mut iop_jit = if use_jit { Some(IopJit::new()) } else { None };
+    let mut iop_jit = if use_jit {
+        Some(IopJit::new().map_err(IrxRunError::Jit)?)
+    } else {
+        None
+    };
 
-    let loaded = load_irx(irx_bytes, &mut iop, &mut bus)?;
+    let loaded = load_irx(irx_bytes, &mut iop, &mut bus).map_err(IrxRunError::Irx)?;
     let max_iop_cycles = (max_ee_cycles / 8).max(1);
     let mut iop_cycles = 0u64;
     let stop_reason = loop {
@@ -1057,20 +1081,28 @@ fn fnv1a_bytes_u32(bytes: &[u8]) -> u32 {
     h
 }
 
-fn attach_mtvu_worker(bus: &mut Bus, use_jit: bool, fpu_mode: JitFpuMode) {
+fn attach_mtvu_worker(bus: &mut Bus, use_jit: bool, fpu_mode: JitFpuMode) -> Result<(), JitError> {
     let res = if use_jit {
         let vu_cfg = VuJitConfig {
             fpu_mode,
             feature_clamp: None,
             exact_vu1_exit_flags: false,
         };
-        bus.attach_mtvu(move || VuJit::new(vu_cfg))
+        // Validate architecture availability synchronously so non-x86_64 hosts return a typed
+        // `JitError::UnsupportedArchitecture` without spawning a worker thread or panicking.
+        let _probe = VuJit::new(vu_cfg)?;
+        bus.attach_mtvu(move || {
+            VuJit::new(vu_cfg).unwrap_or_else(|e| {
+                unreachable!("VuJit::new succeeded during pre-spawn probe: {e}")
+            })
+        })
     } else {
         bus.attach_mtvu(|| VuInterpreterRunner)
     };
     if let Err(err) = res {
         tracing::error!(error = %err, "Failed to spawn MTVU worker thread; continuing synchronously");
     }
+    Ok(())
 }
 
 fn attach_mtgs_worker(
@@ -1102,7 +1134,7 @@ fn run_elf_bytes_detailed(
     use_mtgs: bool,
     use_vulkan: bool,
     vulkan_exact_blend: bool,
-) -> Result<DetailedElfRun, ElfError> {
+) -> Result<DetailedElfRun, ElfRunError> {
     run_elf_bytes_detailed_with_record(
         elf_bytes,
         max_cycles,
@@ -1116,15 +1148,23 @@ fn run_elf_bytes_detailed(
         vulkan_exact_blend,
         None,
     )
-    .map_err(|err| match err {
-        ElfOrRecordError::Elf(e) => e,
-        ElfOrRecordError::Record(_) => unreachable!("record_gs was None"),
-    })
 }
 
-enum ElfOrRecordError {
+#[derive(Debug)]
+enum ElfRunError {
     Elf(ElfError),
+    Jit(JitError),
     Record(String),
+}
+
+impl std::fmt::Display for ElfRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Elf(err) => err.fmt(f),
+            Self::Jit(err) => err.fmt(f),
+            Self::Record(msg) => f.write_str(msg),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1140,7 +1180,7 @@ fn run_elf_bytes_detailed_with_record(
     use_vulkan: bool,
     vulkan_exact_blend: bool,
     record_gs: Option<&Path>,
-) -> Result<DetailedElfRun, ElfOrRecordError> {
+) -> Result<DetailedElfRun, ElfRunError> {
     let mut cpu = EeCpuState::new();
     let mut bus = if use_jit && fastmem {
         Bus::new_with_vmem(VmemConfig {
@@ -1151,19 +1191,22 @@ fn run_elf_bytes_detailed_with_record(
     };
     let mut hle = EeHleState::new();
     let mut jit = if use_jit {
-        Some(EeJit::new(JitConfig {
-            enable_fastmem: fastmem,
-            fpu_mode,
-            feature_clamp: None,
-            enable_idle_skip: idle_skip,
-        }))
+        Some(
+            EeJit::new(JitConfig {
+                enable_fastmem: fastmem,
+                fpu_mode,
+                feature_clamp: None,
+                enable_idle_skip: idle_skip,
+            })
+            .map_err(ElfRunError::Jit)?,
+        )
     } else {
         None
     };
 
-    let loaded = load_elf32(elf_bytes, &mut cpu, &mut bus).map_err(ElfOrRecordError::Elf)?;
+    let loaded = load_elf32(elf_bytes, &mut cpu, &mut bus).map_err(ElfRunError::Elf)?;
     if use_mtvu {
-        attach_mtvu_worker(&mut bus, use_jit, fpu_mode);
+        attach_mtvu_worker(&mut bus, use_jit, fpu_mode).map_err(ElfRunError::Jit)?;
     }
     if use_mtgs {
         if let Err(err) = attach_mtgs_worker(&mut bus, use_vulkan, vulkan_exact_blend) {
@@ -1172,14 +1215,14 @@ fn run_elf_bytes_detailed_with_record(
     }
     if let Some(rec_path) = record_gs {
         let writer = ps2_gs_runner::gs_dump::create_gs_dump_file_writer(rec_path).map_err(|e| {
-            ElfOrRecordError::Record(format!(
+            ElfRunError::Record(format!(
                 "failed to create GS dump {}: {e}",
                 rec_path.display()
             ))
         })?;
         let crc = fnv1a_bytes_u32(elf_bytes);
         bus.attach_gs_recorder(writer, crc).map_err(|e| {
-            ElfOrRecordError::Record(format!(
+            ElfRunError::Record(format!(
                 "failed to write GS dump header {}: {e}",
                 rec_path.display()
             ))
@@ -1224,7 +1267,7 @@ fn run_elf_bytes_detailed_with_record(
     let gs_record_stats = match bus.finish_gs_recorder() {
         Some(Ok(st)) => Some(st),
         Some(Err(err)) => {
-            return Err(ElfOrRecordError::Record(format!(
+            return Err(ElfRunError::Record(format!(
                 "failed to finalize GS dump: {err}"
             )));
         }
@@ -1627,12 +1670,15 @@ fn diagnose_first_jit_divergence(elf_bytes: &[u8], max_cycles: u64, fastmem: boo
         Bus::new()
     };
     let mut hle_j = EeHleState::new();
-    let mut jit = EeJit::new(JitConfig {
+    let mut jit = match EeJit::new(JitConfig {
         enable_fastmem: fastmem,
         fpu_mode: JitFpuMode::Exact,
         feature_clamp: None,
         enable_idle_skip: false,
-    });
+    }) {
+        Ok(jit) => jit,
+        Err(err) => return format!("lockstep diagnosis unavailable ({err})"),
+    };
 
     if load_elf32(elf_bytes, &mut cpu_i, &mut bus_i).is_err()
         || load_elf32(elf_bytes, &mut cpu_j, &mut bus_j).is_err()
@@ -1691,6 +1737,12 @@ pub fn run_elf_bytes(elf_bytes: &[u8], max_cycles: u64) -> Result<ElfRunReport, 
         false,
     )
     .map(|d| d.report)
+    .map_err(|err| match err {
+        ElfRunError::Elf(e) => e,
+        ElfRunError::Jit(_) | ElfRunError::Record(_) => {
+            unreachable!("use_jit and record_gs were disabled")
+        }
+    })
 }
 
 /// Normalize CRLF (`\r\n`) to LF (`\n`) for cross-platform `.expected` comparison.
@@ -1826,11 +1878,15 @@ fn run_single_elf_file(
                     record_gs,
                 ) {
                     Ok(rep) => rep,
-                    Err(ElfOrRecordError::Elf(err)) => {
+                    Err(ElfRunError::Elf(err)) => {
                         eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
                         return ExitCode::FAILURE;
                     }
-                    Err(ElfOrRecordError::Record(err)) => {
+                    Err(ElfRunError::Jit(err)) => {
+                        eprintln!("ERROR: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(ElfRunError::Record(err)) => {
                         eprintln!("ERROR: {err}");
                         return ExitCode::FAILURE;
                     }
@@ -1895,11 +1951,15 @@ fn run_single_elf_file(
                     record_gs,
                 ) {
                     Ok(rep) => rep,
-                    Err(ElfOrRecordError::Elf(err)) => {
+                    Err(ElfRunError::Elf(err)) => {
                         eprintln!("ERROR: failed to load ELF {}: {err}", elf_path.display());
                         return ExitCode::FAILURE;
                     }
-                    Err(ElfOrRecordError::Record(err)) => {
+                    Err(ElfRunError::Jit(err)) => {
+                        eprintln!("ERROR: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(ElfRunError::Record(err)) => {
                         eprintln!("ERROR: {err}");
                         return ExitCode::FAILURE;
                     }
@@ -3713,16 +3773,23 @@ fn run_bios_boot_with_options(
         Bus::new()
     };
     let mut jit = if use_jit {
-        Some(EeJit::new(JitConfig {
-            enable_fastmem: fastmem,
-            fpu_mode,
-            feature_clamp: None,
-            enable_idle_skip: idle_skip,
-        }))
+        Some(
+            EeJit::new(JitConfig {
+                enable_fastmem: fastmem,
+                fpu_mode,
+                feature_clamp: None,
+                enable_idle_skip: idle_skip,
+            })
+            .map_err(|e| e.to_string())?,
+        )
     } else {
         None
     };
-    let mut iop_jit = if use_jit { Some(IopJit::new()) } else { None };
+    let mut iop_jit = if use_jit {
+        Some(IopJit::new().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     bus.load_bios(bios_bytes).map_err(str::to_owned)?;
     if let Some(comp) = companions {
         bus.load_bios_companions(comp);
@@ -3742,7 +3809,7 @@ fn run_bios_boot_with_options(
 
     bus.enable_iop_timeslice();
     if use_mtvu {
-        attach_mtvu_worker(&mut bus, use_jit, fpu_mode);
+        attach_mtvu_worker(&mut bus, use_jit, fpu_mode).map_err(|e| e.to_string())?;
     }
     if use_mtgs {
         attach_mtgs_worker(&mut bus, use_vulkan, vulkan_exact_blend)?;
@@ -5697,7 +5764,8 @@ fn execute_mtvu_bench_once(
         fpu_mode,
         feature_clamp: None,
         enable_idle_skip: true,
-    });
+    })
+    .map_err(|e| e.to_string())?;
 
     load_elf32(elf, &mut cpu, &mut bus).map_err(|e| format!("ELF load error: {e}"))?;
     for (base, words) in ram_blobs {
@@ -5706,7 +5774,7 @@ fn execute_mtvu_bench_once(
         }
     }
     if use_mtvu {
-        attach_mtvu_worker(&mut bus, true, fpu_mode);
+        attach_mtvu_worker(&mut bus, true, fpu_mode).map_err(|e| e.to_string())?;
     }
 
     let t0 = Instant::now();
@@ -6201,7 +6269,8 @@ fn execute_mtgs_bench_once(
         fpu_mode,
         feature_clamp: None,
         enable_idle_skip: true,
-    });
+    })
+    .map_err(|e| e.to_string())?;
 
     load_elf32(elf, &mut cpu, &mut bus).map_err(|e| format!("ELF load error: {e}"))?;
     for (base, words) in ram_blobs {
@@ -7234,6 +7303,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn runner_diff_jit_matches_interpreter_on_synthetic_elf() {
         let code = [
@@ -7325,6 +7395,37 @@ mod tests {
         assert_eq!(compare_mtgs_elf_parity(&jit_fast, &jit_3thr), None);
     }
 
+    #[cfg(not(target_arch = "x86_64"))]
+    #[test]
+    fn runner_returns_typed_jit_unavailable_error_on_non_x86_64() {
+        let code = [
+            0x2404_0000, // addiu $a0, $zero, 0
+            0x2403_0004, // addiu $v1, $zero, 0x04 (Exit)
+            0x0000_000C, // syscall
+        ];
+        let elf = build_synthetic_mips_elf(0x0010_0000, &code, &[]);
+        let err = run_elf_bytes_detailed(
+            &elf,
+            1_000,
+            true,
+            false,
+            false,
+            JitFpuMode::Exact,
+            false,
+            false,
+            false,
+            false,
+        )
+        .err()
+        .expect("JIT run must fail cleanly on non-x86_64");
+        assert!(matches!(
+            err,
+            ElfRunError::Jit(JitError::UnsupportedArchitecture)
+        ));
+        assert_eq!(err.to_string(), "JIT unavailable on this architecture");
+    }
+
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn synthetic_mtgs_bench_has_bit_exact_vram_parity() {
         let (elf, blobs) = build_synthetic_mtgs_bench_elf(2, 4, 256);
@@ -7386,6 +7487,7 @@ mod tests {
         assert!(t_line.contains("P99.9=999.000 ms"), "got {t_line}");
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn synthetic_mtvu_bench_has_bit_exact_vram_and_vu1_parity() {
         let (elf, blobs) = build_synthetic_mtvu_bench_elf(1, 8, 256, 64);
@@ -7701,6 +7803,7 @@ ee_cycle_rate_pct = 125
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore = "30-VBlank retail scph10000 BIOS parity (run with --release -- --ignored)"]
     fn scph10000_idle_poll_skip_matches_no_idle_skip_if_local_bios_present() {

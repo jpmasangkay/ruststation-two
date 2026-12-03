@@ -23,24 +23,7 @@ pub const MAX_VU_SLABS: usize = 4;
 /// Maximum cached microprograms per unit (`VU0` / `VU1`) before evicting/resetting (TigerStyle cap).
 pub const MAX_CACHED_VU_PROGRAMS: usize = 256;
 
-/// Runtime telemetry counters for [`VuCodeCache`] and `VuJit` (Guardrail #1 visibility).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct VuJitStats {
-    pub vu0_programs_compiled: u64,
-    pub vu1_programs_compiled: u64,
-    pub vu0_jit_cycles: u64,
-    pub vu0_interp_cycles: u64,
-    pub vu1_jit_cycles: u64,
-    pub vu1_interp_cycles: u64,
-    pub vu0_flags_elided: u64,
-    pub vu0_flags_kept: u64,
-    pub vu1_flags_elided: u64,
-    pub vu1_flags_kept: u64,
-    pub epoch_hash_hits: u64,
-    pub epoch_recompiles: u64,
-    pub cache_resets: u64,
-    pub bytes_emitted: u64,
-}
+pub use super::VuJitStats;
 
 /// Compiled native x86-64 whole-microprogram entry stored inside [`VuCodeCache`].
 #[derive(Clone, Debug)]

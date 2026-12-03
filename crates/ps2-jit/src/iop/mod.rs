@@ -11,39 +11,52 @@
 //! - Clean `.irx` HLE import stub interception (`IopJit::run_batch_hle`) and coupled BIOS execution
 //!   (`IopJit::run_batch_coupled`).
 
+#[cfg(target_arch = "x86_64")]
 pub mod cache;
+#[cfg(target_arch = "x86_64")]
 pub mod decoder;
+#[cfg(target_arch = "x86_64")]
 pub mod helpers;
 #[cfg(target_arch = "x86_64")]
 pub mod x64;
 
 use ps2_core::bus::Bus;
 use ps2_core::iop::hle::IopHleState;
-use ps2_core::iop::{IopCpuState, IopStepResult, IOP_HLE_EXIT_RA};
+#[cfg(target_arch = "x86_64")]
+use ps2_core::iop::IOP_HLE_EXIT_RA;
+use ps2_core::iop::{IopCpuState, IopStepResult};
 
-pub use cache::{CompiledIopBlock, IopCodeCache, IopJitStats};
+use crate::JitError;
+#[cfg(target_arch = "x86_64")]
+pub use cache::{CompiledIopBlock, IopCodeCache};
+
+/// Runtime telemetry counters for `IopJit`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IopJitStats {
+    pub blocks_compiled: u64,
+    pub blocks_executed: u64,
+    pub smc_invalidations: u64,
+    pub cache_resets: u64,
+    pub bytes_emitted: u64,
+    pub links_patched: u64,
+    pub links_unlinked: u64,
+    /// Cumulative host wall time spent in `IopJit::compile_block` (populated only when enabled).
+    pub compile_ns: u64,
+}
 
 /// R3000A IOP x86-64 Basic-Block Dynamic Recompiler runtime.
+#[cfg(target_arch = "x86_64")]
 pub struct IopJit {
     cache: IopCodeCache,
-    #[cfg(target_arch = "x86_64")]
     trampoline: Option<x64::IopTrampoline>,
     last_hle_mode: bool,
     profile_compile_time: bool,
 }
 
-impl Default for IopJit {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
+#[cfg(target_arch = "x86_64")]
 impl IopJit {
-    /// Initialize a new [`IopJit`] instance, falling back cleanly to the interpreter on non-x86-64
-    /// hosts or if W^X executable mapping is unavailable.
-    #[must_use]
-    pub fn new() -> Self {
-        #[cfg(target_arch = "x86_64")]
+    /// Initialize a new [`IopJit`] instance on `x86_64`.
+    pub fn new() -> Result<Self, JitError> {
         let trampoline = match x64::IopTrampoline::try_new() {
             Ok(t) => Some(t),
             Err(err) => {
@@ -51,13 +64,12 @@ impl IopJit {
                 None
             }
         };
-        Self {
+        Ok(Self {
             cache: IopCodeCache::new(),
-            #[cfg(target_arch = "x86_64")]
             trampoline,
             last_hle_mode: false,
             profile_compile_time: false,
-        }
+        })
     }
 
     /// Enable or disable opt-in wall-time profiling around cold `compile_block` invocations.
@@ -73,14 +85,7 @@ impl IopJit {
 
     #[inline]
     pub fn is_native_active(&self) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.trampoline.is_some()
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
+        self.trampoline.is_some()
     }
 
     pub fn invalidate_all(&mut self) {
@@ -100,7 +105,6 @@ impl IopJit {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn compile_block(&mut self, bus: &Bus, pc: u32, hle_mode: bool) -> Option<CompiledIopBlock> {
         let t0 = self.profile_compile_time.then(std::time::Instant::now);
         let res = self.compile_block_inner(bus, pc, hle_mode);
@@ -114,7 +118,6 @@ impl IopJit {
         res
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn compile_block_inner(
         &mut self,
         bus: &Bus,
@@ -148,7 +151,6 @@ impl IopJit {
     /// Run a native x86-64 IOP sub-batch for up to `budget` IOP cycles (coupled LLE or HLE mode).
     /// Returns the exact number of IOP cycles executed natively (may be `0` if the current PC must
     /// run via single-step interpreter).
-    #[cfg(target_arch = "x86_64")]
     fn run_native_window(
         &mut self,
         iop: &mut IopCpuState,
@@ -241,53 +243,46 @@ impl IopJit {
         bus: &mut Bus,
         iop_cycles: u32,
     ) -> (u32, u32, IopStepResult) {
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            iop.run_batch_coupled(bus, iop_cycles)
+        if self.trampoline.is_none() || iop_cycles == 0 {
+            return iop.run_batch_coupled(bus, iop_cycles);
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.trampoline.is_none() || iop_cycles == 0 {
-                return iop.run_batch_coupled(bus, iop_cycles);
+
+        let mut total_ran = 0u32;
+        while total_ran < iop_cycles {
+            iop.sync_intc_cause(bus);
+            if iop.cop0.is_interrupt_pending() {
+                let pc_before = iop.pc;
+                let res = iop.step_coupled(bus);
+                total_ran += 1;
+                if res != IopStepResult::Continue {
+                    return (total_ran, pc_before, res);
+                }
+                continue;
             }
 
-            let mut total_ran = 0u32;
-            while total_ran < iop_cycles {
-                iop.sync_intc_cause(bus);
-                if iop.cop0.is_interrupt_pending() {
-                    let pc_before = iop.pc;
-                    let res = iop.step_coupled(bus);
-                    total_ran += 1;
-                    if res != IopStepResult::Continue {
-                        return (total_ran, pc_before, res);
-                    }
-                    continue;
-                }
+            let remaining = iop_cycles - total_ran;
+            let ran_native = self.run_native_window(iop, bus, remaining, false);
+            total_ran += ran_native;
 
-                let remaining = iop_cycles - total_ran;
-                let ran_native = self.run_native_window(iop, bus, remaining, false);
-                total_ran += ran_native;
-
-                if let Some(reg_err) = bus.pending_iop_mmio_error.take() {
-                    return (
-                        total_ran,
-                        iop.last_error_pc,
-                        IopStepResult::UnimplementedRegister(reg_err),
-                    );
-                }
-
-                if ran_native == 0 && total_ran < iop_cycles {
-                    let pc_before = iop.pc;
-                    let res = iop.step_coupled(bus);
-                    total_ran += 1;
-                    if res != IopStepResult::Continue {
-                        return (total_ran, pc_before, res);
-                    }
-                }
+            if let Some(reg_err) = bus.pending_iop_mmio_error.take() {
+                return (
+                    total_ran,
+                    iop.last_error_pc,
+                    IopStepResult::UnimplementedRegister(reg_err),
+                );
             }
 
-            (total_ran, iop.pc, IopStepResult::Continue)
+            if ran_native == 0 && total_ran < iop_cycles {
+                let pc_before = iop.pc;
+                let res = iop.step_coupled(bus);
+                total_ran += 1;
+                if res != IopStepResult::Continue {
+                    return (total_ran, pc_before, res);
+                }
+            }
         }
+
+        (total_ran, iop.pc, IopStepResult::Continue)
     }
 
     /// Execute up to `max_iop_cycles` in standalone `.irx` HLE mode (`ps2-autotest`) with exact
@@ -304,8 +299,7 @@ impl IopJit {
         hle: &mut IopHleState,
         max_steps: u32,
     ) -> (u32, IopStepResult) {
-        #[cfg(not(target_arch = "x86_64"))]
-        {
+        if self.trampoline.is_none() || max_steps == 0 {
             let mut ran = 0u32;
             while ran < max_steps {
                 let res = iop.step_hle(bus, hle);
@@ -317,83 +311,29 @@ impl IopJit {
                     return (ran, res);
                 }
             }
-            (ran, IopStepResult::Continue)
+            return (ran, IopStepResult::Continue);
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.trampoline.is_none() || max_steps == 0 {
-                let mut ran = 0u32;
-                while ran < max_steps {
-                    let res = iop.step_hle(bus, hle);
-                    if matches!(res, IopStepResult::Exited(_)) {
-                        return (ran, res);
-                    }
-                    ran += 1;
-                    if res != IopStepResult::Continue {
-                        return (ran, res);
-                    }
-                }
-                return (ran, IopStepResult::Continue);
-            }
 
-            let mut total_steps = 0u32;
-            while total_steps < max_steps {
+        let mut total_steps = 0u32;
+        while total_steps < max_steps {
+            if hle.exited {
+                return (total_steps, IopStepResult::Exited(hle.exit_code));
+            }
+            if hle.check_sentinel_return(iop) {
                 if hle.exited {
                     return (total_steps, IopStepResult::Exited(hle.exit_code));
                 }
-                if hle.check_sentinel_return(iop) {
-                    if hle.exited {
-                        return (total_steps, IopStepResult::Exited(hle.exit_code));
-                    }
-                    total_steps += 1;
-                    continue;
-                }
+                total_steps += 1;
+                continue;
+            }
 
-                hle.wake_expired_delays(iop, bus.scheduler.current_ee_cycle);
-                if hle.try_dispatch_hle_irq(iop, bus) {
-                    total_steps += 1;
-                    continue;
-                }
+            hle.wake_expired_delays(iop, bus.scheduler.current_ee_cycle);
+            if hle.try_dispatch_hle_irq(iop, bus) {
+                total_steps += 1;
+                continue;
+            }
 
-                if hle.is_idle() || iop.pc == IOP_HLE_EXIT_RA {
-                    let res = iop.step_hle(bus, hle);
-                    if matches!(res, IopStepResult::Exited(_)) {
-                        return (total_steps, res);
-                    }
-                    total_steps += 1;
-                    if res != IopStepResult::Continue {
-                        return (total_steps, res);
-                    }
-                    continue;
-                }
-
-                // Compute safe IOP cycle budget before the earliest central Scheduler event or
-                // HLE delayed-thread deadline (`1` IOP cycle = `8` EE cycles).
-                let now = bus.scheduler.current_ee_cycle;
-                let next_hw = bus.scheduler.next_event_cycle;
-                let next_target = match hle.next_delay_ee_cycle() {
-                    Some(d) => d.min(next_hw),
-                    None => next_hw,
-                };
-                let ee_delta = next_target.saturating_sub(now);
-                let remaining = max_steps - total_steps;
-                let safe_iop_budget = (ee_delta / 8).min(u64::from(remaining)) as u32;
-
-                if safe_iop_budget > 0 {
-                    let ran_native = self.run_native_window(iop, bus, safe_iop_budget, true);
-                    if ran_native > 0 {
-                        bus.step_timers(ran_native.saturating_mul(8));
-                        iop.sync_intc_cause(bus);
-                        total_steps += ran_native;
-                        if let Some(reg_err) = bus.pending_iop_mmio_error.take() {
-                            return (total_steps, IopStepResult::UnimplementedRegister(reg_err));
-                        }
-                        continue;
-                    }
-                }
-
-                // Fallback: single exact `step_hle` cycle (import stub, MMIO, branch-in-delay-slot,
-                // pending load at entry, `IsC == 1`, or `< 1` block before next event).
+            if hle.is_idle() || iop.pc == IOP_HLE_EXIT_RA {
                 let res = iop.step_hle(bus, hle);
                 if matches!(res, IopStepResult::Exited(_)) {
                     return (total_steps, res);
@@ -402,14 +342,104 @@ impl IopJit {
                 if res != IopStepResult::Continue {
                     return (total_steps, res);
                 }
+                continue;
             }
 
-            (total_steps, IopStepResult::Continue)
+            // Compute safe IOP cycle budget before the earliest central Scheduler event or
+            // HLE delayed-thread deadline (`1` IOP cycle = `8` EE cycles).
+            let now = bus.scheduler.current_ee_cycle;
+            let next_hw = bus.scheduler.next_event_cycle;
+            let next_target = match hle.next_delay_ee_cycle() {
+                Some(d) => d.min(next_hw),
+                None => next_hw,
+            };
+            let ee_delta = next_target.saturating_sub(now);
+            let remaining = max_steps - total_steps;
+            let safe_iop_budget = (ee_delta / 8).min(u64::from(remaining)) as u32;
+
+            if safe_iop_budget > 0 {
+                let ran_native = self.run_native_window(iop, bus, safe_iop_budget, true);
+                if ran_native > 0 {
+                    bus.step_timers(ran_native.saturating_mul(8));
+                    iop.sync_intc_cause(bus);
+                    total_steps += ran_native;
+                    if let Some(reg_err) = bus.pending_iop_mmio_error.take() {
+                        return (total_steps, IopStepResult::UnimplementedRegister(reg_err));
+                    }
+                    continue;
+                }
+            }
+
+            // Fallback: single exact `step_hle` cycle (import stub, MMIO, branch-in-delay-slot,
+            // pending load at entry, `IsC == 1`, or `< 1` block before next event).
+            let res = iop.step_hle(bus, hle);
+            if matches!(res, IopStepResult::Exited(_)) {
+                return (total_steps, res);
+            }
+            total_steps += 1;
+            if res != IopStepResult::Continue {
+                return (total_steps, res);
+            }
         }
+
+        (total_steps, IopStepResult::Continue)
     }
 }
 
-#[cfg(test)]
+/// R3000A IOP dynamic recompiler runtime (unavailable on non-`x86_64` hosts).
+#[cfg(not(target_arch = "x86_64"))]
+pub struct IopJit {
+    _uninhabited: std::convert::Infallible,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl IopJit {
+    /// Returns [`JitError::UnsupportedArchitecture`] on non-`x86_64` hosts (no panic and no
+    /// silent interpreter fallback).
+    pub fn new() -> Result<Self, JitError> {
+        Err(JitError::UnsupportedArchitecture)
+    }
+
+    #[inline]
+    pub fn set_profile_compile_time(&mut self, _enable: bool) {
+        match self._uninhabited {}
+    }
+
+    #[inline]
+    pub const fn stats(&self) -> IopJitStats {
+        match self._uninhabited {}
+    }
+
+    #[inline]
+    pub fn is_native_active(&self) -> bool {
+        match self._uninhabited {}
+    }
+
+    pub fn invalidate_all(&mut self) {
+        match self._uninhabited {}
+    }
+
+    pub fn run_batch_coupled(
+        &mut self,
+        _iop: &mut IopCpuState,
+        _bus: &mut Bus,
+        _iop_cycles: u32,
+    ) -> (u32, u32, IopStepResult) {
+        match self._uninhabited {}
+    }
+
+    pub fn run_batch_hle(
+        &mut self,
+        _iop: &mut IopCpuState,
+        _bus: &mut Bus,
+        _hle: &mut IopHleState,
+        _max_steps: u32,
+    ) -> (u32, IopStepResult) {
+        match self._uninhabited {}
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
 
@@ -477,7 +507,7 @@ mod tests {
         init_cpu(&mut cpu_j);
 
         let (ran_i, _, res_i) = cpu_i.run_batch_coupled(&mut bus_i, cycles);
-        let mut jit = IopJit::new();
+        let mut jit = IopJit::new().expect("x86_64 IopJit init");
         let (ran_j, _, res_j) = jit.run_batch_coupled(&mut cpu_j, &mut bus_j, cycles);
         assert_eq!(ran_i, ran_j, "{label}: ran cycles mismatch");
         assert_eq!(res_i, res_j, "{label}: step result mismatch");
@@ -818,7 +848,7 @@ mod tests {
 
         let mut hle_i = IopHleState::new();
         let mut hle_j = IopHleState::new();
-        let mut jit = IopJit::new();
+        let mut jit = IopJit::new().expect("x86_64 IopJit init");
 
         let mut steps_i = 0u32;
         let mut res_i = IopStepResult::Continue;

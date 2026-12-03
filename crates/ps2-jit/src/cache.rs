@@ -113,32 +113,7 @@ struct IncomingLink {
 /// Hard cap on distinct 4 KB guest pages tracked in `CodeCache`'s diagnostic invalidation histogram.
 const MAX_INV_HIST_PAGES: usize = 4096;
 
-/// Runtime telemetry counters for [`CodeCache`] and `EeJit`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct JitStats {
-    pub blocks_compiled: u64,
-    pub blocks_executed: u64,
-    pub smc_invalidations: u64,
-    /// Fastmem inline 256-byte SMC store hits that overlapped and invalidated >= 1 compiled block.
-    pub smc_fastmem_inv: u64,
-    /// Fastmem inline 256-byte SMC store hits whose exact byte range missed all compiled blocks
-    /// in the granule (e.g., IRQ stack writes sharing `0x0008_1F00` with the kernel trampoline).
-    pub smc_fastmem_false_hits: u64,
-    /// Bus/DMAC 256-byte dirty-granule drains that invalidated >= 1 compiled block.
-    pub smc_bus_dmac_inv: u64,
-    pub icache_invalidations: u64,
-    pub tlb_invalidations: u64,
-    /// Hot-MMIO VEH slow-path promotions (`VEH_PROMOTE_THRESHOLD`) that invalidated 1 block.
-    pub veh_promote_inv: u64,
-    pub cache_resets: u64,
-    pub bytes_emitted: u64,
-    pub links_patched: u64,
-    pub links_unlinked: u64,
-    /// EE cycles fast-forwarded across statically verified pure event-driven MMIO poll loops.
-    pub idle_skip_cycles: u64,
-    /// Cumulative host wall time spent in `compile_block` (populated only when `profile_compile_time` is enabled).
-    pub compile_ns: u64,
-}
+pub use crate::JitStats;
 
 /// Metadata for a single compiled EE basic block stored inside [`CodeCache`].
 #[derive(Copy, Clone, Debug)]

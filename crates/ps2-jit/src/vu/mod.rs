@@ -3,21 +3,48 @@
 //! Implements [`ps2_core::vu::VuMicroRunner`] via static dispatch (monomorphized — zero `dyn Trait`,
 //! zero `unsafe` in `ps2-core`, zero heap allocations in the hot execution loop).
 
+#[cfg(target_arch = "x86_64")]
 pub mod cache;
+#[cfg(target_arch = "x86_64")]
 pub mod cfg;
+#[cfg(target_arch = "x86_64")]
 pub mod helpers;
+#[cfg(target_arch = "x86_64")]
 pub mod liveness;
 #[cfg(target_arch = "x86_64")]
 pub mod x64;
 
-use ps2_core::vu::micro::{step_micro_liw_with_io, VuMicroIo, VuMicroStepOutcome};
+#[cfg(target_arch = "x86_64")]
+use ps2_core::vu::micro::step_micro_liw_with_io;
+use ps2_core::vu::micro::{VuMicroIo, VuMicroStepOutcome};
 use ps2_core::vu::{VuMicroRunner, VuRunnerTelemetry, VuState, VuUnit};
 
 use crate::cpu_features::HostCpuFeatures;
-use crate::JitFpuMode;
+use crate::{JitError, JitFpuMode};
 
-pub use cache::{VuCodeCache, VuJitStats};
+#[cfg(target_arch = "x86_64")]
+pub use cache::VuCodeCache;
+#[cfg(target_arch = "x86_64")]
 pub use liveness::{analyze_vu_liveness, LiwFlagPlan, VuLiveness};
+
+/// Runtime telemetry counters for `VuJit` (Guardrail #1 visibility).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VuJitStats {
+    pub vu0_programs_compiled: u64,
+    pub vu1_programs_compiled: u64,
+    pub vu0_jit_cycles: u64,
+    pub vu0_interp_cycles: u64,
+    pub vu1_jit_cycles: u64,
+    pub vu1_interp_cycles: u64,
+    pub vu0_flags_elided: u64,
+    pub vu0_flags_kept: u64,
+    pub vu1_flags_elided: u64,
+    pub vu1_flags_kept: u64,
+    pub epoch_hash_hits: u64,
+    pub epoch_recompiles: u64,
+    pub cache_resets: u64,
+    pub bytes_emitted: u64,
+}
 
 /// Configuration flags for [`VuJit`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -44,42 +71,33 @@ impl Default for VuJitConfig {
 }
 
 /// `VU0` / `VU1` x86-64 Microprogram Dynamic Recompiler runtime.
+#[cfg(target_arch = "x86_64")]
 pub struct VuJit {
     config: VuJitConfig,
     features: HostCpuFeatures,
     cache: VuCodeCache,
-    #[cfg(target_arch = "x86_64")]
     trampoline: Option<x64::VuTrampoline>,
-    #[cfg(target_arch = "x86_64")]
     trampoline_failed: bool,
 }
 
-impl Default for VuJit {
-    fn default() -> Self {
-        Self::new(VuJitConfig::default())
-    }
-}
-
+#[cfg(target_arch = "x86_64")]
 impl VuJit {
-    #[must_use]
-    pub fn new(config: VuJitConfig) -> Self {
+    /// Initialize a new [`VuJit`] instance on `x86_64`.
+    pub fn new(config: VuJitConfig) -> Result<Self, JitError> {
         let detected = HostCpuFeatures::detect();
         let features = match config.feature_clamp {
             Some(cap) => detected.clamp_to(cap),
             None => detected,
         };
-        Self {
+        Ok(Self {
             config,
             features,
             cache: VuCodeCache::new(),
-            #[cfg(target_arch = "x86_64")]
             trampoline: None,
-            #[cfg(target_arch = "x86_64")]
             trampoline_failed: false,
-        }
+        })
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[inline]
     fn ensure_trampoline(&mut self) -> bool {
         if self.trampoline.is_some() {
@@ -108,21 +126,13 @@ impl VuJit {
 
     #[inline]
     pub fn is_native_active(&self) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            !self.trampoline_failed
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
+        !self.trampoline_failed
     }
 
     pub fn invalidate_all(&mut self) {
         self.cache.invalidate_all();
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn compile_and_lookup(
         &mut self,
         unit: VuUnit,
@@ -183,6 +193,7 @@ impl VuJit {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl VuMicroRunner for VuJit {
     fn run_vu_cycles(
         &mut self,
@@ -195,8 +206,7 @@ impl VuMicroRunner for VuJit {
         max_cycles: u32,
     ) -> (u32, VuMicroStepOutcome) {
         let tpc_mask = unit.tpc_mask();
-        #[cfg(not(target_arch = "x86_64"))]
-        {
+        if max_cycles == 0 || !vu.running || vu.xgkick_stall || !self.ensure_trampoline() {
             let mut consumed = 0u32;
             while consumed < max_cycles && vu.running && !vu.xgkick_stall {
                 let out = step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, io);
@@ -207,112 +217,96 @@ impl VuMicroRunner for VuJit {
                 }
             }
             self.add_cycles(unit, 0, consumed);
-            (consumed, VuMicroStepOutcome::NONE)
+            return (consumed, VuMicroStepOutcome::NONE);
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if max_cycles == 0 || !vu.running || vu.xgkick_stall || !self.ensure_trampoline() {
-                let mut consumed = 0u32;
-                while consumed < max_cycles && vu.running && !vu.xgkick_stall {
-                    let out = step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, io);
-                    consumed += 1;
-                    if out.xgkick_addr.is_some() || out.m_bit_hit || !vu.running {
-                        self.add_cycles(unit, 0, consumed);
-                        return (consumed, out);
-                    }
-                }
-                self.add_cycles(unit, 0, consumed);
-                return (consumed, VuMicroStepOutcome::NONE);
-            }
 
-            let data_qwc_mask = (data_mem.len().saturating_sub(1) & !0xF) as u32;
-            let mut total_consumed = 0u32;
+        let data_qwc_mask = (data_mem.len().saturating_sub(1) & !0xF) as u32;
+        let mut total_consumed = 0u32;
 
-            while total_consumed < max_cycles && vu.running && !vu.xgkick_stall {
-                // Finish any pending mid-delay-slot or mid-stall transition via exact single-step
-                // before jumping into a normal compiled LIW entry point.
-                if vu.branch_delay_active
-                    || vu.finish_after_slot
-                    || vu.pipeline.stall_cycles_remaining > 0
-                {
-                    let out = step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, io);
-                    total_consumed += 1;
-                    self.add_cycles(unit, 0, 1);
-                    if out.xgkick_addr.is_some() || out.m_bit_hit || !vu.running {
-                        return (total_consumed, out);
-                    }
-                    continue;
-                }
-
-                let cur_pc = vu.tpc & tpc_mask;
-                let Some(entry_ptr) = self.compile_and_lookup(unit, cur_pc, code_mem, code_epoch)
-                else {
-                    let out = step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, io);
-                    total_consumed += 1;
-                    self.add_cycles(unit, 0, 1);
-                    if out.xgkick_addr.is_some() || out.m_bit_hit || !vu.running {
-                        return (total_consumed, out);
-                    }
-                    continue;
-                };
-
-                let rem = max_cycles - total_consumed;
-                let mut ctx = x64::VuRunCtx {
-                    data_mem_ptr: data_mem.as_mut_ptr(),
-                    data_qwc_mask,
-                    initial_cycles: rem,
-                    vif_top: io.vif_top,
-                    vif_itop: io.vif_itop,
-                    is_vu1: u8::from(io.is_vu1),
-                    m_bit_hit: 0,
-                    has_xgkick: 0,
-                    _pad: 0,
-                    xgkick_addr: 0,
-                    _pad2: 0,
-                    remaining_cycles: rem as i32,
-                };
-
-                let Some(ref trampoline) = self.trampoline else {
-                    break;
-                };
-
-                // SAFETY: `entry_ptr` points to a live compiled microprogram inside `self.cache`'s
-                // W^X slab; `vu` and `data_mem` are uniquely borrowed for this call.
-                unsafe {
-                    trampoline.run(vu, &mut ctx, entry_ptr, self.config.fpu_mode);
-                }
-
-                let ran = (rem as i32 - ctx.remaining_cycles).max(0) as u32;
-                total_consumed += ran;
-                self.add_cycles(unit, ran, 0);
-
-                if ctx.has_xgkick != 0 || ctx.m_bit_hit != 0 || !vu.running {
-                    let out = VuMicroStepOutcome {
-                        xgkick_addr: if ctx.has_xgkick != 0 {
-                            Some(ctx.xgkick_addr)
-                        } else {
-                            None
-                        },
-                        m_bit_hit: ctx.m_bit_hit != 0,
-                        fdiv_flags: None,
-                    };
+        while total_consumed < max_cycles && vu.running && !vu.xgkick_stall {
+            // Finish any pending mid-delay-slot or mid-stall transition via exact single-step
+            // before jumping into a normal compiled LIW entry point.
+            if vu.branch_delay_active
+                || vu.finish_after_slot
+                || vu.pipeline.stall_cycles_remaining > 0
+            {
+                let out = step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, io);
+                total_consumed += 1;
+                self.add_cycles(unit, 0, 1);
+                if out.xgkick_addr.is_some() || out.m_bit_hit || !vu.running {
                     return (total_consumed, out);
                 }
-
-                // Defensive progress guard: if native code returned without consuming a cycle
-                // (e.g., exotic branch-in-delay-slot), step 1 cycle via interpreter.
-                if ran == 0 && total_consumed < max_cycles {
-                    let out = step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, io);
-                    total_consumed += 1;
-                    self.add_cycles(unit, 0, 1);
-                    if out.xgkick_addr.is_some() || out.m_bit_hit || !vu.running {
-                        return (total_consumed, out);
-                    }
-                }
+                continue;
             }
 
-            (total_consumed, VuMicroStepOutcome::NONE)
+            let cur_pc = vu.tpc & tpc_mask;
+            let Some(entry_ptr) = self.compile_and_lookup(unit, cur_pc, code_mem, code_epoch)
+            else {
+                let out = step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, io);
+                total_consumed += 1;
+                self.add_cycles(unit, 0, 1);
+                if out.xgkick_addr.is_some() || out.m_bit_hit || !vu.running {
+                    return (total_consumed, out);
+                }
+                continue;
+            };
+
+            let rem = max_cycles - total_consumed;
+            let mut ctx = x64::VuRunCtx {
+                data_mem_ptr: data_mem.as_mut_ptr(),
+                data_qwc_mask,
+                initial_cycles: rem,
+                vif_top: io.vif_top,
+                vif_itop: io.vif_itop,
+                is_vu1: u8::from(io.is_vu1),
+                m_bit_hit: 0,
+                has_xgkick: 0,
+                _pad: 0,
+                xgkick_addr: 0,
+                _pad2: 0,
+                remaining_cycles: rem as i32,
+            };
+
+            let Some(ref trampoline) = self.trampoline else {
+                break;
+            };
+
+            // SAFETY: `entry_ptr` points to a live compiled microprogram inside `self.cache`'s
+            // W^X slab; `vu` and `data_mem` are uniquely borrowed for this call.
+            unsafe {
+                trampoline.run(vu, &mut ctx, entry_ptr, self.config.fpu_mode);
+            }
+
+            let ran = (rem as i32 - ctx.remaining_cycles).max(0) as u32;
+            total_consumed += ran;
+            self.add_cycles(unit, ran, 0);
+
+            if ctx.has_xgkick != 0 || ctx.m_bit_hit != 0 || !vu.running {
+                let out = VuMicroStepOutcome {
+                    xgkick_addr: if ctx.has_xgkick != 0 {
+                        Some(ctx.xgkick_addr)
+                    } else {
+                        None
+                    },
+                    m_bit_hit: ctx.m_bit_hit != 0,
+                    fdiv_flags: None,
+                };
+                return (total_consumed, out);
+            }
+
+            // Defensive progress guard: if native code returned without consuming a cycle
+            // (e.g., exotic branch-in-delay-slot), step 1 cycle via interpreter.
+            if ran == 0 && total_consumed < max_cycles {
+                let out = step_micro_liw_with_io(vu, code_mem, data_mem, tpc_mask, io);
+                total_consumed += 1;
+                self.add_cycles(unit, 0, 1);
+                if out.xgkick_addr.is_some() || out.m_bit_hit || !vu.running {
+                    return (total_consumed, out);
+                }
+            }
         }
+
+        (total_consumed, VuMicroStepOutcome::NONE)
     }
 
     #[inline]
@@ -330,7 +324,57 @@ impl VuMicroRunner for VuJit {
     }
 }
 
-#[cfg(test)]
+/// `VU0` / `VU1` Microprogram Dynamic Recompiler runtime (unavailable on non-`x86_64` hosts).
+#[cfg(not(target_arch = "x86_64"))]
+pub struct VuJit {
+    _uninhabited: std::convert::Infallible,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl VuJit {
+    /// Returns [`JitError::UnsupportedArchitecture`] on non-`x86_64` hosts (no panic and no
+    /// silent interpreter fallback).
+    pub fn new(_config: VuJitConfig) -> Result<Self, JitError> {
+        Err(JitError::UnsupportedArchitecture)
+    }
+
+    #[inline]
+    pub const fn stats(&self) -> VuJitStats {
+        match self._uninhabited {}
+    }
+
+    #[inline]
+    pub fn is_native_active(&self) -> bool {
+        match self._uninhabited {}
+    }
+
+    pub fn invalidate_all(&mut self) {
+        match self._uninhabited {}
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl VuMicroRunner for VuJit {
+    fn run_vu_cycles(
+        &mut self,
+        _unit: VuUnit,
+        _vu: &mut VuState,
+        _code_mem: &[u8],
+        _data_mem: &mut [u8],
+        _code_epoch: u64,
+        _io: VuMicroIo,
+        _max_cycles: u32,
+    ) -> (u32, VuMicroStepOutcome) {
+        match self._uninhabited {}
+    }
+
+    #[inline]
+    fn vu1_telemetry(&self) -> VuRunnerTelemetry {
+        match self._uninhabited {}
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
     use ps2_common::Reg128;
@@ -584,7 +628,7 @@ mod tests {
         let mut data_i = vec![0u8; 16 * 1024];
         let mut data_j = vec![0u8; 16 * 1024];
         let mut interp = VuInterpreterRunner;
-        let mut jit = VuJit::new(VuJitConfig::default());
+        let mut jit = VuJit::new(VuJitConfig::default()).expect("x86_64 VuJit init");
         let io_vu1 = VuMicroIo {
             is_vu1: true,
             ..VuMicroIo::default()
@@ -657,7 +701,7 @@ mod tests {
             }
 
             let mut interp = VuInterpreterRunner;
-            let mut jit = VuJit::new(VuJitConfig::default());
+            let mut jit = VuJit::new(VuJitConfig::default()).expect("x86_64 VuJit init");
             let mut saw_m_bit = false;
             for _ in 0..32 {
                 if !vu_i.running && !vu_j.running {
@@ -730,7 +774,8 @@ mod tests {
             let mut jit = VuJit::new(VuJitConfig {
                 exact_vu1_exit_flags: true,
                 ..VuJitConfig::default()
-            });
+            })
+            .expect("x86_64 VuJit init");
             let mut kicks_i = Vec::new();
             let mut kicks_j = Vec::new();
             let io = VuMicroIo {
@@ -819,7 +864,7 @@ mod tests {
         ];
         write_vu_liws(&mut code, &liws_v1);
 
-        let mut jit = VuJit::new(VuJitConfig::default());
+        let mut jit = VuJit::new(VuJitConfig::default()).expect("x86_64 VuJit init");
         let mut data = vec![0u8; 16 * 1024];
         let mut vu = VuState::new();
         vu.vf[2] = vf_splat(3.0);
@@ -938,7 +983,8 @@ mod tests {
                 fpu_mode: JitFpuMode::Exact,
                 feature_clamp: Some(tier),
                 exact_vu1_exit_flags: true,
-            });
+            })
+            .expect("x86_64 VuJit init");
             let _ = jit.run_vu_cycles(
                 VuUnit::Vu0,
                 &mut vu_j,
@@ -959,7 +1005,8 @@ mod tests {
             fpu_mode: JitFpuMode::FastHostClamp,
             feature_clamp: None,
             exact_vu1_exit_flags: false,
-        });
+        })
+        .expect("x86_64 VuJit init");
         let _ = jit_fast.run_vu_cycles(
             VuUnit::Vu0,
             &mut vu_fast,
@@ -1068,7 +1115,8 @@ mod tests {
                         fpu_mode,
                         feature_clamp: Some(tier),
                         exact_vu1_exit_flags: true,
-                    });
+                    })
+                    .expect("x86_64 VuJit init");
                     let (c_j, o_j) =
                         jit.run_vu_cycles(VuUnit::Vu1, &mut vu_j, &code, &mut data_j, 1, io, 64);
                     assert_eq!(
@@ -1336,7 +1384,8 @@ mod tests {
                     fpu_mode: JitFpuMode::Exact,
                     feature_clamp: Some(tier),
                     exact_vu1_exit_flags: true,
-                });
+                })
+                .expect("x86_64 VuJit init");
                 let (c_j, o_j) =
                     jit.run_vu_cycles(VuUnit::Vu1, &mut vu_j, &code, &mut data_j, 1, io, 256);
                 assert_eq!(
@@ -1366,7 +1415,8 @@ mod tests {
                     fpu_mode: JitFpuMode::FastHostClamp,
                     feature_clamp: Some(tier),
                     exact_vu1_exit_flags: true,
-                });
+                })
+                .expect("x86_64 VuJit init");
                 let (c_j, o_j) =
                     jit.run_vu_cycles(VuUnit::Vu1, &mut vu_j, &code, &mut data_j, 1, io, 256);
                 assert_eq!(

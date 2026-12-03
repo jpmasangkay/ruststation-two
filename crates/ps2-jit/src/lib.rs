@@ -10,9 +10,12 @@
 //! - Exact cycle parity with `EeCpuState::run_batch` / `run_batch_hle` (never overruns scheduled
 //!   hardware events, `COP0.Compare`, or `IopTimeslice` boundaries).
 
+#[cfg(target_arch = "x86_64")]
 pub mod cache;
 pub mod cpu_features;
+#[cfg(target_arch = "x86_64")]
 pub mod decoder;
+#[cfg(target_arch = "x86_64")]
 pub mod helpers;
 pub mod iop;
 pub mod vu;
@@ -20,17 +23,61 @@ pub mod vu;
 pub mod x64;
 
 use ps2_core::bus::Bus;
-use ps2_core::ee::{
-    EeCpuState, EeHleState, HleStepResult, SyscallError, EE_HLE_IRQ_RETURN_RA,
-    EE_HLE_THREAD_EXIT_RA,
-};
+use ps2_core::ee::{EeCpuState, EeHleState, HleStepResult};
+#[cfg(target_arch = "x86_64")]
+use ps2_core::ee::{SyscallError, EE_HLE_IRQ_RETURN_RA, EE_HLE_THREAD_EXIT_RA};
 #[cfg(target_arch = "x86_64")]
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub use cache::{CodeCache, CompiledBlock, JitStats};
+#[cfg(target_arch = "x86_64")]
+pub use cache::{CodeCache, CompiledBlock};
 pub use cpu_features::HostCpuFeatures;
 pub use iop::{IopJit, IopJitStats};
 pub use vu::{VuJit, VuJitConfig, VuJitStats};
+
+/// Errors returned when initializing a native JIT recompiler runtime.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JitError {
+    /// Host CPU architecture does not have a native JIT backend implemented.
+    UnsupportedArchitecture,
+}
+
+impl std::fmt::Display for JitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedArchitecture => f.write_str("JIT unavailable on this architecture"),
+        }
+    }
+}
+
+impl std::error::Error for JitError {}
+
+/// Runtime telemetry counters for `EeJit`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct JitStats {
+    pub blocks_compiled: u64,
+    pub blocks_executed: u64,
+    pub smc_invalidations: u64,
+    /// Fastmem inline 256-byte SMC store hits that overlapped and invalidated >= 1 compiled block.
+    pub smc_fastmem_inv: u64,
+    /// Fastmem inline 256-byte SMC store hits whose exact byte range missed all compiled blocks
+    /// in the granule (e.g., IRQ stack writes sharing `0x0008_1F00` with the kernel trampoline).
+    pub smc_fastmem_false_hits: u64,
+    /// Bus/DMAC 256-byte dirty-granule drains that invalidated >= 1 compiled block.
+    pub smc_bus_dmac_inv: u64,
+    pub icache_invalidations: u64,
+    pub tlb_invalidations: u64,
+    /// Hot-MMIO VEH slow-path promotions (`VEH_PROMOTE_THRESHOLD`) that invalidated 1 block.
+    pub veh_promote_inv: u64,
+    pub cache_resets: u64,
+    pub bytes_emitted: u64,
+    pub links_patched: u64,
+    pub links_unlinked: u64,
+    /// EE cycles fast-forwarded across statically verified pure event-driven MMIO poll loops.
+    pub idle_skip_cycles: u64,
+    /// Cumulative host wall time spent in `compile_block` (populated only when `profile_compile_time` is enabled).
+    pub compile_ns: u64,
+}
 
 /// Hard upper bound on guest instruction PCs promoted to direct slow-path helpers after repeated
 /// OS VEH fastmem traps (strict W^X alternative to in-place RWX backpatching).
@@ -96,22 +143,17 @@ impl Default for JitConfig {
 
 /// Emotion Engine x86-64 Basic-Block Dynamic Recompiler runtime (owning the coupled `VU0`/`VU1`
 /// micro-JIT so EE batches, MMIO flushes, and `COP2` interlocks dispatch VU microprograms natively).
+#[cfg(target_arch = "x86_64")]
 pub struct EeJit {
     config: JitConfig,
     features: HostCpuFeatures,
     cache: CodeCache,
     vu_jit: VuJit,
-    #[cfg(target_arch = "x86_64")]
     trampoline: Option<x64::JitTrampoline>,
-    #[cfg(target_arch = "x86_64")]
     fault_slot: ps2_common::FastmemFaultSlot,
-    #[cfg(target_arch = "x86_64")]
     veh_fault_hits: FxHashMap<u32, u8>,
-    #[cfg(target_arch = "x86_64")]
     known_slow_pcs: FxHashSet<u32>,
-    #[cfg(target_arch = "x86_64")]
     idle_poll_cache: FxHashMap<(u32, u32), Option<decoder::IdlePollLoopInfo>>,
-    #[cfg(target_arch = "x86_64")]
     active_idle_poll: Option<ActiveIdlePoll>,
     last_icache_epoch: u64,
     last_tlb_epoch: u64,
@@ -119,24 +161,16 @@ pub struct EeJit {
     profile_compile_time: bool,
 }
 
-impl Default for EeJit {
-    fn default() -> Self {
-        Self::new(JitConfig::default())
-    }
-}
-
+#[cfg(target_arch = "x86_64")]
 impl EeJit {
-    /// Initialize a new [`EeJit`] instance, probing host SIMD features and building the shared
-    /// x86-64 dispatcher trampoline (falling back cleanly to the interpreter on non-x86-64 hosts
-    /// or if W^X executable mapping is disallowed by the OS).
-    #[must_use]
-    pub fn new(config: JitConfig) -> Self {
+    /// Initialize a new [`EeJit`] instance on `x86_64`, probing host SIMD features and building
+    /// the shared x86-64 dispatcher trampoline.
+    pub fn new(config: JitConfig) -> Result<Self, JitError> {
         let detected = HostCpuFeatures::detect();
         let features = match config.feature_clamp {
             Some(cap) => detected.clamp_to(cap),
             None => detected,
         };
-        #[cfg(target_arch = "x86_64")]
         let trampoline = match x64::JitTrampoline::try_new() {
             Ok(t) => Some(t),
             Err(err) => {
@@ -154,29 +188,23 @@ impl EeJit {
             fpu_mode: config.fpu_mode,
             feature_clamp: config.feature_clamp,
             exact_vu1_exit_flags: false,
-        });
-        Self {
+        })?;
+        Ok(Self {
             config,
             features,
             cache: CodeCache::new(),
             vu_jit,
-            #[cfg(target_arch = "x86_64")]
             trampoline,
-            #[cfg(target_arch = "x86_64")]
             fault_slot: ps2_common::FastmemFaultSlot::new(),
-            #[cfg(target_arch = "x86_64")]
             veh_fault_hits: FxHashMap::default(),
-            #[cfg(target_arch = "x86_64")]
             known_slow_pcs: FxHashSet::default(),
-            #[cfg(target_arch = "x86_64")]
             idle_poll_cache: FxHashMap::default(),
-            #[cfg(target_arch = "x86_64")]
             active_idle_poll: None,
             last_icache_epoch: 0,
             last_tlb_epoch: 0,
             last_hle_mode: false,
             profile_compile_time: false,
-        }
+        })
     }
 
     /// Enable or disable opt-in wall-time profiling around cold `compile_block` invocations
@@ -220,27 +248,17 @@ impl EeJit {
     /// Return `true` if native x86-64 code execution is active on this host.
     #[inline]
     pub fn is_native_active(&self) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.trampoline.is_some()
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
+        self.trampoline.is_some()
     }
 
     /// Flush compiled EE blocks and VEH fault trackers without touching `VuJit` (used on EE
     /// `CACHE` I-cache invalidations and EE TLB remappings, which never alter VU micro memory).
     fn invalidate_ee_only(&mut self) {
         self.cache.invalidate_all();
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.veh_fault_hits.clear();
-            self.known_slow_pcs.clear();
-            self.idle_poll_cache.clear();
-            self.active_idle_poll = None;
-        }
+        self.veh_fault_hits.clear();
+        self.known_slow_pcs.clear();
+        self.idle_poll_cache.clear();
+        self.active_idle_poll = None;
     }
 
     /// Flush all compiled EE and VU blocks and reset tracked coherence epochs.
@@ -281,21 +299,18 @@ impl EeJit {
         if bus.has_smc_dirty_granules() {
             bus.drain_smc_dirty_granules(|granule_idx| {
                 if self.cache.invalidate_ram_granule_from_bus(granule_idx) {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        if !self.known_slow_pcs.is_empty() {
-                            self.known_slow_pcs.retain(|&pc| {
-                                ((pc & 0x01FF_FFFF) >> ps2_common::SMC_GRANULE_SHIFT) != granule_idx
-                            });
-                        }
-                        if !self.veh_fault_hits.is_empty() {
-                            self.veh_fault_hits.retain(|&pc, _| {
-                                ((pc & 0x01FF_FFFF) >> ps2_common::SMC_GRANULE_SHIFT) != granule_idx
-                            });
-                        }
-                        self.idle_poll_cache.clear();
-                        self.active_idle_poll = None;
+                    if !self.known_slow_pcs.is_empty() {
+                        self.known_slow_pcs.retain(|&pc| {
+                            ((pc & 0x01FF_FFFF) >> ps2_common::SMC_GRANULE_SHIFT) != granule_idx
+                        });
                     }
+                    if !self.veh_fault_hits.is_empty() {
+                        self.veh_fault_hits.retain(|&pc, _| {
+                            ((pc & 0x01FF_FFFF) >> ps2_common::SMC_GRANULE_SHIFT) != granule_idx
+                        });
+                    }
+                    self.idle_poll_cache.clear();
+                    self.active_idle_poll = None;
                 }
             });
         }
@@ -303,7 +318,6 @@ impl EeJit {
 
     /// Compile and insert a native x86-64 block at `pc`. Returns `None` if `pc` cannot be
     /// compiled (unaligned, non-executable region, HLE sentinel/SYSCALL, or slab I/O error).
-    #[cfg(target_arch = "x86_64")]
     fn compile_block(&mut self, bus: &Bus, pc: u32, hle_mode: bool) -> Option<CompiledBlock> {
         let t0 = self.profile_compile_time.then(std::time::Instant::now);
         let res = self.compile_block_inner(bus, pc, hle_mode);
@@ -317,7 +331,6 @@ impl EeJit {
         res
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn compile_block_inner(&mut self, bus: &Bus, pc: u32, hle_mode: bool) -> Option<CompiledBlock> {
         let decoded = decoder::decode_block(bus, pc, hle_mode)?;
         let emitted = match x64::emit::emit_block(
@@ -378,7 +391,6 @@ impl EeJit {
 
     /// Run compiled blocks in a zero-allocation, single-VEH-guard inner loop until either the
     /// sub-batch finishes, a cache miss needs compilation, or a coherence epoch/SMC bitmap changes.
-    #[cfg(target_arch = "x86_64")]
     fn run_armed_sub_batch(
         &mut self,
         cpu: &mut EeCpuState,
@@ -509,50 +521,20 @@ impl EeJit {
     /// Execute up to `max_cycles` EE cycles in LLE mode (BIOS / coupled EE+IOP) with exact cycle
     /// and register parity against [`EeCpuState::run_batch`].
     pub fn run_batch(&mut self, cpu: &mut EeCpuState, bus: &mut Bus, max_cycles: u32) -> u32 {
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            cpu.run_batch(bus, max_cycles)
+        if self.trampoline.is_none() || max_cycles == 0 {
+            return cpu.run_batch(bus, max_cycles);
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.trampoline.is_none() || max_cycles == 0 {
-                return cpu.run_batch(bus, max_cycles);
-            }
 
-            let start_vblank_count = bus.gs.vblank_count;
-            let mut total_ran = 0u32;
+        let start_vblank_count = bus.gs.vblank_count;
+        let mut total_ran = 0u32;
 
-            while total_ran < max_cycles {
-                if cpu.check_and_service_interrupts(bus) {
-                    self.active_idle_poll = None;
-                    cpu.advance_cop0_count(1);
-                    bus.step_timers_with_vu(1, &mut self.vu_jit);
-                    cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
-                    total_ran = total_ran.saturating_add(1);
-                    if bus.iop_timeslice_due
-                        || bus.sif_wakeup_iop
-                        || bus.pending_ee_mmio_error.is_some()
-                        || bus.dmac.unimplemented_transfer.is_some()
-                        || bus.pending_fast_boot_error.is_some()
-                        || bus.gs.vblank_count != start_vblank_count
-                    {
-                        break;
-                    }
-                    continue;
-                }
-
-                let remaining = max_cycles - total_ran;
-                let nom_budget = cpu.compute_batch_budget(bus, remaining);
-                let insn_budget = cpu.nominal_to_insn_budget(nom_budget);
-                cpu.begin_batch_window(insn_budget);
-                helpers::reset_mmio_poll_outcome();
-
-                self.run_armed_sub_batch(cpu, bus, None);
-
-                let sub_ran = cpu.finish_batch_window_with_vu(bus, &mut self.vu_jit);
-                let sub_insns = cpu.last_batch_insns();
-                total_ran = total_ran.saturating_add(sub_ran);
-
+        while total_ran < max_cycles {
+            if cpu.check_and_service_interrupts(bus) {
+                self.active_idle_poll = None;
+                cpu.advance_cop0_count(1);
+                bus.step_timers_with_vu(1, &mut self.vu_jit);
+                cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
+                total_ran = total_ran.saturating_add(1);
                 if bus.iop_timeslice_due
                     || bus.sif_wakeup_iop
                     || bus.pending_ee_mmio_error.is_some()
@@ -560,27 +542,48 @@ impl EeJit {
                     || bus.pending_fast_boot_error.is_some()
                     || bus.gs.vblank_count != start_vblank_count
                 {
-                    let _ = self.try_idle_poll_fast_forward(cpu, bus, sub_insns, 0, false);
                     break;
                 }
-
-                let rem_after = max_cycles.saturating_sub(total_ran);
-                let skipped =
-                    self.try_idle_poll_fast_forward(cpu, bus, sub_insns, rem_after, false);
-                if skipped > 0 {
-                    total_ran = total_ran.saturating_add(skipped);
-                    debug_assert_eq!(bus.gs.vblank_count, start_vblank_count);
-                    debug_assert!(!bus.iop_timeslice_due);
-                }
+                continue;
             }
 
-            total_ran
+            let remaining = max_cycles - total_ran;
+            let nom_budget = cpu.compute_batch_budget(bus, remaining);
+            let insn_budget = cpu.nominal_to_insn_budget(nom_budget);
+            cpu.begin_batch_window(insn_budget);
+            helpers::reset_mmio_poll_outcome();
+
+            self.run_armed_sub_batch(cpu, bus, None);
+
+            let sub_ran = cpu.finish_batch_window_with_vu(bus, &mut self.vu_jit);
+            let sub_insns = cpu.last_batch_insns();
+            total_ran = total_ran.saturating_add(sub_ran);
+
+            if bus.iop_timeslice_due
+                || bus.sif_wakeup_iop
+                || bus.pending_ee_mmio_error.is_some()
+                || bus.dmac.unimplemented_transfer.is_some()
+                || bus.pending_fast_boot_error.is_some()
+                || bus.gs.vblank_count != start_vblank_count
+            {
+                let _ = self.try_idle_poll_fast_forward(cpu, bus, sub_insns, 0, false);
+                break;
+            }
+
+            let rem_after = max_cycles.saturating_sub(total_ran);
+            let skipped = self.try_idle_poll_fast_forward(cpu, bus, sub_insns, rem_after, false);
+            if skipped > 0 {
+                total_ran = total_ran.saturating_add(skipped);
+                debug_assert_eq!(bus.gs.vblank_count, start_vblank_count);
+                debug_assert!(!bus.iop_timeslice_due);
+            }
         }
+
+        total_ran
     }
 
     /// Look up or statically analyze whether `(load_pc, post_pc)` anchors a pure, side-effect-free,
     /// iteration-idempotent MMIO poll loop, caching the result up to `MAX_IDLE_POLL_CACHE_ENTRIES`.
-    #[cfg(target_arch = "x86_64")]
     fn lookup_idle_poll_loop(
         &mut self,
         bus: &Bus,
@@ -605,7 +608,6 @@ impl EeJit {
     /// at least `1` nominal remainder cycle before the next scheduled `HardwareEvent` /
     /// `COP0.Compare` / `remaining_after_sub` while advancing `cpu.instructions_executed` and
     /// `cpu.ee_cycle_rem` identically to executing `k` full loop iterations without skipping.
-    #[cfg(target_arch = "x86_64")]
     fn try_idle_poll_fast_forward(
         &mut self,
         cpu: &mut EeCpuState,
@@ -733,142 +735,239 @@ impl EeJit {
         hle: &mut EeHleState,
         max_cycles: u32,
     ) -> (u32, HleStepResult) {
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            cpu.run_batch_hle(bus, hle, max_cycles)
+        if self.trampoline.is_none() || max_cycles == 0 {
+            return cpu.run_batch_hle(bus, hle, max_cycles);
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.trampoline.is_none() || max_cycles == 0 {
-                return cpu.run_batch_hle(bus, hle, max_cycles);
+
+        let mut total_ran = 0u32;
+
+        while total_ran < max_cycles {
+            if hle.exited {
+                return (total_ran, HleStepResult::Exited(hle.exit_code));
             }
 
-            let mut total_ran = 0u32;
-
-            while total_ran < max_cycles {
+            if hle.check_sentinel_return(cpu) {
+                self.active_idle_poll = None;
+                total_ran = total_ran.saturating_add(1);
                 if hle.exited {
                     return (total_ran, HleStepResult::Exited(hle.exit_code));
                 }
-
-                if hle.check_sentinel_return(cpu) {
-                    self.active_idle_poll = None;
-                    total_ran = total_ran.saturating_add(1);
-                    if hle.exited {
-                        return (total_ran, HleStepResult::Exited(hle.exit_code));
-                    }
-                    continue;
-                }
-
-                if hle.try_dispatch_hle_irq(cpu, bus) {
-                    self.active_idle_poll = None;
-                    total_ran = total_ran.saturating_add(1);
-                    continue;
-                }
-
-                if hle.is_idle() {
-                    self.active_idle_poll = None;
-                    let delta = bus
-                        .scheduler
-                        .next_event_cycle
-                        .saturating_sub(bus.scheduler.current_ee_cycle)
-                        .clamp(1, 10_000_000);
-                    cpu.advance_cop0_count(delta as u32);
-                    bus.step_timers_with_vu(delta as u32, &mut self.vu_jit);
-                    let _ = hle.try_dispatch_hle_irq(cpu, bus);
-                    total_ran = total_ran.saturating_add(1);
-                    continue;
-                }
-
-                if cpu.check_and_service_interrupts(bus) {
-                    self.active_idle_poll = None;
-                    cpu.advance_cop0_count(1);
-                    bus.step_timers_with_vu(1, &mut self.vu_jit);
-                    cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
-                    total_ran = total_ran.saturating_add(1);
-                    continue;
-                }
-
-                let first_pc = cpu.pc;
-                if (first_pc & 3) != 0 {
-                    self.active_idle_poll = None;
-                    cpu.raise_address_error(first_pc, false);
-                    cpu.advance_cop0_count(1);
-                    bus.step_timers_with_vu(1, &mut self.vu_jit);
-                    cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
-                    total_ran = total_ran.saturating_add(1);
-                    continue;
-                }
-
-                let first_instr = bus.read32(first_pc);
-                if decoder::is_syscall(first_instr) {
-                    self.active_idle_poll = None;
-                    let default_after = cpu.next_pc;
-                    match hle.handle_syscall(cpu, bus, default_after) {
-                        Ok(Some(redirect_pc)) => {
-                            cpu.pc = redirect_pc;
-                            cpu.next_pc = redirect_pc.wrapping_add(4);
-                            cpu.in_delay_slot = false;
-                        }
-                        Ok(None) => {
-                            cpu.pc = default_after;
-                            cpu.next_pc = default_after.wrapping_add(4);
-                            cpu.in_delay_slot = false;
-                        }
-                        Err(SyscallError::Unimplemented(syscall)) => {
-                            return (
-                                total_ran.saturating_add(1),
-                                HleStepResult::UnimplementedSyscall {
-                                    pc: first_pc,
-                                    syscall,
-                                },
-                            );
-                        }
-                    }
-                    cpu.advance_cop0_count(1);
-                    bus.step_timers_with_vu(1, &mut self.vu_jit);
-                    cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
-                    total_ran = total_ran.saturating_add(1);
-                    if hle.exited {
-                        return (total_ran, HleStepResult::Exited(hle.exit_code));
-                    }
-                    continue;
-                }
-
-                let remaining = max_cycles - total_ran;
-                let insn_budget = if cpu.in_delay_slot {
-                    1
-                } else {
-                    let nom_budget = cpu.compute_batch_budget(bus, remaining);
-                    cpu.nominal_to_insn_budget(nom_budget)
-                };
-                cpu.begin_batch_window(insn_budget);
-                helpers::reset_mmio_poll_outcome();
-
-                self.run_armed_sub_batch(cpu, bus, Some(hle.in_irq()));
-
-                let sub_ran = cpu.finish_batch_window_with_vu(bus, &mut self.vu_jit);
-                let sub_insns = cpu.last_batch_insns();
-                total_ran = total_ran.saturating_add(sub_ran);
-
-                if let Some(info) = bus.dmac.unimplemented_transfer.take() {
-                    self.active_idle_poll = None;
-                    return (total_ran, HleStepResult::UnimplementedDmaTransfer(info));
-                }
-
-                let rem_after = max_cycles.saturating_sub(total_ran);
-                let skipped = self.try_idle_poll_fast_forward(cpu, bus, sub_insns, rem_after, true);
-                if skipped > 0 {
-                    total_ran = total_ran.saturating_add(skipped);
-                }
+                continue;
             }
 
-            (total_ran, HleStepResult::Continue)
+            if hle.try_dispatch_hle_irq(cpu, bus) {
+                self.active_idle_poll = None;
+                total_ran = total_ran.saturating_add(1);
+                continue;
+            }
+
+            if hle.is_idle() {
+                self.active_idle_poll = None;
+                let delta = bus
+                    .scheduler
+                    .next_event_cycle
+                    .saturating_sub(bus.scheduler.current_ee_cycle)
+                    .clamp(1, 10_000_000);
+                cpu.advance_cop0_count(delta as u32);
+                bus.step_timers_with_vu(delta as u32, &mut self.vu_jit);
+                let _ = hle.try_dispatch_hle_irq(cpu, bus);
+                total_ran = total_ran.saturating_add(1);
+                continue;
+            }
+
+            if cpu.check_and_service_interrupts(bus) {
+                self.active_idle_poll = None;
+                cpu.advance_cop0_count(1);
+                bus.step_timers_with_vu(1, &mut self.vu_jit);
+                cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
+                total_ran = total_ran.saturating_add(1);
+                continue;
+            }
+
+            let first_pc = cpu.pc;
+            if (first_pc & 3) != 0 {
+                self.active_idle_poll = None;
+                cpu.raise_address_error(first_pc, false);
+                cpu.advance_cop0_count(1);
+                bus.step_timers_with_vu(1, &mut self.vu_jit);
+                cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
+                total_ran = total_ran.saturating_add(1);
+                continue;
+            }
+
+            let first_instr = bus.read32(first_pc);
+            if decoder::is_syscall(first_instr) {
+                self.active_idle_poll = None;
+                let default_after = cpu.next_pc;
+                match hle.handle_syscall(cpu, bus, default_after) {
+                    Ok(Some(redirect_pc)) => {
+                        cpu.pc = redirect_pc;
+                        cpu.next_pc = redirect_pc.wrapping_add(4);
+                        cpu.in_delay_slot = false;
+                    }
+                    Ok(None) => {
+                        cpu.pc = default_after;
+                        cpu.next_pc = default_after.wrapping_add(4);
+                        cpu.in_delay_slot = false;
+                    }
+                    Err(SyscallError::Unimplemented(syscall)) => {
+                        return (
+                            total_ran.saturating_add(1),
+                            HleStepResult::UnimplementedSyscall {
+                                pc: first_pc,
+                                syscall,
+                            },
+                        );
+                    }
+                }
+                cpu.advance_cop0_count(1);
+                bus.step_timers_with_vu(1, &mut self.vu_jit);
+                cpu.cycle_countdown = cpu.cycle_countdown.saturating_sub(1);
+                total_ran = total_ran.saturating_add(1);
+                if hle.exited {
+                    return (total_ran, HleStepResult::Exited(hle.exit_code));
+                }
+                continue;
+            }
+
+            let remaining = max_cycles - total_ran;
+            let insn_budget = if cpu.in_delay_slot {
+                1
+            } else {
+                let nom_budget = cpu.compute_batch_budget(bus, remaining);
+                cpu.nominal_to_insn_budget(nom_budget)
+            };
+            cpu.begin_batch_window(insn_budget);
+            helpers::reset_mmio_poll_outcome();
+
+            self.run_armed_sub_batch(cpu, bus, Some(hle.in_irq()));
+
+            let sub_ran = cpu.finish_batch_window_with_vu(bus, &mut self.vu_jit);
+            let sub_insns = cpu.last_batch_insns();
+            total_ran = total_ran.saturating_add(sub_ran);
+
+            if let Some(info) = bus.dmac.unimplemented_transfer.take() {
+                self.active_idle_poll = None;
+                return (total_ran, HleStepResult::UnimplementedDmaTransfer(info));
+            }
+
+            let rem_after = max_cycles.saturating_sub(total_ran);
+            let skipped = self.try_idle_poll_fast_forward(cpu, bus, sub_insns, rem_after, true);
+            if skipped > 0 {
+                total_ran = total_ran.saturating_add(skipped);
+            }
         }
+
+        (total_ran, HleStepResult::Continue)
+    }
+}
+
+/// Emotion Engine dynamic recompiler runtime (unavailable on non-`x86_64` hosts).
+#[cfg(not(target_arch = "x86_64"))]
+pub struct EeJit {
+    _uninhabited: std::convert::Infallible,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl EeJit {
+    /// Returns [`JitError::UnsupportedArchitecture`] on non-`x86_64` hosts (no panic and no
+    /// silent interpreter fallback).
+    pub fn new(_config: JitConfig) -> Result<Self, JitError> {
+        Err(JitError::UnsupportedArchitecture)
+    }
+
+    #[inline]
+    pub fn set_profile_compile_time(&mut self, _enable: bool) {
+        match self._uninhabited {}
+    }
+
+    #[inline]
+    pub const fn host_features(&self) -> HostCpuFeatures {
+        match self._uninhabited {}
+    }
+
+    #[inline]
+    pub const fn stats(&self) -> JitStats {
+        match self._uninhabited {}
+    }
+
+    #[inline]
+    pub fn reset_invalidation_histogram(&mut self) {
+        match self._uninhabited {}
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn top_invalidation_ranges(&self) -> [(u32, u64); 8] {
+        match self._uninhabited {}
+    }
+
+    #[inline]
+    pub const fn vu_stats(&self) -> VuJitStats {
+        match self._uninhabited {}
+    }
+
+    #[inline]
+    pub fn is_native_active(&self) -> bool {
+        match self._uninhabited {}
+    }
+
+    pub fn invalidate_all(&mut self) {
+        match self._uninhabited {}
+    }
+
+    pub fn run_batch(&mut self, _cpu: &mut EeCpuState, _bus: &mut Bus, _max_cycles: u32) -> u32 {
+        match self._uninhabited {}
+    }
+
+    pub fn run_batch_hle(
+        &mut self,
+        _cpu: &mut EeCpuState,
+        _bus: &mut Bus,
+        _hle: &mut EeHleState,
+        _max_cycles: u32,
+    ) -> (u32, HleStepResult) {
+        match self._uninhabited {}
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn host_cpu_features_detect_succeeds() {
+        let f = HostCpuFeatures::detect();
+        #[cfg(target_arch = "x86_64")]
+        assert!(f.sse2, "x86-64 hosts always support SSE2");
+        assert!(!f.tier_label().is_empty());
+    }
+
+    #[test]
+    fn jit_error_display_message_is_explicit() {
+        assert_eq!(
+            JitError::UnsupportedArchitecture.to_string(),
+            "JIT unavailable on this architecture"
+        );
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[test]
+    fn jit_constructors_return_unsupported_architecture_error() {
+        assert_eq!(
+            EeJit::new(JitConfig::default()).err(),
+            Some(JitError::UnsupportedArchitecture)
+        );
+        assert_eq!(IopJit::new().err(), Some(JitError::UnsupportedArchitecture));
+        assert_eq!(
+            VuJit::new(VuJitConfig::default()).err(),
+            Some(JitError::UnsupportedArchitecture)
+        );
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod x64_tests {
     use ps2_common::{Reg128, VmemConfig};
     use ps2_core::bus::timers::mode_bits;
     use ps2_core::ee::{cause_bits, cop0_reg, status_bits, Level1ExceptionCode};
@@ -892,7 +991,6 @@ mod tests {
         (opcode << 26) | ((target_pc >> 2) & 0x03FF_FFFF)
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn read_host_mxcsr() -> u32 {
         let mut mxcsr: u32 = 0;
         // SAFETY: `stmxcsr` stores the current thread's 32-bit SSE control/status register into
@@ -936,14 +1034,6 @@ mod tests {
     }
 
     #[test]
-    fn host_cpu_features_detect_succeeds() {
-        let f = HostCpuFeatures::detect();
-        #[cfg(target_arch = "x86_64")]
-        assert!(f.sse2, "x86-64 hosts always support SSE2");
-        assert!(!f.tier_label().is_empty());
-    }
-
-    #[test]
     fn jit_scalar_alu_shifts_muldiv_and_upper_64bit_preservation() {
         let upper_sentinel = 0x1122_3344_5566_7788u64;
         let code = [
@@ -975,7 +1065,7 @@ mod tests {
             enable_os_fastmem: true,
         });
         load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         let ran_i = cpu_i.run_batch(&mut bus_i, code.len() as u32);
         let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, code.len() as u32);
@@ -1014,7 +1104,7 @@ mod tests {
             enable_os_fastmem: true,
         });
         load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         // Exact 4 EE cycles: jalr(1) + delay(1) + beql-nullified(1) + ori(1) = 4 cycles!
         let ran_i = cpu_i.run_batch(&mut bus_i, 4);
@@ -1048,7 +1138,7 @@ mod tests {
             enable_os_fastmem: true,
         });
         load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         let ran_i = cpu_i.run_batch(&mut bus_i, 2);
         let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, 2);
@@ -1091,7 +1181,7 @@ mod tests {
         );
         bus_j.write32(0x1000_0010, mode_bits::CUE);
         load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         let ran_i = cpu_i.run_batch(&mut bus_i, 6);
         let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, 6);
@@ -1127,7 +1217,7 @@ mod tests {
 
         let mut cpu = EeCpuState::new();
         load_program(&mut cpu, &mut bus, 0x0010_0000, &code);
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         let ran = jit.run_batch(&mut cpu, &mut bus, 20);
         assert_eq!(ran, 9);
@@ -1164,7 +1254,7 @@ mod tests {
             enable_os_fastmem: true,
         });
         load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         let ran_i = cpu_i.run_batch(&mut bus_i, code.len() as u32);
         let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, code.len() as u32);
@@ -1192,7 +1282,7 @@ mod tests {
         ];
         let mut cpu = EeCpuState::new();
         load_program(&mut cpu, &mut bus, 0x0010_0000, &code);
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         // First run with identity mapping -> fastmem reads 0xAAAA_AAAA.
         jit.run_batch(&mut cpu, &mut bus, 2);
@@ -1229,7 +1319,6 @@ mod tests {
         assert_eq!(cpu.gpr_u32(9), 0xAAAA_AAAA);
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jit_hot_mmio_loop_promotes_off_veh_without_rwx() {
         // Tight loop reading Timer 0 COUNT (`0x1000_0000`) 8 times.
@@ -1254,7 +1343,7 @@ mod tests {
         });
         bus_j.write32(0x1000_0010, 0x0080);
         load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         let total_cycles = 2 + 8 * 4;
         let ran_i = cpu_i.run_batch(&mut bus_i, total_cycles);
@@ -1272,7 +1361,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jit_direct_link_and_smc_unlink_safety() {
         // Page A (0x0010_0000): calls Page B (0x0010_1000) in a loop, then patches Page B via SMC
@@ -1315,7 +1403,7 @@ mod tests {
         for (i, &w) in page_b.iter().enumerate() {
             bus_j.write32(0x0010_1000 + (i as u32) * 4, w);
         }
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         // Total cycles: 1 + 2*(2 + 3 + 3) + 6 + 3 + 1 = 27 -> run exact 32 cycles
         let cycles = 32;
@@ -1328,7 +1416,6 @@ mod tests {
         assert!(jit.stats().links_unlinked >= 1);
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jit_jr_jalr_inline_l1_dispatch_and_miss() {
         // Exercises repeated `JAL` + `JR $ra` inline L1 hits plus unaligned `JR 0xFFFF_FFFF` (`AdEL`)
@@ -1366,7 +1453,7 @@ mod tests {
         for (i, &w) in func.iter().enumerate() {
             bus_j.write32(0x0010_0040 + (i as u32) * 4, w);
         }
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         let cycles = 1 + 5 * 8 + 4;
         let ran_i = cpu_i.run_batch(&mut bus_i, cycles);
@@ -1380,7 +1467,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jit_gpr_regalloc_mixed_scalar_lq_sq_and_veh_cold_flush() {
         // Exercises:
@@ -1434,7 +1520,8 @@ mod tests {
             let mut jit = EeJit::new(JitConfig {
                 enable_fastmem,
                 ..JitConfig::default()
-            });
+            })
+            .expect("x86_64 EeJit init");
 
             let ran_i = cpu_i.run_batch(&mut bus_i, code.len() as u32);
             let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, code.len() as u32);
@@ -1448,7 +1535,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jit_mmi_parity_across_sse2_sse41_avx2_tiers() {
         const fn mmi(rs: u32, rt: u32, rd: u32, shamt: u32, funct: u32) -> u32 {
@@ -1518,7 +1604,8 @@ mod tests {
                 fpu_mode: JitFpuMode::Exact,
                 feature_clamp: tier,
                 enable_idle_skip: true,
-            });
+            })
+            .expect("x86_64 EeJit init");
 
             let ran_i = cpu_i.run_batch(&mut bus_i, code.len() as u32);
             let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, code.len() as u32);
@@ -1527,7 +1614,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jit_cop1_exact_and_fast_host_clamp_mxcsr_restore() {
         const fn cop1_s(ft: u32, fs: u32, fd: u32, funct: u32) -> u32 {
@@ -1575,7 +1661,7 @@ mod tests {
         bus_j.write32(0x0010_4008, 0x7F80_0000);
         bus_j.write32(0x0010_400C, 0xCF00_0000);
         load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, &code);
-        let mut jit_exact = EeJit::new(JitConfig::default());
+        let mut jit_exact = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         let ran_i = cpu_i.run_batch(&mut bus_i, 17);
         let ran_j = jit_exact.run_batch(&mut cpu_j, &mut bus_j, 17);
@@ -1604,7 +1690,8 @@ mod tests {
             fpu_mode: JitFpuMode::FastHostClamp,
             feature_clamp: None,
             enable_idle_skip: true,
-        });
+        })
+        .expect("x86_64 EeJit init");
         let ran_fast = jit_fast.run_batch(&mut cpu_fast, &mut bus_fast, 17);
         let mxcsr_after = read_host_mxcsr();
         assert_eq!(ran_fast, ran_i);
@@ -1648,7 +1735,7 @@ mod tests {
             0x0010_0000,
             &[cop1_s(0, 1, 2, 0x06)],
         );
-        let mut jit_cu = EeJit::new(JitConfig::default());
+        let mut jit_cu = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
         cpu_cu_i.run_batch(&mut bus_cu_i, 1);
         jit_cu.run_batch(&mut cpu_cu_j, &mut bus_cu_j, 1);
         assert_cpu_parity(&cpu_cu_i, &cpu_cu_j);
@@ -1701,7 +1788,7 @@ mod tests {
             enable_os_fastmem: true,
         });
         setup_eeload(&mut cpu_j, &mut bus_j);
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         let ran_i = cpu_i.run_batch(&mut bus_i, 2);
         let ran_j = jit.run_batch(&mut cpu_j, &mut bus_j, 2);
@@ -1780,7 +1867,7 @@ mod tests {
         let mut bus = Bus::new_with_vmem(VmemConfig {
             enable_os_fastmem: true,
         });
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
         let write_block = |bus: &mut Bus, addr: u32, imm: u16| {
             bus.write32(addr, asm_itype(0x09, 0, 8, imm)); // addiu $t0, $zero, imm
@@ -1855,7 +1942,6 @@ mod tests {
         assert_eq!(jit.stats().blocks_compiled, compiled_before + 2);
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jit_idle_poll_fast_forward_bit_exact_across_whitelisted_regs_and_events() {
         use ps2_core::bus::dmac::{chcr_bits, dmac_ch};
@@ -1923,11 +2009,13 @@ mod tests {
         let mut jit_skip = EeJit::new(JitConfig {
             enable_idle_skip: true,
             ..JitConfig::default()
-        });
+        })
+        .expect("x86_64 EeJit init");
         let mut jit_noskip = EeJit::new(JitConfig {
             enable_idle_skip: false,
             ..JitConfig::default()
-        });
+        })
+        .expect("x86_64 EeJit init");
 
         // Step across multiple chunks hitting HBlank, COP0.Compare IRQs (at 1500, 3500), and VBlankStart (5003).
         for &chunk in &[700u32, 1000, 1200, 1500, 1000, 200] {
@@ -2017,7 +2105,7 @@ mod tests {
         };
         let (mut cpu_i2, mut bus_i2) = setup_dmac_gs(false);
         let (mut cpu_s2, mut bus_s2) = setup_dmac_gs(true);
-        let mut jit_s2 = EeJit::new(JitConfig::default());
+        let mut jit_s2 = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
         for _ in 0..10 {
             let ri = cpu_i2.run_batch(&mut bus_i2, 400);
             let rs = jit_s2.run_batch(&mut cpu_s2, &mut bus_s2, 400);
@@ -2039,7 +2127,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jit_idle_poll_rejects_excluded_regs_counters_pointer_chasing_and_pccr_cte() {
         // Negative cases that MUST NEVER fast-forward (`idle_skip_cycles == 0`) while staying
@@ -2058,7 +2145,7 @@ mod tests {
                 enable_os_fastmem: true,
             });
             load_program(&mut cpu_j, &mut bus_j, 0x0010_0000, code);
-            let mut jit = EeJit::new(JitConfig::default());
+            let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
 
             let ri = cpu_i.run_batch(&mut bus_i, max_c);
             let rj = jit.run_batch(&mut cpu_j, &mut bus_j, max_c);
@@ -2136,7 +2223,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn jit_exact_range_smc_keeps_sibling_trampoline_intact_and_invalidates_delay_slot_and_wide_stores(
     ) {
@@ -2193,7 +2279,8 @@ mod tests {
             let mut jit = EeJit::new(JitConfig {
                 enable_fastmem,
                 ..JitConfig::default()
-            });
+            })
+            .expect("x86_64 EeJit init");
             // Run through first call + 3 stack stores + second call + addiu: 2 + 6 + 7 + 6 + 1 = 22 cycles.
             let ran = jit.run_batch(&mut cpu, &mut bus, 22);
             assert_eq!(ran, 22);
@@ -2262,7 +2349,7 @@ mod tests {
         for (i, &w) in blk_b.iter().enumerate() {
             bus.write32(0x0010_0140 + (i as u32) * 4, w);
         }
-        let mut jit = EeJit::new(JitConfig::default());
+        let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
         for &(pc, exp) in &[(0x0010_00FCu32, 0xAAu32), (0x0010_0140, 0xBB)] {
             cpu.pc = pc;
             cpu.next_pc = pc + 4;
@@ -2389,7 +2476,8 @@ mod tests {
                 enable_fastmem: true,
                 enable_idle_skip: false,
                 ..JitConfig::default()
-            });
+            })
+            .expect("x86_64 EeJit init");
 
             let mut last_vb = bus.gs.vblank_count;
             let mut last_iop_sync = bus.scheduler.current_ee_cycle;
@@ -2495,7 +2583,7 @@ mod tests {
             cpu.next_pc = PROG_BASE + 4;
             cpu.in_delay_slot = false;
             cpu.set_ee_cycle_rate(EeCycleRate::new(300).unwrap());
-            let mut jit = EeJit::new(JitConfig::default());
+            let mut jit = EeJit::new(JitConfig::default()).expect("x86_64 EeJit init");
             let ran = jit.run_batch(&mut cpu, &mut bus, 30_000);
             assert_eq!(ran, 30_000);
             assert_eq!(cpu.instructions_executed(), 90_000);
@@ -2549,7 +2637,8 @@ mod tests {
                 enable_fastmem: true,
                 enable_idle_skip: true,
                 ..JitConfig::default()
-            });
+            })
+            .expect("x86_64 EeJit init");
 
             let mut bus_noskip = Bus::new_with_vmem(VmemConfig {
                 enable_os_fastmem: true,
@@ -2560,7 +2649,8 @@ mod tests {
                 enable_fastmem: true,
                 enable_idle_skip: false,
                 ..JitConfig::default()
-            });
+            })
+            .expect("x86_64 EeJit init");
 
             let mut bus_interp = Bus::new();
             let mut cpu_interp = EeCpuState::new();

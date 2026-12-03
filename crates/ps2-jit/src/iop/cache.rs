@@ -39,19 +39,7 @@ pub const IOP_L1_MASK: usize = IOP_L1_ENTRIES - 1;
 /// x86-64 `jmp rel32` opcode byte.
 const JMP_REL32_OPCODE: u8 = 0xE9;
 
-/// Runtime telemetry counters for [`IopCodeCache`] and `IopJit`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct IopJitStats {
-    pub blocks_compiled: u64,
-    pub blocks_executed: u64,
-    pub smc_invalidations: u64,
-    pub cache_resets: u64,
-    pub bytes_emitted: u64,
-    pub links_patched: u64,
-    pub links_unlinked: u64,
-    /// Cumulative host wall time spent in `IopJit::compile_block` (populated only when enabled).
-    pub compile_ns: u64,
-}
+pub use super::IopJitStats;
 
 /// Metadata for a single compiled R3000A basic block stored inside [`IopCodeCache`].
 #[derive(Copy, Clone, Debug)]
