@@ -16,6 +16,3 @@ flate2 = { workspace = true, optional = true }
 lz4_flex = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-chd = { version = "0.4", default-features = false, features = ["std", "cd_full", "fast_lzma", "encode"] }

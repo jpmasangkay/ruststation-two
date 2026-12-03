@@ -1,0 +1,37 @@
+# cargo-deny configuration (schema v2)
+# Enforces clean-room license compliance (zero GPL/AGPL crates), crate registry provenance,
+# and RustSec security advisory tracking.
+
+[graph]
+# Leave `targets` empty so cargo-deny evaluates all target-gated dependencies
+# across all platforms (Windows, Linux, macOS, etc.) regardless of runner OS.
+all-features = true
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "ISC",
+]
+exceptions = [
+    # JIT x86-64 assembler macro/runtime crates (weak file-level copyleft, explicitly approved).
+    { allow = ["MPL-2.0"], crate = "dynasm" },
+    { allow = ["MPL-2.0"], crate = "dynasmrt" },
+    # Proc-macro identifier tables from Unicode Consortium (standard syn/proc-macro2 transitive dep).
+    { allow = ["Unicode-3.0"], crate = "unicode-ident" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

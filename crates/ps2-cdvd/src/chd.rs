@@ -421,15 +421,87 @@ impl<R: Read + Seek + Send> DiscImage for ChdImage<R> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Write};
-
-    use chd::header::CodecType;
-    use chd::metadata::KnownMetadata;
-    use chd::write::{ChdWriteOptions, ChdWriter};
+    use std::io::Cursor;
 
     use super::*;
     use crate::disc::IsoImage;
     use crate::iso9660::{find_file, parse_pvd, parse_system_cnf, read_file, MAX_SYSTEM_CNF_BYTES};
+
+    /// Clean-room uncompressed CHD v5 binary fixture builder for read-only decoder tests
+    /// (avoids enabling `chd`'s `encode` feature, which pulls in `flacenc` / `heapless`).
+    fn build_uncompressed_chd_v5(
+        data: &[u8],
+        hunk_bytes: u32,
+        unit_bytes: u32,
+        metadata: &[([u8; 4], &[u8])],
+    ) -> Vec<u8> {
+        const HEADER_LEN: usize = 124;
+        const META_HEADER_LEN: usize = 16;
+
+        let hb = hunk_bytes as usize;
+        assert!(hb > 0 && unit_bytes > 0);
+        let logical_bytes = data.len() as u64;
+        let num_hunks = data.len().div_ceil(hb);
+        let map_offset = HEADER_LEN as u64;
+        let map_bytes = num_hunks * 4;
+        let meta_offset = if metadata.is_empty() {
+            0u64
+        } else {
+            map_offset + (map_bytes as u64)
+        };
+        let meta_total_bytes: usize = metadata
+            .iter()
+            .map(|(_, payload)| META_HEADER_LEN + payload.len())
+            .sum();
+        let data_min_offset = HEADER_LEN + map_bytes + meta_total_bytes;
+        let first_hunk_index = data_min_offset.div_ceil(hb);
+        let data_start_offset = first_hunk_index * hb;
+
+        let mut out = Vec::with_capacity(data_start_offset + num_hunks * hb);
+        // 124-byte CHD v5 header (`MComprHD`, header_len=124, version=5, compressors=[0;4]).
+        out.extend_from_slice(b"MComprHD");
+        out.extend_from_slice(&(HEADER_LEN as u32).to_be_bytes());
+        out.extend_from_slice(&5u32.to_be_bytes());
+        out.extend_from_slice(&[0u8; 16]); // uncompressed: compressors = [0; 4]
+        out.extend_from_slice(&logical_bytes.to_be_bytes());
+        out.extend_from_slice(&map_offset.to_be_bytes());
+        out.extend_from_slice(&meta_offset.to_be_bytes());
+        out.extend_from_slice(&hunk_bytes.to_be_bytes());
+        out.extend_from_slice(&unit_bytes.to_be_bytes());
+        out.extend_from_slice(&[0u8; 60]); // raw_sha1, sha1, parent_sha1
+        assert_eq!(out.len(), HEADER_LEN);
+
+        // Uncompressed v5 hunk map: big-endian u32 hunk block offsets.
+        for i in 0..num_hunks {
+            let block_idx = (first_hunk_index + i) as u32;
+            out.extend_from_slice(&block_idx.to_be_bytes());
+        }
+
+        // Metadata entries linked list.
+        let mut cursor_off = meta_offset;
+        for (idx, (tag, payload)) in metadata.iter().enumerate() {
+            let entry_len = (META_HEADER_LEN + payload.len()) as u64;
+            let next_off = if idx + 1 < metadata.len() {
+                cursor_off + entry_len
+            } else {
+                0u64
+            };
+            let len_be = (payload.len() as u32).to_be_bytes();
+            out.extend_from_slice(tag);
+            out.push(0x01); // flags: checksummed/present
+            out.extend_from_slice(&len_be[1..4]);
+            out.extend_from_slice(&next_off.to_be_bytes());
+            out.extend_from_slice(payload);
+            cursor_off = next_off;
+        }
+
+        // Pad to first hunk boundary and write raw hunk payloads.
+        assert!(out.len() <= data_start_offset);
+        out.resize(data_start_offset, 0);
+        out.extend_from_slice(data);
+        out.resize(data_start_offset + num_hunks * hb, 0);
+        out
+    }
 
     fn build_synthetic_iso_24() -> Vec<u8> {
         let sector_count = 24usize;
@@ -475,19 +547,15 @@ mod tests {
         let raw_iso = build_synthetic_iso_24();
         let mut ref_iso = IsoImage::from_reader(Cursor::new(raw_iso.clone())).expect("ref iso");
 
-        let mut chd_bytes = Cursor::new(Vec::new());
-        let opts = ChdWriteOptions::dvd()
-            .hunk_bytes(4 * USER_SECTOR_SIZE as u32)
-            .compression(&[CodecType::ZLibV5]);
-        let mut writer = ChdWriter::new(&mut chd_bytes, opts).expect("create dvd chd writer");
-        writer
-            .add_metadata(DVD_METADATA_TAG, b"DVD".as_slice(), false)
-            .expect("add DVD metadata");
-        writer.write_all(&raw_iso).expect("write DVD sectors");
-        writer.finish().expect("finish DVD CHD");
+        let chd_bytes = build_uncompressed_chd_v5(
+            &raw_iso,
+            4 * USER_SECTOR_SIZE as u32,
+            USER_SECTOR_SIZE as u32,
+            &[(DVD_METADATA_TAG.to_be_bytes(), b"DVD")],
+        );
 
-        let mut chd_img = ChdImage::from_reader(Cursor::new(chd_bytes.into_inner()))
-            .expect("open synthetic DVD CHD");
+        let mut chd_img =
+            ChdImage::from_reader(Cursor::new(chd_bytes)).expect("open synthetic DVD CHD");
         assert_eq!(chd_img.disc_type(), DiscType::Ps2Dvd);
         assert_eq!(chd_img.sector_size(), USER_SECTOR_SIZE);
         assert_eq!(chd_img.sector_count(), 24);
@@ -558,34 +626,23 @@ mod tests {
             chd_stream.extend_from_slice(&unit);
         }
 
-        let mut chd_bytes = Cursor::new(Vec::new());
-        let opts = ChdWriteOptions::cd().compression(&[CodecType::ZLibCdV5]);
-        let mut writer = ChdWriter::new(&mut chd_bytes, opts).expect("create cd chd writer");
-        writer
-            .add_metadata(
-                KnownMetadata::CdRomTrack2,
-                format!(
-                    "TRACK:1 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:{t1_frames} PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0"
-                )
-                .as_bytes(),
-                true,
-            )
-            .expect("add track 1 metadata");
-        writer
-            .add_metadata(
-                KnownMetadata::CdRomTrack2,
-                format!(
-                    "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:{t2_frames} PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0"
-                )
-                .as_bytes(),
-                true,
-            )
-            .expect("add track 2 metadata");
-        writer.write_all(&chd_stream).expect("write CD frames");
-        writer.finish().expect("finish CD CHD");
+        let track1_meta = format!(
+            "TRACK:1 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:{t1_frames} PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0"
+        );
+        let track2_meta = format!(
+            "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:{t2_frames} PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0"
+        );
+        let chd_bytes = build_uncompressed_chd_v5(
+            &chd_stream,
+            (8 * CHD_CD_FRAME_SIZE) as u32,
+            CHD_CD_FRAME_SIZE as u32,
+            &[
+                (*b"CHT2", track1_meta.as_bytes()),
+                (*b"CHT2", track2_meta.as_bytes()),
+            ],
+        );
 
-        let mut chd_img =
-            ChdImage::from_reader(Cursor::new(chd_bytes.into_inner())).expect("open CD CHD");
+        let mut chd_img = ChdImage::from_reader(Cursor::new(chd_bytes)).expect("open CD CHD");
         assert_eq!(chd_img.disc_type(), DiscType::Ps2Cdda);
         assert_eq!(chd_img.sector_size(), RAW_CD_SECTOR_SIZE);
         assert_eq!(chd_img.sector_count(), (t1_frames + t2_frames) as u32);
