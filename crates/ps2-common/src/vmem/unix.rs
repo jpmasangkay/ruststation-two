@@ -3,19 +3,21 @@
 
 use std::ffi::c_void;
 use std::ptr::{null_mut, NonNull};
+#[cfg(not(target_os = "linux"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     FastmemError, FASTMEM_ARENA_SIZE, FASTMEM_BIOS_SIZE, FASTMEM_RAM_SIZE, FASTMEM_SCRATCHPAD_SIZE,
 };
 
+#[cfg(not(target_os = "linux"))]
 static SHM_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn create_anonymous_shm_fd(size: usize) -> Result<libc::c_int, FastmemError> {
     #[cfg(target_os = "linux")]
     let fd = {
         // SAFETY: `memfd_create` takes a valid NUL-terminated name and `MFD_CLOEXEC`.
-        let name = b"ps2_fastmem\0".as_ptr() as *const libc::c_char;
+        let name = c"ps2_fastmem".as_ptr();
         unsafe { libc::syscall(libc::SYS_memfd_create, name, libc::MFD_CLOEXEC) as libc::c_int }
     };
     #[cfg(not(target_os = "linux"))]
@@ -364,7 +366,7 @@ pub(crate) fn install_signal_handler() -> bool {
     // SAFETY: Installs `fastmem_signal_handler` with `SA_SIGINFO` for `SIGSEGV` and `SIGBUS`.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = fastmem_signal_handler as usize;
+        sa.sa_sigaction = fastmem_signal_handler as *const () as usize;
         sa.sa_flags = libc::SA_SIGINFO;
         libc::sigemptyset(&mut sa.sa_mask);
         let ok_segv = libc::sigaction(libc::SIGSEGV, &sa, null_mut()) == 0;
