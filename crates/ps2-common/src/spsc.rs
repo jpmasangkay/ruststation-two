@@ -273,6 +273,13 @@ impl ThreadWakeSignal {
         self.unpark_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Return `true` if the sleeper thread is currently armed/parked inside
+    /// [`Self::park_if_still_idle`].
+    #[inline]
+    pub fn is_parked(&self) -> bool {
+        self.parked.load(Ordering::Acquire)
+    }
+
     /// Idempotently register the sleeper's [`Thread`] handle (safe to call from both spawner and
     /// newly spawned worker).
     #[inline]

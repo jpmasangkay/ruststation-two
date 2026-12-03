@@ -259,6 +259,40 @@ impl MtgsHandle {
         producer_spin_iters: u32,
         worker_spin_iters: u32,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_config_inner(
+            backend,
+            cmd_cap,
+            producer_spin_iters,
+            worker_spin_iters,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn spawn_with_test_gate(
+        backend: GsBackend,
+        cmd_cap: usize,
+        producer_spin_iters: u32,
+        worker_spin_iters: u32,
+        test_gate: Arc<tests::WorkerGate>,
+    ) -> std::io::Result<Self> {
+        Self::spawn_with_config_inner(
+            backend,
+            cmd_cap,
+            producer_spin_iters,
+            worker_spin_iters,
+            Some(test_gate),
+        )
+    }
+
+    fn spawn_with_config_inner(
+        backend: GsBackend,
+        cmd_cap: usize,
+        producer_spin_iters: u32,
+        worker_spin_iters: u32,
+        #[cfg(test)] test_gate: Option<Arc<tests::WorkerGate>>,
+    ) -> std::io::Result<Self> {
         let is_vulkan = backend.kind() == GsBackendKind::Vulkan;
         let cmd_wake = Arc::new(ThreadWakeSignal::new_unbound());
         let ack_wake = Arc::new(ThreadWakeSignal::new(thread::current()));
@@ -294,6 +328,8 @@ impl MtgsHandle {
                     w_cmd_wake,
                     w_ack_wake,
                     worker_spin_iters,
+                    #[cfg(test)]
+                    test_gate,
                 );
             })?;
         cmd_wake.register_sleeper(worker.thread().clone());
@@ -730,6 +766,7 @@ fn mtgs_worker_loop(
     cmd_wake: Arc<ThreadWakeSignal>,
     ack_wake: Arc<ThreadWakeSignal>,
     worker_spin_iters: u32,
+    #[cfg(test)] test_gate: Option<Arc<tests::WorkerGate>>,
 ) {
     let _guard = DisconnectGuard {
         disconnected,
@@ -738,6 +775,10 @@ fn mtgs_worker_loop(
 
     let mut idle_spins = 0u32;
     loop {
+        #[cfg(test)]
+        if let Some(ref gate) = test_gate {
+            gate.wait_for_pop_permit();
+        }
         let Some(cmd) = cmd_rx.try_pop() else {
             if cmd_rx.is_disconnected() {
                 backend.flush();
@@ -1026,60 +1067,246 @@ mod tests {
         assert_eq!(sw.internal_reg(gs_reg::FOGCOL), 0x0012_3456);
     }
 
+    /// Test-only deterministic pause/step gate allowing `mtgs_worker_loop` to hold before
+    /// `cmd_rx.try_pop()` so full-ring producer backpressure OS parks are 100% deterministic.
+    pub(super) struct WorkerGate {
+        state: std::sync::Mutex<WorkerGateState>,
+        cv: std::sync::Condvar,
+    }
+
+    struct WorkerGateState {
+        open: bool,
+        permits: usize,
+        held: bool,
+    }
+
+    impl WorkerGate {
+        fn new_open() -> Arc<Self> {
+            Arc::new(Self {
+                state: std::sync::Mutex::new(WorkerGateState {
+                    open: true,
+                    permits: 0,
+                    held: false,
+                }),
+                cv: std::sync::Condvar::new(),
+            })
+        }
+
+        pub(super) fn wait_for_pop_permit(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.open && st.permits == 0 {
+                st.held = true;
+                self.cv.notify_all();
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.held = false;
+            if !st.open {
+                st.permits -= 1;
+            }
+        }
+
+        fn arm_paused(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.open = false;
+            st.permits = 0;
+            self.cv.notify_all();
+        }
+
+        fn allow_one_pop(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.permits += 1;
+            self.cv.notify_all();
+        }
+
+        fn wait_until_held(&self, timeout: std::time::Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.held {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    panic!("timed out waiting for MTGS worker to pause at test gate");
+                };
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+            }
+        }
+
+        fn open_forever(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.open = true;
+            st.held = false;
+            self.cv.notify_all();
+        }
+    }
+
+    struct GateOpenGuard(Arc<WorkerGate>);
+
+    impl Drop for GateOpenGuard {
+        fn drop(&mut self) {
+            self.0.open_forever();
+        }
+    }
+
+    fn wait_until_bounded(
+        label: &str,
+        timeout: std::time::Duration,
+        mut pred: impl FnMut() -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        while !pred() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out after {timeout:?} waiting for {label}"
+            );
+            thread::yield_now();
+        }
+    }
+
     #[test]
     fn mtgs_zero_spin_tight_ring_forces_bidirectional_os_parks() {
-        // Real-thread `spin_iters = 0` stress test on tight 2-slot & 4-slot rings forcing genuine
-        // OS `std::thread::park()` contention in BOTH directions (Producer->Consumer empty parks
-        // AND Consumer->Producer full-ring backpressure parks), asserting `park_count > 100` each.
-        for cap in [2usize, 4usize] {
-            let mut mtgs = MtgsHandle::spawn_with_config(GsBackend::new_sw(), cap, 0, 0)
-                .expect("spawn zero-spin sw mtgs");
-            let cmd_wake = Arc::clone(&mtgs.cmd_wake);
-            let ack_wake = Arc::clone(&mtgs.ack_wake);
+        // Real-thread `spin_iters = 0` deterministic handshake test on tight 2-slot & 4-slot rings
+        // exercising genuine OS `std::thread::park()` + Dekker `wake_if_parked()` in BOTH
+        // directions (Producer->Consumer empty-ring parks on `cmd_wake` AND Consumer->Producer
+        // full-ring backpressure parks on `ack_wake`), asserting `park_count > 100` each.
+        const ROUNDS_PER_DIR: u64 = 128;
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-            let mut expected_writes = 0u64;
-            // Configure a 32x32 SW GS sprite so each flushed batch gives Thread 3 real raster work
-            // (~1,024 pixel writes), reliably outrunning Thread 3 during bursts (forcing producer
-            // `ack_wake` OS backpressure parks) while periodic pauses let Thread 3 drain & park on
-            // `cmd_wake` (forcing consumer OS idle parks).
-            let setup: &[(u8, u64)] = &[
-                (gs_reg::PRMODECONT, 1),
-                (gs_reg::FRAME_1, 0x0000_0000_0001_0000),
-                (gs_reg::SCISSOR_1, 0x003F_0000_003F_0000),
-                (gs_reg::XYOFFSET_1, 0),
-                (gs_reg::TEST_1, 0),
-                (gs_reg::PRIM, 6),
-                (gs_reg::RGBAQ, 0x3F80_0000_80CC_BBAA),
-            ];
-            for &(reg, val) in setup {
-                mtgs.push_internal_reg(reg, val);
+        enum ProdReq {
+            PushOne(u64),
+            Finish,
+        }
+
+        for cap in [2usize, 4usize] {
+            let gate = WorkerGate::new_open();
+            let _gate_guard = GateOpenGuard(Arc::clone(&gate));
+
+            let (init_tx, init_rx) = std::sync::mpsc::channel();
+            let (req_tx, req_rx) = std::sync::mpsc::channel::<ProdReq>();
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+
+            let prod_gate = Arc::clone(&gate);
+            let producer = thread::spawn(move || {
+                // Spawn `MtgsHandle` on the producer thread so `ack_wake` is bound to this thread.
+                let mut mtgs = MtgsHandle::spawn_with_test_gate(
+                    GsBackend::new_sw(),
+                    cap,
+                    0,
+                    0,
+                    Arc::clone(&prod_gate),
+                )
+                .expect("spawn zero-spin sw mtgs");
+                let cmd_wake = Arc::clone(&mtgs.cmd_wake);
+                let ack_wake = Arc::clone(&mtgs.ack_wake);
+
+                let mut expected_writes = 0u64;
+                let setup: &[(u8, u64)] = &[
+                    (gs_reg::PRMODECONT, 1),
+                    (gs_reg::FRAME_1, 0x0000_0000_0001_0000),
+                    (gs_reg::SCISSOR_1, 0x003F_0000_003F_0000),
+                    (gs_reg::XYOFFSET_1, 0),
+                    (gs_reg::TEST_1, 0),
+                    (gs_reg::PRIM, 6),
+                    (gs_reg::RGBAQ, 0x3F80_0000_80CC_BBAA),
+                    (gs_reg::XYZ2, 0x0000_0000),
+                    (gs_reg::XYZ2, 0x0200_0200),
+                ];
+                for &(reg, val) in setup {
+                    mtgs.push_internal_reg(reg, val);
+                    expected_writes += 1;
+                }
+
+                // Drain setup and establish a clean monotonic baseline for consumer idle parks.
+                let before_sync_parks = cmd_wake.park_count();
+                mtgs.sync_barrier(MtgsSyncReason::Explicit);
+                let mut target_consumer_parks = before_sync_parks + 1;
+
+                // Direction 1 (Producer -> Consumer): wait until consumer is observably parked on
+                // empty `cmd_rx`, push 1 batch (waking consumer via Dekker `cmd_wake`), wait for
+                // explicit retirement ack (`!has_inflight_work`).
+                for round in 0..ROUNDS_PER_DIR {
+                    wait_until_bounded("MTGS consumer OS park", TIMEOUT, || {
+                        cmd_wake.park_count() >= target_consumer_parks && cmd_wake.is_parked()
+                    });
+                    target_consumer_parks = cmd_wake.park_count() + 1;
+                    mtgs.push_internal_reg(gs_reg::FOGCOL, 0x0010_0000 | round);
+                    mtgs.flush_batch();
+                    expected_writes += 1;
+                    wait_until_bounded("MTGS consumer retirement ack", TIMEOUT, || {
+                        !mtgs.has_inflight_work()
+                    });
+                }
+
+                // Wait for the final Direction-1 idle park, then hand off to Direction 2 with the
+                // worker deterministically held before `cmd_rx.try_pop()` and `cmd_rx` filled to
+                // exact capacity (`cap` items, `free_slots() == 0`).
+                wait_until_bounded("MTGS consumer idle before phase 2", TIMEOUT, || {
+                    cmd_wake.park_count() >= target_consumer_parks && cmd_wake.is_parked()
+                });
+                prod_gate.arm_paused();
+                mtgs.push_internal_reg(gs_reg::NOP, 0);
+                mtgs.flush_batch();
                 expected_writes += 1;
-            }
-            for round in 0..400u64 {
-                // Burst `cap * 4` full 64-write batches (each drawing a 32x32 sprite) to force
-                // repeated full-ring producer backpressure OS parks on `ack_wake`.
-                let burst = (cap as u64) * 4;
-                for b in 0..burst {
-                    let val = (round << 16) | b;
-                    mtgs.push_internal_reg(gs_reg::XYZ2, 0x0000_0000);
-                    mtgs.push_internal_reg(gs_reg::XYZ2, 0x0200_0200);
-                    expected_writes += 2;
-                    for lane in 2..MTGS_BATCH_CAP {
-                        mtgs.push_internal_reg(gs_reg::NOP, val.wrapping_add(lane as u64));
-                        expected_writes += 1;
+                prod_gate.wait_until_held(TIMEOUT);
+                for fill in 1..cap {
+                    mtgs.push_internal_reg(gs_reg::NOP, fill as u64);
+                    mtgs.flush_batch();
+                    expected_writes += 1;
+                }
+
+                init_tx
+                    .send((Arc::clone(&cmd_wake), Arc::clone(&ack_wake)))
+                    .expect("send wake signals to controller");
+
+                // Direction 2 (Consumer -> Producer): controller triggers 1 full-ring push per
+                // round, waits until this thread is observably parked on `ack_wake`, releases
+                // exactly 1 pop on the worker (waking this thread via Dekker `ack_wake`), and
+                // waits for our completion ack.
+                while let Ok(req) = req_rx.recv_timeout(TIMEOUT) {
+                    match req {
+                        ProdReq::PushOne(round) => {
+                            mtgs.push_internal_reg(gs_reg::FOGCOL, 0x0020_0000 | round);
+                            mtgs.flush_batch();
+                            expected_writes += 1;
+                            if ack_tx.send(()).is_err() {
+                                break;
+                            }
+                        }
+                        ProdReq::Finish => break,
                     }
                 }
-                // Let Thread 3 drain and enter OS `park()` on `cmd_wake` between bursts.
-                if round % 2 == 0 {
-                    thread::yield_now();
-                    if cmd_wake.park_count() < 200 {
-                        thread::sleep(std::time::Duration::from_micros(100));
-                    }
-                }
+
+                prod_gate.open_forever();
+                mtgs.push_internal_reg(gs_reg::FOGCOL, 0x00AB_CDEF);
+                expected_writes += 1;
+                let (backend, stats) = mtgs.detach();
+                (backend, stats, expected_writes)
+            });
+
+            let (cmd_wake, ack_wake) = init_rx
+                .recv_timeout(TIMEOUT)
+                .expect("receive wake signals from MTGS producer");
+
+            for round in 0..ROUNDS_PER_DIR {
+                let target_prod_parks = ack_wake.park_count() + 1;
+                req_tx
+                    .send(ProdReq::PushOne(round))
+                    .expect("request full-ring push");
+                wait_until_bounded("MTGS full-ring producer OS park", TIMEOUT, || {
+                    ack_wake.park_count() >= target_prod_parks && ack_wake.is_parked()
+                });
+                gate.allow_one_pop();
+                ack_rx
+                    .recv_timeout(TIMEOUT)
+                    .expect("receive producer wakeup ack");
+                gate.wait_until_held(TIMEOUT);
             }
-            mtgs.push_internal_reg(gs_reg::FOGCOL, 0x00AB_CDEF);
-            expected_writes += 1;
-            let (backend, stats) = mtgs.detach();
+            gate.open_forever();
+            req_tx.send(ProdReq::Finish).expect("finish MTGS producer");
+
+            let (backend, stats, expected_writes) =
+                producer.join().expect("MTGS producer thread should join");
             let sw = backend.expect("detached sw").into_sw().expect("sw");
             assert_eq!(stats.reg_writes_sent, expected_writes);
             assert_eq!(sw.internal_reg(gs_reg::FOGCOL), 0x00AB_CDEF);

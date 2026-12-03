@@ -895,6 +895,7 @@ impl MtvuWorkerState {
     }
 }
 
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn worker_loop<R: VuMicroRunner>(
     init: MtvuInitState,
     mut cmd_rx: SpscConsumer<MtvuCmd>,
@@ -903,6 +904,7 @@ fn worker_loop<R: VuMicroRunner>(
     shared: Arc<MtvuShared>,
     mut vu_runner: R,
     worker_spin_iters: u32,
+    #[cfg(test)] test_gate: Option<Arc<tests::WorkerGate>>,
 ) {
     let _alive_guard = WorkerAliveGuard {
         shared: Arc::clone(&shared),
@@ -916,6 +918,13 @@ fn worker_loop<R: VuMicroRunner>(
     loop {
         if shared.shutdown_requested.load(Ordering::Acquire) {
             break;
+        }
+        #[cfg(test)]
+        if let Some(ref gate) = test_gate {
+            gate.wait_for_pop_permit();
+            if shared.shutdown_requested.load(Ordering::Acquire) {
+                break;
+            }
         }
         if let Some(cmd) = cmd_rx.try_pop() {
             spins = 0;
@@ -1210,6 +1219,56 @@ impl MtvuHandle {
         R: VuMicroRunner,
         F: FnOnce() -> R + Send + 'static,
     {
+        Self::spawn_with_config_inner(
+            make_runner,
+            init,
+            cmd_cap,
+            gif_cap,
+            producer_spin_iters,
+            worker_spin_iters,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn spawn_with_test_gate<R, F>(
+        make_runner: F,
+        init: MtvuInitState,
+        cmd_cap: usize,
+        gif_cap: usize,
+        producer_spin_iters: u32,
+        worker_spin_iters: u32,
+        test_gate: Arc<tests::WorkerGate>,
+    ) -> std::io::Result<Self>
+    where
+        R: VuMicroRunner,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        Self::spawn_with_config_inner(
+            make_runner,
+            init,
+            cmd_cap,
+            gif_cap,
+            producer_spin_iters,
+            worker_spin_iters,
+            Some(test_gate),
+        )
+    }
+
+    fn spawn_with_config_inner<R, F>(
+        make_runner: F,
+        init: MtvuInitState,
+        cmd_cap: usize,
+        gif_cap: usize,
+        producer_spin_iters: u32,
+        worker_spin_iters: u32,
+        #[cfg(test)] test_gate: Option<Arc<tests::WorkerGate>>,
+    ) -> std::io::Result<Self>
+    where
+        R: VuMicroRunner,
+        F: FnOnce() -> R + Send + 'static,
+    {
         let wake_worker = Arc::new(ThreadWakeSignal::new_unbound());
         let wake_main = Arc::new(ThreadWakeSignal::new(thread::current()));
 
@@ -1255,6 +1314,8 @@ impl MtvuHandle {
                     thread_shared,
                     runner,
                     worker_spin_iters,
+                    #[cfg(test)]
+                    test_gate,
                 );
             })?;
         wake_worker.register_sleeper(join_handle.thread().clone());
@@ -2730,110 +2791,336 @@ mod tests {
         let _ = bus.detach_mtvu();
     }
 
+    /// Test-only deterministic pause/step gate allowing `mtvu::worker_loop` to hold before
+    /// `cmd_rx.try_pop()` so full-ring producer backpressure OS parks are 100% deterministic.
+    pub(super) struct WorkerGate {
+        state: std::sync::Mutex<WorkerGateState>,
+        cv: std::sync::Condvar,
+    }
+
+    struct WorkerGateState {
+        open: bool,
+        permits: usize,
+        held: bool,
+    }
+
+    impl WorkerGate {
+        fn new_open() -> Arc<Self> {
+            Arc::new(Self {
+                state: std::sync::Mutex::new(WorkerGateState {
+                    open: true,
+                    permits: 0,
+                    held: false,
+                }),
+                cv: std::sync::Condvar::new(),
+            })
+        }
+
+        pub(super) fn wait_for_pop_permit(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.open && st.permits == 0 {
+                st.held = true;
+                self.cv.notify_all();
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.held = false;
+            if !st.open {
+                st.permits -= 1;
+            }
+        }
+
+        fn arm_paused(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.open = false;
+            st.permits = 0;
+            self.cv.notify_all();
+        }
+
+        fn allow_one_pop(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.permits += 1;
+            self.cv.notify_all();
+        }
+
+        fn wait_until_held(&self, timeout: std::time::Duration) {
+            let deadline = std::time::Instant::now() + timeout;
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.held {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    panic!("timed out waiting for MTVU worker to pause at test gate");
+                };
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+            }
+        }
+
+        fn open_forever(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.open = true;
+            st.held = false;
+            self.cv.notify_all();
+        }
+    }
+
+    struct GateOpenGuard(Arc<WorkerGate>);
+
+    impl Drop for GateOpenGuard {
+        fn drop(&mut self) {
+            self.0.open_forever();
+        }
+    }
+
+    fn wait_until_bounded(
+        label: &str,
+        timeout: std::time::Duration,
+        mut pred: impl FnMut() -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + timeout;
+        while !pred() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out after {timeout:?} waiting for {label}"
+            );
+            thread::yield_now();
+        }
+    }
+
     #[test]
     fn mtvu_zero_spin_tight_ring_forces_bidirectional_os_parks() {
-        // Real-thread `spin_iters = 0` stress test on tight 2-slot & 4-slot rings forcing genuine
-        // OS `std::thread::park()` contention in BOTH directions (`wake_worker`: Thread 2 idle or
-        // `MtvuGifRing` full; `wake_main`: Thread 1 `MtvuCmdRing` full backpressure or sync ack),
-        // asserting `park_count > 100` in both directions and exact GIF write parity.
+        // Real-thread `spin_iters = 0` deterministic handshake test on tight 2-slot & 4-slot rings
+        // exercising genuine OS `std::thread::park()` + Dekker `wake_if_parked()` in BOTH
+        // directions (`wake_worker`: Thread 2 idle on empty `cmd_rx` and `MtvuGifRing` full
+        // backpressure; `wake_main`: Thread 1 full-ring `MtvuCmdRing` backpressure), asserting
+        // `park_count > 100` in both directions and exact GIF write parity.
+        const ROUNDS_PER_DIR: u64 = 128;
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        enum ProdReq {
+            PushFullRingOne,
+            Finish,
+        }
+
         for cap in [2usize, 4usize] {
-            let init = MtvuInitState {
-                vif1: VifUnit::new(crate::vif::VifKind::Vif1),
-                vu1: VuState::new(),
-                vu1_code_mem: Box::new([0u8; VU1_DATA_MEM_SIZE]),
-                vu1_data_mem: Box::new([0u8; VU1_DATA_MEM_SIZE]),
-                vu1_code_epoch: 0,
-            };
-            let mut handle =
-                MtvuHandle::spawn_with_config(|| VuInterpreterRunner, init, cap, cap, 0, 0)
-                    .expect("spawn zero-spin tight-ring mtvu");
-            let wake_worker = Arc::clone(&handle.shared.wake_worker);
-            let wake_main = Arc::clone(&handle.shared.wake_main);
-            let mut gif = GifUnit::new();
-            let mut gs = crate::bus::gs_stub::GsPrivilegedStub::new();
-            let mut intc = crate::bus::EeIntc::new();
+            let gate = WorkerGate::new_open();
+            let _gate_guard = GateOpenGuard(Arc::clone(&gate));
 
-            let mut pump = |m: &mut MtvuHandle| -> bool {
-                let mut any_prog = false;
-                for _ in 0..256 {
-                    let drain = m.drain_gif_events_into(&mut gif);
-                    let out = gif.step_with_vu1_mem(None, &mut gs, &mut intc);
-                    any_prog |= drain.popped_any || out.progressed;
-                    if !drain.blocked && !out.progressed {
-                        break;
+            let (init_tx, init_rx) = std::sync::mpsc::channel();
+            let (req_tx, req_rx) = std::sync::mpsc::channel::<ProdReq>();
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+
+            let prod_gate = Arc::clone(&gate);
+            let producer = thread::spawn(move || {
+                // Spawn `MtvuHandle` on the producer thread so `wake_main` is bound to this thread.
+                let init = MtvuInitState {
+                    vif1: VifUnit::new(crate::vif::VifKind::Vif1),
+                    vu1: VuState::new(),
+                    vu1_code_mem: Box::new([0u8; VU1_DATA_MEM_SIZE]),
+                    vu1_data_mem: Box::new([0u8; VU1_DATA_MEM_SIZE]),
+                    vu1_code_epoch: 0,
+                };
+                let mut handle = MtvuHandle::spawn_with_test_gate(
+                    || VuInterpreterRunner,
+                    init,
+                    cap,
+                    cap,
+                    0,
+                    0,
+                    Arc::clone(&prod_gate),
+                )
+                .expect("spawn zero-spin tight-ring mtvu");
+                let wake_worker = Arc::clone(&handle.shared.wake_worker);
+                let wake_main = Arc::clone(&handle.shared.wake_main);
+                let mut gif = GifUnit::new();
+                let mut gs = crate::bus::gs_stub::GsPrivilegedStub::new();
+                let mut intc = crate::bus::EeIntc::new();
+
+                fn pump_once(
+                    m: &mut MtvuHandle,
+                    gif: &mut GifUnit,
+                    gs: &mut crate::bus::gs_stub::GsPrivilegedStub,
+                    intc: &mut crate::bus::EeIntc,
+                ) -> bool {
+                    let mut any_prog = false;
+                    for _ in 0..256 {
+                        let drain = m.drain_gif_events_into(gif);
+                        let out = gif.step_with_vu1_mem(None, gs, intc);
+                        any_prog |= drain.popped_any || out.progressed;
+                        if !drain.blocked && !out.progressed {
+                            break;
+                        }
+                    }
+                    any_prog
+                }
+
+                // Upload a VU1 `XGKICK vi00` microprogram emitting 5 `MtvuGifEvent`s (exceeding
+                // both `cap = 2` and `cap = 4` `MtvuGifRing` capacities) with 2 A+D writes.
+                let prog: [(u32, u32); 3] = [
+                    (vu_xgkick(0), VU_UPPER_NOP_E),
+                    (VU_LOWER_NOP, VU_UPPER_NOP),
+                    (VU_LOWER_NOP, VU_UPPER_NOP),
+                ];
+                for (i, &(lo, hi)) in prog.iter().enumerate() {
+                    handle
+                        .push_vu1_mem_write(
+                            (i as u16) * 8,
+                            8,
+                            Reg128::from_u64_pair(u64::from(lo) | (u64::from(hi) << 32), 0),
+                            |m| pump_once(m, &mut gif, &mut gs, &mut intc),
+                        )
+                        .expect("push code");
+                }
+                handle
+                    .push_vu1_mem_write(0x4000, 16, make_giftag_ad(2, true), |m| {
+                        pump_once(m, &mut gif, &mut gs, &mut intc)
+                    })
+                    .expect("push giftag");
+                handle
+                    .push_vu1_mem_write(0x4010, 16, ad_reg(gs_reg::FOGCOL, 0x0011_2233), |m| {
+                        pump_once(m, &mut gif, &mut gs, &mut intc)
+                    })
+                    .expect("push fogcol");
+
+                let before_sync_parks = wake_worker.park_count();
+                handle
+                    .sync_and_apply(
+                        MtvuSyncReason::Explicit,
+                        |m| pump_once(m, &mut gif, &mut gs, &mut intc),
+                        |_| {},
+                    )
+                    .expect("setup sync");
+                let mut target_worker_parks = before_sync_parks + 1;
+
+                // Direction 1 (Producer -> Consumer): 128 pairs of single-command handshakes
+                // (`WriteVu1Mem` + `StartVu1Cmsar1` `XGKICK`). Each step waits until the worker is
+                // observably parked on `wake_worker`, pushes 1 item (Dekker wakeup), and waits for
+                // retirement + GIF drain ack.
+                let mut expected_kicks = 0u64;
+                for round in 0..ROUNDS_PER_DIR {
+                    wait_until_bounded("MTVU worker OS park (mem write)", TIMEOUT, || {
+                        wake_worker.park_count() >= target_worker_parks && wake_worker.is_parked()
+                    });
+                    target_worker_parks = wake_worker.park_count() + 1;
+                    handle
+                        .push_vu1_mem_write(
+                            0x4020,
+                            16,
+                            ad_reg(gs_reg::FOGCOL, 0x0020_0000 | round),
+                            |m| pump_once(m, &mut gif, &mut gs, &mut intc),
+                        )
+                        .expect("push fogcol round");
+                    let target_seq = handle.submitted_work_seq;
+                    wait_until_bounded("MTVU worker mem-write ack", TIMEOUT, || {
+                        handle.shared.completed_work_seq.load(Ordering::Acquire) >= target_seq
+                    });
+
+                    wait_until_bounded("MTVU worker OS park (xgkick)", TIMEOUT, || {
+                        wake_worker.park_count() >= target_worker_parks && wake_worker.is_parked()
+                    });
+                    target_worker_parks = wake_worker.park_count() + 1;
+                    handle
+                        .push_start_vu1_cmsar1(0, |m| pump_once(m, &mut gif, &mut gs, &mut intc))
+                        .expect("push cmsar1");
+                    expected_kicks += 1;
+                    let target_seq = handle.submitted_work_seq;
+                    let target_writes = expected_kicks * 2;
+                    wait_until_bounded("MTVU worker xgkick + GIF drain ack", TIMEOUT, || {
+                        pump_once(&mut handle, &mut gif, &mut gs, &mut intc);
+                        handle.shared.completed_work_seq.load(Ordering::Acquire) >= target_seq
+                            && gs.internal_write_count >= target_writes
+                    });
+                }
+
+                // Drain completely so `gif_rx` and `cmd_rx` are empty, wait for the worker to park
+                // idle, then hold the worker at the test gate and fill `cmd_tx` to `cap` items
+                // (`free_slots() == 0` with `gif_rx.is_empty()`).
+                let before_phase2_sync = wake_worker.park_count();
+                handle
+                    .sync_and_apply(
+                        MtvuSyncReason::Explicit,
+                        |m| pump_once(m, &mut gif, &mut gs, &mut intc),
+                        |_| {},
+                    )
+                    .expect("phase 1 sync");
+                wait_until_bounded("MTVU worker idle before phase 2", TIMEOUT, || {
+                    wake_worker.park_count() > before_phase2_sync && wake_worker.is_parked()
+                });
+                prod_gate.arm_paused();
+                handle
+                    .push_vif1_word(0, |m| pump_once(m, &mut gif, &mut gs, &mut intc))
+                    .expect("push priming vif nop");
+                prod_gate.wait_until_held(TIMEOUT);
+                for _ in 1..cap {
+                    handle
+                        .push_vif1_word(0, |m| pump_once(m, &mut gif, &mut gs, &mut intc))
+                        .expect("fill cmd_tx to capacity");
+                }
+
+                init_tx
+                    .send((Arc::clone(&wake_worker), Arc::clone(&wake_main)))
+                    .expect("send wake signals to controller");
+
+                // Direction 2 (Consumer -> Producer): controller triggers 1 full-ring push per
+                // round, waits until this thread is observably parked on `wake_main`, allows the
+                // worker to pop 1 command (waking this thread via Dekker `wake_main`), and waits
+                // for our completion ack.
+                while let Ok(req) = req_rx.recv_timeout(TIMEOUT) {
+                    match req {
+                        ProdReq::PushFullRingOne => {
+                            handle
+                                .push_vif1_word(0, |m| pump_once(m, &mut gif, &mut gs, &mut intc))
+                                .expect("push full-ring vif nop");
+                            if ack_tx.send(()).is_err() {
+                                break;
+                            }
+                        }
+                        ProdReq::Finish => break,
                     }
                 }
-                any_prog
-            };
 
-            // Upload a short 24-iteration VU1 loop followed by `XGKICK vi00` (QWC 0, 2 A+D writes):
-            // - During the 24-iteration loop, `gif_rx` stays empty while Thread 1 fills `cmd_tx`
-            //   (cap 2 / 4), forcing real OS backpressure parks on `wake_main`.
-            // - Then `XGKICK` emits 5 `MtvuGifEvent`s into `gif_tx` (cap 2 / 4), forcing real OS
-            //   backpressure parks on `wake_worker`, alongside idle pauses draining `cmd_rx`.
-            let prog: [(u32, u32); 6] = [
-                (vu_iaddiu(1, 0, 24), VU_UPPER_NOP),
-                (vu_isubiu(1, 1, 1), VU_UPPER_NOP),
-                (vu_ibne(1, 0, -2), VU_UPPER_NOP),
-                (VU_LOWER_NOP, VU_UPPER_NOP),
-                (vu_xgkick(0), VU_UPPER_NOP_E),
-                (VU_LOWER_NOP, VU_UPPER_NOP),
-            ];
-            for (i, &(lo, hi)) in prog.iter().enumerate() {
+                prod_gate.open_forever();
+                let mut final_kicks = 0u64;
                 handle
-                    .push_vu1_mem_write(
-                        (i as u16) * 8,
-                        8,
-                        Reg128::from_u64_pair(u64::from(lo) | (u64::from(hi) << 32), 0),
-                        &mut pump,
+                    .sync_and_apply(
+                        MtvuSyncReason::Explicit,
+                        |m| pump_once(m, &mut gif, &mut gs, &mut intc),
+                        |snap| {
+                            final_kicks = snap.xgkicks_sent;
+                        },
                     )
-                    .expect("push code");
+                    .expect("final sync");
+                while gif.step_with_vu1_mem(None, &mut gs, &mut intc).progressed {}
+                drop(handle);
+                (final_kicks, expected_kicks, gs.internal_write_count)
+            });
+
+            let (wake_worker, wake_main) = init_rx
+                .recv_timeout(TIMEOUT)
+                .expect("receive wake signals from MTVU producer");
+
+            for _ in 0..ROUNDS_PER_DIR {
+                let target_main_parks = wake_main.park_count() + 1;
+                req_tx
+                    .send(ProdReq::PushFullRingOne)
+                    .expect("request full-ring push");
+                wait_until_bounded("MTVU full-ring main/producer OS park", TIMEOUT, || {
+                    wake_main.park_count() >= target_main_parks && wake_main.is_parked()
+                });
+                gate.allow_one_pop();
+                ack_rx
+                    .recv_timeout(TIMEOUT)
+                    .expect("receive producer wakeup ack");
+                gate.wait_until_held(TIMEOUT);
             }
-            handle
-                .push_vu1_mem_write(0x4000, 16, make_giftag_ad(2, true), &mut pump)
-                .expect("push giftag");
-            handle
-                .push_vu1_mem_write(0x4010, 16, ad_reg(gs_reg::FOGCOL, 0x0011_2233), &mut pump)
-                .expect("push fogcol");
+            gate.open_forever();
+            req_tx.send(ProdReq::Finish).expect("finish MTVU producer");
 
-            let mut expected_kicks = 0u64;
-            for round in 0..400u64 {
-                handle
-                    .push_vu1_mem_write(
-                        0x4020,
-                        16,
-                        ad_reg(gs_reg::FOGCOL, 0x0020_0000 | round),
-                        &mut pump,
-                    )
-                    .expect("push fogcol round");
-                handle
-                    .push_start_vu1_cmsar1(0, &mut pump)
-                    .expect("push cmsar1");
-                expected_kicks += 1;
-                // Overfill `cmd_tx` immediately behind the running VU1 loop so Thread 1 parks on
-                // `wake_main` (`free_slots() == 0 && gif_rx.is_empty()`).
-                for _ in 0..(cap * 4) {
-                    handle.push_vif1_word(0, &mut pump).expect("push vif nop");
-                }
-                if round % 2 == 0 {
-                    thread::yield_now();
-                    if wake_worker.park_count() < 150 && round % 4 == 0 {
-                        thread::sleep(std::time::Duration::from_micros(50));
-                    }
-                }
-            }
-
-            let mut final_kicks = 0u64;
-            handle
-                .sync_and_apply(MtvuSyncReason::Explicit, &mut pump, |snap| {
-                    final_kicks = snap.xgkicks_sent;
-                })
-                .expect("final sync");
-            while gif.step_with_vu1_mem(None, &mut gs, &mut intc).progressed {}
-            drop(handle);
-
+            let (final_kicks, expected_kicks, gs_writes) =
+                producer.join().expect("MTVU producer thread should join");
             assert_eq!(final_kicks, expected_kicks);
-            assert_eq!(gs.internal_write_count, expected_kicks * 2);
+            assert_eq!(gs_writes, expected_kicks * 2);
 
             let worker_parks = wake_worker.park_count();
             let worker_unparks = wake_worker.unpark_count();
