@@ -2,4 +2,5 @@
 # Toolchain bumps are deliberate and happen in their own commit (keep .github/workflows/ci.yml in sync).
 [toolchain]
 channel = "1.100.0"
+profile = "minimal"
 components = ["rustfmt", "clippy"]

@@ -11,7 +11,7 @@ env:
 
 jobs:
   check-and-gate:
-    name: Build, Test & Phase 1 Gate (${{ matrix.os }})
+    name: Build, Test & 78-Suite Gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -32,17 +32,23 @@ jobs:
           toolchain: 1.100.0
           components: rustfmt, clippy
 
+      - name: Print Rust version
+        run: rustc --version
+
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Clippy (default)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Clippy (Vulkan compile-only)
+        run: cargo clippy --workspace --all-targets --features ps2-gs/vulkan,ps2-core/vulkan,ps2-gs-runner/vulkan,ps2-autotest/vulkan -- -D warnings
 
       - name: Run unit tests
-        run: cargo test
+        run: cargo test --workspace
 
       - name: Build release ps2-autotest binary (Windows)
         if: matrix.os == 'windows-latest'
@@ -59,5 +65,99 @@ jobs:
       - name: Clone ps2autotests
         run: git clone --depth 1 https://github.com/unknownbrackets/ps2autotests.git local/ps2autotests
 
-      - name: Run Hardware Gate (52 suites)
+      - name: Run Hardware & GS Gate (78 suites)
         run: cargo run --release -p ps2-autotest -- --gate
+
+  # Blocking MSRV check on Linux only; Windows-only crates are covered by the pinned 1.100.0
+  # windows-latest job, not the Linux msrv job.
+  msrv:
+    name: MSRV Check (1.89.0)
+    runs-on: ubuntu-latest
+    env:
+      # Override root rust-toolchain.toml (1.100.0) for all steps in this job.
+      RUSTUP_TOOLCHAIN: "1.89.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MSRV Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89.0"
+
+      - name: Print Rust version
+        run: rustc --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: msrv-1.89.0
+
+      - name: Check workspace --all-targets (default)
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Check workspace --all-targets (Vulkan)
+        run: cargo check --workspace --all-targets --locked --features ps2-gs/vulkan,ps2-core/vulkan,ps2-gs-runner/vulkan,ps2-autotest/vulkan
+
+  loom:
+    name: Loom Concurrency Checks (ps2-common)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: target/loom
+      RUSTFLAGS: "--cfg loom"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - name: Print Rust version
+        run: rustc --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: loom
+
+      - name: Run loom concurrency model checks (release)
+        run: cargo test -p ps2-common --lib --release
+
+  stable-canary:
+    name: Stable Canary (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      # Override root rust-toolchain.toml (1.100.0) for all steps in this job.
+      RUSTUP_TOOLCHAIN: stable
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Print Rust version
+        run: rustc --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: stable-canary
+
+      - name: Run Clippy (default)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Clippy (Vulkan compile-only)
+        run: cargo clippy --workspace --all-targets --features ps2-gs/vulkan,ps2-core/vulkan,ps2-gs-runner/vulkan,ps2-autotest/vulkan -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace
