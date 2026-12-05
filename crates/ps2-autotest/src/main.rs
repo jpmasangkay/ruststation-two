@@ -1402,10 +1402,15 @@ fn format_mtgs_stats_line(st: &MtgsStats) -> String {
     } else {
         0.0
     };
+    let avg_submits = if t.frames_counted > 0 {
+        (t.vk_submits_total as f64) / (t.frames_counted as f64)
+    } else {
+        0.0
+    };
     let fb = t.exact_feedback_reasons;
     let rb = t.cpu_rb_reasons;
     format!(
-        "{base}\nVK-GS: dual_src={} | one_one={} | exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}, frames={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}] | shuffles={} | cpu_rb={} [tex_rt={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}] | pipelines={} | disk_cache_hit={} (loaded={}B)",
+        "{base}\nVK-GS: dual_src={} | one_one={} | exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}, frames={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}] | rt_copy={} | depth_clear={} | z32_lossy={} | shuffles={} | cpu_rb={} [tex_rt={}, depth_tex={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}] | vk_submits={} ({avg_submits:.2}/f) | pipelines={} | disk_cache_hit={} (loaded={}B)",
         t.dual_src_draws_total,
         t.one_one_blend_draws_total,
         t.exact_feedback_draws_total,
@@ -1422,15 +1427,20 @@ fn format_mtgs_stats_line(st: &MtgsStats) -> String {
         fb.bitwise_fbmsk,
         fb.afail_rgb_only,
         fb.forced_exact,
+        t.rt_fast_copies,
+        t.depth_clear_fast_paths,
+        t.psmz32_lossy_readbacks,
         t.channel_shuffles_folded,
         t.cpu_rt_readbacks,
         rb.tex_in_rt,
+        rb.depth_as_tex,
         rb.clut_from_rt,
         rb.trxdir_0,
         rb.trxdir_1_2,
         rb.format_switch,
         rb.pcrtc_fallback,
         rb.surface_readout,
+        t.vk_submits_total,
         t.pipelines_compiled,
         t.pipeline_cache_loaded_from_disk,
         t.pipeline_cache_loaded_bytes,
@@ -1478,9 +1488,13 @@ fn compare_mtvu_elf_parity(sync_run: &DetailedElfRun, mtvu_run: &DetailedElfRun)
 fn format_mtvu_stats_lines(st: &MtvuStats) -> String {
     let wait_ms = (st.sync_wait_ns as f64) / 1_000_000.0;
     let d2_fence_pct = st.d2_fenced_fraction() * 100.0;
+    let enter_ms = (st.d2_fence_enter_ns as f64) / 1_000_000.0;
+    let exit_ms = (st.d2_fence_exit_ns as f64) / 1_000_000.0;
+    let avg_enter_ns = st.d2_fence_avg_enter_ns();
+    let avg_exit_ns = st.d2_fence_avg_exit_ns();
     let vt = st.vu1_telemetry;
     format!(
-        "MTVU: cmds={} | xgkicks={} (path1_qwc={}) | path2={} | syncs={} (skipped_idle={}, wait={wait_ms:.3} ms) [vu1_mem={}, vif1_reg={}, cfc2={}, d1_rb={}, gif={}, gs={}, vif1_ctrl={}, vblank={}, explicit={}] | d2_fence=(entries={}, exits={}, cyc={}, frac={d2_fence_pct:.3}%) | vu1_cyc={} (cap_hits={})\nMTVU-VU1-JIT: vu1_progs={} | hash_hits={} recompiles={} | vu1_jit_cyc={} vu1_interp_cyc={} | vu1_flags={}/{}",
+        "MTVU: cmds={} | xgkicks={} (path1_qwc={}) | path2={} | syncs={} (skipped_idle={}, wait={wait_ms:.3} ms) [vu1_mem={}, vif1_reg={}, cfc2={}, d1_rb={}, gif={}, gs={}, vif1_ctrl={}, vblank={}, explicit={}] | d2_fence=(entries={}, exits={}, cyc={}, frac={d2_fence_pct:.3}%, enter={enter_ms:.3} ms [{avg_enter_ns:.0} ns/tr], exit={exit_ms:.3} ms [{avg_exit_ns:.0} ns/tr]) | vu1_cyc={} (cap_hits={})\nMTVU-VU1-JIT: vu1_progs={} | hash_hits={} recompiles={} | vu1_jit_cyc={} vu1_interp_cyc={} | vu1_flags={}/{}",
         st.cmds_pushed,
         st.xgkicks_sent,
         st.path1_qwc_sent,

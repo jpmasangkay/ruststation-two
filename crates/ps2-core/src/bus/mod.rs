@@ -641,6 +641,10 @@ pub struct Bus {
     /// Overflow `VIF1` words staged on Thread 2 prior to entering `mtvu_d2_paced`, drained in
     /// exact stream order into `self.vif1` before subsequent `D1` QWCs.
     mtvu_fenced_staged_words: std::collections::VecDeque<u32>,
+    /// Test-only mutation-check hook disabling `enter_mtvu_d2_fence()` to prove differential
+    /// fuzz tests fail non-vacuously without the `D2` fence (compiled out in non-test builds).
+    #[cfg(test)]
+    pub(crate) mtvu_disable_d2_fence_for_test: bool,
     /// Central event-driven hardware scheduler (`294.912 MHz` EE cycle timebase).
     pub scheduler: Scheduler,
     /// Tracks whether a `HardwareEventKind::DmacTick` is currently queued in `scheduler`.
@@ -1074,6 +1078,8 @@ impl Bus {
             mtvu: None,
             mtvu_d2_paced: false,
             mtvu_fenced_staged_words: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            mtvu_disable_d2_fence_for_test: false,
             scheduler: Scheduler::new(),
             dmac_tick_scheduled: false,
             gif_tick_scheduled: false,
@@ -1507,7 +1513,17 @@ impl Bus {
         let handle = MtvuHandle::spawn(make_runner, init)?;
         handle.publish_gif_flags(Self::encode_mtvu_gif_flags(&self.gif, &self.dmac));
         self.mtvu_fenced_staged_words.clear();
-        if self.is_d2_path3_active() {
+        let fence_disabled = {
+            #[cfg(test)]
+            {
+                self.mtvu_disable_d2_fence_for_test
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        if self.is_d2_path3_active() && !fence_disabled {
             let mut h = handle;
             h.stats.d2_fence_entries = h.stats.d2_fence_entries.saturating_add(1);
             self.mtvu = Some(h);
@@ -1566,9 +1582,14 @@ impl Bus {
     /// Enter scheduler-paced Thread-1 `MTVU` fence on `D2`/`PATH3` activity, syncing any in-flight
     /// Thread-2 work back to Thread 1 before switching ownership.
     fn enter_mtvu_d2_fence(&mut self) {
+        #[cfg(test)]
+        if self.mtvu_disable_d2_fence_for_test {
+            return;
+        }
         if !self.is_mtvu_async_routing() {
             return;
         }
+        let enter_start = std::time::Instant::now();
         let skip_sync = match self.mtvu.as_mut() {
             Some(mtvu) => {
                 if mtvu.take_vif1_irq() {
@@ -1590,7 +1611,9 @@ impl Bus {
                 // Keep Thread 2 owning an unclosed `EOP == 0` `XGKICK` continuation cursor until closed.
                 return;
             }
+            let elapsed_ns = enter_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             mtvu.stats.d2_fence_entries = mtvu.stats.d2_fence_entries.saturating_add(1);
+            mtvu.stats.d2_fence_enter_ns = mtvu.stats.d2_fence_enter_ns.saturating_add(elapsed_ns);
             self.mtvu_d2_paced = true;
         }
     }

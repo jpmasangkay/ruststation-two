@@ -197,6 +197,8 @@ pub struct MtvuStats {
     pub d2_fence_exits: u64,
     pub d2_fenced_cycles: u64,
     pub total_ee_cycles: u64,
+    pub d2_fence_enter_ns: u64,
+    pub d2_fence_exit_ns: u64,
 }
 
 impl MtvuStats {
@@ -207,6 +209,26 @@ impl MtvuStats {
             0.0
         } else {
             (self.d2_fenced_cycles as f64) / (self.total_ee_cycles as f64)
+        }
+    }
+
+    /// Average wall-clock nanoseconds per `D2`/`PATH3` fence entry transition.
+    #[inline]
+    pub fn d2_fence_avg_enter_ns(&self) -> f64 {
+        if self.d2_fence_entries == 0 {
+            0.0
+        } else {
+            (self.d2_fence_enter_ns as f64) / (self.d2_fence_entries as f64)
+        }
+    }
+
+    /// Average wall-clock nanoseconds per `D2`/`PATH3` fence exit transition (`RestoreState` -> `RestoreStateAck`).
+    #[inline]
+    pub fn d2_fence_avg_exit_ns(&self) -> f64 {
+        if self.d2_fence_exits == 0 {
+            0.0
+        } else {
+            (self.d2_fence_exit_ns as f64) / (self.d2_fence_exits as f64)
         }
     }
 
@@ -278,6 +300,10 @@ impl MtvuStats {
         self.d2_fence_exits = self.d2_fence_exits.saturating_add(other.d2_fence_exits);
         self.d2_fenced_cycles = self.d2_fenced_cycles.saturating_add(other.d2_fenced_cycles);
         self.total_ee_cycles = self.total_ee_cycles.saturating_add(other.total_ee_cycles);
+        self.d2_fence_enter_ns = self
+            .d2_fence_enter_ns
+            .saturating_add(other.d2_fence_enter_ns);
+        self.d2_fence_exit_ns = self.d2_fence_exit_ns.saturating_add(other.d2_fence_exit_ns);
     }
 }
 
@@ -2057,10 +2083,8 @@ impl MtvuHandle {
         }
 
         let _ = pump_gif(self);
-        self.stats.sync_wait_ns = self
-            .stats
-            .sync_wait_ns
-            .saturating_add(start.elapsed().as_nanos() as u64);
+        let elapsed_ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.stats.sync_wait_ns = self.stats.sync_wait_ns.saturating_add(elapsed_ns);
         Ok(())
     }
 
@@ -2160,10 +2184,9 @@ impl MtvuHandle {
             }
         }
 
-        self.stats.sync_wait_ns = self
-            .stats
-            .sync_wait_ns
-            .saturating_add(start.elapsed().as_nanos() as u64);
+        let elapsed_ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.stats.sync_wait_ns = self.stats.sync_wait_ns.saturating_add(elapsed_ns);
+        self.stats.d2_fence_exit_ns = self.stats.d2_fence_exit_ns.saturating_add(elapsed_ns);
         Ok(())
     }
 }
@@ -4151,531 +4174,674 @@ mod tests {
         );
     }
 
+    #[derive(Debug)]
+    struct D2FenceFuzzReport {
+        overlap_rounds: u32,
+        async_rounds: u32,
+        handoff_rounds: u32,
+        d2_seeds_entered_fence: u32,
+        min_entries_per_d2_seed: u64,
+        min_gs_writes_per_seed: usize,
+        total_gs_writes_compared: u64,
+        failed_seeds: u32,
+        gs_log_mismatch_seeds: u32,
+        vram_mismatch_seeds: u32,
+        mtvu_error_seeds: u32,
+        first_failure_detail: Option<String>,
+        stats: MtvuStats,
+    }
+
+    fn run_mtvu_d2_fence_fuzz_suite(disable_d2_fence: bool) -> D2FenceFuzzReport {
+        struct Rng64(u64);
+        impl Rng64 {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn range(&mut self, upper: u32) -> u32 {
+                (self.next() % u64::from(upper)) as u32
+            }
+            fn coin(&mut self) -> bool {
+                (self.next() & 1) != 0
+            }
+        }
+
+        let init_bus = |use_mtvu: bool| -> Bus {
+            let mut bus = Bus::new();
+            bus.mtvu_disable_d2_fence_for_test = disable_d2_fence;
+            bus.write32(0xB000_E000, 1); // D_CTRL.DMAE = 1
+            bus.gs.internal_write_log = Some(Vec::new());
+
+            // Setup FBP=0, FBW=1, PSMCT32 and pre-fill TBP0=0x20 (RED) and TBP0=0x30 (BLUE).
+            let write_qwc = |b: &mut Bus, addr: u32, q: Reg128| {
+                let off = addr as usize;
+                b.ram[off..off + 16].copy_from_slice(&q.0.to_le_bytes());
+            };
+            let setup_addr = 0x0001_0000u32;
+            let mut qwcs: Vec<Reg128> = vec![
+                make_giftag_ad(10, false),
+                ad_reg(gs_reg::FRAME_1, 1u64 << 16),
+                ad_reg(gs_reg::SCISSOR_1, (15u64 << 16) | (15u64 << 48)),
+                ad_reg(gs_reg::XYOFFSET_1, 0),
+                ad_reg(gs_reg::PRMODECONT, 1),
+                ad_reg(gs_reg::TEST_1, 0),
+                ad_reg(gs_reg::CLAMP_1, 0),
+                ad_reg(gs_reg::BITBLTBUF, (0x20u64 << 32) | (1u64 << 48)),
+                ad_reg(gs_reg::TRXPOS, 0),
+                ad_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32)),
+                ad_reg(gs_reg::TRXDIR, 0),
+                Reg128::from_u64_pair(64u64 | (2u64 << 58), 0), // EOP=0 IMAGE 16x16
+            ];
+            let red = Reg128::from_u32x4(0x8000_00FF, 0x8000_00FF, 0x8000_00FF, 0x8000_00FF);
+            qwcs.extend(std::iter::repeat_n(red, 64));
+            qwcs.extend_from_slice(&[
+                make_giftag_ad(4, false),
+                ad_reg(gs_reg::BITBLTBUF, (0x30u64 << 32) | (1u64 << 48)),
+                ad_reg(gs_reg::TRXPOS, 0),
+                ad_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32)),
+                ad_reg(gs_reg::TRXDIR, 0),
+                Reg128::from_u64_pair(64u64 | (1u64 << 15) | (2u64 << 58), 0), // EOP=1 IMAGE 16x16
+            ]);
+            let blue = Reg128::from_u32x4(0x80FF_0000, 0x80FF_0000, 0x80FF_0000, 0x80FF_0000);
+            qwcs.extend(std::iter::repeat_n(blue, 64));
+            for (i, q) in qwcs.iter().enumerate() {
+                write_qwc(&mut bus, setup_addr + (i as u32) * 16, *q);
+            }
+            bus.write32(0xB000_A010, setup_addr);
+            bus.write32(0xB000_A020, qwcs.len() as u32);
+            bus.write32(0xB000_A000, chcr_bits::DIR | chcr_bits::STR);
+            for _ in 0..800 {
+                bus.step_timers(4);
+                if !bus.dmac.is_channel_active(crate::bus::dmac::dmac_ch::GIF)
+                    && !bus.gif.is_any_path_busy()
+                {
+                    break;
+                }
+            }
+
+            // VU1 microprograms:
+            // - TPC=0: XGKICK Data[0] (textured 16x16 sprite draw)
+            // - TPC=4: XGKICK Data[16] (variable-length A+D burst written per round)
+            let vu_prog: [(u32, u32); 8] = [
+                (vu_xgkick(0), VU_UPPER_NOP),
+                (VU_LOWER_NOP, VU_UPPER_NOP),
+                (VU_LOWER_NOP, VU_UPPER_NOP_E),
+                (VU_LOWER_NOP, VU_UPPER_NOP),
+                (vu_iaddiu(1, 0, 16), VU_UPPER_NOP),
+                (vu_xgkick(1), VU_UPPER_NOP),
+                (VU_LOWER_NOP, VU_UPPER_NOP_E),
+                (VU_LOWER_NOP, VU_UPPER_NOP),
+            ];
+            for (i, &(lo, hi)) in vu_prog.iter().enumerate() {
+                bus.write64(
+                    0xB100_8000 + (i as u32) * 8,
+                    u64::from(lo) | (u64::from(hi) << 32),
+                );
+            }
+            let sprite_qwcs = [
+                make_giftag_ad(5, true),
+                ad_reg(gs_reg::PRIM, 6u64 | (1u64 << 4) | (1u64 << 8)),
+                ad_reg(gs_reg::UV, 0),
+                ad_reg(gs_reg::XYZ2, 0),
+                ad_reg(
+                    gs_reg::UV,
+                    ((16u64 << 4) & 0x3FFF) | (((16u64 << 4) & 0x3FFF) << 16),
+                ),
+                ad_reg(
+                    gs_reg::XYZ2,
+                    ((16u64 << 4) & 0xFFFF) | (((16u64 << 4) & 0xFFFF) << 16),
+                ),
+            ];
+            for (i, q) in sprite_qwcs.iter().enumerate() {
+                bus.write128(0xB100_C000 + (i as u32) * 16, *q);
+            }
+
+            if use_mtvu {
+                bus.attach_mtvu(VuInterpreterRunner::default)
+                    .expect("attach MTVU");
+            }
+            bus
+        };
+
+        let drain_to_idle = |bus: &mut Bus, use_mtvu: bool, batch_cyc: u32| {
+            for _ in 0..1200 {
+                bus.step_timers(batch_cyc);
+                if !bus.dmac.is_channel_active(crate::bus::dmac::dmac_ch::GIF)
+                    && !bus.dmac.is_channel_active(crate::bus::dmac::dmac_ch::VIF1)
+                    && !bus.gif.is_any_path_busy()
+                    && !bus.vu1.running
+                    && bus.vif1.is_idle()
+                    && !bus.vif1.is_waiting_on_gif()
+                    && (!use_mtvu || (bus.is_mtvu_idle() && !bus.is_mtvu_d2_fenced()))
+                {
+                    break;
+                }
+            }
+            if use_mtvu {
+                bus.sync_mtvu();
+            }
+        };
+
+        let read_surface_16x16 = |bus: &Bus, bp: u32| -> Vec<u32> {
+            let mut out = Vec::with_capacity(256);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    out.push(
+                        bus.gs
+                            .core
+                            .vram
+                            .read_pixel_raw(PixelFormat::Psmct32, bp, 1, x, y),
+                    );
+                }
+            }
+            out
+        };
+
+        let mut sync_bus = init_bus(false);
+        let mut mtvu_bus = init_bus(true);
+        let mut rng = Rng64(0x5A17_D2F3_C0DE_0001);
+
+        let mut overlap_rounds = 0u32;
+        let mut async_rounds = 0u32;
+        let mut handoff_rounds = 0u32;
+        let mut d2_seeds_entered_fence = 0u32;
+        let mut min_entries_per_d2_seed = u64::MAX;
+        let mut min_gs_writes_per_seed = usize::MAX;
+        let mut total_gs_writes_compared = 0u64;
+        let mut failed_seeds = 0u32;
+        let mut gs_log_mismatch_seeds = 0u32;
+        let mut vram_mismatch_seeds = 0u32;
+        let mut mtvu_error_seeds = 0u32;
+        let mut first_failure_detail: Option<String> = None;
+
+        for round in 0..64u32 {
+            if let Some(ref mut log) = sync_bus.gs.internal_write_log {
+                log.clear();
+            }
+            if let Some(ref mut log) = mtvu_bus.gs.internal_write_log {
+                log.clear();
+            }
+            let entries_before = mtvu_bus.mtvu_stats().map_or(0, |s| s.d2_fence_entries);
+
+            let pattern = round % 4; // 0,1 = overlap D2+D1; 2 = pure async D1; 3 = pre-fence PATH1 handoff + D2
+            let burst_len = 1 + rng.range(10); // 1..=10 A+D regs in VU1 Data[16]
+            let burst_fog = 0x0010_0000u64 | u64::from(round << 8) | (rng.next() & 0xFF);
+            let batch_cyc = [4u32, 16, 32, 64][rng.range(4) as usize];
+
+            // Program VU1 Data[16] identically on both buses (while idle/async).
+            let burst_tag = make_giftag_ad(burst_len as u16, true);
+            sync_bus.write128(0xB100_C100, burst_tag);
+            mtvu_bus.write128(0xB100_C100, burst_tag);
+            for i in 1..=burst_len {
+                let q = ad_reg(gs_reg::FOGCOL, burst_fog.wrapping_add(u64::from(i)));
+                sync_bus.write128(0xB100_C100 + i * 16, q);
+                mtvu_bus.write128(0xB100_C100 + i * 16, q);
+            }
+
+            if pattern == 2 {
+                // Pattern B: Pure async `D1` while `D2` is completely idle (verifies clean fence exit!).
+                async_rounds += 1;
+                assert!(
+                    !mtvu_bus.is_mtvu_d2_fenced(),
+                    "round {round}: fence must have exited cleanly before pure-async D1 round"
+                );
+                let tbp = if rng.coin() { 0x20u64 } else { 0x30u64 };
+                let tex0 =
+                    tbp | (1u64 << 14) | (4u64 << 26) | (4u64 << 30) | (1u64 << 34) | (1u64 << 35);
+                let use_directhl = rng.coin();
+                let use_mscalf = rng.coin();
+                let use_flusha = rng.coin();
+                let fog_p2 = 0x0020_0000u64 | u64::from(round);
+
+                let mut d1_words: Vec<u32> = Vec::new();
+                d1_words.push(if use_mscalf { 0x1500_0004 } else { 0x1400_0004 });
+                d1_words.push(if use_flusha { 0x1300_0000 } else { 0x1100_0000 });
+                if rng.coin() {
+                    d1_words.push(0x0600_8000); // MSKPATH3(1)
+                    d1_words.push(0x0600_0000); // MSKPATH3(0)
+                }
+                while ((d1_words.len() + 1) & 3) != 0 {
+                    d1_words.push(0);
+                }
+                d1_words.push(if use_directhl {
+                    0x5100_0004
+                } else {
+                    0x5000_0004
+                });
+                for q in [
+                    make_giftag_ad(3, true),
+                    ad_reg(gs_reg::TEXFLUSH, 0),
+                    ad_reg(gs_reg::TEX0_1, tex0),
+                    ad_reg(gs_reg::FOGCOL, fog_p2),
+                ] {
+                    d1_words.extend_from_slice(q.u32_lanes());
+                }
+                // Separate PATH2 `DIRECT`/`DIRECTHL` from the following VU1 `XGKICK` via
+                // either `MSCALF(0)` or `FLUSH` + `MSCAL(0)` so `PATH2 -> PATH1` ordering
+                // is deterministic on hardware (and exercises both `MSCAL` and `MSCALF`).
+                if rng.coin() {
+                    d1_words.push(0x1500_0000); // MSCALF(0)
+                } else {
+                    d1_words.push(0x1100_0000); // FLUSH
+                    d1_words.push(0x1400_0000); // MSCAL(0)
+                }
+                while (d1_words.len() & 3) != 0 {
+                    d1_words.push(0);
+                }
+
+                let d1_addr = 0x0003_0000u32;
+                for (i, &w) in d1_words.iter().enumerate() {
+                    let off = d1_addr as usize + i * 4;
+                    let bytes = w.to_le_bytes();
+                    sync_bus.ram[off..off + 4].copy_from_slice(&bytes);
+                    mtvu_bus.ram[off..off + 4].copy_from_slice(&bytes);
+                }
+                for bus in [&mut sync_bus, &mut mtvu_bus] {
+                    bus.write32(0xB000_9010, d1_addr);
+                    bus.write32(0xB000_9020, (d1_words.len() / 4) as u32);
+                    bus.write32(0xB000_9000, chcr_bits::DIR | chcr_bits::STR);
+                }
+                drain_to_idle(&mut sync_bus, false, batch_cyc);
+                drain_to_idle(&mut mtvu_bus, true, batch_cyc);
+            } else if pattern == 3 {
+                // Pattern C: Pre-fence `D1` `XGKICK` active in `path1_queue` when masked `D2`
+                // starts (exercises `enter_mtvu_d2_fence` + `GifUnit` `path1_queue` ->
+                // `path1_queued_addr` promotion while fenced!).
+                handoff_rounds += 1;
+                let target_tbp = if rng.coin() { 0x20u64 } else { 0x30u64 };
+                let px_color = 0x8000_0000u32
+                    | ((round.wrapping_mul(37) & 0xFF) << 16)
+                    | ((round.wrapping_mul(73) & 0xFF) << 8)
+                    | ((round.wrapping_mul(19) + 1) & 0xFF);
+                let px_qwc = Reg128::from_u32x4(px_color, px_color, px_color, px_color);
+                let imt_bit = if rng.coin() { 0x04u32 } else { 0x00u32 };
+
+                // Mask PATH3 and set GIF_MODE identically before starting pre-fence PATH1.
+                for bus in [&mut sync_bus, &mut mtvu_bus] {
+                    bus.write32(0xB000_3010, imt_bit);
+                    bus.write32(0xB000_5000, 0x0600_8000); // MSKPATH3(1)
+                }
+                mtvu_bus.sync_mtvu();
+                for _ in 0..8 {
+                    sync_bus.step_timers(2);
+                }
+
+                // Build D2 payload uploading `px_color` to `target_tbp`.
+                let d2_addr = 0x0002_0000u32;
+                let mut d2_qwcs = vec![
+                    make_giftag_ad(4, true),
+                    ad_reg(gs_reg::BITBLTBUF, (target_tbp << 32) | (1u64 << 48)),
+                    ad_reg(gs_reg::TRXPOS, 0),
+                    ad_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32)),
+                    ad_reg(gs_reg::TRXDIR, 0),
+                    Reg128::from_u64_pair(64u64 | (1u64 << 15) | (2u64 << 58), 0),
+                ];
+                d2_qwcs.extend(std::iter::repeat_n(px_qwc, 64));
+                for (i, q) in d2_qwcs.iter().enumerate() {
+                    let off = d2_addr as usize + i * 16;
+                    let bytes = q.0.to_le_bytes();
+                    sync_bus.ram[off..off + 16].copy_from_slice(&bytes);
+                    mtvu_bus.ram[off..off + 16].copy_from_slice(&bytes);
+                }
+
+                // Trigger pre-fence `VU1` `XGKICK` (TPC=4, <= 11 QWCs -> fits inside `path1_queue`)
+                // then immediately arm `D2` (`enter_mtvu_d2_fence` while `path1_queue` is busy!),
+                // then immediately send `D1` with `FLUSH -> MSKPATH3(0) -> FLUSHA -> DIRECT -> MSCALF(0)`.
+                let tex0 = target_tbp
+                    | (1u64 << 14)
+                    | (4u64 << 26)
+                    | (4u64 << 30)
+                    | (1u64 << 34)
+                    | (1u64 << 35);
+                let mut d1_words: Vec<u32> = vec![
+                    0x1100_0000, // FLUSH
+                    0x0600_0000, // MSKPATH3(0)
+                    0x1300_0000, // FLUSHA
+                    0x5000_0003, // DIRECT(3)
+                ];
+                for q in [
+                    make_giftag_ad(2, true),
+                    ad_reg(gs_reg::TEXFLUSH, 0),
+                    ad_reg(gs_reg::TEX0_1, tex0),
+                ] {
+                    d1_words.extend_from_slice(q.u32_lanes());
+                }
+                d1_words.extend_from_slice(&[0x1500_0000, 0, 0, 0]); // MSCALF(0)
+                let d1_addr = 0x0003_0000u32;
+                for (i, &w) in d1_words.iter().enumerate() {
+                    let off = d1_addr as usize + i * 4;
+                    let bytes = w.to_le_bytes();
+                    sync_bus.ram[off..off + 4].copy_from_slice(&bytes);
+                    mtvu_bus.ram[off..off + 4].copy_from_slice(&bytes);
+                }
+
+                for bus in [&mut sync_bus, &mut mtvu_bus] {
+                    bus.write_ctc2(31, 4); // Start pre-fence PATH1 burst
+                    bus.step_timers(4);
+                    bus.write32(0xB000_A010, d2_addr);
+                    bus.write32(0xB000_A020, d2_qwcs.len() as u32);
+                    bus.write32(0xB000_A000, chcr_bits::DIR | chcr_bits::STR);
+                    bus.write32(0xB000_9010, d1_addr);
+                    bus.write32(0xB000_9020, (d1_words.len() / 4) as u32);
+                    bus.write32(0xB000_9000, chcr_bits::DIR | chcr_bits::STR);
+                }
+                drain_to_idle(&mut sync_bus, false, batch_cyc);
+                drain_to_idle(&mut mtvu_bus, true, batch_cyc);
+            } else {
+                // Pattern A: Randomized overlapping `D2` (`PATH3`) + `D1` (`VIF1`/`VU1`)
+                // across random `IMT`, `M3R`, `PSE`, `MSKPATH3`, `FLUSH`/`FLUSHA`,
+                // `DIRECT`/`DIRECTHL`, `MSCAL`/`MSCALF`, and `NOP` delays.
+                overlap_rounds += 1;
+                let imt = rng.coin();
+                let start_m3r = rng.coin();
+                let start_m3p = rng.coin();
+                let do_pse = rng.range(4) == 0;
+                let target_tbp = if rng.coin() { 0x20u64 } else { 0x30u64 };
+                let split_eop = rng.coin();
+                let px_color = 0x8000_0000u32 | ((rng.next() as u32) & 0x00FF_FFFF);
+                let px_qwc = Reg128::from_u32x4(px_color, px_color, px_color, px_color);
+                let d2_fog = 0x0030_0000u64 | u64::from(round);
+
+                let gif_mode_init =
+                    (if imt { 0x04u32 } else { 0 }) | (if start_m3r { 0x01 } else { 0 });
+                for bus in [&mut sync_bus, &mut mtvu_bus] {
+                    bus.write32(0xB000_3010, gif_mode_init);
+                    bus.write32(
+                        0xB000_5000,
+                        if start_m3p { 0x0600_8000 } else { 0x0600_0000 },
+                    );
+                }
+                mtvu_bus.sync_mtvu();
+                for _ in 0..8 {
+                    sync_bus.step_timers(2);
+                }
+
+                // Build D2 payload (5-reg A+D setup + 16x16 IMAGE).
+                let d2_addr = 0x0002_0000u32;
+                let mut d2_qwcs = vec![
+                    make_giftag_ad(5, split_eop),
+                    ad_reg(gs_reg::FOGCOL, d2_fog),
+                    ad_reg(gs_reg::BITBLTBUF, (target_tbp << 32) | (1u64 << 48)),
+                    ad_reg(gs_reg::TRXPOS, 0),
+                    ad_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32)),
+                    ad_reg(gs_reg::TRXDIR, 0),
+                    Reg128::from_u64_pair(64u64 | (1u64 << 15) | (2u64 << 58), 0),
+                ];
+                d2_qwcs.extend(std::iter::repeat_n(px_qwc, 64));
+                for (i, q) in d2_qwcs.iter().enumerate() {
+                    let off = d2_addr as usize + i * 16;
+                    let bytes = q.0.to_le_bytes();
+                    sync_bus.ram[off..off + 16].copy_from_slice(&bytes);
+                    mtvu_bus.ram[off..off + 16].copy_from_slice(&bytes);
+                }
+
+                // Build randomized D1 chain.
+                let mut d1_words: Vec<u32> = Vec::new();
+                if rng.coin() {
+                    d1_words.push(if rng.coin() { 0x1500_0004 } else { 0x1400_0004 });
+                    d1_words.push(if rng.coin() { 0x1100_0000 } else { 0x1300_0000 });
+                }
+                let toggles = 1 + rng.range(3);
+                for _ in 0..toggles {
+                    let mask = rng.coin();
+                    d1_words.push(if mask { 0x0600_8000 } else { 0x0600_0000 });
+                    let nops = rng.range(24) as usize;
+                    d1_words.extend(std::iter::repeat_n(0u32, nops));
+                    if rng.coin() {
+                        d1_words.push(if rng.coin() { 0x1300_0000 } else { 0x1100_0000 });
+                    }
+                }
+                // Unmask PATH3 via VIF1 + optional delay + FLUSHA so D2 finishes cleanly
+                // before final DIRECT(TEX0_1) + MSCALF(0) sprite draw.
+                d1_words.push(0x0600_0000); // MSKPATH3(0)
+                let tail_nops = rng.range(32) as usize;
+                d1_words.extend(std::iter::repeat_n(0u32, tail_nops));
+                if rng.coin() {
+                    d1_words.push(0x0600_8000); // Re-mask briefly to test FLUSHA with masked D2
+                    d1_words.push(0x1300_0000); // FLUSHA
+                    d1_words.push(0x0600_0000); // Unmask again
+                }
+                d1_words.push(0x1300_0000); // FLUSHA
+                while ((d1_words.len() + 1) & 3) != 0 {
+                    d1_words.push(0);
+                }
+                let direct_cmd = if rng.coin() { 0x5100_0003 } else { 0x5000_0003 };
+                d1_words.push(direct_cmd);
+                let tex0 = target_tbp
+                    | (1u64 << 14)
+                    | (4u64 << 26)
+                    | (4u64 << 30)
+                    | (1u64 << 34)
+                    | (1u64 << 35);
+                for q in [
+                    make_giftag_ad(2, true),
+                    ad_reg(gs_reg::TEXFLUSH, 0),
+                    ad_reg(gs_reg::TEX0_1, tex0),
+                ] {
+                    d1_words.extend_from_slice(q.u32_lanes());
+                }
+                // Separate PATH2 `DIRECT`/`DIRECTHL` from the following VU1 `XGKICK` via
+                // either `MSCALF(0)` or `FLUSH` + `MSCAL(0)` so `PATH2 -> PATH1` ordering
+                // is deterministic on hardware (and exercises both `MSCAL` and `MSCALF`).
+                if rng.coin() {
+                    d1_words.push(0x1500_0000); // MSCALF(0)
+                } else {
+                    d1_words.push(0x1100_0000); // FLUSH
+                    d1_words.push(0x1400_0000); // MSCAL(0)
+                }
+                while (d1_words.len() & 3) != 0 {
+                    d1_words.push(0);
+                }
+
+                let d1_addr = 0x0003_0000u32;
+                for (i, &w) in d1_words.iter().enumerate() {
+                    let off = d1_addr as usize + i * 4;
+                    let bytes = w.to_le_bytes();
+                    sync_bus.ram[off..off + 4].copy_from_slice(&bytes);
+                    mtvu_bus.ram[off..off + 4].copy_from_slice(&bytes);
+                }
+
+                let head_start = rng.range(48);
+                let pause_len = 4 + rng.range(24);
+                for bus in [&mut sync_bus, &mut mtvu_bus] {
+                    bus.write32(0xB000_A010, d2_addr);
+                    bus.write32(0xB000_A020, d2_qwcs.len() as u32);
+                    bus.write32(0xB000_A000, chcr_bits::DIR | chcr_bits::STR);
+                    if head_start > 0 {
+                        bus.step_timers(head_start);
+                    }
+                    bus.write32(0xB000_9010, d1_addr);
+                    bus.write32(0xB000_9020, (d1_words.len() / 4) as u32);
+                    bus.write32(0xB000_9000, chcr_bits::DIR | chcr_bits::STR);
+                    if do_pse {
+                        bus.step_timers(12);
+                        bus.write32(0xB000_3000, 1 << 3); // GIF_CTRL.PSE = 1
+                        bus.step_timers(pause_len);
+                        bus.write32(0xB000_3000, 0); // GIF_CTRL.PSE = 0
+                    }
+                    if start_m3r {
+                        bus.step_timers(24);
+                        // Clear M3R while keeping IMT setting so D2 completes.
+                        bus.write32(0xB000_3010, if imt { 0x04 } else { 0 });
+                    }
+                }
+                drain_to_idle(&mut sync_bus, false, batch_cyc);
+                drain_to_idle(&mut mtvu_bus, true, batch_cyc);
+            }
+
+            let entries_after = mtvu_bus.mtvu_stats().map_or(0, |s| s.d2_fence_entries);
+            if pattern != 2 {
+                let delta = entries_after.saturating_sub(entries_before);
+                min_entries_per_d2_seed = min_entries_per_d2_seed.min(delta);
+                if delta >= 1 {
+                    d2_seeds_entered_fence += 1;
+                }
+            }
+
+            let sync_writes = sync_bus.gs.internal_write_log.as_ref().map_or(0, Vec::len);
+            min_gs_writes_per_seed = min_gs_writes_per_seed.min(sync_writes);
+            total_gs_writes_compared = total_gs_writes_compared.saturating_add(sync_writes as u64);
+
+            let mut seed_failed = false;
+            if let Some(err) = mtvu_bus.take_mtvu_error() {
+                seed_failed = true;
+                mtvu_error_seeds += 1;
+                if first_failure_detail.is_none() {
+                    first_failure_detail = Some(format!(
+                        "round {round} (pattern={pattern}): MTVU error {err}"
+                    ));
+                }
+            }
+            if mtvu_bus.gs.internal_write_log != sync_bus.gs.internal_write_log {
+                seed_failed = true;
+                gs_log_mismatch_seeds += 1;
+                if first_failure_detail.is_none() {
+                    first_failure_detail = Some(format!(
+                        "round {round} (pattern={pattern}): GS internal register write sequence diverged (sync={} vs mtvu={})",
+                        sync_writes,
+                        mtvu_bus
+                            .gs
+                            .internal_write_log
+                            .as_ref()
+                            .map_or(0, Vec::len)
+                    ));
+                }
+            }
+            let mut any_vram_mismatch = false;
+            for (label, bp) in [("FBP=0", 0u32), ("TBP0=0x20", 0x20), ("TBP0=0x30", 0x30)] {
+                if read_surface_16x16(&mtvu_bus, bp) != read_surface_16x16(&sync_bus, bp) {
+                    any_vram_mismatch = true;
+                    if first_failure_detail.is_none() {
+                        first_failure_detail = Some(format!(
+                            "round {round} (pattern={pattern}): VRAM surface {label} diverged"
+                        ));
+                    }
+                }
+            }
+            if any_vram_mismatch {
+                seed_failed = true;
+                vram_mismatch_seeds += 1;
+            }
+            if seed_failed {
+                failed_seeds += 1;
+            }
+        }
+
+        let stats = mtvu_bus.detach_mtvu().expect("MTVU stats");
+        D2FenceFuzzReport {
+            overlap_rounds,
+            async_rounds,
+            handoff_rounds,
+            d2_seeds_entered_fence,
+            min_entries_per_d2_seed: if min_entries_per_d2_seed == u64::MAX {
+                0
+            } else {
+                min_entries_per_d2_seed
+            },
+            min_gs_writes_per_seed: if min_gs_writes_per_seed == usize::MAX {
+                0
+            } else {
+                min_gs_writes_per_seed
+            },
+            total_gs_writes_compared,
+            failed_seeds,
+            gs_log_mismatch_seeds,
+            vram_mismatch_seeds,
+            mtvu_error_seeds,
+            first_failure_detail,
+            stats,
+        }
+    }
+
     /// Deterministic seeded differential fuzz test (Sync vs `MTVU`) exercising 64 randomized rounds
     /// across `D1` chains (`DIRECT`/`DIRECTHL`, `MSKPATH3` toggles, `FLUSH`/`FLUSHA`,
     /// `MSCAL`/`MSCALF`, `NOP` delays) × `D2` uploads (`A+D` + `IMAGE` to `TBP0=0x20`/`0x30`) ×
     /// `GIF_MODE` (`IMT`/`M3R`) and `GIF_CTRL.PSE` pauses, plus pure-async `D1` rounds after
     /// quiescent fence exit and pre-fence `path1_queue` handoff rounds.
     ///
-    /// Asserts exact parity of BOTH final VRAM (`FBP=0`, `TBP0=0x20`, `TBP0=0x30`) AND the full
-    /// ordered GS internal register write sequence (`internal_write_log`, including every `HWREG`).
+    /// Enforces non-vacuity (`>= 1` fence entry on every `D2` seed, minimum GS register writes
+    /// compared per seed and in total) and asserts exact parity of BOTH final VRAM (`FBP=0`,
+    /// `TBP0=0x20`, `TBP0=0x30`) AND the full ordered GS internal register write sequence.
     #[test]
     fn mtvu_d2_fence_seeded_differential_fuzz_matches_sync_vram_and_gs_writes() {
         run_with_hard_timeout(
             std::time::Duration::from_secs(15),
             "mtvu_d2_fence_seeded_differential_fuzz",
             || {
-                struct Rng64(u64);
-                impl Rng64 {
-                    fn next(&mut self) -> u64 {
-                        let mut x = self.0;
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        self.0 = x;
-                        x
-                    }
-                    fn range(&mut self, upper: u32) -> u32 {
-                        (self.next() % u64::from(upper)) as u32
-                    }
-                    fn coin(&mut self) -> bool {
-                        (self.next() & 1) != 0
-                    }
-                }
-
-                let init_bus = |use_mtvu: bool| -> Bus {
-                    let mut bus = Bus::new();
-                    bus.write32(0xB000_E000, 1); // D_CTRL.DMAE = 1
-                    bus.gs.internal_write_log = Some(Vec::new());
-
-                    // Setup FBP=0, FBW=1, PSMCT32 and pre-fill TBP0=0x20 (RED) and TBP0=0x30 (BLUE).
-                    let write_qwc = |b: &mut Bus, addr: u32, q: Reg128| {
-                        let off = addr as usize;
-                        b.ram[off..off + 16].copy_from_slice(&q.0.to_le_bytes());
-                    };
-                    let setup_addr = 0x0001_0000u32;
-                    let mut qwcs: Vec<Reg128> = vec![
-                        make_giftag_ad(10, false),
-                        ad_reg(gs_reg::FRAME_1, 1u64 << 16),
-                        ad_reg(gs_reg::SCISSOR_1, (15u64 << 16) | (15u64 << 48)),
-                        ad_reg(gs_reg::XYOFFSET_1, 0),
-                        ad_reg(gs_reg::PRMODECONT, 1),
-                        ad_reg(gs_reg::TEST_1, 0),
-                        ad_reg(gs_reg::CLAMP_1, 0),
-                        ad_reg(gs_reg::BITBLTBUF, (0x20u64 << 32) | (1u64 << 48)),
-                        ad_reg(gs_reg::TRXPOS, 0),
-                        ad_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32)),
-                        ad_reg(gs_reg::TRXDIR, 0),
-                        Reg128::from_u64_pair(64u64 | (2u64 << 58), 0), // EOP=0 IMAGE 16x16
-                    ];
-                    let red =
-                        Reg128::from_u32x4(0x8000_00FF, 0x8000_00FF, 0x8000_00FF, 0x8000_00FF);
-                    qwcs.extend(std::iter::repeat_n(red, 64));
-                    qwcs.extend_from_slice(&[
-                        make_giftag_ad(4, false),
-                        ad_reg(gs_reg::BITBLTBUF, (0x30u64 << 32) | (1u64 << 48)),
-                        ad_reg(gs_reg::TRXPOS, 0),
-                        ad_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32)),
-                        ad_reg(gs_reg::TRXDIR, 0),
-                        Reg128::from_u64_pair(64u64 | (1u64 << 15) | (2u64 << 58), 0), // EOP=1 IMAGE 16x16
-                    ]);
-                    let blue =
-                        Reg128::from_u32x4(0x80FF_0000, 0x80FF_0000, 0x80FF_0000, 0x80FF_0000);
-                    qwcs.extend(std::iter::repeat_n(blue, 64));
-                    for (i, q) in qwcs.iter().enumerate() {
-                        write_qwc(&mut bus, setup_addr + (i as u32) * 16, *q);
-                    }
-                    bus.write32(0xB000_A010, setup_addr);
-                    bus.write32(0xB000_A020, qwcs.len() as u32);
-                    bus.write32(0xB000_A000, chcr_bits::DIR | chcr_bits::STR);
-                    for _ in 0..800 {
-                        bus.step_timers(4);
-                        if !bus.dmac.is_channel_active(crate::bus::dmac::dmac_ch::GIF)
-                            && !bus.gif.is_any_path_busy()
-                        {
-                            break;
-                        }
-                    }
-
-                    // VU1 microprograms:
-                    // - TPC=0: XGKICK Data[0] (textured 16x16 sprite draw)
-                    // - TPC=4: XGKICK Data[16] (variable-length A+D burst written per round)
-                    let vu_prog: [(u32, u32); 8] = [
-                        (vu_xgkick(0), VU_UPPER_NOP),
-                        (VU_LOWER_NOP, VU_UPPER_NOP),
-                        (VU_LOWER_NOP, VU_UPPER_NOP_E),
-                        (VU_LOWER_NOP, VU_UPPER_NOP),
-                        (vu_iaddiu(1, 0, 16), VU_UPPER_NOP),
-                        (vu_xgkick(1), VU_UPPER_NOP),
-                        (VU_LOWER_NOP, VU_UPPER_NOP_E),
-                        (VU_LOWER_NOP, VU_UPPER_NOP),
-                    ];
-                    for (i, &(lo, hi)) in vu_prog.iter().enumerate() {
-                        bus.write64(
-                            0xB100_8000 + (i as u32) * 8,
-                            u64::from(lo) | (u64::from(hi) << 32),
-                        );
-                    }
-                    let sprite_qwcs = [
-                        make_giftag_ad(5, true),
-                        ad_reg(gs_reg::PRIM, 6u64 | (1u64 << 4) | (1u64 << 8)),
-                        ad_reg(gs_reg::UV, 0),
-                        ad_reg(gs_reg::XYZ2, 0),
-                        ad_reg(
-                            gs_reg::UV,
-                            ((16u64 << 4) & 0x3FFF) | (((16u64 << 4) & 0x3FFF) << 16),
-                        ),
-                        ad_reg(
-                            gs_reg::XYZ2,
-                            ((16u64 << 4) & 0xFFFF) | (((16u64 << 4) & 0xFFFF) << 16),
-                        ),
-                    ];
-                    for (i, q) in sprite_qwcs.iter().enumerate() {
-                        bus.write128(0xB100_C000 + (i as u32) * 16, *q);
-                    }
-
-                    if use_mtvu {
-                        bus.attach_mtvu(VuInterpreterRunner::default)
-                            .expect("attach MTVU");
-                    }
-                    bus
-                };
-
-                let drain_to_idle = |bus: &mut Bus, use_mtvu: bool, batch_cyc: u32| {
-                    for _ in 0..1200 {
-                        bus.step_timers(batch_cyc);
-                        if !bus.dmac.is_channel_active(crate::bus::dmac::dmac_ch::GIF)
-                            && !bus.dmac.is_channel_active(crate::bus::dmac::dmac_ch::VIF1)
-                            && !bus.gif.is_any_path_busy()
-                            && !bus.vu1.running
-                            && bus.vif1.is_idle()
-                            && !bus.vif1.is_waiting_on_gif()
-                            && (!use_mtvu || (bus.is_mtvu_idle() && !bus.is_mtvu_d2_fenced()))
-                        {
-                            break;
-                        }
-                    }
-                    if use_mtvu {
-                        bus.sync_mtvu();
-                    }
-                };
-
-                let read_surface_16x16 = |bus: &Bus, bp: u32| -> Vec<u32> {
-                    let mut out = Vec::with_capacity(256);
-                    for y in 0..16u32 {
-                        for x in 0..16u32 {
-                            out.push(bus.gs.core.vram.read_pixel_raw(
-                                PixelFormat::Psmct32,
-                                bp,
-                                1,
-                                x,
-                                y,
-                            ));
-                        }
-                    }
-                    out
-                };
-
-                let mut sync_bus = init_bus(false);
-                let mut mtvu_bus = init_bus(true);
-                let mut rng = Rng64(0x5A17_D2F3_C0DE_0001);
-
-                let mut overlap_rounds = 0u32;
-                let mut async_rounds = 0u32;
-                let mut handoff_rounds = 0u32;
-
-                for round in 0..64u32 {
-                    if let Some(ref mut log) = sync_bus.gs.internal_write_log {
-                        log.clear();
-                    }
-                    if let Some(ref mut log) = mtvu_bus.gs.internal_write_log {
-                        log.clear();
-                    }
-
-                    let pattern = round % 4; // 0,1 = overlap D2+D1; 2 = pure async D1; 3 = pre-fence PATH1 handoff + D2
-                    let burst_len = 1 + rng.range(10); // 1..=10 A+D regs in VU1 Data[16]
-                    let burst_fog = 0x0010_0000u64 | u64::from(round << 8) | (rng.next() & 0xFF);
-                    let batch_cyc = [4u32, 16, 32, 64][rng.range(4) as usize];
-
-                    // Program VU1 Data[16] identically on both buses (while idle/async).
-                    let burst_tag = make_giftag_ad(burst_len as u16, true);
-                    sync_bus.write128(0xB100_C100, burst_tag);
-                    mtvu_bus.write128(0xB100_C100, burst_tag);
-                    for i in 1..=burst_len {
-                        let q = ad_reg(gs_reg::FOGCOL, burst_fog.wrapping_add(u64::from(i)));
-                        sync_bus.write128(0xB100_C100 + i * 16, q);
-                        mtvu_bus.write128(0xB100_C100 + i * 16, q);
-                    }
-
-                    if pattern == 2 {
-                        // Pattern B: Pure async `D1` while `D2` is completely idle (verifies clean fence exit!).
-                        async_rounds += 1;
-                        assert!(
-                            !mtvu_bus.is_mtvu_d2_fenced(),
-                            "round {round}: fence must have exited cleanly before pure-async D1 round"
-                        );
-                        let tbp = if rng.coin() { 0x20u64 } else { 0x30u64 };
-                        let tex0 = tbp
-                            | (1u64 << 14)
-                            | (4u64 << 26)
-                            | (4u64 << 30)
-                            | (1u64 << 34)
-                            | (1u64 << 35);
-                        let use_directhl = rng.coin();
-                        let use_mscalf = rng.coin();
-                        let use_flusha = rng.coin();
-                        let fog_p2 = 0x0020_0000u64 | u64::from(round);
-
-                        let mut d1_words: Vec<u32> = Vec::new();
-                        d1_words.push(if use_mscalf { 0x1500_0004 } else { 0x1400_0004 });
-                        d1_words.push(if use_flusha { 0x1300_0000 } else { 0x1100_0000 });
-                        if rng.coin() {
-                            d1_words.push(0x0600_8000); // MSKPATH3(1)
-                            d1_words.push(0x0600_0000); // MSKPATH3(0)
-                        }
-                        while ((d1_words.len() + 1) & 3) != 0 {
-                            d1_words.push(0);
-                        }
-                        d1_words.push(if use_directhl {
-                            0x5100_0004
-                        } else {
-                            0x5000_0004
-                        });
-                        for q in [
-                            make_giftag_ad(3, true),
-                            ad_reg(gs_reg::TEXFLUSH, 0),
-                            ad_reg(gs_reg::TEX0_1, tex0),
-                            ad_reg(gs_reg::FOGCOL, fog_p2),
-                        ] {
-                            d1_words.extend_from_slice(q.u32_lanes());
-                        }
-                        // Separate PATH2 `DIRECT`/`DIRECTHL` from the following VU1 `XGKICK` via
-                        // either `MSCALF(0)` or `FLUSH` + `MSCAL(0)` so `PATH2 -> PATH1` ordering
-                        // is deterministic on hardware (and exercises both `MSCAL` and `MSCALF`).
-                        if rng.coin() {
-                            d1_words.push(0x1500_0000); // MSCALF(0)
-                        } else {
-                            d1_words.push(0x1100_0000); // FLUSH
-                            d1_words.push(0x1400_0000); // MSCAL(0)
-                        }
-                        while (d1_words.len() & 3) != 0 {
-                            d1_words.push(0);
-                        }
-
-                        let d1_addr = 0x0003_0000u32;
-                        for (i, &w) in d1_words.iter().enumerate() {
-                            let off = d1_addr as usize + i * 4;
-                            let bytes = w.to_le_bytes();
-                            sync_bus.ram[off..off + 4].copy_from_slice(&bytes);
-                            mtvu_bus.ram[off..off + 4].copy_from_slice(&bytes);
-                        }
-                        for bus in [&mut sync_bus, &mut mtvu_bus] {
-                            bus.write32(0xB000_9010, d1_addr);
-                            bus.write32(0xB000_9020, (d1_words.len() / 4) as u32);
-                            bus.write32(0xB000_9000, chcr_bits::DIR | chcr_bits::STR);
-                        }
-                        drain_to_idle(&mut sync_bus, false, batch_cyc);
-                        drain_to_idle(&mut mtvu_bus, true, batch_cyc);
-                    } else if pattern == 3 {
-                        // Pattern C: Pre-fence `D1` `XGKICK` active in `path1_queue` when masked `D2`
-                        // starts (exercises `enter_mtvu_d2_fence` + `GifUnit` `path1_queue` ->
-                        // `path1_queued_addr` promotion while fenced!).
-                        handoff_rounds += 1;
-                        let target_tbp = if rng.coin() { 0x20u64 } else { 0x30u64 };
-                        let px_color = 0x8000_0000u32
-                            | ((round.wrapping_mul(37) & 0xFF) << 16)
-                            | ((round.wrapping_mul(73) & 0xFF) << 8)
-                            | ((round.wrapping_mul(19) + 1) & 0xFF);
-                        let px_qwc = Reg128::from_u32x4(px_color, px_color, px_color, px_color);
-                        let imt_bit = if rng.coin() { 0x04u32 } else { 0x00u32 };
-
-                        // Mask PATH3 and set GIF_MODE identically before starting pre-fence PATH1.
-                        for bus in [&mut sync_bus, &mut mtvu_bus] {
-                            bus.write32(0xB000_3010, imt_bit);
-                            bus.write32(0xB000_5000, 0x0600_8000); // MSKPATH3(1)
-                        }
-                        mtvu_bus.sync_mtvu();
-                        for _ in 0..8 {
-                            sync_bus.step_timers(2);
-                        }
-
-                        // Build D2 payload uploading `px_color` to `target_tbp`.
-                        let d2_addr = 0x0002_0000u32;
-                        let mut d2_qwcs = vec![
-                            make_giftag_ad(4, true),
-                            ad_reg(gs_reg::BITBLTBUF, (target_tbp << 32) | (1u64 << 48)),
-                            ad_reg(gs_reg::TRXPOS, 0),
-                            ad_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32)),
-                            ad_reg(gs_reg::TRXDIR, 0),
-                            Reg128::from_u64_pair(64u64 | (1u64 << 15) | (2u64 << 58), 0),
-                        ];
-                        d2_qwcs.extend(std::iter::repeat_n(px_qwc, 64));
-                        for (i, q) in d2_qwcs.iter().enumerate() {
-                            let off = d2_addr as usize + i * 16;
-                            let bytes = q.0.to_le_bytes();
-                            sync_bus.ram[off..off + 16].copy_from_slice(&bytes);
-                            mtvu_bus.ram[off..off + 16].copy_from_slice(&bytes);
-                        }
-
-                        // Trigger pre-fence `VU1` `XGKICK` (TPC=4, <= 11 QWCs -> fits inside `path1_queue`)
-                        // then immediately arm `D2` (`enter_mtvu_d2_fence` while `path1_queue` is busy!),
-                        // then immediately send `D1` with `FLUSH -> MSKPATH3(0) -> FLUSHA -> DIRECT -> MSCALF(0)`.
-                        let tex0 = target_tbp
-                            | (1u64 << 14)
-                            | (4u64 << 26)
-                            | (4u64 << 30)
-                            | (1u64 << 34)
-                            | (1u64 << 35);
-                        let mut d1_words: Vec<u32> = vec![
-                            0x1100_0000, // FLUSH
-                            0x0600_0000, // MSKPATH3(0)
-                            0x1300_0000, // FLUSHA
-                            0x5000_0003, // DIRECT(3)
-                        ];
-                        for q in [
-                            make_giftag_ad(2, true),
-                            ad_reg(gs_reg::TEXFLUSH, 0),
-                            ad_reg(gs_reg::TEX0_1, tex0),
-                        ] {
-                            d1_words.extend_from_slice(q.u32_lanes());
-                        }
-                        d1_words.extend_from_slice(&[0x1500_0000, 0, 0, 0]); // MSCALF(0)
-                        let d1_addr = 0x0003_0000u32;
-                        for (i, &w) in d1_words.iter().enumerate() {
-                            let off = d1_addr as usize + i * 4;
-                            let bytes = w.to_le_bytes();
-                            sync_bus.ram[off..off + 4].copy_from_slice(&bytes);
-                            mtvu_bus.ram[off..off + 4].copy_from_slice(&bytes);
-                        }
-
-                        for bus in [&mut sync_bus, &mut mtvu_bus] {
-                            bus.write_ctc2(31, 4); // Start pre-fence PATH1 burst
-                            bus.step_timers(4);
-                            bus.write32(0xB000_A010, d2_addr);
-                            bus.write32(0xB000_A020, d2_qwcs.len() as u32);
-                            bus.write32(0xB000_A000, chcr_bits::DIR | chcr_bits::STR);
-                            bus.write32(0xB000_9010, d1_addr);
-                            bus.write32(0xB000_9020, (d1_words.len() / 4) as u32);
-                            bus.write32(0xB000_9000, chcr_bits::DIR | chcr_bits::STR);
-                        }
-                        drain_to_idle(&mut sync_bus, false, batch_cyc);
-                        drain_to_idle(&mut mtvu_bus, true, batch_cyc);
-                    } else {
-                        // Pattern A: Randomized overlapping `D2` (`PATH3`) + `D1` (`VIF1`/`VU1`)
-                        // across random `IMT`, `M3R`, `PSE`, `MSKPATH3`, `FLUSH`/`FLUSHA`,
-                        // `DIRECT`/`DIRECTHL`, `MSCAL`/`MSCALF`, and `NOP` delays.
-                        overlap_rounds += 1;
-                        let imt = rng.coin();
-                        let start_m3r = rng.coin();
-                        let start_m3p = rng.coin();
-                        let do_pse = rng.range(4) == 0;
-                        let target_tbp = if rng.coin() { 0x20u64 } else { 0x30u64 };
-                        let split_eop = rng.coin();
-                        let px_color = 0x8000_0000u32 | ((rng.next() as u32) & 0x00FF_FFFF);
-                        let px_qwc = Reg128::from_u32x4(px_color, px_color, px_color, px_color);
-                        let d2_fog = 0x0030_0000u64 | u64::from(round);
-
-                        let gif_mode_init =
-                            (if imt { 0x04u32 } else { 0 }) | (if start_m3r { 0x01 } else { 0 });
-                        for bus in [&mut sync_bus, &mut mtvu_bus] {
-                            bus.write32(0xB000_3010, gif_mode_init);
-                            bus.write32(
-                                0xB000_5000,
-                                if start_m3p { 0x0600_8000 } else { 0x0600_0000 },
-                            );
-                        }
-                        mtvu_bus.sync_mtvu();
-                        for _ in 0..8 {
-                            sync_bus.step_timers(2);
-                        }
-
-                        // Build D2 payload (5-reg A+D setup + 16x16 IMAGE).
-                        let d2_addr = 0x0002_0000u32;
-                        let mut d2_qwcs = vec![
-                            make_giftag_ad(5, split_eop),
-                            ad_reg(gs_reg::FOGCOL, d2_fog),
-                            ad_reg(gs_reg::BITBLTBUF, (target_tbp << 32) | (1u64 << 48)),
-                            ad_reg(gs_reg::TRXPOS, 0),
-                            ad_reg(gs_reg::TRXREG, 16u64 | (16u64 << 32)),
-                            ad_reg(gs_reg::TRXDIR, 0),
-                            Reg128::from_u64_pair(64u64 | (1u64 << 15) | (2u64 << 58), 0),
-                        ];
-                        d2_qwcs.extend(std::iter::repeat_n(px_qwc, 64));
-                        for (i, q) in d2_qwcs.iter().enumerate() {
-                            let off = d2_addr as usize + i * 16;
-                            let bytes = q.0.to_le_bytes();
-                            sync_bus.ram[off..off + 16].copy_from_slice(&bytes);
-                            mtvu_bus.ram[off..off + 16].copy_from_slice(&bytes);
-                        }
-
-                        // Build randomized D1 chain.
-                        let mut d1_words: Vec<u32> = Vec::new();
-                        if rng.coin() {
-                            d1_words.push(if rng.coin() { 0x1500_0004 } else { 0x1400_0004 });
-                            d1_words.push(if rng.coin() { 0x1100_0000 } else { 0x1300_0000 });
-                        }
-                        let toggles = 1 + rng.range(3);
-                        for _ in 0..toggles {
-                            let mask = rng.coin();
-                            d1_words.push(if mask { 0x0600_8000 } else { 0x0600_0000 });
-                            let nops = rng.range(24) as usize;
-                            d1_words.extend(std::iter::repeat_n(0u32, nops));
-                            if rng.coin() {
-                                d1_words.push(if rng.coin() { 0x1300_0000 } else { 0x1100_0000 });
-                            }
-                        }
-                        // Unmask PATH3 via VIF1 + optional delay + FLUSHA so D2 finishes cleanly
-                        // before final DIRECT(TEX0_1) + MSCALF(0) sprite draw.
-                        d1_words.push(0x0600_0000); // MSKPATH3(0)
-                        let tail_nops = rng.range(32) as usize;
-                        d1_words.extend(std::iter::repeat_n(0u32, tail_nops));
-                        if rng.coin() {
-                            d1_words.push(0x0600_8000); // Re-mask briefly to test FLUSHA with masked D2
-                            d1_words.push(0x1300_0000); // FLUSHA
-                            d1_words.push(0x0600_0000); // Unmask again
-                        }
-                        d1_words.push(0x1300_0000); // FLUSHA
-                        while ((d1_words.len() + 1) & 3) != 0 {
-                            d1_words.push(0);
-                        }
-                        let direct_cmd = if rng.coin() { 0x5100_0003 } else { 0x5000_0003 };
-                        d1_words.push(direct_cmd);
-                        let tex0 = target_tbp
-                            | (1u64 << 14)
-                            | (4u64 << 26)
-                            | (4u64 << 30)
-                            | (1u64 << 34)
-                            | (1u64 << 35);
-                        for q in [
-                            make_giftag_ad(2, true),
-                            ad_reg(gs_reg::TEXFLUSH, 0),
-                            ad_reg(gs_reg::TEX0_1, tex0),
-                        ] {
-                            d1_words.extend_from_slice(q.u32_lanes());
-                        }
-                        // Separate PATH2 `DIRECT`/`DIRECTHL` from the following VU1 `XGKICK` via
-                        // either `MSCALF(0)` or `FLUSH` + `MSCAL(0)` so `PATH2 -> PATH1` ordering
-                        // is deterministic on hardware (and exercises both `MSCAL` and `MSCALF`).
-                        if rng.coin() {
-                            d1_words.push(0x1500_0000); // MSCALF(0)
-                        } else {
-                            d1_words.push(0x1100_0000); // FLUSH
-                            d1_words.push(0x1400_0000); // MSCAL(0)
-                        }
-                        while (d1_words.len() & 3) != 0 {
-                            d1_words.push(0);
-                        }
-
-                        let d1_addr = 0x0003_0000u32;
-                        for (i, &w) in d1_words.iter().enumerate() {
-                            let off = d1_addr as usize + i * 4;
-                            let bytes = w.to_le_bytes();
-                            sync_bus.ram[off..off + 4].copy_from_slice(&bytes);
-                            mtvu_bus.ram[off..off + 4].copy_from_slice(&bytes);
-                        }
-
-                        let head_start = rng.range(48);
-                        let pause_len = 4 + rng.range(24);
-                        for bus in [&mut sync_bus, &mut mtvu_bus] {
-                            bus.write32(0xB000_A010, d2_addr);
-                            bus.write32(0xB000_A020, d2_qwcs.len() as u32);
-                            bus.write32(0xB000_A000, chcr_bits::DIR | chcr_bits::STR);
-                            if head_start > 0 {
-                                bus.step_timers(head_start);
-                            }
-                            bus.write32(0xB000_9010, d1_addr);
-                            bus.write32(0xB000_9020, (d1_words.len() / 4) as u32);
-                            bus.write32(0xB000_9000, chcr_bits::DIR | chcr_bits::STR);
-                            if do_pse {
-                                bus.step_timers(12);
-                                bus.write32(0xB000_3000, 1 << 3); // GIF_CTRL.PSE = 1
-                                bus.step_timers(pause_len);
-                                bus.write32(0xB000_3000, 0); // GIF_CTRL.PSE = 0
-                            }
-                            if start_m3r {
-                                bus.step_timers(24);
-                                // Clear M3R while keeping IMT setting so D2 completes.
-                                bus.write32(0xB000_3010, if imt { 0x04 } else { 0 });
-                            }
-                        }
-                        drain_to_idle(&mut sync_bus, false, batch_cyc);
-                        drain_to_idle(&mut mtvu_bus, true, batch_cyc);
-                    }
-
-                    assert_eq!(
-                        mtvu_bus.pending_mtvu_error, None,
-                        "round {round} (pattern={pattern}) triggered MTVU error"
-                    );
-                    assert_eq!(
-                        mtvu_bus.gs.internal_write_log, sync_bus.gs.internal_write_log,
-                        "round {round} (pattern={pattern}): GS internal register write sequence diverged"
-                    );
-                    for (label, bp) in [("FBP=0", 0u32), ("TBP0=0x20", 0x20), ("TBP0=0x30", 0x30)] {
-                        assert_eq!(
-                            read_surface_16x16(&mtvu_bus, bp),
-                            read_surface_16x16(&sync_bus, bp),
-                            "round {round} (pattern={pattern}): VRAM surface {label} diverged"
-                        );
-                    }
-                }
-
-                let stats = mtvu_bus.detach_mtvu().expect("MTVU stats");
-                assert_eq!(overlap_rounds, 32);
-                assert_eq!(async_rounds, 16);
-                assert_eq!(handoff_rounds, 16);
-                assert!(
-                    stats.d2_fence_entries >= 40,
-                    "expected >= 40 D2 fence entries across 48 D2 rounds, got {}",
-                    stats.d2_fence_entries
-                );
+                let report = run_mtvu_d2_fence_fuzz_suite(false);
                 assert_eq!(
-                    stats.d2_fence_exits, stats.d2_fence_entries,
-                    "every entered D2 fence must have exited cleanly"
+                    report.failed_seeds, 0,
+                    "D2-fenced MTVU fuzz failed on {}/64 seeds (first: {:?})",
+                    report.failed_seeds, report.first_failure_detail
                 );
-                assert!(stats.d2_fenced_cycles > 0);
+                assert_eq!(report.overlap_rounds, 32);
+                assert_eq!(report.async_rounds, 16);
+                assert_eq!(report.handoff_rounds, 16);
+                assert_eq!(
+                    report.d2_seeds_entered_fence, 48,
+                    "every one of the 48 D2 seeds must enter the D2 fence"
+                );
                 assert!(
-                    stats.cmds_pushed > 0,
+                    report.min_entries_per_d2_seed >= 1,
+                    "non-vacuity: expected >= 1 fence entry per D2 seed, got {}",
+                    report.min_entries_per_d2_seed
+                );
+                assert!(
+                    report.min_gs_writes_per_seed >= 9,
+                    "non-vacuity: expected >= 9 GS register writes compared per seed, got {}",
+                    report.min_gs_writes_per_seed
+                );
+                assert!(
+                    report.total_gs_writes_compared >= 5_000,
+                    "non-vacuity: expected >= 5,000 total GS register writes compared, got {}",
+                    report.total_gs_writes_compared
+                );
+                assert!(report.stats.d2_fence_entries >= 48);
+                assert_eq!(report.stats.d2_fence_exits, report.stats.d2_fence_entries);
+                assert!(report.stats.d2_fenced_cycles > 0);
+                assert!(
+                    report.stats.cmds_pushed > 0,
                     "pure-async rounds must have routed D1 commands to Thread 2"
+                );
+            },
+        );
+    }
+
+    /// Deterministic mutation check proving the 64-seed differential fuzz suite is non-vacuous:
+    /// disabling the `D2` fence on the test path (`mtvu_disable_d2_fence_for_test = true`) must
+    /// cause the fuzz suite to detect ordering/VRAM mismatches on `N > 0` seeds.
+    #[test]
+    fn mtvu_d2_fence_fuzz_mutation_check_detects_disabled_fence() {
+        run_with_hard_timeout(
+            std::time::Duration::from_secs(15),
+            "mtvu_d2_fence_fuzz_mutation_check",
+            || {
+                let report = run_mtvu_d2_fence_fuzz_suite(true);
+                assert_eq!(
+                    report.stats.d2_fence_entries, 0,
+                    "mutation check must execute with D2 fence disabled"
+                );
+                assert!(
+                    report.total_gs_writes_compared >= 5_000,
+                    "mutation check must compare >= 5,000 GS register writes, got {}",
+                    report.total_gs_writes_compared
+                );
+                assert!(
+                    report.failed_seeds > 0,
+                    "mutation check failed: fuzz suite must detect N > 0 failing seeds when D2 fence is disabled (gs_log={}, vram={}, err={})",
+                    report.gs_log_mismatch_seeds,
+                    report.vram_mismatch_seeds,
+                    report.mtvu_error_seeds
+                );
+                // Keep exact breakdown inspected cleanly via debug assertions on non-zero failure cause.
+                assert!(
+                    report.gs_log_mismatch_seeds > 0
+                        || report.vram_mismatch_seeds > 0
+                        || report.mtvu_error_seeds > 0
                 );
             },
         );
@@ -4763,6 +4929,11 @@ mod tests {
                 assert_eq!(stats.d2_fence_exits, TOGGLES);
                 assert!(stats.sync_total >= TOGGLES / 4);
                 assert!(stats.d2_fenced_cycles > 0);
+                assert!(stats.d2_fence_enter_ns > 0);
+                assert!(stats.d2_fence_exit_ns > 0);
+                assert!(stats.d2_fence_exit_ns < stats.sync_wait_ns);
+                assert!(stats.d2_fence_avg_enter_ns() > 0.0);
+                assert!(stats.d2_fence_avg_exit_ns() > 0.0);
 
                 // Sub-test 2: Abrupt `Drop` while actively inside the D2 fence (zero deadlock).
                 {
