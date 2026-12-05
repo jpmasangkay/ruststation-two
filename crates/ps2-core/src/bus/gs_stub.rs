@@ -89,6 +89,10 @@ pub struct GsPrivilegedStub {
     pub hwreg_write_count: u64,
     /// Monotonic count of `VBlankStart` boundaries observed by the GS (`on_vblank_start`).
     pub vblank_count: u64,
+    /// Opt-in bounded test-only capture of every accepted `(reg, data)` internal GS register write
+    /// (including `HWREG` `0x54` writes) for exact differential sequence parity tests.
+    #[cfg(test)]
+    pub(crate) internal_write_log: Option<Vec<(u8, u64)>>,
 }
 
 impl Default for GsPrivilegedStub {
@@ -128,6 +132,8 @@ impl GsPrivilegedStub {
             internal_write_count: 0,
             hwreg_write_count: 0,
             vblank_count: 0,
+            #[cfg(test)]
+            internal_write_log: None,
         }
     }
 
@@ -379,6 +385,13 @@ impl GsPrivilegedStub {
             return false;
         }
         self.internal_write_count += 1;
+        #[cfg(test)]
+        if let Some(ref mut log) = self.internal_write_log {
+            const MAX_TEST_GS_WRITE_LOG: usize = 262_144;
+            if log.len() < MAX_TEST_GS_WRITE_LOG {
+                log.push((reg, data));
+            }
+        }
         self.shadow_raw[usize::from(reg & 0x7F)] = data;
         if let Some(ref mut mtgs) = self.mtgs {
             mtgs.push_internal_reg(reg, data);

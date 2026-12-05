@@ -1477,9 +1477,10 @@ fn compare_mtvu_elf_parity(sync_run: &DetailedElfRun, mtvu_run: &DetailedElfRun)
 
 fn format_mtvu_stats_lines(st: &MtvuStats) -> String {
     let wait_ms = (st.sync_wait_ns as f64) / 1_000_000.0;
+    let d2_fence_pct = st.d2_fenced_fraction() * 100.0;
     let vt = st.vu1_telemetry;
     format!(
-        "MTVU: cmds={} | xgkicks={} (path1_qwc={}) | path2={} | syncs={} (skipped_idle={}, wait={wait_ms:.3} ms) [vu1_mem={}, vif1_reg={}, cfc2={}, d1_rb={}, gif={}, gs={}, vif1_ctrl={}, vblank={}, explicit={}] | vu1_cyc={} (cap_hits={})\nMTVU-VU1-JIT: vu1_progs={} | hash_hits={} recompiles={} | vu1_jit_cyc={} vu1_interp_cyc={} | vu1_flags={}/{}",
+        "MTVU: cmds={} | xgkicks={} (path1_qwc={}) | path2={} | syncs={} (skipped_idle={}, wait={wait_ms:.3} ms) [vu1_mem={}, vif1_reg={}, cfc2={}, d1_rb={}, gif={}, gs={}, vif1_ctrl={}, vblank={}, explicit={}] | d2_fence=(entries={}, exits={}, cyc={}, frac={d2_fence_pct:.3}%) | vu1_cyc={} (cap_hits={})\nMTVU-VU1-JIT: vu1_progs={} | hash_hits={} recompiles={} | vu1_jit_cyc={} vu1_interp_cyc={} | vu1_flags={}/{}",
         st.cmds_pushed,
         st.xgkicks_sent,
         st.path1_qwc_sent,
@@ -1495,6 +1496,9 @@ fn format_mtvu_stats_lines(st: &MtvuStats) -> String {
         st.sync_vif1_ctrl,
         st.sync_vblank,
         st.sync_explicit,
+        st.d2_fence_entries,
+        st.d2_fence_exits,
+        st.d2_fenced_cycles,
         st.vu1_cycles_run,
         st.vu1_kick_cap_hits,
         vt.vu1_programs_compiled,
@@ -2400,6 +2404,7 @@ struct SuiteExecSummary {
     outcome: GateOutcome,
     stop_display: String,
     failure_diff: Option<String>,
+    mtvu_stats: Option<MtvuStats>,
 }
 
 fn execute_suite_bytes(
@@ -2410,6 +2415,7 @@ fn execute_suite_bytes(
     mode: EeExecMode,
 ) -> SuiteExecSummary {
     let mut diff_mismatch: Option<String> = None;
+    let mut suite_mtvu_stats: Option<MtvuStats> = None;
     let (stdout, stop_reason, cycles, ee_cycles, iop_cycles, target_label) =
         if is_irx_binary(bin_bytes) {
             match mode {
@@ -2432,6 +2438,7 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("IRX load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     }
@@ -2457,6 +2464,7 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("IRX load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     }
@@ -2473,6 +2481,7 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("IRX load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     };
@@ -2487,6 +2496,7 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("IRX load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     };
@@ -2521,21 +2531,24 @@ fn execute_suite_bytes(
                         vulkan,
                         vulkan_exact_blend,
                     ) {
-                        Ok(d) => (
-                            d.report.stdout,
-                            d.report.stop_reason,
-                            d.report.cycles,
-                            d.report.cycles,
-                            0,
-                            match (mtvu, mtgs, vulkan) {
-                                (true, true, true) => "EE-3VK",
-                                (true, true, false) => "EE-3TH",
-                                (true, false, _) => "EE-MTV",
-                                (false, true, true) => "EE-VKG",
-                                (false, true, false) => "EE-MTG",
-                                (false, false, _) => "EE",
-                            },
-                        ),
+                        Ok(d) => {
+                            suite_mtvu_stats = d.mtvu_stats;
+                            (
+                                d.report.stdout,
+                                d.report.stop_reason,
+                                d.report.cycles,
+                                d.report.cycles,
+                                0,
+                                match (mtvu, mtgs, vulkan) {
+                                    (true, true, true) => "EE-3VK",
+                                    (true, true, false) => "EE-3TH",
+                                    (true, false, _) => "EE-MTV",
+                                    (false, true, true) => "EE-VKG",
+                                    (false, true, false) => "EE-MTG",
+                                    (false, false, _) => "EE",
+                                },
+                            )
+                        }
                         Err(err) => {
                             return SuiteExecSummary {
                                 target_label: "EE",
@@ -2545,6 +2558,7 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("ELF load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     }
@@ -2578,14 +2592,17 @@ fn execute_suite_bytes(
                         vulkan,
                         vulkan_exact_blend,
                     ) {
-                        Ok(d) => (
-                            d.report.stdout,
-                            d.report.stop_reason,
-                            d.report.cycles,
-                            d.report.cycles,
-                            0,
-                            lbl,
-                        ),
+                        Ok(d) => {
+                            suite_mtvu_stats = d.mtvu_stats;
+                            (
+                                d.report.stdout,
+                                d.report.stop_reason,
+                                d.report.cycles,
+                                d.report.cycles,
+                                0,
+                                lbl,
+                            )
+                        }
                         Err(err) => {
                             return SuiteExecSummary {
                                 target_label: lbl,
@@ -2595,6 +2612,7 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("ELF load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     }
@@ -2622,6 +2640,7 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("ELF load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     };
@@ -2647,6 +2666,7 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("ELF load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     };
@@ -2679,6 +2699,7 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("ELF load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     };
@@ -2696,10 +2717,12 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("ELF load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     };
                     diff_mismatch = compare_mtvu_elf_parity(&sync_run, &mtvu_run);
+                    suite_mtvu_stats = mtvu_run.mtvu_stats;
                     (
                         mtvu_run.report.stdout,
                         mtvu_run.report.stop_reason,
@@ -2731,6 +2754,7 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("ELF load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     };
@@ -2756,10 +2780,12 @@ fn execute_suite_bytes(
                                 outcome: GateOutcome::Fail,
                                 stop_display: format!("LoadError({err})"),
                                 failure_diff: Some(format!("ELF load error: {err}\n")),
+                                mtvu_stats: None,
                             };
                         }
                     };
                     diff_mismatch = compare_mtgs_elf_parity(&sync_run, &mtgs_run);
+                    suite_mtvu_stats = mtgs_run.mtvu_stats;
                     (
                         mtgs_run.report.stdout,
                         mtgs_run.report.stop_reason,
@@ -2783,6 +2809,7 @@ fn execute_suite_bytes(
             outcome: GateOutcome::Fail,
             stop_display: format!("{stop_reason} (DIFF-JIT MISMATCH)"),
             failure_diff: Some(mismatch),
+            mtvu_stats: suite_mtvu_stats,
         };
     }
 
@@ -2795,6 +2822,7 @@ fn execute_suite_bytes(
             outcome: GateOutcome::Pass,
             stop_display: stop_reason.to_string(),
             failure_diff: None,
+            mtvu_stats: suite_mtvu_stats,
         },
         GateOutcome::Deferred(reason) => SuiteExecSummary {
             target_label,
@@ -2804,6 +2832,7 @@ fn execute_suite_bytes(
             outcome: GateOutcome::Deferred(reason),
             stop_display: format!("{stop_reason} ({reason})"),
             failure_diff: None,
+            mtvu_stats: suite_mtvu_stats,
         },
         GateOutcome::Fail => SuiteExecSummary {
             target_label,
@@ -2813,6 +2842,7 @@ fn execute_suite_bytes(
             outcome: GateOutcome::Fail,
             stop_display: stop_reason.to_string(),
             failure_diff: Some(format_expected_diff(expected, &stdout)),
+            mtvu_stats: suite_mtvu_stats,
         },
     }
 }
@@ -2825,6 +2855,7 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64, mode: EeExecMode) -> Exi
         + PHASE2A_HW_GATE_SUITES.len()
         + PHASE3A_KERNEL_GATE_SUITES.len();
     let mut failure_diffs: Vec<(String, String)> = Vec::new();
+    let mut agg_mtvu_stats: Option<MtvuStats> = None;
 
     if !matches!(
         mode,
@@ -2901,6 +2932,11 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64, mode: EeExecMode) -> Exi
         let expected = normalize_newlines(&expected_raw);
 
         let summary = execute_suite_bytes(rel_path, &bin_bytes, &expected, max_cycles, mode);
+        if let Some(st) = summary.mtvu_stats {
+            agg_mtvu_stats
+                .get_or_insert_with(MtvuStats::default)
+                .accumulate(&st);
+        }
         let status_str = match summary.outcome {
             GateOutcome::Pass => {
                 passed_count += 1;
@@ -2934,6 +2970,9 @@ fn run_hardware_gate(suite_dir: &Path, max_cycles: u64, mode: EeExecMode) -> Exi
     println!(
         "\n=== HARDWARE GATE: {passed_count}/{total_count} PASSED, {deferred_count} DEFERRED, {failed_count} FAILED in {elapsed:.3} s ==="
     );
+    if let Some(ref st) = agg_mtvu_stats {
+        println!("{}", format_mtvu_stats_lines(st));
+    }
 
     let (gs_passed, gs_failures) = gs_gate::run_gs_render_gate();
     let _ = gs_passed;
@@ -3004,6 +3043,7 @@ struct BucketRunTotals {
     passed: usize,
     deferred: usize,
     failures: Vec<(String, String)>,
+    mtvu_stats: Option<MtvuStats>,
 }
 
 fn run_loaded_bucket(
@@ -3022,6 +3062,12 @@ fn run_loaded_bucket(
             mode,
         );
         let suite_secs = suite_start.elapsed().as_secs_f64();
+        if let Some(st) = summary.mtvu_stats {
+            totals
+                .mtvu_stats
+                .get_or_insert_with(MtvuStats::default)
+                .accumulate(&st);
+        }
         if summary.target_label.starts_with("IOP") {
             totals.iop_cycles += summary.iop_cycles;
             totals.iop_secs += suite_secs;
@@ -3128,6 +3174,7 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize, mode: EeExecM
     let mut passed_count = 0usize;
     let mut deferred_count = 0usize;
     let mut failed_count = 0usize;
+    let mut run0_mtvu_stats: Option<MtvuStats> = None;
 
     for run_idx in 0..runs {
         let p1_start = Instant::now();
@@ -3156,6 +3203,11 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize, mode: EeExecM
             passed_count = p1_tot.passed + p2_tot.passed;
             deferred_count = p1_tot.deferred + p2_tot.deferred;
             failed_count = p1_tot.failures.len() + p2_tot.failures.len();
+            for st in [p1_tot.mtvu_stats, p2_tot.mtvu_stats].into_iter().flatten() {
+                run0_mtvu_stats
+                    .get_or_insert_with(MtvuStats::default)
+                    .accumulate(&st);
+            }
         }
 
         let is_fast_fpu = matches!(
@@ -3315,6 +3367,9 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize, mode: EeExecM
     println!(
         "Correctness : {passed_count}/{total_suites} PASSED, {deferred_count} DEFERRED, {failed_count} FAILED"
     );
+    if let Some(ref st) = run0_mtvu_stats {
+        println!("{}", format_mtvu_stats_lines(st));
+    }
 
     ExitCode::SUCCESS
 }

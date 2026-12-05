@@ -304,7 +304,8 @@ impl GifUnit {
     /// `#vupipelining`, `FETCHED`).
     pub fn kick_path1_xgkick(&mut self, addr_qwc: u16) -> bool {
         let addr = addr_qwc & VU1_DATA_QWC_MASK;
-        if self.path1_active_addr.is_none() {
+        let queue_busy = !self.path1_queue.is_empty() || self.active_path == Some(GifPath::Path1);
+        if self.path1_active_addr.is_none() && !queue_busy {
             self.path1_active_addr = Some(addr);
             self.path1_qwc_count = 0;
             false
@@ -340,6 +341,18 @@ impl GifUnit {
     #[inline(always)]
     pub fn is_path3_active(&self) -> bool {
         self.active_path == Some(GifPath::Path3)
+    }
+
+    /// Return `true` if the `PATH3` 16-QWC FIFO currently holds queued quadwords.
+    #[inline(always)]
+    pub fn has_path3_queued(&self) -> bool {
+        !self.path3_queue.is_empty()
+    }
+
+    /// Return `true` if a `PATH3` `IMAGE` packet was interrupted in `IMT` mode (`GIF_STAT.IP3 == 1`).
+    #[inline(always)]
+    pub const fn is_ip3(&self) -> bool {
+        self.ip3
     }
 
     /// Return `true` if `PATH3` is currently masked by `GIF_MODE.M3R` or `VIF1 MSKPATH3`.
@@ -585,6 +598,10 @@ impl GifUnit {
     #[inline]
     fn peek_path_qwc(&self, path: GifPath, vu1_data: Option<&[u8]>) -> Option<Reg128> {
         if path == GifPath::Path1 {
+            debug_assert!(self.path1_queue.is_empty() || self.path1_active_addr.is_none());
+            if !self.path1_queue.is_empty() {
+                return self.path1_queue.peek();
+            }
             if let Some(addr) = self.path1_active_addr {
                 let mem = vu1_data?;
                 debug_assert!(mem.len() >= VU1_DATA_MEM_SIZE);
@@ -603,6 +620,11 @@ impl GifUnit {
     #[inline]
     fn consume_path_qwc(&mut self, path: GifPath) {
         if path == GifPath::Path1 {
+            debug_assert!(self.path1_queue.is_empty() || self.path1_active_addr.is_none());
+            if !self.path1_queue.is_empty() {
+                let _ = self.path1_queue.pop();
+                return;
+            }
             if let Some(addr) = self.path1_active_addr {
                 self.path1_active_addr = Some(addr.wrapping_add(1) & VU1_DATA_QWC_MASK);
                 self.path1_qwc_count = self.path1_qwc_count.saturating_add(1);
@@ -1081,6 +1103,10 @@ impl GifUnit {
         match path {
             GifPath::Path1 => {
                 self.path1_qwc_count = 0;
+                if !self.path1_queue.is_empty() {
+                    self.path1_active_addr = None;
+                    return false;
+                }
                 if let Some(next_addr) = self.path1_queued_addr.take() {
                     self.path1_active_addr = Some(next_addr);
                     return true;
@@ -1647,5 +1673,49 @@ mod tests {
         assert_eq!(steps, MAX_PATH1_QWC_PER_KICK);
         assert!(!gif.path1_stream_active());
         assert!(!gif.is_any_path_busy());
+    }
+
+    #[test]
+    fn gif_path1_queue_drains_before_queued_xgkick_after_fence_handoff() {
+        let mut gif = GifUnit::new();
+        let mut gs = GsPrivilegedStub::new();
+        gs.internal_write_log = Some(Vec::new());
+        let mut intc = EeIntc::new();
+
+        // Pre-fence MTVU pushed a 2-QWC A+D PATH1 packet (FOGCOL=0x111111) into `path1_queue`.
+        assert!(gif.push_path1_qwc(make_giftag(1, true, false, 0, 0, 1, 0xE)));
+        assert!(gif.push_path1_qwc(Reg128::from_u64_pair(
+            0x0011_1111,
+            u64::from(gs_reg::FOGCOL)
+        )));
+
+        // Prepare VU1 Data Memory at QWC 0 with a second 2-QWC A+D packet (FOGCOL=0x222222).
+        let mut vu1_data = vec![0u8; VU1_DATA_MEM_SIZE];
+        let tag2 = make_giftag(1, true, false, 0, 0, 1, 0xE);
+        let data2 = Reg128::from_u64_pair(0x0022_2222, u64::from(gs_reg::FOGCOL));
+        vu1_data[0..16].copy_from_slice(&tag2.0.to_le_bytes());
+        vu1_data[16..32].copy_from_slice(&data2.0.to_le_bytes());
+
+        // Thread-1 VU1 executes XGKICK(0) while `path1_queue` is still draining -> must stall & queue.
+        assert!(gif.kick_path1_xgkick(0));
+        assert!(gif.is_path1_busy());
+
+        let mut stall_released_count = 0u32;
+        for _ in 0..8 {
+            if !gif.can_step_with_vu1_mem(&gs, Some(&vu1_data)) {
+                break;
+            }
+            let out = gif.step_with_vu1_mem(Some(&vu1_data), &mut gs, &mut intc);
+            assert!(out.progressed);
+            if out.path1_stall_released {
+                stall_released_count += 1;
+            }
+        }
+        assert_eq!(stall_released_count, 1);
+        assert!(!gif.is_path1_busy());
+        assert_eq!(
+            gs.internal_write_log.as_deref(),
+            Some(&[(gs_reg::FOGCOL, 0x0011_1111), (gs_reg::FOGCOL, 0x0022_2222),][..])
+        );
     }
 }
