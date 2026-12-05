@@ -57,7 +57,8 @@ pub use iop_timers::IopTimers;
 pub use ipu::{IpuCmdOutcome, IpuStepResult, IpuUnit};
 pub use rdram_mch::RdramMch;
 pub use sif::{
-    FirstSifAnomaly, SifRegs, SifSide, SifTraceEvent, SifTraceKind, SifTraceLog, SifTraceSummary,
+    FirstSifAnomaly, InvalidIopSif1TagError, IopSif1AddrDiagnostic, Sif1ConservationStats, SifRegs,
+    SifSide, SifTraceEvent, SifTraceKind, SifTraceLog, SifTraceSummary, IOP_RAM_VALID_ADDR_LIMIT,
     MAX_SIF_TRACE_ENTRIES, MAX_VALID_IOP_SIF1_WORDS,
 };
 pub use sio2::{
@@ -674,6 +675,14 @@ pub struct Bus {
     /// Optional opt-in bounded ring-tail `SIF` / `D6` / `IOP Ch 10` trace log (`--trace-sif`).
     /// `None` by default (zero allocation and zero overhead when disabled).
     pub sif_trace: Option<Box<SifTraceLog>>,
+    /// Fail-fast diagnostic error latched when IOP `DMA Ch 10` (`SIF1`) decodes a `ReadTag`
+    /// with `words > MAX_VALID_IOP_SIF1_WORDS` (`524,288` = 2 MiB IOP RAM). Halts `Ch 10`
+    /// immediately before modifying IOP RAM.
+    pub pending_sif1_tag_error: Option<InvalidIopSif1TagError>,
+    /// Structured diagnostic latched when IOP `DMA Ch 10` (`SIF1`) decodes a `ReadTag` with an
+    /// unaligned (`(addr & 3) != 0`) or mirrored/out-of-2-MiB (`addr >= 0x0020_0000`) address
+    /// while `words <= MAX_VALID_IOP_SIF1_WORDS`.
+    pub iop_sif1_addr_diag: Option<IopSif1AddrDiagnostic>,
 }
 
 /// Opt-in exact guest `BOOT2` ELF entry-PC watchpoint.
@@ -1073,6 +1082,8 @@ impl Bus {
             pending_fast_boot_error: None,
             guest_entry_watch: None,
             sif_trace: None,
+            pending_sif1_tag_error: None,
+            iop_sif1_addr_diag: None,
         }
     }
 
@@ -1106,6 +1117,21 @@ impl Bus {
                 },
             );
         }
+    }
+
+    #[cold]
+    fn record_ee_d6_chcr_read(&mut self, val: u32) {
+        let Some(ref mut trace) = self.sif_trace else {
+            return;
+        };
+        let ch = &self.dmac.channels[dmac::dmac_ch::SIF1];
+        trace.record_ee_d6_chcr_read(
+            self.scheduler.current_ee_cycle,
+            val,
+            ch.qwc,
+            ch.tadr,
+            self.sif.sif1_len() as u8,
+        );
     }
 
     #[cold]
@@ -1195,6 +1221,7 @@ impl Bus {
                         },
                     );
                     if pushed_tte_inline {
+                        trace.account_ee_d6_tte_sent();
                         trace.record(
                             cycle,
                             SifTraceKind::EeD6PushTte {
@@ -1206,6 +1233,7 @@ impl Bus {
                     }
                 }
                 Sif1EeStepTrace::PushTte { lo, hi } => {
+                    trace.account_ee_d6_tte_sent();
                     trace.record(
                         cycle,
                         SifTraceKind::EeD6PushTte {
@@ -1214,6 +1242,9 @@ impl Bus {
                             sif1_fifo_after: fifo,
                         },
                     );
+                }
+                Sif1EeStepTrace::PushQwc => {
+                    trace.account_ee_d6_qwc_sent();
                 }
             }
         }
@@ -3117,7 +3148,7 @@ impl Bus {
                 ) else {
                     return false;
                 };
-                let addr = w0 & 0x00FF_FFFF;
+                let raw_addr = w0 & 0x00FF_FFFF;
                 let tag_irq = (w0 & (1 << 30)) != 0;
                 let tag_end = (w0 & (1 << 31)) != 0;
                 let words = w1 & 0x00FF_FFFF;
@@ -3130,18 +3161,55 @@ impl Bus {
                             w1,
                             w2,
                             w3,
-                            madr: addr,
+                            madr: raw_addr,
                             words_left: words,
                             pad_left: pad,
                             tag_irq,
                             tag_end,
                             sif1_fifo_before,
                             sif1_fifo_after: self.sif.sif1_len() as u8,
-                            anomalous: SifTraceLog::is_anomalous_read_tag(addr, words),
+                            anomalous: SifTraceLog::is_anomalous_read_tag(raw_addr, words),
                         },
                     );
                 }
-                self.iop_dmac.channels[10].madr = addr;
+                if words > MAX_VALID_IOP_SIF1_WORDS {
+                    // Fail-fast guard: a word count exceeding the entire 2 MiB IOP RAM indicates
+                    // `SIF1` stream desync. Halt `Ch 10` immediately without modifying IOP RAM.
+                    self.pending_sif1_tag_error = Some(InvalidIopSif1TagError {
+                        ee_cycle: self.scheduler.current_ee_cycle,
+                        w0,
+                        w1,
+                        w2,
+                        w3,
+                        raw_madr: raw_addr,
+                        words,
+                    });
+                    self.iop_dmac.channels[10].chcr &= !(1 << 24);
+                    self.iop_dmac.sif1_state = IopSifDmaState::default();
+                    return false;
+                }
+                let masked_addr = raw_addr & 0x001F_FFFC;
+                if (raw_addr & 3) != 0 || raw_addr >= IOP_RAM_VALID_ADDR_LIMIT {
+                    match self.iop_sif1_addr_diag {
+                        Some(ref mut diag) => {
+                            diag.count = diag.count.saturating_add(1);
+                        }
+                        None => {
+                            self.iop_sif1_addr_diag = Some(IopSif1AddrDiagnostic {
+                                count: 1,
+                                first_ee_cycle: self.scheduler.current_ee_cycle,
+                                first_w0: w0,
+                                first_w1: w1,
+                                first_w2: w2,
+                                first_w3: w3,
+                                first_raw_madr: raw_addr,
+                                first_masked_madr: masked_addr,
+                                first_words: words,
+                            });
+                        }
+                    }
+                }
+                self.iop_dmac.channels[10].madr = masked_addr;
                 self.iop_dmac.sif1_state = IopSifDmaState {
                     phase: IopSifDmaPhase::TransferData,
                     words_left: words,
@@ -3161,6 +3229,8 @@ impl Bus {
                     return true;
                 }
                 let mut popped = 0u32;
+                let mut data_popped = 0u32;
+                let mut pad_popped = 0u8;
                 let mut madr = self.iop_dmac.channels[10].madr;
                 while popped < 4 && (st.words_left > 0 || st.pad_left > 0) {
                     let Some(w) = self.sif.sif1_pop_word() else {
@@ -3172,13 +3242,18 @@ impl Bus {
                         self.mark_iop_ram_smc_dirty(off as u32);
                         madr = madr.wrapping_add(4) & 0x00FF_FFFF;
                         st.words_left -= 1;
+                        data_popped += 1;
                     } else {
                         st.pad_left -= 1;
+                        pad_popped += 1;
                     }
                     popped += 1;
                 }
                 if popped == 0 {
                     return false;
+                }
+                if let Some(ref mut trace) = self.sif_trace {
+                    trace.account_iop_sif1_words_consumed(data_popped, pad_popped);
                 }
                 self.iop_dmac.channels[10].madr = madr;
                 self.iop_dmac.sif1_state = st;
@@ -3981,7 +4056,11 @@ impl Bus {
                 val
             }
             0x1000_8000..=0x1000_E060 | 0x1000_F500 | 0x1000_F510 | 0x1000_F520 | 0x1000_F590 => {
-                self.dmac.read32(paddr)
+                let val = self.dmac.read32(paddr);
+                if paddr == 0x1000_C400 && self.sif_trace.is_some() {
+                    self.record_ee_d6_chcr_read(val);
+                }
+                val
             }
             0x1000_F000 => {
                 if self.mtvu.is_some() {
@@ -7653,14 +7732,23 @@ mod tests {
     fn subword_mmio_writes_shift_lanes_and_preserve_w1c_w1t_and_adjacent_bytes() {
         let mut bus = Bus::new();
 
-        // 1. EE `sb` to `D2_CHCR+1` (`0x1000_A001`) sets `STR` (bit 8) without clobbering byte 0 (`DIR|MOD|TIE`).
+        // 1. EE `sb` to `D2_CHCR+2` and `D2_CHCR+1` while `STR == 0` merges lanes without
+        //    clobbering adjacent bytes; while `STR == 1`, only `STR` (bit 8) is writable
+        //    (`Play!` `Dmac_Channel.cpp` L85–92, `FETCHED`).
         bus.write32(0xB000_E000, 0); // Hold DMAC disabled while checking CHCR register merge
         bus.write32(0xB000_A000, 0x1234_0085); // TAG=0x1234, TIE=1, MOD=1, DIR=1, STR=0
-        bus.write8(0xB000_A001, 0x01); // Set bit 8 (STR) only
-        assert_eq!(bus.read32(0xB000_A000), 0x1234_0185);
-        // Writing byte 2 (`0x1000_A002`) updates TAG low byte without touching byte 0/1/3.
+                                               // Writing byte 2 (`0x1000_A002`) while `STR == 0` updates TAG low byte only.
         bus.write8(0xB000_A002, 0xAB);
+        assert_eq!(bus.read32(0xB000_A000), 0x12AB_0085);
+        // Writing byte 1 (`0x1000_A001`) sets bit 8 (`STR`) without clobbering bytes 0/2/3.
+        bus.write8(0xB000_A001, 0x01);
         assert_eq!(bus.read32(0xB000_A000), 0x12AB_0185);
+        // While `STR == 1`, writes to non-`STR` bytes (e.g. TAG byte 2) are ignored.
+        bus.write8(0xB000_A002, 0xCD);
+        assert_eq!(bus.read32(0xB000_A000), 0x12AB_0185);
+        // Clearing `STR` via byte 1 preserves `TAG` and low control bits.
+        bus.write8(0xB000_A001, 0x00);
+        assert_eq!(bus.read32(0xB000_A000), 0x12AB_0085);
 
         // 2. EE `sh` to `D_STAT+2` (`0x1000_E012`) toggles mask bits `16..=30` without clearing CIS bits `0..=9`.
         bus.dmac.d_stat = 0x0000_0005; // CIS0 | CIS2 set, no masks
@@ -8018,5 +8106,240 @@ mod tests {
         assert_eq!((bus.read32(0x1000_2010) >> 4) & 0xF, 0);
         assert_eq!(bus.read32(0x1000_2010) & (1 << 31), 0);
         assert!(bus.pending_ee_mmio_error.is_none());
+    }
+
+    #[test]
+    fn ee_d6_sif1_mid_ref_pause_patch_and_resume_preserves_stream_conservation() {
+        let mut bus = Bus::new();
+        bus.enable_sif_trace();
+
+        // Enable EE DMAC and IOP DMAC Ch 10 (`SIF1`, `EE -> IOP`).
+        bus.write32(0x1000_E000, dmac::d_ctrl_bits::DMAE);
+        bus.iop_write32(0x1F80_1578, 1); // DMACEN = 1
+        bus.iop_write32(0x1F80_1570, 0x0000_8000); // DPCR2: enable Ch 10
+        bus.iop_write32(0x1F80_1534, 0x0000_0020); // Ch 10 BCR
+        bus.iop_write32(0x1F80_1538, 0x4100_0300); // Ch 10 CHCR: start chain receive
+
+        // Build an EE D6 source chain mirroring retail `SifSetDma`:
+        // - Tag 0 (`0x0002_1000`): REF qwc=5 from `0x0002_2000` (1 QWC IOP tag + 4 QWC payload = 16 words -> `0x0001_8000`, end=false)
+        // - Tag 1 (`0x0002_1010`): REFE qwc=2 from `0x0002_2100` (1 QWC IOP tag + 1 QWC payload = 4 words -> `0x0001_9000`, end=true)
+        // While Tag 0 still has `QWC = 3` remaining, pause D6 (`CHCR = 0`), verify `D6_CHCR == 0x3000_0084`,
+        // patch Tag 1 from `REFE` (`0`) to `REF` (`3`), append Tag 2 (`REFE` qwc=2 -> `0x0001_9100`),
+        // and resume by reading `D6_CHCR` and writing `chcr | 0x0184` (`0x3000_0184`).
+        let mut write_ram_u32 = |addr: u32, val: u32| {
+            let off = addr as usize;
+            bus.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        // Tag 0 (`REF`, qwc=5, addr=0x22000)
+        write_ram_u32(0x0002_1000, (3u32 << 28) | 5);
+        write_ram_u32(0x0002_1004, 0x0002_2000);
+        // Tag 1 initially `REFE` (qwc=2, addr=0x22100)
+        write_ram_u32(0x0002_1010, 2);
+        write_ram_u32(0x0002_1014, 0x0002_2100);
+
+        // Payload 0: IOP tag (madr=0x18000, words=16, irq=false, end=false) + 16 words
+        write_ram_u32(0x0002_2000, 0x0001_8000);
+        write_ram_u32(0x0002_2004, 16);
+        for i in 0..16u32 {
+            write_ram_u32(0x0002_2010 + i * 4, 0x1000_0000 | i);
+        }
+        // Payload 1: IOP tag (madr=0x19000, words=4, irq=false, end=false after patch) + 4 words
+        write_ram_u32(0x0002_2100, 0x0001_9000);
+        write_ram_u32(0x0002_2104, 4);
+        for i in 0..4u32 {
+            write_ram_u32(0x0002_2110 + i * 4, 0x2000_0000 | i);
+        }
+        // Payload 2 (appended while paused): IOP tag (madr=0x19100, words=4, irq=true, end=true) + 4 words
+        write_ram_u32(0x0002_2200, 0xC001_9100);
+        write_ram_u32(0x0002_2204, 4);
+        for i in 0..4u32 {
+            write_ram_u32(0x0002_2210 + i * 4, 0x3000_0000 | i);
+        }
+
+        // Kick D6 chain from `TADR=0x0002_1000`, `QWC=0`, `CHCR=0x0000_0184`.
+        bus.write32(0x1000_C420, 0);
+        bus.write32(0x1000_C430, 0x0002_1000);
+        bus.write32(0x1000_C400, 0x0000_0184);
+
+        // Step just until Tag 0 has `QWC == 3` remaining (tag + 2 QWCs transferred).
+        for _ in 0..20 {
+            bus.step_timers(2);
+            if bus.read32(0x1000_C420) == 3 {
+                break;
+            }
+        }
+        assert_eq!(bus.read32(0x1000_C420), 3);
+        assert_eq!(bus.read32(0x1000_C400), 0x3000_0184);
+
+        // Pause D6 via `CHCR = 0x0000_0000` while `STR == 1`: must preserve `TAG = 0x3000`.
+        bus.write32(0x1000_C400, 0x0000_0000);
+        let paused_chcr = bus.read32(0x1000_C400);
+        assert_eq!(paused_chcr, 0x3000_0084);
+        assert_eq!(bus.read32(0x1000_C420), 3);
+
+        // Patch Tag 1 `REFE -> REF` and append Tag 2 `REFE`.
+        bus.ram[0x0002_1010..0x0002_1014].copy_from_slice(&((3u32 << 28) | 2).to_le_bytes());
+        bus.ram[0x0002_1020..0x0002_1024].copy_from_slice(&2u32.to_le_bytes());
+        bus.ram[0x0002_1024..0x0002_1028].copy_from_slice(&0x0002_2200u32.to_le_bytes());
+
+        // Resume D6 exactly like EE kernel `SifSetDma`: `read(D6_CHCR) | 0x0184`.
+        bus.write32(0x1000_C400, paused_chcr | 0x0000_0184);
+
+        for _ in 0..200 {
+            bus.step_timers(2);
+            if (bus.read32(0x1000_C400) & dmac::chcr_bits::STR) == 0
+                && (bus.iop_dmac.channels[10].chcr & (1 << 24)) == 0
+            {
+                break;
+            }
+        }
+
+        assert_eq!(bus.read32(0x1000_C400) & dmac::chcr_bits::STR, 0);
+        assert_eq!(bus.iop_dmac.channels[10].chcr & (1 << 24), 0);
+        assert!(bus.pending_sif1_tag_error.is_none());
+        assert!(bus.iop_sif1_addr_diag.is_none());
+
+        // Every payload word across all 3 tags arrived intact in IOP RAM.
+        for i in 0..16u32 {
+            assert_eq!(
+                read_le_u32(&bus.iop_ram, (0x0001_8000 + i * 4) as usize),
+                0x1000_0000 | i
+            );
+        }
+        for i in 0..4u32 {
+            assert_eq!(
+                read_le_u32(&bus.iop_ram, (0x0001_9000 + i * 4) as usize),
+                0x2000_0000 | i
+            );
+            assert_eq!(
+                read_le_u32(&bus.iop_ram, (0x0001_9100 + i * 4) as usize),
+                0x3000_0000 | i
+            );
+        }
+
+        let log = bus.sif_trace.as_ref().expect("sif_trace enabled");
+        let sum = log.summary(bus.sif.sif1_len());
+        assert!(log.first_anomaly().is_none());
+        assert_eq!(sum.violations, 0);
+        assert_eq!(sum.conservation.ee_d6_dropped_qwc, 0);
+        assert_eq!(sum.conservation.ee_words_sent(), 36);
+        assert_eq!(sum.conservation.iop_plus_fifo_words(), 36);
+    }
+
+    #[test]
+    fn iop_sif1_read_tag_guard_fails_fast_on_oversized_words_and_latches_unaligned_addr_diag() {
+        // 1. Oversized `words = MAX_VALID_IOP_SIF1_WORDS + 1` (`524,289`) must fail fast,
+        //    disarm `ch10`, and leave `iop_ram` completely untouched.
+        {
+            let mut bus = Bus::new();
+            bus.enable_sif_trace();
+            bus.iop_ram[0x0001_9500..0x0001_9520].fill(0x5A);
+
+            assert!(bus.sif.sif1_push_word(0xC001_9500));
+            assert!(bus.sif.sif1_push_word(MAX_VALID_IOP_SIF1_WORDS + 1));
+            assert!(bus.sif.sif1_push_word(0xDEAD_BEEF));
+            assert!(bus.sif.sif1_push_word(0xCAFE_BABE));
+            // Push trailing payload words that must NOT be written into `iop_ram`.
+            for w in [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444] {
+                assert!(bus.sif.sif1_push_word(w));
+            }
+
+            bus.iop_write32(0x1F80_1578, 1);
+            bus.iop_write32(0x1F80_1570, 0x0000_8000);
+            bus.iop_write32(0x1F80_1534, 0x0000_0020);
+            bus.iop_write32(0x1F80_1538, 0x4100_0300);
+
+            bus.step_timers(16);
+
+            let err = bus
+                .pending_sif1_tag_error
+                .expect("oversized words must latch pending_sif1_tag_error");
+            assert_eq!(err.words, MAX_VALID_IOP_SIF1_WORDS + 1);
+            assert_eq!(err.raw_madr, 0x0001_9500);
+            assert_eq!(bus.iop_dmac.channels[10].chcr & (1 << 24), 0);
+            assert_eq!(bus.iop_dmac.sif1_state.phase, IopSifDmaPhase::Idle);
+            assert!(bus.iop_ram[0x0001_9500..0x0001_9520]
+                .iter()
+                .all(|&b| b == 0x5A));
+            assert!(bus.iop_sif1_addr_diag.is_none());
+
+            let log = bus.sif_trace.as_ref().expect("sif_trace enabled");
+            assert!(log.first_anomaly().is_some());
+            assert!(log.summary(bus.sif.sif1_len()).violations >= 1);
+        }
+
+        // 2. Unaligned/mirrored `madr` with valid `words = 4` must latch `iop_sif1_addr_diag`,
+        //    keep first-occurrence metadata on repeated tags, and mask writes via `& 0x001F_FFFC`.
+        {
+            let mut bus = Bus::new();
+            bus.enable_sif_trace();
+            // First tag: mirrored & unaligned `0x0021_9503` -> masked `0x0001_9500`, end=false.
+            for w in [
+                0x0021_9503u32,
+                4,
+                0,
+                0,
+                0xAAAA_0001,
+                0xAAAA_0002,
+                0xAAAA_0003,
+                0xAAAA_0004,
+            ] {
+                assert!(bus.sif.sif1_push_word(w));
+            }
+            // Second tag: unaligned `0x0001_9541` -> masked `0x0001_9540`, end=true.
+            for w in [
+                0x8001_9541u32,
+                4,
+                0,
+                0,
+                0xBBBB_0001,
+                0xBBBB_0002,
+                0xBBBB_0003,
+                0xBBBB_0004,
+            ] {
+                assert!(bus.sif.sif1_push_word(w));
+            }
+
+            bus.iop_write32(0x1F80_1578, 1);
+            bus.iop_write32(0x1F80_1570, 0x0000_8000);
+            bus.iop_write32(0x1F80_1534, 0x0000_0020);
+            bus.iop_write32(0x1F80_1538, 0x4100_0300);
+
+            for _ in 0..40 {
+                bus.step_timers(2);
+                if (bus.iop_dmac.channels[10].chcr & (1 << 24)) == 0 {
+                    break;
+                }
+            }
+
+            assert!(bus.pending_sif1_tag_error.is_none());
+            assert_eq!(bus.iop_dmac.channels[10].chcr & (1 << 24), 0);
+            let diag = bus
+                .iop_sif1_addr_diag
+                .expect("unaligned/mirrored tag must latch iop_sif1_addr_diag");
+            assert_eq!(diag.count, 2);
+            assert_eq!(diag.first_raw_madr, 0x0021_9503);
+            assert_eq!(diag.first_masked_madr, 0x0001_9500);
+            assert_eq!(diag.first_words, 4);
+
+            assert_eq!(read_le_u32(&bus.iop_ram, 0x0001_9500), 0xAAAA_0001);
+            assert_eq!(read_le_u32(&bus.iop_ram, 0x0001_950C), 0xAAAA_0004);
+            assert_eq!(read_le_u32(&bus.iop_ram, 0x0001_9540), 0xBBBB_0001);
+            assert_eq!(read_le_u32(&bus.iop_ram, 0x0001_954C), 0xBBBB_0004);
+
+            let log = bus.sif_trace.as_ref().expect("sif_trace enabled");
+            let mut out = Vec::new();
+            log.write_report(
+                &mut out,
+                bus.sif.sif1_len(),
+                bus.iop_sif1_addr_diag.as_ref(),
+                bus.pending_sif1_tag_error.as_ref(),
+            )
+            .expect("write report");
+            let text = String::from_utf8(out).expect("utf8");
+            assert!(text.contains(
+                "# addr_diag: count=2 first_cycle=2 raw_madr=0x00219503 masked_madr=0x00019500 words=4"
+            ));
+        }
     }
 }

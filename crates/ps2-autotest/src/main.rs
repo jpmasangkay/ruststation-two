@@ -13,7 +13,8 @@ use ps2_cdvd::{
 };
 use ps2_common::VmemConfig;
 use ps2_core::bus::{
-    Bus, UnimplementedDmaTransfer, UnimplementedEeRegister, UnimplementedIopRegister,
+    Bus, InvalidIopSif1TagError, UnimplementedDmaTransfer, UnimplementedEeRegister,
+    UnimplementedIopRegister,
 };
 
 mod disc_synth;
@@ -786,6 +787,8 @@ pub enum RunStopReason {
     UnimplementedIopRegister(UnimplementedIopRegister),
     /// Opt-in `--fast-boot` failed strict `EELOAD` CRT0 verification at runtime (no silent fallback).
     FastBootError(String),
+    /// Fail-fast IOP `DMA Ch 10` (`SIF1`) `ReadTag` guard tripped (`words > 524,288` / 2 MiB IOP RAM).
+    InvalidIopSif1Tag(InvalidIopSif1TagError),
 }
 
 impl std::fmt::Display for RunStopReason {
@@ -835,6 +838,11 @@ impl std::fmt::Display for RunStopReason {
                 reg.paddr, reg.width, reg.is_write, reg.value
             ),
             Self::FastBootError(msg) => write!(f, "FastBootError({msg})"),
+            Self::InvalidIopSif1Tag(err) => write!(
+                f,
+                "InvalidIopSif1Tag(cycle={}, raw_madr=0x{:08X}, words={}, w=[0x{:08X},0x{:08X},0x{:08X},0x{:08X}])",
+                err.ee_cycle, err.raw_madr, err.words, err.w0, err.w1, err.w2, err.w3
+            ),
         }
     }
 }
@@ -4023,6 +4031,13 @@ fn run_bios_boot_with_options(
         if let Some(fb_err) = bus.pending_fast_boot_error.take() {
             break 'outer ("EE", ee.last_error_pc, RunStopReason::FastBootError(fb_err));
         }
+        if let Some(tag_err) = bus.pending_sif1_tag_error {
+            break 'outer (
+                "IOP_SIF1",
+                iop.pc,
+                RunStopReason::InvalidIopSif1Tag(tag_err),
+            );
+        }
 
         if bus.gs.vblank_count != last_vblank_count {
             last_vblank_count = bus.gs.vblank_count;
@@ -4178,6 +4193,13 @@ fn run_bios_boot_with_options(
                             },
                         );
                     }
+                }
+                if let Some(tag_err) = bus.pending_sif1_tag_error {
+                    break 'outer (
+                        "IOP_SIF1",
+                        iop.pc,
+                        RunStopReason::InvalidIopSif1Tag(tag_err),
+                    );
                 }
             }
         }
@@ -4758,6 +4780,28 @@ fn print_hw_state_dump(bus: &Bus) {
         "    IOP_SIF: sif0={:?} sif1={:?}",
         bus.iop_dmac.sif0_state, bus.iop_dmac.sif1_state
     );
+    match bus.pending_sif1_tag_error {
+        Some(err) => println!(
+            "    IOP_SIF1_TAG_ERROR: cycle={} raw_madr=0x{:08X} words={} w=[0x{:08X},0x{:08X},0x{:08X},0x{:08X}]",
+            err.ee_cycle, err.raw_madr, err.words, err.w0, err.w1, err.w2, err.w3
+        ),
+        None => println!("    IOP_SIF1_TAG_ERROR: None"),
+    }
+    match bus.iop_sif1_addr_diag {
+        Some(diag) => println!(
+            "    IOP_SIF1_ADDR_DIAG: count={} first_cycle={} raw_madr=0x{:08X} masked_madr=0x{:08X} words={} w=[0x{:08X},0x{:08X},0x{:08X},0x{:08X}]",
+            diag.count,
+            diag.first_ee_cycle,
+            diag.first_raw_madr,
+            diag.first_masked_madr,
+            diag.first_words,
+            diag.first_w0,
+            diag.first_w1,
+            diag.first_w2,
+            diag.first_w3
+        ),
+        None => println!("    IOP_SIF1_ADDR_DIAG: None"),
+    }
     const IOP_CH_NAMES: [&str; 13] = [
         "MDECin", "MDECout", "SIF2", "CDVD", "SPU0", "PIO", "OTC", "SPU1", "DEV9", "SIF0", "SIF1",
         "SIO2in", "SIO2out",
@@ -5385,19 +5429,35 @@ fn run_bios_boot(
             }
         };
         let mut writer = std::io::BufWriter::new(sif_file);
-        match sif_trace.write_report(&mut writer) {
+        match sif_trace.write_report(
+            &mut writer,
+            report.bus.sif.sif1_len(),
+            report.bus.iop_sif1_addr_diag.as_ref(),
+            report.bus.pending_sif1_tag_error.as_ref(),
+        ) {
             Ok(sum) => {
                 let log_name = sif_log_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("<sif-trace>");
+                let c = sum.conservation;
+                let addr_diag_cnt = report.bus.iop_sif1_addr_diag.map_or(0, |d| d.count);
                 println!(
-                    "SIF-Trace {log_name}: total_events={}, tail_retained={}, tail_dropped={}, first_anomaly_seq={:?}, first_anomaly_cycle={:?}",
+                    "SIF-Trace {log_name}: total_events={}, tail_retained={}, tail_dropped={}, first_anomaly_seq={:?}, first_anomaly_cycle={:?}, violations={}, addr_diag_count={} (ee_qwc={}*4={}, iop_tag={}, iop_data={}, iop_pad={}, fifo={}, dropped_qwc={})",
                     sum.total_events,
                     sum.tail_retained,
                     sum.tail_dropped,
                     sum.first_anomaly_seq,
                     sum.first_anomaly_cycle,
+                    sum.violations,
+                    addr_diag_cnt,
+                    c.ee_d6_qwc_sent + c.ee_d6_tte_qwc_sent,
+                    c.ee_words_sent(),
+                    c.iop_tag_words_popped,
+                    c.iop_data_words_consumed,
+                    c.iop_pad_words_consumed,
+                    c.sif1_fifo_in_flight,
+                    c.ee_d6_dropped_qwc,
                 );
             }
             Err(err) => {
@@ -5663,7 +5723,10 @@ fn run_bios_boot(
         }
     }
 
-    if matches!(report.stop_reason, RunStopReason::FastBootError(_)) {
+    if matches!(
+        report.stop_reason,
+        RunStopReason::FastBootError(_) | RunStopReason::InvalidIopSif1Tag(_)
+    ) {
         return ExitCode::FAILURE;
     }
 

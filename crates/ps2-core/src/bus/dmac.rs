@@ -393,6 +393,7 @@ pub enum Sif1EeStepTrace {
         lo: u32,
         hi: u32,
     },
+    PushQwc,
 }
 
 /// Emotion Engine 10-Channel DMA Controller (`DMAC`).
@@ -802,10 +803,35 @@ impl EeDmac {
     ) {
         match offset {
             0x00 => {
-                let ch = &mut self.channels[ch_idx];
-                ch.chcr = val & chcr_bits::WRITABLE_MASK;
-                if (ch.chcr & chcr_bits::STR) != 0 {
-                    self.start_channel_transfer(ch_idx, ram, scratchpad, scheduler);
+                let was_running = (self.channels[ch_idx].chcr & chcr_bits::STR) != 0;
+                if was_running {
+                    // `Play!` `Dmac_Channel.cpp` L85–92 (`FETCHED`, BSD-2-Clause):
+                    // While `CHCR.STR == 1` (channel active), CPU writes to `Dn_CHCR` only update
+                    // `STR` (bit 8), preserving `TAG` (`[31:16]`), `MOD`, `TIE`, `TTE`, `ASP`, and `DIR`.
+                    let ch = &mut self.channels[ch_idx];
+                    ch.chcr = (ch.chcr & !chcr_bits::STR) | (val & chcr_bits::STR);
+                    if (ch.chcr & chcr_bits::STR) == 0 {
+                        scheduler
+                            .cancel_by_kind(HardwareEventKind::DmacChannelComplete(ch_idx as u8));
+                        if ch_idx < self.fifo_dma.len() {
+                            self.fifo_dma[ch_idx] = FifoDmaState::default();
+                        }
+                    } else if ch_idx <= dmac_ch::SIF1
+                        && self.fifo_dma[ch_idx].phase != FifoDmaPhase::Idle
+                    {
+                        if self.dma_enabled() {
+                            scheduler.cancel_by_kind(HardwareEventKind::DmacTick);
+                            scheduler.schedule(2, HardwareEventKind::DmacTick);
+                        }
+                    } else {
+                        self.start_channel_transfer(ch_idx, ram, scratchpad, scheduler);
+                    }
+                } else {
+                    let ch = &mut self.channels[ch_idx];
+                    ch.chcr = val & chcr_bits::WRITABLE_MASK;
+                    if (ch.chcr & chcr_bits::STR) != 0 {
+                        self.start_channel_transfer(ch_idx, ram, scratchpad, scheduler);
+                    }
                 }
             }
             0x10 => {
@@ -1104,17 +1130,7 @@ impl EeDmac {
             return false;
         }
         if self.fifo_dma[ch_idx].phase == FifoDmaPhase::Idle {
-            let is_chain = mode == 1;
-            self.fifo_dma[ch_idx] = FifoDmaState {
-                phase: if is_chain {
-                    FifoDmaPhase::ReadTag
-                } else {
-                    FifoDmaPhase::TransferData
-                },
-                chain_end: !is_chain,
-                madr_in_mfifo: false,
-                stalled: false,
-            };
+            self.fifo_dma[ch_idx] = self.initial_fifo_dma_state(ch_idx);
         }
 
         let update_stadr_sts = ((self.d_ctrl & d_ctrl_bits::STS_MASK) >> 4) == 1;
@@ -1343,17 +1359,7 @@ impl EeDmac {
     ) -> bool {
         // Recover phase if channel was already busy (`STR == 1`) before `start_channel_transfer` ran.
         if self.fifo_dma[ch_idx].phase == FifoDmaPhase::Idle {
-            let is_chain = self.channels[ch_idx].mode() == 1;
-            self.fifo_dma[ch_idx] = FifoDmaState {
-                phase: if is_chain {
-                    FifoDmaPhase::ReadTag
-                } else {
-                    FifoDmaPhase::TransferData
-                },
-                chain_end: !is_chain,
-                madr_in_mfifo: false,
-                stalled: false,
-            };
+            self.fifo_dma[ch_idx] = self.initial_fifo_dma_state(ch_idx);
         }
 
         match self.fifo_dma[ch_idx].phase {
@@ -1477,6 +1483,9 @@ impl EeDmac {
                 let qwc_bytes = read_source_qwc(ram, scratchpad, src_addr, !wrap_data);
                 let qwc = ps2_common::Reg128::from_u128(u128::from_le_bytes(qwc_bytes));
                 sink.push_dma_qwc(qwc);
+                if ch_idx == dmac_ch::SIF1 && self.sif1_trace_enabled {
+                    self.last_sif1_trace = Some(Sif1EeStepTrace::PushQwc);
+                }
 
                 let next_madr = if wrap_data {
                     self.wrap_mfifo(src_addr.wrapping_add(16))
@@ -1513,6 +1522,71 @@ impl EeDmac {
         }
     }
 
+    /// Derive whether a Source Chain transfer starting/resuming with `QWC > 0` ends after
+    /// draining the remaining quadwords, based on `CHCR[31:16]` (`TAG`)
+    /// (`ps2tek` `#dmactags` L1764–1768, `FETCHED`): `REFE` (`0`), `END` (`7`), or `TIE && IRQ`.
+    #[inline(always)]
+    const fn source_chain_end_from_chcr(ch: &DmaChannel) -> bool {
+        let tag_id = (ch.chcr >> 28) & 0x7;
+        let tag_irq = (ch.chcr & (1 << 31)) != 0;
+        tag_id == 0 || tag_id == 7 || (ch.tie() && tag_irq)
+    }
+
+    /// Derive whether a Destination Chain transfer (`D5` `SIF0` or `D8` `fromSPR`) starting/resuming
+    /// with `QWC > 0` ends after draining the remaining quadwords, based on `CHCR[31:16]` (`TAG`)
+    /// (`Play!` `Dmac_Channel.cpp` L466–508 & `ps2tek` `#dmactags`, `FETCHED`): `END` (`7`) or `TIE && IRQ`.
+    #[inline(always)]
+    const fn dest_chain_end_from_chcr(ch: &DmaChannel) -> bool {
+        let tag_id = (ch.chcr >> 28) & 0x7;
+        let tag_irq = (ch.chcr & (1 << 31)) != 0;
+        tag_id == 7 || (ch.tie() && tag_irq)
+    }
+
+    /// Compute the initial [`FifoDmaState`] when starting or resuming a FIFO channel (`D0..=D6`).
+    ///
+    /// In Chain mode (`MOD == 1`) with `QWC > 0`, drains the remaining quadwords before fetching
+    /// the next tag and derives `chain_end` from `CHCR[31:16]` (`ps2tek` `#dmactags` L1764–1768,
+    /// `Play!` `Dmac_Channel.cpp` L96–101 & L466–508, `FETCHED`).
+    #[inline]
+    fn initial_fifo_dma_state(&self, ch_idx: usize) -> FifoDmaState {
+        let ch = &self.channels[ch_idx];
+        let is_chain = ch.mode() == 1;
+        if !is_chain {
+            return FifoDmaState {
+                phase: FifoDmaPhase::TransferData,
+                chain_end: true,
+                madr_in_mfifo: false,
+                stalled: false,
+            };
+        }
+        if ch.qwc > 0 {
+            let is_dest_chain = ch_idx == dmac_ch::SIF0;
+            let chain_end = if is_dest_chain {
+                Self::dest_chain_end_from_chcr(ch)
+            } else {
+                Self::source_chain_end_from_chcr(ch)
+            };
+            let tag_id = (ch.chcr >> 28) & 0x7;
+            // `ps2tek` `#dmacmfifo` L1782 (`FETCHED`): for an MFIFO drain channel, `MADR`
+            // wraps inside the MFIFO ring unless the active tag is indirect (`REFE`/`REF`/`REFS`).
+            let madr_in_mfifo =
+                !is_dest_chain && self.is_mfifo_drain(ch_idx) && !matches!(tag_id, 0 | 3 | 4);
+            FifoDmaState {
+                phase: FifoDmaPhase::TransferData,
+                chain_end,
+                madr_in_mfifo,
+                stalled: false,
+            }
+        } else {
+            FifoDmaState {
+                phase: FifoDmaPhase::ReadTag,
+                chain_end: false,
+                madr_in_mfifo: false,
+                stalled: false,
+            }
+        }
+    }
+
     fn start_channel_transfer(
         &mut self,
         ch_idx: usize,
@@ -1521,17 +1595,7 @@ impl EeDmac {
         scheduler: &mut Scheduler,
     ) {
         if ch_idx <= dmac_ch::SIF1 {
-            let is_chain = self.channels[ch_idx].mode() == 1;
-            self.fifo_dma[ch_idx] = FifoDmaState {
-                phase: if is_chain {
-                    FifoDmaPhase::ReadTag
-                } else {
-                    FifoDmaPhase::TransferData
-                },
-                chain_end: !is_chain,
-                madr_in_mfifo: false,
-                stalled: false,
-            };
+            self.fifo_dma[ch_idx] = self.initial_fifo_dma_state(ch_idx);
         }
 
         // Check master DMA enable (`D_CTRL.DMAE`) and master suspend (`D_ENABLE.CPND` bit 16).
@@ -1688,9 +1752,25 @@ impl EeDmac {
                 self.transfer_slice_from_spr(count, ram, scratchpad, update_stadr);
                 (count.max(1), false)
             }
-            // Destination Chain mode (`MOD == 1`, `ps2tek` `#dmactags`)
+            // Destination Chain mode (`MOD == 1`, `ps2tek` `#dmactags`, `Play!` `Dmac_Channel.cpp` L466–508)
             1 => {
                 let mut total_bus_cycles = 0u32;
+                let initial_qwc = self.channels[dmac_ch::FROM_SPR].qwc & 0xFFFF;
+                if initial_qwc > 0 {
+                    let ch = &self.channels[dmac_ch::FROM_SPR];
+                    let is_cnts = ((ch.chcr >> 28) & 0x7) == 0;
+                    let end_after_resume = Self::dest_chain_end_from_chcr(ch);
+                    self.transfer_slice_from_spr(
+                        initial_qwc,
+                        ram,
+                        scratchpad,
+                        update_stadr && is_cnts,
+                    );
+                    total_bus_cycles = total_bus_cycles.saturating_add(initial_qwc);
+                    if end_after_resume {
+                        return (total_bus_cycles.max(1), false);
+                    }
+                }
                 for _ in 0..MAX_CHAIN_TAGS_PER_TRANSFER {
                     let sadr = (self.channels[dmac_ch::FROM_SPR].sadr & 0x3FF0) as usize;
                     let tag_lo = read_le_u32(scratchpad, sadr);
@@ -2000,6 +2080,17 @@ impl EeDmac {
     /// via [`Self::step_source_chain_tag`].
     fn execute_source_chain_to_spr(&mut self, ram: &[u8], scratchpad: &mut [u8]) -> (u32, bool) {
         let mut total_bus_cycles = 0u32;
+
+        let initial_qwc = self.channels[dmac_ch::TO_SPR].qwc & 0xFFFF;
+        if initial_qwc > 0 {
+            let end_after_resume =
+                Self::source_chain_end_from_chcr(&self.channels[dmac_ch::TO_SPR]);
+            self.transfer_slice_to_spr(initial_qwc, ram, scratchpad);
+            total_bus_cycles = total_bus_cycles.saturating_add(initial_qwc);
+            if end_after_resume {
+                return (total_bus_cycles.max(1), false);
+            }
+        }
 
         for _ in 0..MAX_CHAIN_TAGS_PER_TRANSFER {
             match self.step_source_chain_tag(dmac_ch::TO_SPR, false, ram, scratchpad) {
@@ -2333,7 +2424,8 @@ mod tests {
         assert!(!dmac.step_gif_channel(&mut gif, &ram, &spr));
         assert_ne!(dmac.channels[dmac_ch::GIF].chcr & chcr_bits::STR, 0);
 
-        // Starting D2 in Interleave mode (`MOD == 2`) stays fail-fast.
+        // Stop D2 (`STR: 1 -> 0`) before reconfiguring: starting D2 in Interleave mode (`MOD == 2`) stays fail-fast.
+        dmac.write32(0x1000_A000, 0, &mut ram, &mut spr, &mut sched);
         dmac.write32(
             0x1000_A000,
             (2 << 2) | chcr_bits::STR,
@@ -2955,5 +3047,272 @@ mod tests {
         bus.dmac.mark_ram_dirty_range(EE_RAM_SIZE - 0x80, 0x100);
         assert_eq!(drain(&mut bus), vec![0, last_granule]);
         assert!(!bus.has_smc_dirty_granules());
+    }
+
+    #[test]
+    fn dmac_str1_chcr_write_only_updates_str_preserving_tag() {
+        let mut dmac = EeDmac::new();
+        let mut ram = vec![0u8; 0x10000];
+        let mut spr = vec![0u8; SCRATCHPAD_SIZE];
+        let mut sched = Scheduler::new();
+        dmac.write32(
+            0x1000_E000,
+            d_ctrl_bits::DMAE,
+            &mut ram,
+            &mut spr,
+            &mut sched,
+        );
+
+        // Set up D6 (`SIF1`) in chain mode with `TAG = 0x3000` (`REF`) and `QWC = 3`.
+        dmac.write32(0x1000_C410, 0x0000_2000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_C420, 3, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_C430, 0x0000_1000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_C400, 0x3000_0184, &mut ram, &mut spr, &mut sched);
+        assert_eq!(dmac.read32(0x1000_C400), 0x3000_0184);
+
+        // Writing `0x0000_0000` while `STR == 1` only clears `STR`, preserving `TAG=0x3000` & `0x84`.
+        dmac.write32(0x1000_C400, 0x0000_0000, &mut ram, &mut spr, &mut sched);
+        assert_eq!(dmac.read32(0x1000_C400), 0x3000_0084);
+        assert_eq!(dmac.read32(0x1000_C420), 3);
+
+        // While `STR == 0`, CPU writes update all writable CHCR fields normally.
+        dmac.write32(0x1000_C400, 0x7000_0004, &mut ram, &mut spr, &mut sched);
+        assert_eq!(dmac.read32(0x1000_C400), 0x7000_0004);
+    }
+
+    #[test]
+    fn dmac_chain_resume_with_nonzero_qwc_handles_ref_refe_end_and_sif0() {
+        let mut ram = vec![0u8; 0x20000];
+        let mut spr = vec![0u8; SCRATCHPAD_SIZE];
+        let mut sched = Scheduler::new();
+
+        // Write 4 distinct quadwords at `0x4000..0x4040` and a poison tag at `0x5000` that must
+        // NOT be fetched when resuming mid-REFE or mid-END.
+        for q in 0..4u32 {
+            let base = 0x4000 + (q as usize) * 16;
+            for w in 0..4u32 {
+                ram[base + (w as usize) * 4..base + (w as usize) * 4 + 4]
+                    .copy_from_slice(&(0xA000_0000 | (q << 8) | w).to_le_bytes());
+            }
+        }
+        // Poison tag at `0x5000`: REF 2 qwords from `0x6000` (should only run when non-end).
+        ram[0x5000..0x5004].copy_from_slice(&((3u32 << 28) | 2).to_le_bytes());
+        ram[0x5004..0x5008].copy_from_slice(&0x6000u32.to_le_bytes());
+        // Final END tag at `0x5010` with QWC=0.
+        ram[0x5010..0x5014].copy_from_slice(&(7u32 << 28).to_le_bytes());
+        for q in 0..2u32 {
+            let base = 0x6000 + (q as usize) * 16;
+            for w in 0..4u32 {
+                ram[base + (w as usize) * 4..base + (w as usize) * 4 + 4]
+                    .copy_from_slice(&(0xB000_0000 | (q << 8) | w).to_le_bytes());
+            }
+        }
+
+        // 1. Mid-REFE (`TAG=0x0000`) resume with `QWC=2` on `D6` (`SIF1`): must drain 2 QWCs and
+        //    stop WITHOUT fetching the tag at `TADR=0x5000` (`ps2tek` `#dmactags` L1764–1768).
+        {
+            let mut dmac = EeDmac::new();
+            let mut sif = SifRegs::new();
+            dmac.write32(
+                0x1000_E000,
+                d_ctrl_bits::DMAE,
+                &mut ram,
+                &mut spr,
+                &mut sched,
+            );
+            dmac.write32(0x1000_C410, 0x4000, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_C420, 2, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_C430, 0x5000, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_C400, 0x0000_0184, &mut ram, &mut spr, &mut sched);
+
+            for _ in 0..16 {
+                if !dmac.is_channel_active(dmac_ch::SIF1) {
+                    break;
+                }
+                assert!(dmac.step_sif1_channel(&mut sif, &ram, &spr));
+            }
+            assert!(!dmac.is_channel_active(dmac_ch::SIF1));
+            assert_eq!(dmac.read32(0x1000_C430), 0x5000, "TADR must stay untouched");
+            assert_eq!(sif.sif1_len(), 8); // Exactly 2 QWCs = 8 words
+            assert_eq!(sif.sif1_pop_word(), Some(0xA000_0000));
+        }
+
+        // 2. Mid-END (`TAG=0x7000`) resume with `QWC=2` on `D1` (`VIF1`): drains 2 QWCs and stops.
+        {
+            let mut dmac = EeDmac::new();
+            let mut vif1 = VifUnit::new(crate::vif::VifKind::Vif1);
+            let mut gs = GsPrivilegedStub::new();
+            dmac.write32(
+                0x1000_E000,
+                d_ctrl_bits::DMAE,
+                &mut ram,
+                &mut spr,
+                &mut sched,
+            );
+            // Put 2 QWCs of VIF NOPs at `0x4100`.
+            ram[0x4100..0x4120].fill(0);
+            dmac.write32(0x1000_9010, 0x4100, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_9020, 2, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_9030, 0x5000, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_9000, 0x7000_0105, &mut ram, &mut spr, &mut sched);
+
+            for _ in 0..16 {
+                if !dmac.is_channel_active(dmac_ch::VIF1) {
+                    break;
+                }
+                assert!(dmac.step_vif_channel(
+                    dmac_ch::VIF1,
+                    &mut vif1,
+                    &mut gs,
+                    &mut ram,
+                    &mut spr
+                ));
+            }
+            assert!(!dmac.is_channel_active(dmac_ch::VIF1));
+            assert_eq!(dmac.read32(0x1000_9010), 0x4120);
+            assert_eq!(dmac.read32(0x1000_9030), 0x5000);
+        }
+
+        // 3. Mid-REF (`TAG=0x3000`) resume with `QWC=2` on `D6` (`SIF1`): drains 2 QWCs from
+        //    `0x4000`, THEN fetches `0x5000` (REF 2 QWCs from `0x6000`) and `0x5010` (END 0).
+        {
+            let mut dmac = EeDmac::new();
+            let mut sif = SifRegs::new();
+            dmac.write32(
+                0x1000_E000,
+                d_ctrl_bits::DMAE,
+                &mut ram,
+                &mut spr,
+                &mut sched,
+            );
+            dmac.write32(0x1000_C410, 0x4000, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_C420, 2, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_C430, 0x5000, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_C400, 0x3000_0184, &mut ram, &mut spr, &mut sched);
+
+            for _ in 0..16 {
+                if !dmac.is_channel_active(dmac_ch::SIF1) {
+                    break;
+                }
+                assert!(dmac.step_sif1_channel(&mut sif, &ram, &spr));
+            }
+            assert!(!dmac.is_channel_active(dmac_ch::SIF1));
+            assert_eq!(sif.sif1_len(), 16); // 2 resumed + 2 fetched QWCs = 16 words
+            let mut words = Vec::new();
+            while let Some(w) = sif.sif1_pop_word() {
+                words.push(w);
+            }
+            assert_eq!(words[0], 0xA000_0000);
+            assert_eq!(words[4], 0xA000_0100);
+            assert_eq!(words[8], 0xB000_0000);
+            assert_eq!(words[12], 0xB000_0100);
+        }
+
+        // 4. `D5` (`SIF0` Destination Chain) start with `QWC=1` and non-end `TAG=0x1000` (`CNT`):
+        //    drains 1 QWC into `MADR=0x7000`, then pops an `END` dest tag from `sif0_fifo`
+        //    writing 1 QWC into `0x7100`.
+        {
+            let mut dmac = EeDmac::new();
+            let mut sif = SifRegs::new();
+            dmac.write32(
+                0x1000_E000,
+                d_ctrl_bits::DMAE,
+                &mut ram,
+                &mut spr,
+                &mut sched,
+            );
+            // Push 1 resumed payload QWC + 1 END dest tag (`qwc=1, addr=0x7100`) + 1 payload QWC.
+            for w in [0x1111_0000u32, 0x1111_0001, 0x1111_0002, 0x1111_0003] {
+                assert!(sif.sif0_push_word(w));
+            }
+            for w in [(7u32 << 28) | 1, 0x7100, 0, 0] {
+                assert!(sif.sif0_push_word(w));
+            }
+            for w in [0x2222_0000u32, 0x2222_0001, 0x2222_0002, 0x2222_0003] {
+                assert!(sif.sif0_push_word(w));
+            }
+
+            dmac.write32(0x1000_C010, 0x7000, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_C020, 1, &mut ram, &mut spr, &mut sched);
+            dmac.write32(0x1000_C000, 0x1000_0104, &mut ram, &mut spr, &mut sched);
+
+            for _ in 0..16 {
+                if !dmac.is_channel_active(dmac_ch::SIF0) {
+                    break;
+                }
+                assert!(dmac.step_sif0_channel(&mut sif, &mut ram, &mut spr));
+            }
+            assert!(!dmac.is_channel_active(dmac_ch::SIF0));
+            assert_eq!(sif.sif0_len(), 0);
+            assert_eq!(read_le_u32(&ram, 0x7000), 0x1111_0000);
+            assert_eq!(read_le_u32(&ram, 0x7100), 0x2222_0000);
+        }
+    }
+
+    #[test]
+    fn dmac_spr_chain_start_with_nonzero_qwc_drains_before_fetching_tag() {
+        let mut dmac = EeDmac::new();
+        let mut ram = vec![0u8; 0x20000];
+        let mut spr = vec![0u8; SCRATCHPAD_SIZE];
+        let mut sched = Scheduler::new();
+        dmac.write32(
+            0x1000_E000,
+            d_ctrl_bits::DMAE,
+            &mut ram,
+            &mut spr,
+            &mut sched,
+        );
+
+        // 1. `D9` (`toSPR` Source Chain) with `QWC=1` and non-end `TAG=0x3000` (`REF`):
+        //    drains 1 QWC from `MADR=0x2000` to `SPR[0x0000]`, then fetches `END` tag at
+        //    `TADR=0x2100` carrying 1 inline QWC at `0x2110` into `SPR[0x0010]`.
+        ram[0x2000..0x2004].copy_from_slice(&0xCAFE_0001u32.to_le_bytes());
+        ram[0x2100..0x2104].copy_from_slice(&((7u32 << 28) | 1).to_le_bytes());
+        ram[0x2110..0x2114].copy_from_slice(&0xCAFE_0002u32.to_le_bytes());
+        dmac.write32(0x1000_D480, 0x0000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D410, 0x2000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D420, 1, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D430, 0x2100, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D400, 0x3000_0105, &mut ram, &mut spr, &mut sched);
+        assert_eq!(read_le_u32(&spr, 0x0000), 0xCAFE_0001);
+        assert_eq!(read_le_u32(&spr, 0x0010), 0xCAFE_0002);
+        dmac.complete_channel(dmac_ch::TO_SPR);
+
+        // 2. `D9` (`toSPR` Source Chain) with `QWC=1` and `TAG=0x0000` (`REFE`):
+        //    drains 1 QWC from `0x2000` to `SPR[0x0040]` and stops without fetching `TADR=0x2100`.
+        spr[0x0050..0x0054].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        dmac.write32(0x1000_D480, 0x0040, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D410, 0x2000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D420, 1, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D430, 0x2100, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D400, 0x0000_0105, &mut ram, &mut spr, &mut sched);
+        assert_eq!(read_le_u32(&spr, 0x0040), 0xCAFE_0001);
+        assert_eq!(read_le_u32(&spr, 0x0050), 0xDEAD_BEEF);
+        dmac.complete_channel(dmac_ch::TO_SPR);
+
+        // 3. `D8` (`fromSPR` Dest Chain) with `QWC=1` and `TAG=0x1000` (`CNT`):
+        //    drains 1 QWC from `SPR[0x0100]` to `RAM[0x3000]`, then reads `END` dest tag at
+        //    `SPR[0x0110]` (`qwc=1, addr=0x3100`) and copies `SPR[0x0120]` to `RAM[0x3100]`.
+        spr[0x0100..0x0104].copy_from_slice(&0xFACE_0001u32.to_le_bytes());
+        spr[0x0110..0x0114].copy_from_slice(&((7u32 << 28) | 1).to_le_bytes());
+        spr[0x0114..0x0118].copy_from_slice(&0x3100u32.to_le_bytes());
+        spr[0x0120..0x0124].copy_from_slice(&0xFACE_0002u32.to_le_bytes());
+        dmac.write32(0x1000_D080, 0x0100, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D010, 0x3000, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D020, 1, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D000, 0x1000_0104, &mut ram, &mut spr, &mut sched);
+        assert_eq!(read_le_u32(&ram, 0x3000), 0xFACE_0001);
+        assert_eq!(read_le_u32(&ram, 0x3100), 0xFACE_0002);
+        dmac.complete_channel(dmac_ch::FROM_SPR);
+
+        // 4. `D8` (`fromSPR` Dest Chain) with `QWC=1` and `TAG=0x7000` (`END`):
+        //    drains 1 QWC from `SPR[0x0100]` to `RAM[0x3200]` and stops without reading `SPR[0x0110]`.
+        ram[0x3100..0x3104].copy_from_slice(&0x5555_AAAAu32.to_le_bytes());
+        dmac.write32(0x1000_D080, 0x0100, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D010, 0x3200, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D020, 1, &mut ram, &mut spr, &mut sched);
+        dmac.write32(0x1000_D000, 0x7000_0104, &mut ram, &mut spr, &mut sched);
+        assert_eq!(read_le_u32(&ram, 0x3200), 0xFACE_0001);
+        assert_eq!(read_le_u32(&ram, 0x3100), 0x5555_AAAA);
     }
 }
