@@ -3707,6 +3707,12 @@ struct SteadyStateDelta {
     mtvu_syncs: u64,
     mtvu_syncs_skipped: u64,
     mtvu_wait_ns: u64,
+    mtvu_d2_fence_entries: u64,
+    mtvu_d2_fence_exits: u64,
+    mtvu_d2_fenced_cycles: u64,
+    mtvu_total_ee_cycles: u64,
+    mtvu_d2_fence_enter_ns: u64,
+    mtvu_d2_fence_exit_ns: u64,
     mtgs_syncs: u64,
     mtgs_wait_ns: u64,
     dual_src_draws: u64,
@@ -4377,16 +4383,32 @@ fn run_bios_boot_with_options(
         let wall_secs = steady_end_time
             .saturating_duration_since(snap.start_time)
             .as_secs_f64();
-        let (mtvu_syncs, mtvu_syncs_skipped, mtvu_wait_ns, mtvu_wait_in_ee_ns) =
-            match (snap.mtvu_stats, steady_end_mtvu.or(mtvu_stats)) {
-                (Some(s0), Some(s1)) => (
-                    s1.sync_total.saturating_sub(s0.sync_total),
-                    s1.syncs_skipped_idle.saturating_sub(s0.syncs_skipped_idle),
-                    s1.sync_wait_ns.saturating_sub(s0.sync_wait_ns),
-                    mtvu_pre_final_sync_ns.saturating_sub(s0.sync_wait_ns),
-                ),
-                _ => (0, 0, 0, 0),
-            };
+        let (
+            mtvu_syncs,
+            mtvu_syncs_skipped,
+            mtvu_wait_ns,
+            mtvu_wait_in_ee_ns,
+            mtvu_d2_fence_entries,
+            mtvu_d2_fence_exits,
+            mtvu_d2_fenced_cycles,
+            mtvu_total_ee_cycles,
+            mtvu_d2_fence_enter_ns,
+            mtvu_d2_fence_exit_ns,
+        ) = match (snap.mtvu_stats, steady_end_mtvu.or(mtvu_stats)) {
+            (Some(s0), Some(s1)) => (
+                s1.sync_total.saturating_sub(s0.sync_total),
+                s1.syncs_skipped_idle.saturating_sub(s0.syncs_skipped_idle),
+                s1.sync_wait_ns.saturating_sub(s0.sync_wait_ns),
+                mtvu_pre_final_sync_ns.saturating_sub(s0.sync_wait_ns),
+                s1.d2_fence_entries.saturating_sub(s0.d2_fence_entries),
+                s1.d2_fence_exits.saturating_sub(s0.d2_fence_exits),
+                s1.d2_fenced_cycles.saturating_sub(s0.d2_fenced_cycles),
+                s1.total_ee_cycles.saturating_sub(s0.total_ee_cycles),
+                s1.d2_fence_enter_ns.saturating_sub(s0.d2_fence_enter_ns),
+                s1.d2_fence_exit_ns.saturating_sub(s0.d2_fence_exit_ns),
+            ),
+            _ => (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        };
         let (
             mtgs_syncs,
             mtgs_wait_ns,
@@ -4568,6 +4590,12 @@ fn run_bios_boot_with_options(
             mtvu_syncs,
             mtvu_syncs_skipped,
             mtvu_wait_ns,
+            mtvu_d2_fence_entries,
+            mtvu_d2_fence_exits,
+            mtvu_d2_fenced_cycles,
+            mtvu_total_ee_cycles,
+            mtvu_d2_fence_enter_ns,
+            mtvu_d2_fence_exit_ns,
             mtgs_syncs,
             mtgs_wait_ns,
             dual_src_draws,
@@ -5495,6 +5523,24 @@ fn run_bios_boot(
             rb.surface_readout,
             ss.pipelines_compiled
         );
+        if ss.mtvu_total_ee_cycles > 0 || ss.mtvu_d2_fence_entries > 0 {
+            let frac_pct = if ss.mtvu_total_ee_cycles > 0 {
+                (ss.mtvu_d2_fenced_cycles as f64) * 100.0 / (ss.mtvu_total_ee_cycles as f64)
+            } else {
+                0.0
+            };
+            let enter_ms = (ss.mtvu_d2_fence_enter_ns as f64) / 1_000_000.0;
+            let exit_ms = (ss.mtvu_d2_fence_exit_ns as f64) / 1_000_000.0;
+            println!(
+                "Steady-State MTVU-Fence: entries={} exits={} fenced_cyc={} / {} ({frac_pct:.3}%) | enter={enter_ms:.3} ms | exit={exit_ms:.3} ms | syncs={} (skipped_idle={})",
+                ss.mtvu_d2_fence_entries,
+                ss.mtvu_d2_fence_exits,
+                ss.mtvu_d2_fenced_cycles,
+                ss.mtvu_total_ee_cycles,
+                ss.mtvu_syncs,
+                ss.mtvu_syncs_skipped,
+            );
+        }
     }
     if let Some(rec_path) = record_gs {
         if let Some(rst) = report.gs_record_stats {

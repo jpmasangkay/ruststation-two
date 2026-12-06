@@ -633,7 +633,8 @@ pub struct Bus {
     /// Vector Unit Interface 1 (`VIF1`, `0x1000_3C00..=0x1000_3D70`, `0x1000_5000..=0x1000_5FFF`).
     pub vif1: VifUnit,
     /// Optional asynchronous Thread-2 `MTVU` worker owning `VIF1` + `VU1` (`None` = synchronous oracle).
-    mtvu: Option<MtvuHandle>,
+    /// Boxed so `Bus` stays compact and `Option<Box<MtvuHandle>>` is pointer-sized (`8` bytes).
+    mtvu: Option<Box<MtvuHandle>>,
     /// When `true` (while `self.mtvu.is_some()`), `MTVU` is fenced into scheduler-paced Thread-1
     /// execution because `DMAC D2` / `GIF PATH3` is active; exits strictly on full quiescence
     /// via [`MtvuCmd::RestoreState`] -> [`MtvuAck::RestoreStateAck`].
@@ -700,6 +701,10 @@ pub struct Bus {
     /// Latched I/O error if deferred mid-run `.gs` snapshot header emission failed.
     pending_gs_recorder_error: Option<std::io::Error>,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Option<Box<MtvuHandle>>>() == std::mem::size_of::<usize>());
+};
 
 /// Armed deferred mid-run `.gs` recorder waiting for a clean SW GS + GIF boundary.
 ///
@@ -1538,7 +1543,7 @@ impl Bus {
             vu1_data_mem,
             vu1_code_epoch: self.vu1_code_epoch,
         };
-        let handle = MtvuHandle::spawn(make_runner, init)?;
+        let handle = Box::new(MtvuHandle::spawn(make_runner, init)?);
         handle.publish_gif_flags(Self::encode_mtvu_gif_flags(&self.gif, &self.dmac));
         self.mtvu_fenced_staged_words.clear();
         let fence_disabled = {
@@ -1749,7 +1754,7 @@ impl Bus {
 
     #[cfg(test)]
     pub(crate) fn mtvu_ref(&self) -> Option<&MtvuHandle> {
-        self.mtvu.as_ref()
+        self.mtvu.as_deref()
     }
 
     /// Return current cumulative `MTVU` statistics (if attached). Call [`Self::sync_mtvu`] first
@@ -2193,9 +2198,9 @@ impl Bus {
         if !self.is_mtvu_async_routing() {
             return;
         }
-        let pushed = if let Some(mut mtvu) = self.mtvu.take() {
+        let pushed = if let Some(mtvu) = self.mtvu.as_deref_mut() {
             let (_prog, pushed_to_gif) = Self::pump_mtvu_gif_fields(
-                &mut mtvu,
+                mtvu,
                 &mut self.gif,
                 &mut self.gs,
                 &mut self.intc,
@@ -2204,7 +2209,6 @@ impl Bus {
                 &self.scratchpad,
                 false,
             );
-            self.mtvu = Some(mtvu);
             pushed_to_gif
         } else {
             false
