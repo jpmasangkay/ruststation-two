@@ -54,7 +54,10 @@ pub use packet::{
     GifDataFormat, GifStreamDecoder, GifTag, GspCommand, GspParseError, GspSurfaceHint,
     PackedDecodeOutcome,
 };
-pub use pcrtc::{PcrtCircuitRect, PcrtFrame, VsyncField, MAX_PCRTC_HEIGHT, MAX_PCRTC_WIDTH};
+pub use pcrtc::{
+    fnv1a64_rgb_bytes, PcrtCircuitRect, PcrtFrame, VsyncField, FNV1A64_OFFSET_BASIS, FNV1A64_PRIME,
+    MAX_PCRTC_HEIGHT, MAX_PCRTC_WIDTH,
+};
 pub use raster::{GsVertex, RasterizerState};
 pub use regs::{gs_reg, GsRegs, PRIVILEGED_REGS_SNAPSHOT_BYTES};
 pub use texture::ClutCache;

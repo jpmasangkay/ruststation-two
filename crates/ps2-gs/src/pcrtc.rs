@@ -61,6 +61,34 @@ pub struct PcrtFrame {
     pub rgb: Vec<u8>,
 }
 
+/// FNV-1a 64-bit offset basis (`0xCBF2_9CE4_8422_2325`).
+pub const FNV1A64_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
+
+/// FNV-1a 64-bit prime (`0x0000_0100_0000_01B3`).
+pub const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01B3;
+
+/// Compute the deterministic 64-bit FNV-1a hash of packed RGB888 frame bytes.
+///
+/// Shared identically by `ps2-autotest --frame-hash-log` and `ps2-gs-runner --replay-gs` so live
+/// capture logs and replayed `.gs`/`.gs.zst` frames compare frame-for-frame bit-identically.
+#[inline]
+pub fn fnv1a64_rgb_bytes(rgb: &[u8]) -> u64 {
+    let mut h: u64 = FNV1A64_OFFSET_BASIS;
+    for &b in rgb {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV1A64_PRIME);
+    }
+    h
+}
+
+impl PcrtFrame {
+    /// Compute the shared 64-bit FNV-1a hash over this frame's packed RGB888 bytes (`self.rgb`).
+    #[inline]
+    pub fn fnv1a64_rgb_hash(&self) -> u64 {
+        fnv1a64_rgb_bytes(&self.rgb)
+    }
+}
+
 /// Compute the active display rectangle for a single PCRTC read circuit (`DISPLAY1` or `DISPLAY2`).
 ///
 /// Follows `ps2sdk` (`GS_SET_SMODE2`, `FETCHED`) and `Play!` (`Source/gs/GSHandler.cpp:1341-1370`,
@@ -518,5 +546,21 @@ mod tests {
         assert!(!gs.load_privileged_snapshot(&[0u8; 8193]));
         assert_eq!(gs.regs.priv_display.pmode, prev_pmode);
         assert!(!gs.vram.load_bytes(&[0u8; 16]));
+    }
+
+    #[test]
+    fn fnv1a64_rgb_hash_matches_reference_vectors_and_frame_method() {
+        assert_eq!(fnv1a64_rgb_bytes(&[]), FNV1A64_OFFSET_BASIS);
+        assert_eq!(fnv1a64_rgb_bytes(b"foobar"), 0x8594_4171_F739_67E8);
+        let frame = PcrtFrame {
+            width: 2,
+            height: 1,
+            rgb: vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+        };
+        assert_eq!(frame.fnv1a64_rgb_hash(), fnv1a64_rgb_bytes(&frame.rgb));
+        assert_ne!(
+            frame.fnv1a64_rgb_hash(),
+            fnv1a64_rgb_bytes(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x67])
+        );
     }
 }

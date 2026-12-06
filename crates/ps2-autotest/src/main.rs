@@ -3773,16 +3773,6 @@ struct FrameHashLogger<W: std::io::Write> {
     summary: FrameHashLogSummary,
 }
 
-#[inline]
-fn fnv1a64_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    h
-}
-
 impl<W: std::io::Write> FrameHashLogger<W> {
     fn new(mut writer: W) -> std::io::Result<Self> {
         writeln!(
@@ -3814,7 +3804,7 @@ impl<W: std::io::Write> FrameHashLogger<W> {
                 .iter()
                 .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
                 .count();
-            let hash = fnv1a64_bytes(&f.rgb);
+            let hash = f.fnv1a64_rgb_hash();
             self.summary.active_vblanks = self.summary.active_vblanks.saturating_add(1);
             if self.summary.first_active_vblank.is_none() {
                 self.summary.first_active_vblank = Some(vblank);
@@ -8250,13 +8240,13 @@ mod tests {
         assert_eq!(summary.unique_hashes, 2);
         assert_eq!(summary.hash_transitions, 2);
         assert_eq!(summary.first_active_vblank, Some(2));
-        assert_eq!(summary.last_active_hash, Some(fnv1a64_bytes(&frame_a.rgb)));
+        assert_eq!(summary.last_active_hash, Some(frame_a.fnv1a64_rgb_hash()));
 
         let text = String::from_utf8(buf).expect("utf8");
         assert!(text.contains("1\t0\t0\t1000\tOdd\t0x0\t0\tinactive"));
         assert!(text.contains(&format!(
             "2\t1\t1\t2000\tEven\t2x1\t1\t0x{:016X}",
-            fnv1a64_bytes(&frame_a.rgb)
+            frame_a.fnv1a64_rgb_hash()
         )));
         assert!(text.contains(
             "# summary: total_vblanks=5 active_vblanks=4 unique_hashes=2 hash_transitions=2"

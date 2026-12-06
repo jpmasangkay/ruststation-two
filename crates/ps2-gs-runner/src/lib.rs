@@ -1296,8 +1296,11 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
                 None => String::new(),
             };
 
+            let actual_hash = actual_entry.frame.fnv1a64_rgb_hash();
+            let sw_hash = sw_entry.frame.fnv1a64_rgb_hash();
+
             println!(
-                "[{backend_label} vs sw] {} frame {} ({}x{}, field {:?}): exact={}/{} ({:.4}%), pm1={}, gt1={}, bbox={bbox_str}{gt1_bbox_suffix}, max_channel_delta={max_delta}, MAE={:.4}, RMSE={:.4}",
+                "[{backend_label} vs sw] {} frame {} ({}x{}, field {:?}, fnv1a64=0x{actual_hash:016X}, sw_fnv1a64=0x{sw_hash:016X}): exact={}/{} ({:.4}%), pm1={}, gt1={}, bbox={bbox_str}{gt1_bbox_suffix}, max_channel_delta={max_delta}, MAE={:.4}, RMSE={:.4}",
                 gs_path.display(),
                 actual_entry.frame_index,
                 actual_entry.frame.width,
@@ -1378,9 +1381,10 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
             path: out_str.clone(),
             source,
         })?;
+        let frame_hash = entry.frame.fnv1a64_rgb_hash();
         encode_pcrtc_frame_png(&entry.frame, cli.scale, BufWriter::new(out_file), &out_str)?;
         println!(
-            "wrote {} ({}x{}, frame {}, field {:?})",
+            "wrote {} ({}x{}, frame {}, field {:?}, fnv1a64=0x{frame_hash:016X})",
             out_path.display(),
             entry.frame.width,
             entry.frame.height,
