@@ -216,20 +216,101 @@ impl GsPrivilegedStub {
         }
     }
 
-    /// Attach a streaming Blueprint §7 `.gs` recorder writing to `writer`.
+    /// Attach a streaming Blueprint §7 `.gs` recorder writing to `writer` from boot state.
     pub fn attach_gs_recorder(
         &mut self,
         writer: Box<dyn std::io::Write + Send>,
         crc: u32,
+    ) -> std::io::Result<()> {
+        self.attach_gs_recorder_with_limit(writer, crc, None)
+    }
+
+    /// Attach a streaming Blueprint §7 `.gs` recorder with an optional `max_frames` VSync cap.
+    pub fn attach_gs_recorder_with_limit(
+        &mut self,
+        writer: Box<dyn std::io::Write + Send>,
+        crc: u32,
+        max_frames: Option<u32>,
     ) -> std::io::Result<()> {
         let initial_raw = if self.mtgs.is_some() {
             &self.shadow_raw
         } else {
             &self.core.regs.raw
         };
-        let rec = GsDumpRecorder::new(writer, crc, initial_raw, &self.core.vram, &self.core.regs)?;
+        let rec = GsDumpRecorder::new_with_limit(
+            writer,
+            crc,
+            initial_raw,
+            &self.core.vram,
+            &self.core.regs,
+            max_frames,
+        )?;
         self.recorder = Some(Box::new(rec));
         Ok(())
+    }
+
+    /// Attach a streaming Blueprint §7 `.gs` recorder hydrated from a live synchronous SW
+    /// [`ps2_gs::GsStateSnapshot`] (used for bounded mid-run captures).
+    ///
+    /// Fails fast with [`std::io::ErrorKind::Unsupported`] if asynchronous `MTGS` (SW or Vulkan)
+    /// is attached, because mid-run snapshots read authoritative `self.core` SW GS VRAM directly.
+    pub fn attach_gs_recorder_from_sw_snapshot(
+        &mut self,
+        writer: Box<dyn std::io::Write + Send>,
+        crc: u32,
+        requested_start_vblank: u64,
+        actual_start_vblank: u64,
+        max_frames: Option<u32>,
+    ) -> std::io::Result<()> {
+        if self.mtgs.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "mid-run .gs capture requires synchronous SW GS (MTGS/Vulkan snapshot is deferred)",
+            ));
+        }
+        let snapshot = self.core.snapshot_state();
+        let rec = GsDumpRecorder::new_from_snapshot(
+            writer,
+            crc,
+            &snapshot,
+            requested_start_vblank,
+            actual_start_vblank,
+            max_frames,
+        )?;
+        self.recorder = Some(Box::new(rec));
+        Ok(())
+    }
+
+    /// Return `true` when a `.gs` dump recorder is currently attached.
+    #[inline(always)]
+    pub const fn is_gs_recorder_attached(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    /// Return `true` when an attached `.gs` recorder has emitted its configured `max_frames` VSync cap.
+    #[inline(always)]
+    pub fn is_gs_record_complete(&self) -> bool {
+        self.recorder
+            .as_ref()
+            .is_some_and(|r| r.stats().completed_frame_limit)
+    }
+
+    /// Inspect live statistics of the currently attached `.gs` recorder (if any).
+    #[inline]
+    pub fn gs_record_stats(&self) -> Option<GsDumpRecordStats> {
+        self.recorder.as_ref().map(|r| r.stats())
+    }
+
+    /// Return `true` when a synchronous SW GS `Host -> Local` (`TRXDIR == 0`) upload is active.
+    #[inline(always)]
+    pub const fn is_host_to_local_active(&self) -> bool {
+        self.core.is_host_to_local_active()
+    }
+
+    /// Return `true` when the synchronous SW GS vertex assembly queue is empty (`queue_len == 0`).
+    #[inline(always)]
+    pub const fn is_vertex_queue_empty(&self) -> bool {
+        self.core.is_vertex_queue_empty()
     }
 
     /// Flush and detach the active `.gs` recorder, returning cumulative record stats if attached.

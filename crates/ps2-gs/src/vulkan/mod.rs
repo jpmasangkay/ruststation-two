@@ -662,11 +662,12 @@ impl VulkanGsBackend {
         true
     }
 
-    /// Hydrate internal registers from a 128-entry raw register snapshot without triggering kicks.
+    /// Hydrate internal registers from a 128-entry raw register snapshot without triggering kicks,
+    /// re-syncing the 1 KiB CLUT cache cleanly from the already-loaded `edram` snapshot.
     pub fn hydrate_internal_regs_from_raw(&mut self, raw: &[u64; 128]) {
         self.regs.hydrate_from_raw(raw);
         self.assembler.on_prim_write(self.regs.prim);
-        self.clut.reset();
+        self.clut.hydrate_from_regs(&self.regs, &self.edram);
         self.clut_epoch = self.clut_epoch.wrapping_add(1).max(1);
         self.cached_palette = None;
     }

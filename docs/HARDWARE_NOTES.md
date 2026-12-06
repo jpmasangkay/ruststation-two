@@ -1422,6 +1422,16 @@ Re-testing *Persona 4* after Commits `4f75417` (Blocker #1) and `2118343` (Block
    - Unaligned or mirrored addresses (`(addr & 3) != 0 || addr >= 0x0020_0000` with `words <= 524_288`) apply hardware `& 0x001F_FFFC` masking while latching a structured `Bus::iop_sif1_addr_diag` (`IopSif1AddrDiagnostic`, count + first-occurrence fields) surfaced in both `--trace-sif` and `--dump-hw-state`.
    - `--trace-sif` enforces exact `SIF1` word conservation (`(ee_d6_qwc_sent + ee_d6_tte_qwc_sent) * 4 == iop_tag_words_popped + iop_data_words_consumed + iop_pad_words_consumed + sif1_fifo_in_flight` plus zero dropped EE QWCs / aborted tags, reported as `violations=N`).
 
+### 39.7 Bounded Mid-Run SW GS `.gs` Capture Invariants (`--record-gs-start-vblank` / `--record-gs-frames`)
+
+- **Scope:** Mid-run snapshots (`--record-gs-start-vblank > 0`) serialize Blueprint §7 v1 (`BLUEPRINT_GS_STATE_VERSION_V1 = 1`: `[u64; 128]` raw internal registers + `4 MiB` swizzled eDRAM + `8 KiB` privileged display registers) directly from the synchronous **SW GS** oracle (`GsState::snapshot_state()`). Mid-run capture on `MTGS` / Vulkan GPU-dirty state is intentionally deferred and rejected fail-fast (`Unsupported`); captured SW `.gs` / `.gs.zst` windows replay deterministically on both SW and Vulkan backends.
+- **Guest-timing invariant (`0` guest cycle perturbation):** Arming, deferring, attaching, or completing a bounded `--record-gs-frames` (`1..=10_000`) capture never alters EE/IOP cycles, scheduler deadlines, DMAC/VIF/GIF arbitration, or guest-visible GS state. When `MTVU` is attached, `Bus` synchronizes `MTVU` upon reaching `start_vblank` (identical to the existing VBlank sync semantics) before checking GIF/GS quiescence.
+- **Quiescent deferral & bit-parity invariants:**
+  1. Attachment defers until **`gif.is_all_paths_idle()`** (no active path, no queued or live-`VU1` quadwords, `!ip3`, and no loaded per-path GIFtag cursors), **`!gs.is_host_to_local_active()`**, **`!gs.is_local_to_host_active()`**, and **`gs.is_vertex_queue_empty()`** (or, once GIF + transfer quiescence has been observed with leftover strip/fan tail vertices `queue_len > 0`, immediately prior to a non-empty `PACKED`/`REGLIST` `PRE == 1` GIFtag that writes `PRIM` and clears the vertex queue before any vertex kick).
+  2. `GsState::snapshot_state()` copies live `regs.fog.0` into `raw_regs[FOG]` (preserving fog updates written via `XYZF2`/`XYZF3`), and both SW (`GsState::hydrate_internal_regs_from_raw`) and Vulkan (`GsVulkanBackend::hydrate_internal_regs_from_raw`) re-sync the 1 KiB `ClutCache` from the restored `4 MiB` eDRAM snapshot for indexed `TEX0_{1,2}` formats even when `CLD == 0` (also restoring `CBP0`/`CBP1` tags for `CLD in {2,3,4,5}`).
+  3. **Frame-index correspondence:** Windowed replay frame `i` (`0..recorded_vsyncs`) corresponds bit-identically (`0` diff pixels) to full-from-boot replay frame `actual_start_vblank + i`, where `actual_start_vblank` is logged alongside `requested_start_vblank`.
+
+
 
 
 

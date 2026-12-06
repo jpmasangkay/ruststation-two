@@ -114,6 +114,24 @@ impl RasterizerState {
         *self = Self::new();
     }
 
+    /// Number of latched vertices currently queued in the primitive assembler (`0..=2`).
+    #[inline(always)]
+    pub const fn vertex_queue_len(&self) -> u8 {
+        self.queue_len
+    }
+
+    /// Return `true` when no incomplete or strip/fan tail vertices remain in the vertex queue.
+    #[inline(always)]
+    pub const fn is_vertex_queue_empty(&self) -> bool {
+        self.queue_len == 0
+    }
+
+    /// Re-sync the 1 KiB CLUT cache from restored `regs` and `vram` after snapshot hydration.
+    #[inline]
+    pub fn hydrate_clut(&mut self, regs: &GsRegs, vram: &GsVram) {
+        self.clut.hydrate_from_regs(regs, vram);
+    }
+
     /// Update the cached CLUT when `TEX0_{1,2}` or `TEX2_{1,2}` is written.
     #[inline]
     pub fn on_tex_reg_write(&mut self, regs: &GsRegs, vram: &GsVram, ctxt: usize) {

@@ -694,6 +694,32 @@ pub struct Bus {
     /// unaligned (`(addr & 3) != 0`) or mirrored/out-of-2-MiB (`addr >= 0x0020_0000`) address
     /// while `words <= MAX_VALID_IOP_SIF1_WORDS`.
     pub iop_sif1_addr_diag: Option<IopSif1AddrDiagnostic>,
+    /// Deferred mid-run SW GS `.gs` dump recorder waiting for a quiescent GIF/GS boundary at or
+    /// after `requested_start_vblank` (`None` = zero cost).
+    pending_gs_recorder: Option<PendingGsRecorder>,
+    /// Latched I/O error if deferred mid-run `.gs` snapshot header emission failed.
+    pending_gs_recorder_error: Option<std::io::Error>,
+}
+
+/// Armed deferred mid-run `.gs` recorder waiting for a clean SW GS + GIF boundary.
+///
+/// Invariants:
+/// - **Zero guest cycle perturbation:** arming, deferring, or attaching a recorder never alters
+///   EE/IOP cycles, scheduler deadlines, DMAC/VIF/GIF arbitration, or guest-visible GS state.
+/// - **Bit-exact replay parity:** attachment waits until `gif.is_all_paths_idle()`,
+///   `!gs.is_host_to_local_active()`, `!gs.is_local_to_host_active()`, and either
+///   `gs.is_vertex_queue_empty()` or (after observing GIF/transfer quiescence with leftover
+///   strip/fan tail vertices) immediately prior to a non-empty `PACKED`/`REGLIST` `PRE == 1`
+///   GIFtag that resets `PRIM` and clears the vertex queue before any vertex kick.
+struct PendingGsRecorder {
+    writer: Box<dyn std::io::Write + Send>,
+    crc: u32,
+    requested_start_vblank: u64,
+    max_frames: Option<u32>,
+    /// Latched `true` once `gif.is_all_paths_idle() && !gs.is_host_to_local_active() &&
+    /// !gs.is_local_to_host_active()` was observed at/after `requested_start_vblank` while
+    /// `gs.is_vertex_queue_empty()` was `false` (e.g., leftover `TriangleStrip` tail vertices).
+    was_idle_except_vertex_queue: bool,
 }
 
 /// Opt-in exact guest `BOOT2` ELF entry-PC watchpoint.
@@ -1099,6 +1125,8 @@ impl Bus {
             sif_trace: None,
             pending_sif1_tag_error: None,
             iop_sif1_addr_diag: None,
+            pending_gs_recorder: None,
+            pending_gs_recorder_error: None,
         }
     }
 
@@ -1856,13 +1884,204 @@ impl Bus {
         self.gs.detach_mtgs()
     }
 
-    /// Attach a streaming Blueprint §7 `.gs` dump recorder to the GS.
+    /// Attach a streaming Blueprint §7 `.gs` dump recorder to the GS immediately from boot state.
     pub fn attach_gs_recorder(
         &mut self,
         writer: Box<dyn std::io::Write + Send>,
         crc: u32,
     ) -> std::io::Result<()> {
+        self.pending_gs_recorder = None;
+        self.pending_gs_recorder_error = None;
         self.gs.attach_gs_recorder(writer, crc)
+    }
+
+    /// Schedule a streaming Blueprint §7 `.gs` dump recorder to attach at or after
+    /// `start_vblank` (`0` = immediate boot-start capture) with an optional bounded
+    /// `max_frames` (`1..=10_000`) VSync cap.
+    ///
+    /// Mid-run captures (`start_vblank > 0`) require synchronous SW GS (rejecting active `MTGS` /
+    /// Vulkan), sync `MTVU` (if attached) upon reaching `start_vblank`, and defer attachment until
+    /// `gif.is_all_paths_idle()`, `!gs.is_host_to_local_active()`, `!gs.is_local_to_host_active()`,
+    /// and an empty GS vertex queue (or immediately prior to a `PRE == 1` GIFtag resetting `PRIM`
+    /// after observing GIF/transfer quiescence with leftover strip/fan tail vertices).
+    ///
+    /// Scheduling or attaching a recorder causes **0 guest cycle perturbation** and preserves
+    /// frame-for-frame bit parity (`window[i] == full[actual_start_vblank + i]`).
+    pub fn schedule_gs_recorder(
+        &mut self,
+        writer: Box<dyn std::io::Write + Send>,
+        crc: u32,
+        start_vblank: u64,
+        max_frames: Option<u32>,
+    ) -> std::io::Result<()> {
+        if let Some(limit) = max_frames {
+            if limit == 0 || limit > crate::gs_dump::MAX_RECORD_GS_FRAMES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "record-gs-frames {limit} out of supported range 1..={}",
+                        crate::gs_dump::MAX_RECORD_GS_FRAMES
+                    ),
+                ));
+            }
+        }
+        if start_vblank > 0 && self.gs.is_mtgs_active() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "mid-run .gs capture (--record-gs-start-vblank > 0) requires synchronous SW GS (omit --mtgs/--vulkan)",
+            ));
+        }
+        self.pending_gs_recorder = None;
+        self.pending_gs_recorder_error = None;
+
+        if start_vblank == 0 && self.gs.vblank_count == 0 {
+            if self.gs.is_mtgs_active() {
+                return self
+                    .gs
+                    .attach_gs_recorder_with_limit(writer, crc, max_frames);
+            }
+            if self.gif.is_all_paths_idle()
+                && !self.gs.is_host_to_local_active()
+                && !self.gs.is_local_to_host_active()
+                && self.gs.is_vertex_queue_empty()
+            {
+                return self
+                    .gs
+                    .attach_gs_recorder_from_sw_snapshot(writer, crc, 0, 0, max_frames);
+            }
+        }
+
+        self.pending_gs_recorder = Some(PendingGsRecorder {
+            writer,
+            crc,
+            requested_start_vblank: start_vblank,
+            max_frames,
+            was_idle_except_vertex_queue: false,
+        });
+        if self.gs.vblank_count >= start_vblank {
+            self.try_attach_pending_gs_recorder_at_vblank();
+            if let Some(err) = self.pending_gs_recorder_error.take() {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Return `true` if a `.gs` dump recorder is currently attached and active.
+    #[inline(always)]
+    pub const fn is_gs_recorder_attached(&self) -> bool {
+        self.gs.is_gs_recorder_attached()
+    }
+
+    /// Return `true` if a mid-run `.gs` recorder is armed and still awaiting `start_vblank` or quiescence.
+    #[inline(always)]
+    pub const fn is_gs_recorder_pending(&self) -> bool {
+        self.pending_gs_recorder.is_some()
+    }
+
+    /// Return `true` once an attached `.gs` recorder has completed its `--record-gs-frames` cap.
+    #[inline(always)]
+    pub fn is_gs_record_complete(&self) -> bool {
+        self.gs.is_gs_record_complete()
+    }
+
+    /// Inspect live statistics of the currently attached `.gs` recorder (if any).
+    #[inline]
+    pub fn gs_record_stats(&self) -> Option<crate::gs_dump::GsDumpRecordStats> {
+        self.gs.gs_record_stats()
+    }
+
+    /// Take any I/O error latched while attempting deferred mid-run `.gs` snapshot attachment.
+    #[inline]
+    pub fn take_pending_gs_recorder_error(&mut self) -> Option<std::io::Error> {
+        self.pending_gs_recorder_error.take()
+    }
+
+    /// Sync `MTVU` (if active) at/after `requested_start_vblank` and try attaching a pending
+    /// mid-run `.gs` recorder if GIF/GS state is strictly quiescent.
+    #[cold]
+    fn try_attach_pending_gs_recorder_at_vblank(&mut self) {
+        let due = self
+            .pending_gs_recorder
+            .as_ref()
+            .is_some_and(|p| self.gs.vblank_count >= p.requested_start_vblank);
+        if !due {
+            return;
+        }
+        if self.is_mtvu_async_routing() {
+            self.sync_mtvu_reason(MtvuSyncReason::Explicit);
+        }
+        self.try_attach_pending_gs_recorder_if_quiescent();
+    }
+
+    /// Attach a pending mid-run `.gs` recorder when `vblank_count >= requested_start_vblank` and
+    /// GIF paths, GS host/local transfers, and the GS vertex queue are all quiescent.
+    #[cold]
+    fn try_attach_pending_gs_recorder_if_quiescent(&mut self) {
+        let Some(ref mut pending) = self.pending_gs_recorder else {
+            return;
+        };
+        if self.gs.vblank_count < pending.requested_start_vblank {
+            return;
+        }
+        if !self.gif.is_all_paths_idle()
+            || self.gs.is_host_to_local_active()
+            || self.gs.is_local_to_host_active()
+        {
+            return;
+        }
+        if !self.gs.is_vertex_queue_empty() {
+            // Remember that GIF + transfers were completely quiescent at/after start_vblank while
+            // leftover strip/fan tail vertices remained in the vertex queue.
+            pending.was_idle_except_vertex_queue = true;
+            return;
+        }
+        self.commit_pending_gs_recorder();
+    }
+
+    /// Attach a pending mid-run `.gs` recorder immediately BEFORE a GIF beat when GIF/transfers
+    /// were already observed quiescent with leftover strip/fan tail vertices (`queue_len > 0`) and
+    /// the next beat is a `PACKED`/`REGLIST` `PRE == 1` GIFtag that resets `PRIM` and clears the
+    /// vertex queue before any vertex kick can read it.
+    #[cold]
+    fn try_attach_pending_gs_recorder_before_gif_step(&mut self, mtvu_async: bool) {
+        let vu1_slice = if mtvu_async {
+            None
+        } else {
+            Some(&self.vu_mem[0xC000..0x10000])
+        };
+        let ready = match self.pending_gs_recorder.as_ref() {
+            Some(p) => {
+                self.gs.vblank_count >= p.requested_start_vblank
+                    && p.was_idle_except_vertex_queue
+                    && !self.gs.is_host_to_local_active()
+                    && !self.gs.is_local_to_host_active()
+                    && self
+                        .gif
+                        .next_step_resets_prim_from_idle(&self.gs, vu1_slice)
+            }
+            None => false,
+        };
+        if ready {
+            self.commit_pending_gs_recorder();
+        }
+    }
+
+    #[cold]
+    fn commit_pending_gs_recorder(&mut self) {
+        let Some(pending) = self.pending_gs_recorder.take() else {
+            return;
+        };
+        let actual_vb = self.gs.vblank_count;
+        if let Err(err) = self.gs.attach_gs_recorder_from_sw_snapshot(
+            pending.writer,
+            pending.crc,
+            pending.requested_start_vblank,
+            actual_vb,
+            pending.max_frames,
+        ) {
+            self.pending_gs_recorder_error = Some(err);
+        }
     }
 
     /// Sync `MTVU` (if active), flush buffered GIF/display records, and detach the active `.gs` recorder.
@@ -1871,6 +2090,11 @@ impl Bus {
     ) -> Option<std::io::Result<crate::gs_dump::GsDumpRecordStats>> {
         if self.is_mtvu_async_routing() {
             self.sync_mtvu_reason(MtvuSyncReason::Explicit);
+        }
+        self.pending_gs_recorder = None;
+        if let Some(err) = self.pending_gs_recorder_error.take() {
+            let _ = self.gs.finish_gs_recorder();
+            return Some(Err(err));
         }
         self.gs.finish_gs_recorder()
     }
@@ -3044,6 +3268,9 @@ impl Bus {
                 HardwareEventKind::DmacTick => {
                     self.dmac_tick_scheduled = false;
                     let progressed = self.tick_dmac_once();
+                    if self.pending_gs_recorder.is_some() {
+                        self.try_attach_pending_gs_recorder_if_quiescent();
+                    }
                     let next_cycle = event.trigger_cycle + 2;
                     if !self.dmac_tick_scheduled && progressed && self.can_any_fifo_dma_progress() {
                         self.dmac_tick_scheduled = true;
@@ -3055,6 +3282,9 @@ impl Bus {
                 HardwareEventKind::GifTick => {
                     self.gif_tick_scheduled = false;
                     let mtvu_async = self.is_mtvu_async_routing();
+                    if self.pending_gs_recorder.is_some() {
+                        self.try_attach_pending_gs_recorder_before_gif_step(mtvu_async);
+                    }
                     let vu1_slice = if mtvu_async {
                         None
                     } else {
@@ -3069,6 +3299,9 @@ impl Bus {
                     if mtvu_async {
                         self.poll_mtvu_nonblocking();
                         self.publish_mtvu_gif_flags();
+                    }
+                    if self.pending_gs_recorder.is_some() {
+                        self.try_attach_pending_gs_recorder_if_quiescent();
                     }
                     if outcome.progressed {
                         let next_cycle = event.trigger_cycle + 2;
@@ -3142,6 +3375,9 @@ impl Bus {
                         &mut self.scheduler,
                     );
                     self.gs.on_vblank_start();
+                    if self.pending_gs_recorder.is_some() {
+                        self.try_attach_pending_gs_recorder_at_vblank();
+                    }
                     if (self.gs.imr & (1 << 11)) == 0 {
                         self.intc.raise_irq(IntcFlags::GS);
                     }
@@ -8619,5 +8855,187 @@ mod tests {
                 "# addr_diag: count=2 first_cycle=2 raw_madr=0x00219503 masked_madr=0x00019500 words=4"
             ));
         }
+    }
+
+    #[test]
+    fn mid_run_gs_recorder_defers_across_mid_packet_trxdir0_and_vertex_queue_and_breaks_tristrip_deadlock(
+    ) {
+        use ps2_gs::gs_reg;
+        use std::sync::{Arc, Mutex};
+
+            #[derive(Clone, Default)]
+            struct MemWriter(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for MemWriter {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().expect("lock").extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let step_to_next_vblank = |bus: &mut Bus| {
+                let target = bus.gs.vblank_count + 1;
+                let mut steps = 0usize;
+                while bus.gs.vblank_count < target && steps < 2_000_000 {
+                    bus.step_timers(4096);
+                    steps += 1;
+                }
+                assert_eq!(bus.gs.vblank_count, target);
+            };
+
+            // Helper: PACKED A+D GIFtag (`NLOOP = n, EOP = 1, PRE = pre, PRIM = prim, REGS = 0xE`).
+            let ad_tag = |nloop: u16, pre: bool, prim: u16| -> Reg128 {
+                let lo = u64::from(nloop & 0x7FFF)
+                    | (1u64 << 15) // EOP
+                    | (u64::from(pre) << 46)
+                    | (u64::from(prim & 0x7FF) << 47)
+                    | (1u64 << 60); // NREG=1
+                Reg128::from_u64_pair(lo, 0xE)
+            };
+            let ad_qwc =
+                |reg: u8, data: u64| -> Reg128 { Reg128::from_u64_pair(data, u64::from(reg)) };
+
+            // 1. Mid-packet GIF + active TRXDIR=0 deferral across start_vblank=1.
+            let mut bus = Bus::new();
+            let sink1 = MemWriter::default();
+            bus.schedule_gs_recorder(Box::new(sink1.clone()), 0x1111_2222, 1, Some(2))
+                .expect("schedule mid-run");
+            assert!(bus.is_gs_recorder_pending());
+            assert!(!bus.is_gs_recorder_attached());
+
+            // Push an A+D packet starting a 2x1 PSMCT32 TRXDIR=0 upload (1 HWREG word needed),
+            // PLUS start a 2-QWC IMAGE packet with only the GIFtag pushed (mid-packet!).
+            bus.write128(0x1000_6000, ad_tag(4, false, 0));
+            bus.write128(0x1000_6000, ad_qwc(gs_reg::BITBLTBUF, 1u64 << 48)); // DBW=1, PSMCT32
+            bus.write128(0x1000_6000, ad_qwc(gs_reg::TRXPOS, 0));
+            bus.write128(0x1000_6000, ad_qwc(gs_reg::TRXREG, 2 | (1u64 << 32))); // 2x1 px = 8B
+            bus.write128(0x1000_6000, ad_qwc(gs_reg::TRXDIR, 0)); // Host->Local active
+                                                                  // Step GIF so TRXDIR=0 is active, then push ONLY an IMAGE GIFtag (NLOOP=1, FLG=2, EOP=1)
+                                                                  // without its payload QWC so GIF stays mid-packet across VBlank 1.
+            for _ in 0..32 {
+                bus.step_timers(4);
+            }
+            assert!(bus.gs.is_host_to_local_active());
+            let img_tag = Reg128::from_u64_pair(1 | (1u64 << 15) | (2u64 << 58), 0);
+            bus.write128(0x1000_6000, img_tag);
+            for _ in 0..8 {
+                bus.step_timers(4);
+            }
+            assert!(!bus.gif.is_all_paths_idle());
+
+            // Advance to VBlank 1: MUST remain deferred because both GIF mid-packet and TRXDIR=0 are active.
+            step_to_next_vblank(&mut bus);
+            assert!(bus.is_gs_recorder_pending());
+            assert!(!bus.is_gs_recorder_attached());
+
+            // Supply the missing IMAGE payload QWC: finishes BOTH the IMAGE packet and TRXDIR=0!
+            bus.write128(0x1000_6000, Reg128::from_u64_pair(0x8011_2233_8044_5566, 0));
+            for _ in 0..16 {
+                bus.step_timers(4);
+            }
+            assert!(bus.gif.is_all_paths_idle());
+            assert!(!bus.gs.is_host_to_local_active());
+            assert!(
+                bus.is_gs_recorder_attached(),
+                "recorder must attach as soon as mid-packet GIF + TRXDIR=0 finish"
+            );
+            assert_eq!(bus.gs_record_stats().expect("stats").actual_start_vblank, 1);
+
+            // Emit 2 VBlanks -> hits max_frames=2 stop bound cleanly.
+            step_to_next_vblank(&mut bus);
+            assert!(!bus.is_gs_record_complete());
+            step_to_next_vblank(&mut bus);
+            assert!(bus.is_gs_record_complete());
+            let st1 = bus
+                .finish_gs_recorder()
+                .expect("attached")
+                .expect("finish ok");
+            assert_eq!(st1.requested_start_vblank, 1);
+            assert_eq!(st1.actual_start_vblank, 1);
+            assert_eq!(st1.vsync_opcodes, 2);
+            assert!(st1.completed_frame_limit);
+
+            // 2. Vertex-queue deferral: split Sprite (PRE=0 continuation) stays deferred until vertex 2.
+            let mut bus2 = Bus::new();
+            bus2.schedule_gs_recorder(Box::new(MemWriter::default()), 0x3333_4444, 1, Some(1))
+                .expect("schedule");
+            bus2.write128(0x1000_6000, ad_tag(2, false, 0));
+            bus2.write128(0x1000_6000, ad_qwc(gs_reg::PRIM, 6)); // Sprite
+            bus2.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0)); // vertex 1 of 2
+            for _ in 0..32 {
+                bus2.step_timers(4);
+            }
+            assert!(bus2.gif.is_all_paths_idle());
+            assert!(!bus2.gs.is_vertex_queue_empty());
+
+            step_to_next_vblank(&mut bus2);
+            assert!(
+                bus2.is_gs_recorder_pending() && !bus2.is_gs_recorder_attached(),
+                "incomplete Sprite vertex queue must defer attachment at start_vblank"
+            );
+
+            // Second packet (PRE=0) kicks vertex 2 -> Sprite completes, queue_len becomes 0 -> attaches!
+            bus2.write128(0x1000_6000, ad_tag(1, false, 0));
+            bus2.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0010_0010));
+            for _ in 0..32 {
+                bus2.step_timers(4);
+            }
+            assert!(bus2.gs.is_vertex_queue_empty());
+            assert!(
+                bus2.is_gs_recorder_attached(),
+                "recorder must attach immediately after split Sprite clears vertex queue"
+            );
+
+            // 3. Leftover TriangleStrip tail (queue_len==2) breaks deadlock on next PRE=1 GIFtag.
+            let mut bus3 = Bus::new();
+            bus3.schedule_gs_recorder(Box::new(MemWriter::default()), 0x5555_6666, 1, Some(1))
+                .expect("schedule");
+            bus3.write128(0x1000_6000, ad_tag(3, true, 4)); // PRE=1, PRIM=TriangleStrip (4)
+            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0));
+            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0010_0000));
+            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0000_0010));
+            for _ in 0..32 {
+                bus3.step_timers(4);
+            }
+            assert!(bus3.gif.is_all_paths_idle());
+            assert!(!bus3.gs.is_vertex_queue_empty());
+
+            step_to_next_vblank(&mut bus3);
+            assert!(bus3.is_gs_recorder_pending());
+            assert!(!bus3.is_gs_recorder_attached());
+
+            // Next frame starts with another TriangleStrip (PRE=1): MUST attach right before the
+            // PRE=1 GIFtag so the new strip is recorded without deadlocking on queue_len==2!
+            bus3.write128(0x1000_6000, ad_tag(3, true, 4));
+            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0020_0020));
+            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0030_0020));
+            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0020_0030));
+            for _ in 0..32 {
+                bus3.step_timers(4);
+            }
+            assert!(
+                bus3.is_gs_recorder_attached(),
+                "leftover TriangleStrip tail must attach cleanly before next PRE=1 GIFtag"
+            );
+            let st3 = bus3
+                .finish_gs_recorder()
+                .expect("attached")
+                .expect("finish");
+            assert_eq!(st3.actual_start_vblank, 1);
+            assert_eq!(
+                st3.qwcs_recorded, 4,
+                "must record GIFtag + 3 vertices of new strip"
+            );
+
+            // 4. Mid-run snapshot rejects active MTGS fail-fast.
+            let mut bus4 = Bus::new();
+            bus4.attach_mtgs().expect("attach sw mtgs");
+            let err = bus4
+                .schedule_gs_recorder(Box::new(MemWriter::default()), 0x7777_8888, 1, Some(1))
+                .expect_err("start_vblank > 0 must reject MTGS");
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+            let _ = bus4.detach_mtgs();
     }
 }

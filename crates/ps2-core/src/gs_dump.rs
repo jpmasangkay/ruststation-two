@@ -10,7 +10,7 @@ use std::io::{self, Write};
 
 use ps2_common::Reg128;
 use ps2_gs::vram::VRAM_SIZE_BYTES;
-use ps2_gs::{GsRegs, GsVram, VsyncField, PRIVILEGED_REGS_SNAPSHOT_BYTES};
+use ps2_gs::{GsRegs, GsStateSnapshot, GsVram, VsyncField, PRIVILEGED_REGS_SNAPSHOT_BYTES};
 
 /// Clean-room Blueprint §7 binary state schema version (`1`).
 pub const BLUEPRINT_GS_STATE_VERSION_V1: u32 = 1;
@@ -35,6 +35,9 @@ pub const MAX_RECORD_TRANSFER_QWC: usize = 4_096;
 /// Explicit upper bound on a single coalesced `0x02` ReadFIFO2 opcode (`1,048,576` QWCs).
 pub const MAX_RECORD_READFIFO2_QWC: u32 = 1_048_576;
 
+/// Explicit upper bound on `--record-gs-frames` (`1..=10_000` VSync frames per bounded capture).
+pub const MAX_RECORD_GS_FRAMES: u32 = 10_000;
+
 mod gs_opcode {
     pub const TRANSFER: u8 = 0x00;
     pub const VSYNC: u8 = 0x01;
@@ -53,6 +56,13 @@ pub struct GsDumpRecordStats {
     pub read_fifo2_qwcs: u64,
     pub registers_opcodes: usize,
     pub truncated_by_limit: bool,
+    /// GS VBlank index requested via `--record-gs-start-vblank` (`0` for boot-from-start).
+    pub requested_start_vblank: u64,
+    /// Actual `bus.gs.vblank_count` at which the snapshot header was written (may exceed
+    /// `requested_start_vblank` if deferred until GIF/GS quiescence).
+    pub actual_start_vblank: u64,
+    /// `true` once the configured `--record-gs-frames` VSync count was emitted cleanly.
+    pub completed_frame_limit: bool,
 }
 
 /// Streaming clean-room `.gs` recorder attached to [`crate::bus::GsPrivilegedStub`].
@@ -64,6 +74,7 @@ pub struct GsDumpRecorder {
     priv_dirty: bool,
     priv_buf: Box<[u8]>,
     opcodes_emitted: usize,
+    max_frames: Option<u32>,
     stats: GsDumpRecordStats,
     io_error: Option<io::Error>,
 }
@@ -75,6 +86,7 @@ impl std::fmt::Debug for GsDumpRecorder {
             .field("pending_qwcs_len", &self.pending_qwcs.len())
             .field("pending_readfifo2_qwcs", &self.pending_readfifo2_qwcs)
             .field("priv_dirty", &self.priv_dirty)
+            .field("max_frames", &self.max_frames)
             .field("stats", &self.stats)
             .field("has_io_error", &self.io_error.is_some())
             .finish()
@@ -85,27 +97,90 @@ impl GsDumpRecorder {
     /// Create a new recorder and immediately emit the Blueprint §7 header (`crc`, `state_size`,
     /// `state_version = 1`, `[u64; 128]` internal regs, `4 MiB` eDRAM, and `8 KiB` privileged regs).
     pub fn new(
-        mut writer: Box<dyn Write + Send>,
+        writer: Box<dyn Write + Send>,
         crc: u32,
         initial_raw_regs: &[u64; 128],
         initial_vram: &GsVram,
         initial_regs: &GsRegs,
     ) -> io::Result<Self> {
+        Self::new_with_limit(
+            writer,
+            crc,
+            initial_raw_regs,
+            initial_vram,
+            initial_regs,
+            None,
+        )
+    }
+
+    /// Create a new boot-start recorder with an optional bounded `max_frames` (`1..=10_000`) VSync cap.
+    pub fn new_with_limit(
+        writer: Box<dyn Write + Send>,
+        crc: u32,
+        initial_raw_regs: &[u64; 128],
+        initial_vram: &GsVram,
+        initial_regs: &GsRegs,
+        max_frames: Option<u32>,
+    ) -> io::Result<Self> {
+        let mut vram_bytes = vec![0u8; VRAM_SIZE_BYTES].into_boxed_slice();
+        let vram_ok = initial_vram.write_bytes_to(&mut vram_bytes);
+        debug_assert!(vram_ok);
+
+        let mut priv_bytes = vec![0u8; PRIVILEGED_REGS_SNAPSHOT_BYTES].into_boxed_slice();
+        let priv_ok = initial_regs.write_privileged_snapshot_to(&mut priv_bytes);
+        debug_assert!(priv_ok);
+
+        let snap = GsStateSnapshot {
+            raw_regs: *initial_raw_regs,
+            vram: vram_bytes,
+            priv_regs: priv_bytes,
+        };
+        Self::new_from_snapshot(writer, crc, &snap, 0, 0, max_frames)
+    }
+
+    /// Create a new recorder hydrated from a point-in-time SW [`GsStateSnapshot`] (used for
+    /// bounded mid-run captures starting at `actual_start_vblank`).
+    pub fn new_from_snapshot(
+        mut writer: Box<dyn Write + Send>,
+        crc: u32,
+        snapshot: &GsStateSnapshot,
+        requested_start_vblank: u64,
+        actual_start_vblank: u64,
+        max_frames: Option<u32>,
+    ) -> io::Result<Self> {
+        if let Some(limit) = max_frames {
+            if limit == 0 || limit > MAX_RECORD_GS_FRAMES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "record-gs-frames {limit} out of supported range 1..={MAX_RECORD_GS_FRAMES}"
+                    ),
+                ));
+            }
+        }
+        if snapshot.vram.len() != VRAM_SIZE_BYTES
+            || snapshot.priv_regs.len() != PRIVILEGED_REGS_SNAPSHOT_BYTES
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid GsStateSnapshot lengths: vram={} (expected {VRAM_SIZE_BYTES}), priv_regs={} (expected {PRIVILEGED_REGS_SNAPSHOT_BYTES})",
+                    snapshot.vram.len(),
+                    snapshot.priv_regs.len(),
+                ),
+            ));
+        }
+
         writer.write_all(&crc.to_le_bytes())?;
         writer.write_all(&BLUEPRINT_STATE_SIZE_V1.to_le_bytes())?;
         writer.write_all(&BLUEPRINT_GS_STATE_VERSION_V1.to_le_bytes())?;
-        for &reg in initial_raw_regs {
+        for &reg in &snapshot.raw_regs {
             writer.write_all(&reg.to_le_bytes())?;
         }
+        writer.write_all(&snapshot.vram)?;
+        writer.write_all(&snapshot.priv_regs)?;
 
-        let mut vram_bytes = vec![0u8; VRAM_SIZE_BYTES];
-        let _ = initial_vram.write_bytes_to(&mut vram_bytes);
-        writer.write_all(&vram_bytes)?;
-
-        let mut priv_buf = vec![0u8; PRIVILEGED_REGS_SNAPSHOT_BYTES].into_boxed_slice();
-        let _ = initial_regs.write_privileged_snapshot_to(&mut priv_buf);
-        writer.write_all(&priv_buf)?;
-
+        let priv_buf = snapshot.priv_regs.clone();
         let header_bytes = 12u64
             + (GS_INTERNAL_REGS_BYTES as u64)
             + (VRAM_SIZE_BYTES as u64)
@@ -119,12 +194,20 @@ impl GsDumpRecorder {
             priv_dirty: false,
             priv_buf,
             opcodes_emitted: 0,
+            max_frames,
             stats: GsDumpRecordStats {
                 bytes_written: header_bytes,
+                requested_start_vblank,
+                actual_start_vblank,
                 ..GsDumpRecordStats::default()
             },
             io_error: None,
         })
+    }
+
+    #[inline(always)]
+    fn is_stopped(&self) -> bool {
+        self.io_error.is_some() || self.stats.truncated_by_limit || self.stats.completed_frame_limit
     }
 
     /// Return current cumulative recording statistics.
@@ -136,7 +219,7 @@ impl GsDumpRecorder {
     /// Mark privileged PCRTC display registers (`0x0000..=0x00E0`) dirty so one `0x03 Registers`
     /// snapshot is lazily emitted before the next Transfer, ReadFIFO2, VSync, or finish boundary.
     pub fn mark_priv_dirty(&mut self) {
-        if self.io_error.is_some() || self.stats.truncated_by_limit {
+        if self.is_stopped() {
             return;
         }
         // Flush any earlier GIF QWCs or ReadFIFO2 drains first so they execute under prior display regs.
@@ -148,14 +231,14 @@ impl GsDumpRecorder {
     /// Record one committed 128-bit GIF quadword on `path` (`0=PATH1`, `1=PATH2`, `2=PATH3`).
     pub fn record_gif_qwc(&mut self, path: u8, qwc: Reg128, current_regs: &GsRegs) {
         debug_assert!(path <= 2);
-        if path > 2 || self.io_error.is_some() || self.stats.truncated_by_limit {
+        if path > 2 || self.is_stopped() {
             return;
         }
         self.flush_pending_readfifo2();
         if self.priv_dirty {
             self.flush_pending_transfer();
             self.emit_registers_snapshot(current_regs);
-            if self.io_error.is_some() || self.stats.truncated_by_limit {
+            if self.is_stopped() {
                 return;
             }
         }
@@ -168,13 +251,13 @@ impl GsDumpRecorder {
 
     /// Record one drained `LOCAL -> HOST` (`TRXDIR=1`) quadword (`0x02 ReadFIFO2`).
     pub fn record_readfifo2_qwc(&mut self, current_regs: &GsRegs) {
-        if self.io_error.is_some() || self.stats.truncated_by_limit {
+        if self.is_stopped() {
             return;
         }
         self.flush_pending_transfer();
         if self.priv_dirty {
             self.emit_registers_snapshot(current_regs);
-            if self.io_error.is_some() || self.stats.truncated_by_limit {
+            if self.is_stopped() {
                 return;
             }
         }
@@ -186,7 +269,7 @@ impl GsDumpRecorder {
 
     /// Record one VSync field boundary (`0x01 VSync`), flushing any prior transfers and dirty regs.
     pub fn record_vsync(&mut self, field: VsyncField, current_regs: &GsRegs) {
-        if self.io_error.is_some() || self.stats.truncated_by_limit {
+        if self.is_stopped() {
             return;
         }
         self.flush_pending_transfer();
@@ -202,11 +285,16 @@ impl GsDumpRecorder {
             return;
         }
         self.stats.vsync_opcodes += 1;
+        if let Some(limit) = self.max_frames {
+            if self.stats.vsync_opcodes >= (limit as usize) {
+                self.stats.completed_frame_limit = true;
+            }
+        }
     }
 
     /// Flush all buffered records, finalize the underlying writer, and return summary statistics.
     pub fn finish(mut self, current_regs: &GsRegs) -> io::Result<GsDumpRecordStats> {
-        if self.io_error.is_none() && !self.stats.truncated_by_limit {
+        if !self.is_stopped() {
             self.flush_pending_transfer();
             self.flush_pending_readfifo2();
             if self.priv_dirty {
@@ -221,7 +309,7 @@ impl GsDumpRecorder {
     }
 
     fn reserve_opcode(&mut self, payload_bytes: u64) -> bool {
-        if self.io_error.is_some() || self.stats.truncated_by_limit {
+        if self.is_stopped() {
             return false;
         }
         let next_bytes = self.stats.bytes_written.saturating_add(payload_bytes);
@@ -431,5 +519,70 @@ mod tests {
         assert_eq!(bytes[pos + 1], VsyncField::Odd as u8);
         pos += 2;
         assert_eq!(pos, bytes.len());
+    }
+
+    #[test]
+    fn gs_dump_recorder_enforces_max_frames_bound_and_rejects_invalid_limits() {
+        let regs = GsRegs::new();
+        let vram = GsVram::new();
+
+        // Limit 0 and > MAX_RECORD_GS_FRAMES fail fast.
+        assert_eq!(
+            GsDumpRecorder::new_with_limit(
+                Box::new(SharedBuf::default()),
+                1,
+                &regs.raw,
+                &vram,
+                &regs,
+                Some(0),
+            )
+            .expect_err("limit 0 rejected")
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            GsDumpRecorder::new_with_limit(
+                Box::new(SharedBuf::default()),
+                1,
+                &regs.raw,
+                &vram,
+                &regs,
+                Some(MAX_RECORD_GS_FRAMES + 1),
+            )
+            .expect_err("limit > MAX_RECORD_GS_FRAMES rejected")
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let sink = SharedBuf::default();
+        let mut rec = GsDumpRecorder::new_with_limit(
+            Box::new(sink.clone()),
+            0x1234_5678,
+            &regs.raw,
+            &vram,
+            &regs,
+            Some(2),
+        )
+        .expect("max_frames=2");
+
+        rec.record_gif_qwc(2, Reg128::from_u64_pair(1, 2), &regs);
+        rec.record_vsync(VsyncField::Odd, &regs);
+        assert!(!rec.stats().completed_frame_limit);
+        rec.record_gif_qwc(2, Reg128::from_u64_pair(3, 4), &regs);
+        rec.record_vsync(VsyncField::Even, &regs);
+        assert!(rec.stats().completed_frame_limit);
+
+        // Subsequent GIF/priv/VSync writes after the 2nd VSync are ignored cleanly.
+        rec.record_gif_qwc(2, Reg128::from_u64_pair(5, 6), &regs);
+        rec.mark_priv_dirty();
+        rec.record_vsync(VsyncField::Odd, &regs);
+
+        let stats = rec.finish(&regs).expect("finish");
+        assert_eq!(stats.vsync_opcodes, 2);
+        assert_eq!(stats.transfer_opcodes, 2);
+        assert_eq!(stats.qwcs_recorded, 2);
+        assert_eq!(stats.registers_opcodes, 0);
+        assert!(stats.completed_frame_limit);
+        assert!(!stats.truncated_by_limit);
     }
 }

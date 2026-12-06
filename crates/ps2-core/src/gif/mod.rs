@@ -388,6 +388,58 @@ impl GifUnit {
         !self.path2_queue.is_full()
     }
 
+    /// Return `true` when ALL three GIF paths (`PATH1`, `PATH2`, `PATH3`) are completely idle:
+    /// no active arbitrated path, no queued or live-`VU1` quadwords, no interrupted `PATH3`
+    /// (`IP3`), and no half-decoded GIFtag cursors on any path.
+    ///
+    /// Used by mid-run `.gs` snapshot deferral so a captured stream always begins on a clean
+    /// GIFtag boundary with zero hidden per-path decoder state.
+    #[inline]
+    pub fn is_all_paths_idle(&self) -> bool {
+        self.active_path.is_none()
+            && self.path1_active_addr.is_none()
+            && self.path1_queued_addr.is_none()
+            && self.path1_queue.is_empty()
+            && self.path2_queue.is_empty()
+            && self.path3_queue.is_empty()
+            && !self.ip3
+            && !self.cursors[0].tag_loaded
+            && !self.cursors[1].tag_loaded
+            && !self.cursors[2].tag_loaded
+    }
+
+    /// Return `true` when all GIF path cursors are at clean packet boundaries (`active_path` is
+    /// `None`, `!ip3`, no cursor has a loaded GIFtag) AND the very next beat selected by
+    /// [`Self::step_with_vu1_mem`] is a non-empty `PACKED`/`REGLIST` GIFtag with `PRE == 1`
+    /// (which immediately writes `PRIM`, resetting any leftover strip/fan tail vertices in the GS
+    /// vertex queue before any subsequent vertex kick can observe them).
+    pub fn next_step_resets_prim_from_idle(
+        &self,
+        gs: &GsPrivilegedStub,
+        vu1_data: Option<&[u8]>,
+    ) -> bool {
+        if self.paused
+            || gs.busdir_gs_to_ee()
+            || self.active_path.is_some()
+            || self.ip3
+            || self.cursors[0].tag_loaded
+            || self.cursors[1].tag_loaded
+            || self.cursors[2].tag_loaded
+        {
+            return false;
+        }
+        let Some(path) = self.select_next_path(vu1_data.is_some()) else {
+            return false;
+        };
+        let Some(qwc) = self.peek_path_qwc(path, vu1_data) else {
+            return false;
+        };
+        let tag = GifTag::from_qwc(qwc);
+        tag.pre
+            && tag.nloop > 0
+            && matches!(tag.format, GifDataFormat::Packed | GifDataFormat::Reglist)
+    }
+
     /// Return `true` if any GIF path has active, interrupted, or unmasked queued work (`VIF1 FLUSHA`).
     ///
     /// Masked `PATH3` FIFO/interrupted work (`M3R` / `M3P`) cannot start until unmasked, so it must

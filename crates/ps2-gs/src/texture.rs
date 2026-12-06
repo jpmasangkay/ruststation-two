@@ -40,6 +40,30 @@ impl ClutCache {
         self.cbp1 = 0;
     }
 
+    /// Hydrate the 1 KiB CLUT cache directly from a restored [`GsRegs`] + [`GsVram`] snapshot.
+    ///
+    /// Mid-run `.gs` headers capture `[u64; 128]` internal registers and `4 MiB` eDRAM without a
+    /// separate CLUT-cache blob; subsequent draws may sample indexed textures with `TEX0.CLD == 0`
+    /// (reusing the previously loaded palette) or `CLD == 4/5` (comparing `CBP` against `CBP0`/`CBP1`).
+    /// This reloads indexed `TEX0` contexts from `vram` (non-active context first so the active
+    /// context's palette wins if both are indexed) and restores `CBP0`/`CBP1` tags accordingly.
+    pub fn hydrate_from_regs(&mut self, regs: &crate::regs::GsRegs, vram: &GsVram) {
+        self.reset();
+        let active_ctx = regs.effective_prim().ctxt();
+        let order = [1 - active_ctx, active_ctx];
+        for ctxt in order {
+            let tex0 = regs.ctx[ctxt].tex0;
+            let orig_cld = tex0.cld();
+            let forced_raw = (tex0.0 & !(0x7u64 << 61)) | (1u64 << 61);
+            self.sync_clut(Tex0Reg(forced_raw), regs.texclut, vram);
+            match orig_cld {
+                2 | 4 => self.cbp0 = tex0.cbp(),
+                3 | 5 => self.cbp1 = tex0.cbp(),
+                _ => {}
+            }
+        }
+    }
+
     /// Return `true` if writing `tex0` (`CLD 0..=5`) will read CLUT data from VRAM.
     #[inline]
     pub const fn will_reload(&self, tex0: Tex0Reg) -> bool {

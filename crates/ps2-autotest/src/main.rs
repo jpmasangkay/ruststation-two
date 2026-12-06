@@ -567,6 +567,14 @@ struct Args {
     #[arg(long, value_name = "GS_PATH")]
     record_gs: Option<PathBuf>,
 
+    /// GS VBlank index (`bus.gs.vblank_count`) at which mid-run SW GS `.gs` capture attaches (`0` = boot-start; `> 0` requires `--boot-bios`, `--record-gs`, and synchronous SW GS without `--mtgs`/`--vulkan`).
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    record_gs_start_vblank: u64,
+
+    /// Optional bounded VSync frame count (`1..=10000`) to record via `--record-gs` before finalizing and stopping `--boot-bios` cleanly.
+    #[arg(long, value_parser = parse_record_gs_frames, value_name = "N")]
+    record_gs_frames: Option<u32>,
+
     /// Stop `--boot-bios` deterministically once PCRTC display scanout (`EN1`/`EN2`) has been active for `N` VBlanks.
     #[arg(long, value_name = "N")]
     stop_after_pcrtc_vblanks: Option<u64>,
@@ -590,6 +598,20 @@ struct Args {
     /// Maximum EE cycles to execute per test before timing out.
     #[arg(long, default_value_t = 50_000_000)]
     max_cycles: u64,
+}
+
+fn parse_record_gs_frames(token: &str) -> Result<u32, String> {
+    let val = token
+        .trim()
+        .parse::<u32>()
+        .map_err(|e| format!("invalid --record-gs-frames '{token}': {e}"))?;
+    if val == 0 || val > ps2_core::gs_dump::MAX_RECORD_GS_FRAMES {
+        return Err(format!(
+            "--record-gs-frames {val} out of range (1..={})",
+            ps2_core::gs_dump::MAX_RECORD_GS_FRAMES
+        ));
+    }
+    Ok(val)
 }
 
 fn parse_ee_cycle_rate(token: &str) -> Result<u16, String> {
@@ -769,6 +791,13 @@ pub enum RunStopReason {
         guest_vblanks: u64,
         ee_cycles: u64,
     },
+    /// Bounded `--record-gs-frames` capture window completed cleanly and detached the `.gs` writer.
+    RecordGsFramesReached {
+        requested_start_vblank: u64,
+        actual_start_vblank: u64,
+        frames: u32,
+        ee_cycles: u64,
+    },
     /// Hit an unimplemented EE kernel syscall (`$v1`).
     UnimplementedSyscall { pc: u32, syscall: i16 },
     /// Hit an instruction from a deferred ISA extension (`MMI`, `COP1`, `COP2`).
@@ -807,6 +836,15 @@ impl std::fmt::Display for RunStopReason {
             } => write!(
                 f,
                 "GuestBootReached(entry=0x{entry_pc:08X}, guest_vblanks={guest_vblanks}, ee_cycles={ee_cycles})"
+            ),
+            Self::RecordGsFramesReached {
+                requested_start_vblank,
+                actual_start_vblank,
+                frames,
+                ee_cycles,
+            } => write!(
+                f,
+                "RecordGsFramesReached(start_vb={actual_start_vblank} [req={requested_start_vblank}], frames={frames}, ee_cycles={ee_cycles})"
             ),
             Self::UnimplementedSyscall { pc, syscall } => write!(
                 f,
@@ -3827,6 +3865,8 @@ struct BiosBootExtra<'a> {
     steady_start_vblank: Option<u64>,
     gs_dump_crc_override: Option<u32>,
     record_gs: Option<&'a Path>,
+    record_gs_start_vblank: u64,
+    record_gs_frames: Option<u32>,
     frame_hash_log: Option<&'a Path>,
     pad_script: Option<&'a pad_script::PadScript>,
     fast_boot_target: Option<(&'a str, &'a str, u32, u32, u32)>,
@@ -4026,8 +4066,13 @@ fn run_bios_boot_with_options(
         let crc = extra
             .gs_dump_crc_override
             .unwrap_or_else(|| fnv1a_bytes_u32(bios_bytes));
-        bus.attach_gs_recorder(writer, crc)
-            .map_err(|e| format!("failed to write GS dump header {}: {e}", rec_path.display()))?;
+        bus.schedule_gs_recorder(
+            writer,
+            crc,
+            extra.record_gs_start_vblank,
+            extra.record_gs_frames,
+        )
+        .map_err(|e| format!("failed to schedule GS dump {}: {e}", rec_path.display()))?;
     }
 
     let mut frame_hash_logger = if let Some(log_path) = extra.frame_hash_log {
@@ -4114,6 +4159,11 @@ fn run_bios_boot_with_options(
                 RunStopReason::InvalidIopSif1Tag(tag_err),
             );
         }
+        if let Some(rec_err) = bus.take_pending_gs_recorder_error() {
+            return Err(format!(
+                "failed to write deferred mid-run GS dump header: {rec_err}"
+            ));
+        }
 
         if bus.gs.vblank_count != last_vblank_count {
             last_vblank_count = bus.gs.vblank_count;
@@ -4148,6 +4198,19 @@ fn run_bios_boot_with_options(
                         frame.as_ref(),
                     )
                     .map_err(|e| format!("failed to write frame hash log entry: {e}"))?;
+            }
+            if bus.is_gs_record_complete() {
+                let st = bus.gs_record_stats().unwrap_or_default();
+                break 'outer (
+                    "EE/IOP",
+                    ee.pc,
+                    RunStopReason::RecordGsFramesReached {
+                        requested_start_vblank: st.requested_start_vblank,
+                        actual_start_vblank: st.actual_start_vblank,
+                        frames: st.vsync_opcodes as u32,
+                        ee_cycles,
+                    },
+                );
             }
             if guest_boot_detected {
                 if let Some(target_guest) = extra.stop_after_guest_vblanks {
@@ -4964,6 +5027,8 @@ fn run_bios_boot(
     frame_hash_log: Option<&Path>,
     pad_script_path: Option<&Path>,
     record_gs: Option<&Path>,
+    record_gs_start_vblank: u64,
+    record_gs_frames: Option<u32>,
     stop_after_pcrtc_vblanks: Option<u64>,
     steady_start_vblank: Option<u64>,
     max_ee_cycles: u64,
@@ -5203,6 +5268,8 @@ fn run_bios_boot(
                 steady_start_vblank: None,
                 gs_dump_crc_override,
                 record_gs: None,
+                record_gs_start_vblank: 0,
+                record_gs_frames: None,
                 frame_hash_log: None,
                 pad_script: loaded_pad_script.as_ref(),
                 fast_boot_target,
@@ -5236,6 +5303,8 @@ fn run_bios_boot(
             steady_start_vblank,
             gs_dump_crc_override,
             record_gs,
+            record_gs_start_vblank,
+            record_gs_frames,
             frame_hash_log,
             pad_script: loaded_pad_script.as_ref(),
             fast_boot_target,
@@ -5437,19 +5506,31 @@ fn run_bios_boot(
             ss.pipelines_compiled
         );
     }
-    if let (Some(rec_path), Some(rst)) = (record_gs, report.gs_record_stats) {
-        println!(
-            "Recorded GS dump {}: raw_bytes={}, transfers={} ({} QWC), vsyncs={}, readfifo2={} ({} QWC), regs={}, truncated={}",
-            rec_path.display(),
-            rst.bytes_written,
-            rst.transfer_opcodes,
-            rst.qwcs_recorded,
-            rst.vsync_opcodes,
-            rst.read_fifo2_opcodes,
-            rst.read_fifo2_qwcs,
-            rst.registers_opcodes,
-            rst.truncated_by_limit
-        );
+    if let Some(rec_path) = record_gs {
+        if let Some(rst) = report.gs_record_stats {
+            println!(
+                "Recorded GS dump {}: start_vb={} (req={}), frames_done={}, raw_bytes={}, transfers={} ({} QWC), vsyncs={}, readfifo2={} ({} QWC), regs={}, truncated={}",
+                rec_path.display(),
+                rst.actual_start_vblank,
+                rst.requested_start_vblank,
+                rst.completed_frame_limit,
+                rst.bytes_written,
+                rst.transfer_opcodes,
+                rst.qwcs_recorded,
+                rst.vsync_opcodes,
+                rst.read_fifo2_opcodes,
+                rst.read_fifo2_qwcs,
+                rst.registers_opcodes,
+                rst.truncated_by_limit
+            );
+        } else {
+            println!(
+                "Recorded GS dump {}: NOT ATTACHED (reached vblank={}, requested start_vb={})",
+                rec_path.display(),
+                report.bus.gs.vblank_count,
+                record_gs_start_vblank,
+            );
+        }
     }
     if let (Some(script_path), Some(script)) = (pad_script_path, loaded_pad_script.as_ref()) {
         let script_name = script_path
@@ -6949,6 +7030,20 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if (args.record_gs_start_vblank > 0 || args.record_gs_frames.is_some())
+        && (args.record_gs.is_none() || args.boot_bios.is_none())
+    {
+        eprintln!(
+            "ERROR: --record-gs-start-vblank and --record-gs-frames require both --boot-bios and --record-gs <GS_PATH>"
+        );
+        return ExitCode::FAILURE;
+    }
+    if args.record_gs_start_vblank > 0 && (args.mtgs || use_vulkan) {
+        eprintln!(
+            "ERROR: --record-gs-start-vblank > 0 requires synchronous SW GS (omit --mtgs and --vulkan; Vulkan GPU-dirty mid-run snapshot is deferred)"
+        );
+        return ExitCode::FAILURE;
+    }
     if args.frame_hash_log.is_some()
         && (args.boot_bios.is_none()
             || args.gate
@@ -7123,6 +7218,8 @@ fn main() -> ExitCode {
             args.frame_hash_log.as_deref(),
             args.pad_script.as_deref(),
             args.record_gs.as_deref(),
+            args.record_gs_start_vblank,
+            args.record_gs_frames,
             args.stop_after_pcrtc_vblanks,
             args.steady_start_vblank,
             args.max_cycles,
@@ -8521,5 +8618,355 @@ ee_cycle_rate_pct = 125
             line.contains("tex_rt_reasons=[fmt=1, subpage=2, diff_fbp=3, bw=4, dim=5, partial=6]"),
             "missing tex_rt_reasons breakdown in VK-GS line: {line}"
         );
+    }
+
+    #[test]
+    fn cli_accepts_and_bounds_record_gs_window_flags() {
+        let parsed = Args::try_parse_from([
+            "ps2-autotest",
+            "--boot-bios",
+            "local/bios/SCPH-39001_BIOS_V7_USA_160.BIN",
+            "--record-gs",
+            "local/win.gs.zst",
+            "--record-gs-start-vblank",
+            "195",
+            "--record-gs-frames",
+            "60",
+        ])
+        .expect("mid-run record-gs CLI flags parse");
+        assert_eq!(parsed.record_gs_start_vblank, 195);
+        assert_eq!(parsed.record_gs_frames, Some(60));
+
+        // Exact bounds 1 and 10,000 accepted; 0 and 10,001 rejected.
+        assert!(Args::try_parse_from([
+            "ps2-autotest",
+            "--record-gs",
+            "local/a.gs",
+            "--record-gs-frames",
+            "1"
+        ])
+        .is_ok());
+        assert!(Args::try_parse_from([
+            "ps2-autotest",
+            "--record-gs",
+            "local/a.gs",
+            "--record-gs-frames",
+            "10000"
+        ])
+        .is_ok());
+        assert!(Args::try_parse_from([
+            "ps2-autotest",
+            "--record-gs",
+            "local/a.gs",
+            "--record-gs-frames",
+            "0"
+        ])
+        .is_err());
+        assert!(Args::try_parse_from([
+            "ps2-autotest",
+            "--record-gs",
+            "local/a.gs",
+            "--record-gs-frames",
+            "10001"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn synthetic_multi_frame_mid_run_gs_capture_matches_full_capture_bit_identically() {
+        use std::io::Cursor;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Helper: build PACKED A+D GIFtag (`NLOOP = n, EOP = 1, PRE = pre, PRIM = prim, REGS = 0xE`).
+        let ad_tag = |nloop: u16, pre: bool, prim: u16| -> ps2_common::Reg128 {
+            let lo = u64::from(nloop & 0x7FFF)
+                | (1u64 << 15)
+                | (u64::from(pre) << 46)
+                | (u64::from(prim & 0x7FF) << 47)
+                | (1u64 << 60);
+            ps2_common::Reg128::from_u64_pair(lo, 0xE)
+        };
+        let ad_qwc = |reg: u8, data: u64| -> ps2_common::Reg128 {
+            ps2_common::Reg128::from_u64_pair(data, u64::from(reg))
+        };
+
+        let run_synthetic_frames = |schedule: Option<(u64, Option<u32>)>| -> (
+            Bus,
+            Option<Vec<u8>>,
+            Option<ps2_core::gs_dump::GsDumpRecordStats>,
+        ) {
+            let mut bus = Bus::new();
+            let sink = schedule.map(|_| SharedBuf::default());
+            if let (Some((start_vb, max_frames)), Some(ref s)) = (schedule, &sink) {
+                bus.schedule_gs_recorder(Box::new(s.clone()), 0xCAFE_BABE, start_vb, max_frames)
+                    .expect("schedule recorder");
+            }
+
+            // Configure PCRTC 64x64 PSMCT32 scanout at FBP=0, FBW=1 (`DISPFB2`/`DISPLAY2`, `PMODE EN2=1`).
+            bus.gs.write64(0x1200_0000, 0x0000_0000_0000_0002); // PMODE EN2=1
+            bus.gs.write64(0x1200_0090, 1u64 << 9); // DISPFB2 FBP=0, FBW=1, PSMCT32
+            let display2 = (63u64 << 32) | (63u64 << 44); // DW=63 (64px), DH=63 (64px)
+            bus.gs.write64(0x1200_00A0, display2);
+
+            // Frame 0 setup: upload a 4x4 PSMT8 texture at block 256 and a PSMCT32 CSM1 CLUT at block 320.
+            let tbp0_blocks = 256u32;
+            let cbp_blocks = 320u32;
+            let push_and_drain = |bus: &mut Bus, qwcs: &[ps2_common::Reg128]| {
+                for &q in qwcs {
+                    bus.write128(0x1000_6000, q);
+                }
+                let mut guard = 0usize;
+                while !bus.gif.is_all_paths_idle() && guard < 4096 {
+                    bus.step_timers(4);
+                    guard += 1;
+                }
+                assert!(bus.gif.is_all_paths_idle());
+            };
+
+            // Upload 4x4 PSMT8 texels (16 bytes = 1 QWC IMAGE) via TRXDIR=0.
+            push_and_drain(
+                &mut bus,
+                &[
+                    ad_tag(4, false, 0),
+                    ad_qwc(
+                        ps2_gs::gs_reg::BITBLTBUF,
+                        (u64::from(tbp0_blocks) << 32)
+                            | (1u64 << 48)
+                            | ((ps2_gs::PixelFormat::Psmt8 as u64) << 56),
+                    ),
+                    ad_qwc(ps2_gs::gs_reg::TRXPOS, 0),
+                    ad_qwc(ps2_gs::gs_reg::TRXREG, 4 | (4u64 << 32)),
+                    ad_qwc(ps2_gs::gs_reg::TRXDIR, 0),
+                ],
+            );
+            let img_tag_1qwc =
+                ps2_common::Reg128::from_u64_pair(1 | (1u64 << 15) | (2u64 << 58), 0);
+            push_and_drain(
+                &mut bus,
+                &[
+                    img_tag_1qwc,
+                    ps2_common::Reg128::from_u64_pair(0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908),
+                ],
+            );
+
+            // Upload 16x1 PSMCT32 CLUT entries (64 bytes = 4 QWCs IMAGE) at cbp_blocks via TRXDIR=0.
+            push_and_drain(
+                &mut bus,
+                &[
+                    ad_tag(4, false, 0),
+                    ad_qwc(
+                        ps2_gs::gs_reg::BITBLTBUF,
+                        (u64::from(cbp_blocks) << 32) | (1u64 << 48),
+                    ),
+                    ad_qwc(ps2_gs::gs_reg::TRXPOS, 0),
+                    ad_qwc(ps2_gs::gs_reg::TRXREG, 16 | (1u64 << 32)),
+                    ad_qwc(ps2_gs::gs_reg::TRXDIR, 0),
+                ],
+            );
+            let img_tag_4qwc =
+                ps2_common::Reg128::from_u64_pair(4 | (1u64 << 15) | (2u64 << 58), 0);
+            push_and_drain(
+                &mut bus,
+                &[
+                    img_tag_4qwc,
+                    ps2_common::Reg128::from_u64_pair(0x8020_40FF_8010_FF20, 0x80FF_3010_8040_80C0),
+                    ps2_common::Reg128::from_u64_pair(0x80F0_8010_8010_F080, 0x8080_10F0_80E0_E020),
+                    ps2_common::Reg128::from_u64_pair(0x8020_E0E0_80E0_20E0, 0x8060_A0E0_80A0_60E0),
+                    ps2_common::Reg128::from_u64_pair(0x80C0_C0C0_8030_90F0, 0x80F0_9030_8050_D070),
+                ],
+            );
+
+            // Configure FRAME_1, SCISSOR_1, TEST_1, load CLUT (CLD=2), then switch TEX0_1 to CLD=0
+            // so frames 1..5 rely on CLUT cache hydration across the mid-run boundary!
+            let base_tex0 = u64::from(tbp0_blocks)
+                    | (1u64 << 14)
+                    | ((ps2_gs::PixelFormat::Psmt8 as u64) << 20)
+                    | (2u64 << 26) // TW = 4
+                    | (2u64 << 30) // TH = 4
+                    | (1u64 << 34) // TCC = RGBA
+                    | (1u64 << 35) // TFX = DECAL
+                    | (u64::from(cbp_blocks) << 37);
+            push_and_drain(
+                &mut bus,
+                &[
+                    ad_tag(6, false, 0),
+                    ad_qwc(ps2_gs::gs_reg::PRMODECONT, 1),
+                    ad_qwc(ps2_gs::gs_reg::FRAME_1, 1u64 << 16),
+                    ad_qwc(ps2_gs::gs_reg::SCISSOR_1, (63u64 << 16) | (63u64 << 48)),
+                    ad_qwc(ps2_gs::gs_reg::TEST_1, 0x0003_0000),
+                    ad_qwc(ps2_gs::gs_reg::TEX0_1, base_tex0 | (2u64 << 61)),
+                    ad_qwc(ps2_gs::gs_reg::TEX0_1, base_tex0), // CLD = 0
+                ],
+            );
+
+            // Drive 6 VBlanks: each frame clears with a varying color, draws an animated CLD=0
+            // textured Sprite, updates BGCOLOR, and ends with a TriangleStrip (queue_len==2!).
+            for frame_idx in 0u64..6 {
+                let bg_r = (frame_idx * 37) & 0xFF;
+                let bg_g = (frame_idx * 53 + 20) & 0xFF;
+                let bg_b = (frame_idx * 71 + 40) & 0xFF;
+                bus.gs
+                    .write64(0x1200_00E0, bg_r | (bg_g << 8) | (bg_b << 16));
+
+                // Clear 64x64 framebuffer with flat Sprite (PRE=1, PRIM=6).
+                let clear_col = 0x8000_0000 | (bg_b << 16) | (bg_g << 8) | bg_r;
+                push_and_drain(
+                    &mut bus,
+                    &[
+                        ad_tag(3, true, 6),
+                        ad_qwc(ps2_gs::gs_reg::RGBAQ, 0x3F80_0000_0000_0000 | clear_col),
+                        ad_qwc(ps2_gs::gs_reg::XYZ2, 0),
+                        ad_qwc(ps2_gs::gs_reg::XYZ2, (64u64 << 4) | ((64u64 << 4) << 16)),
+                    ],
+                );
+
+                // Draw animated CLUT-textured Sprite WITHOUT rewriting TEX0_1 (relies on CLUT hydration!).
+                let sx = (4 + frame_idx * 6) << 4;
+                let sy = (6 + frame_idx * 4) << 4;
+                let ex = sx + (16 << 4);
+                let ey = sy + (16 << 4);
+                push_and_drain(
+                    &mut bus,
+                    &[
+                        ad_tag(4, true, 6 | (1 << 4) | (1 << 8)), // Sprite + TME + FST
+                        ad_qwc(ps2_gs::gs_reg::UV, 0),
+                        ad_qwc(ps2_gs::gs_reg::XYZ2, sx | (sy << 16)),
+                        ad_qwc(ps2_gs::gs_reg::UV, (4u64 << 4) | ((4u64 << 4) << 16)),
+                        ad_qwc(ps2_gs::gs_reg::XYZ2, ex | (ey << 16)),
+                    ],
+                );
+
+                // End frame with a TriangleStrip (`PRE=1, PRIM=4`) so `queue_len == 2` across VBlank!
+                let tx = (28 + frame_idx * 3) << 4;
+                let ty = (24 + frame_idx * 2) << 4;
+                let tri_col =
+                    0x8000_0000 | (((200 - frame_idx * 20) & 0xFF) << 16) | 0x0000_40E0;
+                push_and_drain(
+                    &mut bus,
+                    &[
+                        ad_tag(5, true, 4), // TriangleStrip
+                        ad_qwc(ps2_gs::gs_reg::RGBAQ, 0x3F80_0000_0000_0000 | tri_col),
+                        ad_qwc(ps2_gs::gs_reg::XYZ2, tx | (ty << 16)),
+                        ad_qwc(ps2_gs::gs_reg::XYZ2, (tx + (16 << 4)) | (ty << 16)),
+                        ad_qwc(ps2_gs::gs_reg::XYZ2, tx | ((ty + (16 << 4)) << 16)),
+                        ad_qwc(
+                            ps2_gs::gs_reg::XYZ2,
+                            (tx + (16 << 4)) | ((ty + (16 << 4)) << 16),
+                        ),
+                    ],
+                );
+
+                // Advance to next VBlank.
+                let target_vb = bus.gs.vblank_count + 1;
+                let mut steps = 0usize;
+                while bus.gs.vblank_count < target_vb && steps < 2_000_000 {
+                    bus.step_timers(4096);
+                    steps += 1;
+                }
+                assert_eq!(bus.gs.vblank_count, target_vb);
+            }
+
+            let stats = bus
+                .finish_gs_recorder()
+                .map(|r| r.expect("finish gs recorder"));
+            let bytes = sink.map(|s| s.0.lock().expect("lock").clone());
+            (bus, bytes, stats)
+        };
+
+        let (base_bus, _, _) = run_synthetic_frames(None);
+        let (full_bus, full_bytes, full_stats) = run_synthetic_frames(Some((0, None)));
+        let (win_bus, win_bytes, win_stats) = run_synthetic_frames(Some((2, Some(3))));
+
+        // Zero guest-cycle / GS-state perturbation invariant across all 3 runs!
+        assert_eq!(
+            full_bus.scheduler.current_ee_cycle,
+            base_bus.scheduler.current_ee_cycle
+        );
+        assert_eq!(
+            win_bus.scheduler.current_ee_cycle,
+            base_bus.scheduler.current_ee_cycle
+        );
+        assert_eq!(
+            full_bus.gs.internal_write_count,
+            base_bus.gs.internal_write_count
+        );
+        assert_eq!(
+            win_bus.gs.internal_write_count,
+            base_bus.gs.internal_write_count
+        );
+        assert_eq!(full_bus.gs.core.vram, base_bus.gs.core.vram);
+        assert_eq!(win_bus.gs.core.vram, base_bus.gs.core.vram);
+
+        let f_st = full_stats.expect("full stats");
+        let w_st = win_stats.expect("win stats");
+        assert_eq!(f_st.vsync_opcodes, 6);
+        assert_eq!(w_st.requested_start_vblank, 2);
+        assert_eq!(w_st.actual_start_vblank, 2);
+        assert_eq!(w_st.vsync_opcodes, 3);
+        assert!(w_st.completed_frame_limit);
+
+        let full_replay = ps2_gs_runner::gs_dump::replay_gs_reader(
+            Cursor::new(full_bytes.expect("full bytes")),
+            None,
+        )
+        .expect("replay full");
+        let win_replay = ps2_gs_runner::gs_dump::replay_gs_reader(
+            Cursor::new(win_bytes.expect("win bytes")),
+            None,
+        )
+        .expect("replay win");
+
+        assert_eq!(full_replay.frames.len(), 6);
+        assert_eq!(win_replay.frames.len(), 3);
+        // Ensure frames are non-trivial and change across the captured window.
+        assert_ne!(
+            win_replay.frames[0].frame.rgb,
+            win_replay.frames[1].frame.rgb
+        );
+        assert_ne!(
+            win_replay.frames[1].frame.rgb,
+            win_replay.frames[2].frame.rgb
+        );
+
+        for i in 0..3 {
+            let expected = &full_replay.frames[2 + i];
+            let actual = &win_replay.frames[i];
+            assert_eq!(
+                actual.field, expected.field,
+                "field mismatch at win frame {i}"
+            );
+            assert_eq!(
+                (actual.frame.width, actual.frame.height),
+                (expected.frame.width, expected.frame.height),
+                "dimension mismatch at win frame {i}"
+            );
+            let diff_px = actual
+                .frame
+                .rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(expected.frame.rgb.as_chunks::<3>().0.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                diff_px,
+                0,
+                "windowed frame {i} must match full frame {} bit-identically (0 diff pixels)",
+                2 + i
+            );
+        }
     }
 }
