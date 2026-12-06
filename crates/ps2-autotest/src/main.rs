@@ -18,6 +18,7 @@ use ps2_core::bus::{
 };
 
 mod disc_synth;
+mod ee_kernels;
 mod gs_elf_gate;
 mod gs_gate;
 mod pad_script;
@@ -462,6 +463,10 @@ struct Args {
     /// Run a settled idle PS2 Browser benchmark (`VBlank 400 -> 640`, 240 frames, tracing off) with coarse wall-time attribution and `P50`/`P99`/`P99.9` frame-time percentiles.
     #[arg(long)]
     bench_browser: bool,
+
+    /// Run 5 BIOS-free synthetic sustained EE kernel benchmarks (`scalar_alu_branch`, `mmi_simd_128`, `cop1_fpu` [`Exact` & `FastHostClamp`], `cop2_vu0_vu1_micro`, `mmio_poll_rdram_stream`) with `idle_skip=off`, warmup excluded, and `blocks_compiled_delta == 0` asserted.
+    #[arg(long)]
+    bench_ee_kernels: bool,
 
     /// Use the headless Vulkan 1.1 hardware GS backend on Thread 3 (`MTGS`); auto-enables `--mtgs`.
     #[cfg(feature = "vulkan")]
@@ -3344,7 +3349,9 @@ fn run_bench(tests_dir: &Path, max_cycles: u64, bench_runs: usize, mode: EeExecM
             HostCpuFeatures::detect().tier_label()
         ),
     };
+    let host_env = ps2_common::host_env::detect_host_env();
     println!("=== PS2-AUTOTEST BENCHMARK (Phase 1 + Phase 2a, {bench_header}) ===");
+    println!("Host        : {}", host_env.format_compact_line());
     println!("Tests dir   : {}", tests_dir.display());
     println!(
         "Suites      : {} ({} EE + {} IOP; {} Phase 1 + {} Phase 2a) | Measured runs: {}",
@@ -7122,6 +7129,9 @@ fn main() -> ExitCode {
     {
         eprintln!("ERROR: --pad-script is only supported with --boot-bios");
         return ExitCode::FAILURE;
+    }
+    if args.bench_ee_kernels {
+        return ee_kernels::run_bench_ee_kernels_cli(args.jit, !args.no_fastmem, args.bench_runs);
     }
     if args.bench_mtvu {
         let fpu_mode = if args.jit_fast_fpu {

@@ -1431,6 +1431,30 @@ Re-testing *Persona 4* after Commits `4f75417` (Blocker #1) and `2118343` (Block
   2. `GsState::snapshot_state()` copies live `regs.fog.0` into `raw_regs[FOG]` (preserving fog updates written via `XYZF2`/`XYZF3`), and both SW (`GsState::hydrate_internal_regs_from_raw`) and Vulkan (`GsVulkanBackend::hydrate_internal_regs_from_raw`) re-sync the 1 KiB `ClutCache` from the restored `4 MiB` eDRAM snapshot for indexed `TEX0_{1,2}` formats even when `CLD == 0` (also restoring `CBP0`/`CBP1` tags for `CLD in {2,3,4,5}`).
   3. **Frame-index correspondence:** Windowed replay frame `i` (`0..recorded_vsyncs`) corresponds bit-identically (`0` diff pixels) to full-from-boot replay frame `actual_start_vblank + i`, where `actual_start_vblank` is logged alongside `requested_start_vblank`.
 
+### 39.8 Step 5a Real Commercial-Window Verification, Unexercised Paths, Open Backend Diffs & `MtvuHandle` Boxing
+
+1. **Shared FNV-1a64 SW-Snapshot Completeness (`ps2_gs::pcrtc::fnv1a64_rgb_bytes`):**
+   - Verified `0/45` SW-replay vs live `--frame-hash-log` frame-hash mismatches across all three mid-run retail capture windows (captured on Sync JIT + SW GS from `SLUS-21782` with `--pad-script local/p4_probe.pad`, generic scene categories only):
+     - **W2 (`local/p4_win_title.gs.zst`, menu/title scene, `start_vb=2321`, `45` frames, `38.2 MB` raw):** `45/45` exact (`0` mismatches).
+     - **W3 (`local/p4_win_3d.gs.zst`, in-engine 3D cutscene, `start_vb=4521`, `45` frames, `45.1 MB` raw):** `45/45` exact (`0` mismatches).
+     - **W4 (`local/p4_win_feedback.gs.zst`, peak natural `exact_feedback` 3D cutscene, `start_vb=4681`, `45` frames, `70.3 MB` raw):** `45/45` exact (`0` mismatches).
+   - LunarG Vulkan SDK `1.4.363.0` Synchronization Validation (`VALIDATE_SYNC=true`, `SYNCVAL_SHADER_ACCESSES_HEURISTIC=true`, `REPORT_FLAGS=error,warn`) passed with **`0` errors and `0` warnings** across all 45 frames of W2, W3, and W4 (`121,944` render passes / `131,920` `exact_feedback` draws on W4).
+
+2. **Explicitly Unexercised Paths on Retail Content (Still Validated Only on Synthetic / `OSDSYS` Fixtures):**
+   - Across W1–W4 (`local/p4_win_{fmv,title,3d,feedback}.gs.zst`), `local/p4_usa_intro.gs.zst`, the 9.0B-cycle probe, and the `vb 4300..4950` 3D cutscene (`4,950` VBlanks), **`shuffles = 0`, `rt_copy = 0`, `z_clear = 0`, and `z32_lossy = 0`**. None of these four HW GS fast/telemetry paths have been exercised by retail commercial-game content yet.
+   - `tex_rt` readbacks (`591` cumulative through `vb 4950`, `0` during `vb 4300..4950` steady state) were `diff_fbp=546` + `partial=45`, alongside `depth_tex=24` and `clut=38`.
+
+3. **OPEN Backend Discrepancies (Not Labeled "Vulkan Bugs" — SW GS Is Validated Only on Synthetic Fixtures):**
+   - **W2 `y=112` horizontal seam (`OPEN`):** Both `DualSrcFast` and `ExactFeedback` show a horizontal `y=112` band of up to `582` `gt1` pixels (`max_channel_delta` up to `130`). Root cause is unconfirmed (either Vulkan or SW GS could differ from PS2 hardware); deferred for the planned Draw Bisector + hardware/PCSX2 probe.
+   - **W3 & W4 isolated edge pixels (`OPEN`):** After switching to `ExactFeedback`, W3 retains `1..21` isolated `gt1` pixels/frame (`>= 99.9756%` exact) and W4 retains `1..34` isolated `gt1` pixels/frame (`99.9609%..100.0000%` exact, `max_MAE = 0.0022`, `max_delta = 198` on f43). Deferred for Draw Bisector triage.
+   - **W4 `DualSrcFast` multi-pass `±1` LSB accumulation (attributed):** Under `DualSrcFast`, W4's heavy overlapping transparent draws (`dual_src = 141,481`, `exact_feedback = 131,920 [c_gt80=131,920]`) drop minimum exact parity to `55.5518%` (`max_pm1 = 61,192`, `max_gt1 = 4,440` on f27, `max_MAE = 0.2796`); `--vulkan-exact-blend` eliminates `99.8%+` of those diffs (`min_exact = 99.9609%`, `max_pm1 = 43`, `max_gt1 = 34`, `max_MAE = 0.0022`), confirming multi-pass `±1` LSB rounding accumulation on stacked transparent sprites under `DualSrcFast`.
+
+4. **`MtvuHandle` Boxing (`0ec525c`) & `vb 4300..4950` Bottleneck Findings:**
+   - Boxing `Bus::mtvu` (`Option<Box<MtvuHandle>>`, statically asserted pointer-sized) and borrowing in-place via `as_deref_mut()` inside `poll_mtvu_nonblocking()` eliminated `440 B × 2` per-poll copies (zero behavior change; `MTVU` remains non-default).
+   - **9.0B-cycle probe (`30.52 s` emulated, no tracing/hashing, Ryzen 9 8945HX):** Sync `22.351 s` (`1.37x` RT) vs `MTVU` **`19.974 s` (`1.53x` RT)** — down from `31.915 s` (`0.96x` RT) unboxed (`-37.4%` wall time, `1.12x` faster than Sync).
+   - **3D cutscene `vb 4300..4950` (`pcrtc_vblank 4259..4909`, `650` VBlanks = `10.84 s` emulated, Ryzen 9 8945HX):** Sync `27.254 s` (`117.32 EE Mcycles/s`, `0.40x` RT, `jit_new=(ee=480,859, iop=1,108)`, `mtgs_wait=0.370 s`) vs `MTVU` `28.284 s` (`113.05 EE Mcycles/s`, `0.38x` RT, `jit_new=(ee=631,854, iop=1,108)`, `d2_fence=(entries=138, exits=138, frac=7.194%, enter=0.005 ms, exit=3.538 ms)`, `mtvu_wait=2.710 s`, `mtgs_wait=0.400 s`). Rough Tier A `i7-8750H` proportional scaling (`~1.88x` slower on `ps2autotests`) gives **`~0.20x–0.21x` RT (unverified estimate — not measured on Tier A)**. Key Step 5d targets exposed: `480k–632k` EE block compilations, `18k` VU1 recompiles, `COP2` VU0 macro fallback (`28.20 EE Mcycles/s` in `--bench-ee-kernels`), per-MMIO `batch_break` (`152.90 EE Mcycles/s`), and CPU-side GIF/draw assembly (`~70 ms/rendered frame` on W3 `DualSrcFast` vs `1.90 ms` `gpu_ts`).
+
+
 
 
 
