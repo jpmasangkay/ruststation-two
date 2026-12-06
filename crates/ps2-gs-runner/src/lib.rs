@@ -23,10 +23,10 @@ use thiserror::Error;
 
 use crate::elf_emit::{build_elf_from_gsp, disassemble_stub, ElfEmitError};
 use crate::gs_dump::{
-    bench_replay_gs_reader, create_gs_dump_file_writer, emit_synthetic_bench_gs, percentile_ms,
-    replay_gs_reader_with_backend, BenchGsConfig, FrameRange, GsDumpError,
-    DEFAULT_BENCH_DRAWS_PER_FRAME, DEFAULT_BENCH_FRAMES, DEFAULT_BENCH_SEED,
-    MAX_BENCH_DRAWS_PER_FRAME, MAX_BENCH_FRAMES,
+    bench_replay_gs_reader_with_options, create_gs_dump_file_writer, emit_synthetic_bench_gs,
+    percentile_ms, replay_gs_reader_with_backend, BenchGsConfig, BenchReplayOptions, FrameRange,
+    GsBenchReplayStats, GsDumpError, DEFAULT_BENCH_DRAWS_PER_FRAME, DEFAULT_BENCH_FRAMES,
+    DEFAULT_BENCH_SEED, MAX_BENCH_DRAWS_PER_FRAME, MAX_BENCH_FRAMES,
 };
 use crate::png_diff::{
     compare_rgb_images_with_limit, decode_png_rgb, write_rgb_png, PngDiffError, RgbImage,
@@ -147,6 +147,10 @@ pub struct Cli {
     /// Warmup VSync frames excluded from `--bench-replay` percentile statistics.
     #[arg(long, default_value_t = 16, value_name = "N")]
     pub warmup_frames: usize,
+
+    /// Optional cap on the number of measured VSync frames in `--bench-replay` (`1..=10000`, e.g., `10` for Tier A `ExactFeedback`).
+    #[arg(long, value_parser = parse_bench_frames, value_name = "N")]
+    pub bench_frames: Option<usize>,
 
     /// One or more `.gsp` packet-stream script paths (omit when using `--replay-gs`, `--emit-bench-gs`, `--bench-replay`, `--list-gpus`, or `--blend-sweep`).
     #[arg(required_unless_present_any = ["replay_gs", "emit_bench_gs", "bench_replay", "list_gpus", "blend_sweep"])]
@@ -1428,6 +1432,65 @@ fn format_pct_opt(opt: Option<f64>) -> String {
     }
 }
 
+/// Extract strictly the basename of a `.gs` / `.gs.zst` path so benchmark output never leaks full
+/// host directory paths (handles both `/` and `\` separators across platforms).
+pub fn dump_display_filename(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let base = raw
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("<gs_dump>");
+    base.to_owned()
+}
+
+fn format_series_stats(samples: Option<&[f64]>) -> (String, String, String, String) {
+    let Some(vals) = samples else {
+        return (
+            "n/a".to_string(),
+            "n/a".to_string(),
+            "n/a".to_string(),
+            "n/a".to_string(),
+        );
+    };
+    if vals.is_empty() {
+        return (
+            "n/a".to_string(),
+            "n/a".to_string(),
+            "n/a".to_string(),
+            "n/a".to_string(),
+        );
+    }
+    let mut sorted = vals.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p50 = format_pct_opt(percentile_ms(&sorted, 0.50, 1));
+    let p99 = format_pct_opt(percentile_ms(&sorted, 0.99, 100));
+    let p999 = format_pct_opt(percentile_ms(&sorted, 0.999, 1000));
+    let max = format_pct_opt(sorted.last().copied());
+    (p50, p99, p999, max)
+}
+
+fn format_bench_replay_summary_line(
+    gs_path: &std::path::Path,
+    backend_label: &str,
+    stats: &GsBenchReplayStats,
+) -> String {
+    let dump_name = dump_display_filename(gs_path);
+    let (ft_p50, ft_p99, ft_p999, ft_max) = format_series_stats(Some(&stats.frame_total_ms));
+    let (cs_p50, cs_p99, cs_p999, cs_max) = format_series_stats(stats.cpu_submit_ms.as_deref());
+    let (gt_p50, gt_p99, gt_p999, gt_max) = format_series_stats(stats.gpu_frame_ms.as_deref());
+    format!(
+        "BENCH-REPLAY | dump={dump_name} | backend={backend_label} | crc=0x{:08X} | zstd={} | frames={} (warmup={}, total={}) | measured_wall={:.1}ms (setup={:.1}ms, warmup_wall={:.1}ms) | frame_total: P50={ft_p50} P99={ft_p99} P99.9={ft_p999} max={ft_max} | cpu_submit: P50={cs_p50} P99={cs_p99} P99.9={cs_p999} max={cs_max} | gpu_ts: P50={gt_p50} P99={gt_p99} P99.9={gt_p999} max={gt_max}",
+        stats.crc,
+        stats.compressed_zstd,
+        stats.measured_frames,
+        stats.warmup_frames,
+        stats.total_frames,
+        stats.measured_wall_ms,
+        stats.setup_ms,
+        stats.warmup_wall_ms,
+    )
+}
+
 fn run_emit_bench_gs(cli: &Cli, out_path: &std::path::Path) -> Result<(), RunnerError> {
     let cfg = BenchGsConfig {
         frames: cli.frames,
@@ -1460,36 +1523,34 @@ fn run_emit_bench_gs(cli: &Cli, out_path: &std::path::Path) -> Result<(), Runner
 }
 
 fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError> {
+    if cli.bench_frames.is_some() && cli.frame_range.is_some() {
+        return Err(RunnerError::ConflictingModes);
+    }
+    let options = if let Some(range) = cli.frame_range {
+        BenchReplayOptions {
+            warmup_frames: range.start,
+            max_measured_frames: Some(range.end_inclusive.saturating_sub(range.start) + 1),
+        }
+    } else {
+        BenchReplayOptions {
+            warmup_frames: cli.warmup_frames,
+            max_measured_frames: cli.bench_frames,
+        }
+    };
     let path_str = gs_path.display().to_string();
     let backend_label = match cli.backend {
         BackendArg::Sw => "sw",
         BackendArg::Vulkan => "vulkan",
     };
+    let host_env = ps2_common::host_env::detect_host_env();
     let mut backend = create_backend(cli.backend, cli.gpu_index, cli.vulkan_exact_blend)?;
     let file = File::open(gs_path).map_err(|source| RunnerError::ReadFile {
         path: path_str.clone(),
         source,
     })?;
-    let stats = bench_replay_gs_reader(BufReader::new(file), &mut backend, cli.warmup_frames)?;
+    let stats = bench_replay_gs_reader_with_options(BufReader::new(file), &mut backend, options)?;
 
-    let mut cpu_sorted = stats.cpu_frame_ms.clone();
-    cpu_sorted.sort_by(|a, b| a.total_cmp(b));
-    let cpu_p50 = format_pct_opt(percentile_ms(&cpu_sorted, 0.50, 1));
-    let cpu_p99 = format_pct_opt(percentile_ms(&cpu_sorted, 0.99, 100));
-    let cpu_p999 = format_pct_opt(percentile_ms(&cpu_sorted, 0.999, 1000));
-
-    let (gpu_p50, gpu_p99, gpu_p999) = if let Some(ref gvec) = stats.gpu_frame_ms {
-        let mut gpu_sorted = gvec.clone();
-        gpu_sorted.sort_by(|a, b| a.total_cmp(b));
-        (
-            format_pct_opt(percentile_ms(&gpu_sorted, 0.50, 1)),
-            format_pct_opt(percentile_ms(&gpu_sorted, 0.99, 100)),
-            format_pct_opt(percentile_ms(&gpu_sorted, 0.999, 1000)),
-        )
-    } else {
-        ("n/a".to_string(), "n/a".to_string(), "n/a".to_string())
-    };
-
+    println!("BENCH-REPLAY-HOST | {}", host_env.format_compact_line());
     if let Some(gpu) = backend.vulkan_gpu_info() {
         let (maj, min, patch) = gpu.api_version;
         println!(
@@ -1507,14 +1568,8 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
         );
     }
     println!(
-        "BENCH-REPLAY | path={} | backend={backend_label} | crc=0x{:08X} | zstd={} | frames={} (warmup={}, total={}) | wall={:.1}ms | cpu_submit: P50={cpu_p50} P99={cpu_p99} P99.9={cpu_p999} | gpu_ts: P50={gpu_p50} P99={gpu_p99} P99.9={gpu_p999}",
-        gs_path.display(),
-        stats.crc,
-        stats.compressed_zstd,
-        stats.measured_frames,
-        stats.warmup_frames,
-        stats.total_frames,
-        stats.total_wall_ms,
+        "{}",
+        format_bench_replay_summary_line(gs_path, backend_label, &stats)
     );
 
     if matches!(cli.backend, BackendArg::Vulkan) {
@@ -1670,8 +1725,10 @@ fn run_blend_sweep(cli: &Cli) -> Result<(), RunnerError> {
     if !matches!(cli.backend, BackendArg::Vulkan) {
         return Err(RunnerError::BlendSweepRequiresVulkan);
     }
+    let host_env = ps2_common::host_env::detect_host_env();
     let report = run_vulkan_blend_sweep(cli.gpu_index)?;
     let (maj, min, patch) = report.gpu.api_version;
+    println!("BLEND-SWEEP-HOST | {}", host_env.format_compact_line());
     println!(
         "BLEND-SWEEP-GPU | gpu_index={} | name=\"{}\" | type={} | id=0x{:04X}:0x{:04X} | vk={maj}.{min}.{patch} | vram={}MiB | dual_src={} | pixel_interlock={} | gpu_ts={}",
         report.gpu.index,
@@ -2174,6 +2231,60 @@ mod tests {
         assert!(
             line.contains("tex_rt_reasons=[fmt=1, subpage=2, diff_fbp=3, bw=4, dim=5, partial=6]"),
             "unexpected telemetry line: {line}"
+        );
+    }
+
+    #[test]
+    fn bench_replay_summary_line_strips_host_paths_and_reports_frame_total() {
+        assert_eq!(
+            dump_display_filename(std::path::Path::new(
+                r"C:\Users\SecretUser\Documents\local\p4_win_3d.gs.zst"
+            )),
+            "p4_win_3d.gs.zst"
+        );
+        assert_eq!(
+            dump_display_filename(std::path::Path::new(
+                "/home/alice/emulator/local/bench_synth.gs.zst"
+            )),
+            "bench_synth.gs.zst"
+        );
+        let stats = GsBenchReplayStats {
+            crc: 0xB3C4_002B,
+            compressed_zstd: true,
+            total_frames: 26,
+            warmup_frames: 16,
+            measured_frames: 10,
+            frame_total_ms: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+            cpu_submit_ms: Some(vec![0.5; 10]),
+            gpu_frame_ms: Some(vec![0.25; 10]),
+            measured_wall_ms: 55.0,
+            setup_ms: 12.3,
+            warmup_wall_ms: 40.0,
+            telemetry_after: ps2_gs::GsBackendTelemetry::default(),
+            telemetry_warmup: ps2_gs::GsBackendTelemetry::default(),
+        };
+        let line = format_bench_replay_summary_line(
+            std::path::Path::new(r"C:\Users\SecretUser\local\p4_win_feedback.gs.zst"),
+            "vulkan",
+            &stats,
+        );
+        assert!(line.contains("dump=p4_win_feedback.gs.zst"), "line={line}");
+        assert!(
+            !line.contains("SecretUser") && !line.contains("C:\\") && !line.contains("local\\"),
+            "benchmark output must never leak host directory paths: {line}"
+        );
+        assert!(line.contains("measured_wall=55.0ms"), "line={line}");
+        assert!(
+            line.contains("frame_total: P50=5.000ms P99=n/a P99.9=n/a max=10.000ms"),
+            "line={line}"
+        );
+        assert!(
+            line.contains("cpu_submit: P50=0.500ms P99=n/a P99.9=n/a max=0.500ms"),
+            "line={line}"
+        );
+        assert!(
+            line.contains("gpu_ts: P50=0.250ms P99=n/a P99.9=n/a max=0.250ms"),
+            "line={line}"
         );
     }
 }

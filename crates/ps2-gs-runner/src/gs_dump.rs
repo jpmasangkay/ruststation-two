@@ -1094,8 +1094,21 @@ pub fn emit_synthetic_bench_gs<W: Write>(
     })
 }
 
-/// Summary metrics from [`bench_replay_gs_reader`], reporting CPU submit wall time separately
-/// from hardware GPU timestamp execution time (`VkQueryPool`).
+/// Options controlling `--bench-replay` warmup and measured frame bounds.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BenchReplayOptions {
+    /// Leading VSync frames executed before measurement starts (excluded from `measured_wall_ms`,
+    /// `frame_total_ms`, `cpu_submit_ms`, `gpu_frame_ms`, and measured telemetry deltas).
+    pub warmup_frames: usize,
+    /// Optional cap on the number of measured VSync frames (`None` = replay through EOF).
+    pub max_measured_frames: Option<usize>,
+}
+
+/// Summary metrics from [`bench_replay_gs_reader_with_options`], separating end-to-end
+/// `frame_total_ms` (from pre-decompressed `.gs` memory through `flush_frame_end`), Vulkan
+/// backend `cpu_submit_ms` (`gpu_work_ns` command record + submit + fence wait + readback), and
+/// hardware `gpu_frame_ms` (`VkQueryPool` timestamps), while strictly excluding setup/decompression
+/// and warmup frames from `measured_wall_ms`.
 #[derive(Clone, Debug)]
 pub struct GsBenchReplayStats {
     pub crc: u32,
@@ -1103,9 +1116,21 @@ pub struct GsBenchReplayStats {
     pub total_frames: usize,
     pub warmup_frames: usize,
     pub measured_frames: usize,
-    pub cpu_frame_ms: Vec<f64>,
+    /// Per-frame full replay wall time in milliseconds (measured frames only).
+    pub frame_total_ms: Vec<f64>,
+    /// Per-frame Vulkan backend CPU record/submit/fence-wait/readback time in milliseconds
+    /// (`Some` on Vulkan, `None` on SW).
+    pub cpu_submit_ms: Option<Vec<f64>>,
+    /// Per-frame hardware GPU timestamp time in milliseconds (`Some` when `gpu_timestamps_supported`).
     pub gpu_frame_ms: Option<Vec<f64>>,
-    pub total_wall_ms: f64,
+    /// Wall-clock duration strictly covering the measured frames (excludes decompression, header
+    /// load, warmup frames, and any trailing post-VSync work).
+    pub measured_wall_ms: f64,
+    /// Setup duration (stream read, Zstd decompression, and v1 header hydration; excluded from
+    /// `measured_wall_ms`).
+    pub setup_ms: f64,
+    /// Warmup duration (excluded from `measured_wall_ms`).
+    pub warmup_wall_ms: f64,
     pub telemetry_after: GsBackendTelemetry,
     pub telemetry_warmup: GsBackendTelemetry,
 }
@@ -1120,39 +1145,60 @@ pub fn percentile_ms(sorted: &[f64], p: f64, min_samples: usize) -> Option<f64> 
     Some(sorted[clamped])
 }
 
-/// Replay a `.gs` / `.gs.zst` dump in benchmark mode (`--bench-replay`), recording per-frame CPU
-/// submit wall time separately from Vulkan hardware GPU timestamp time (when supported).
+/// Replay a `.gs` / `.gs.zst` dump in benchmark mode (`--bench-replay`), pre-decompressing and
+/// hydrating the header before timing, and excluding `warmup_frames` from all measured metrics.
 pub fn bench_replay_gs_reader<R: Read>(
-    mut reader: R,
+    reader: R,
     backend: &mut GsBackend,
     warmup_frames: usize,
 ) -> Result<GsBenchReplayStats, GsDumpError> {
+    bench_replay_gs_reader_with_options(
+        reader,
+        backend,
+        BenchReplayOptions {
+            warmup_frames,
+            max_measured_frames: None,
+        },
+    )
+}
+
+/// Replay a `.gs` / `.gs.zst` dump in benchmark mode with explicit warmup and measured-frame cap.
+pub fn bench_replay_gs_reader_with_options<R: Read>(
+    mut reader: R,
+    backend: &mut GsBackend,
+    options: BenchReplayOptions,
+) -> Result<GsBenchReplayStats, GsDumpError> {
+    let setup_start = Instant::now();
     let mut magic = [0u8; 4];
     read_exact_or_eof(&mut reader, &mut magic, "stream header magic/crc")?;
     let combined = Cursor::new(magic).chain(reader);
 
-    if magic == ZSTD_FRAME_MAGIC {
+    let (raw_stream, compressed_zstd) = if magic == ZSTD_FRAME_MAGIC {
         let decoder = zstd::stream::read::Decoder::new(combined)?;
         let mut bounded = decoder.take(MAX_GS_DUMP_BYTES.saturating_add(1));
-        bench_replay_uncompressed_gs_stream(&mut bounded, backend, warmup_frames, true)
+        let mut buf = Vec::new();
+        bounded.read_to_end(&mut buf)?;
+        if (buf.len() as u64) > MAX_GS_DUMP_BYTES {
+            return Err(GsDumpError::StreamLimitExceeded);
+        }
+        (buf, true)
     } else {
         let mut bounded = combined.take(MAX_GS_DUMP_BYTES.saturating_add(1));
-        bench_replay_uncompressed_gs_stream(&mut bounded, backend, warmup_frames, false)
-    }
-}
+        let mut buf = Vec::new();
+        bounded.read_to_end(&mut buf)?;
+        if (buf.len() as u64) > MAX_GS_DUMP_BYTES {
+            return Err(GsDumpError::StreamLimitExceeded);
+        }
+        (buf, false)
+    };
 
-fn bench_replay_uncompressed_gs_stream<R: Read>(
-    reader: &mut std::io::Take<R>,
-    backend: &mut GsBackend,
-    warmup_frames: usize,
-    compressed_zstd: bool,
-) -> Result<GsBenchReplayStats, GsDumpError> {
-    let crc = read_u32_or_eof(reader, "header crc")?;
+    let mut cursor = Cursor::new(raw_stream.as_slice()).take(MAX_GS_DUMP_BYTES.saturating_add(1));
+    let crc = read_u32_or_eof(&mut cursor, "header crc")?;
     if crc == GS_DUMP_EXTENDED_MAGIC {
         return Err(GsDumpError::UnsupportedExtendedHeader);
     }
-    let state_size = read_u32_or_eof(reader, "header state_size")?;
-    let state_version = read_u32_or_eof(reader, "header state_version")?;
+    let state_size = read_u32_or_eof(&mut cursor, "header state_size")?;
+    let state_version = read_u32_or_eof(&mut cursor, "header state_version")?;
     if state_version != BLUEPRINT_GS_STATE_VERSION_V1 || state_size != BLUEPRINT_STATE_SIZE_V1 {
         return Err(GsDumpError::UnsupportedStateSchema {
             state_version,
@@ -1161,18 +1207,22 @@ fn bench_replay_uncompressed_gs_stream<R: Read>(
     }
 
     let mut raw_regs_bytes = [0u8; GS_INTERNAL_REGS_BYTES];
-    read_exact_or_eof(reader, &mut raw_regs_bytes, "header internal GS registers")?;
+    read_exact_or_eof(
+        &mut cursor,
+        &mut raw_regs_bytes,
+        "header internal GS registers",
+    )?;
     let mut raw_regs = [0u64; 128];
     for (dst, chunk) in raw_regs.iter_mut().zip(raw_regs_bytes.as_chunks::<8>().0) {
         *dst = u64::from_le_bytes(*chunk);
     }
 
     let mut vram_bytes = vec![0u8; VRAM_SIZE_BYTES];
-    read_exact_or_eof(reader, &mut vram_bytes, "header 4 MB eDRAM snapshot")?;
+    read_exact_or_eof(&mut cursor, &mut vram_bytes, "header 4 MB eDRAM snapshot")?;
 
     let mut priv_bytes = vec![0u8; PRIVILEGED_REGS_SNAPSHOT_BYTES];
     read_exact_or_eof(
-        reader,
+        &mut cursor,
         &mut priv_bytes,
         "header 8 KB privileged register snapshot",
     )?;
@@ -1186,8 +1236,11 @@ fn bench_replay_uncompressed_gs_stream<R: Read>(
     if !backend.load_privileged_snapshot(&priv_bytes) {
         return Err(GsDumpError::InvalidPrivSnapshotLen(priv_bytes.len()));
     }
+    let setup_ms = setup_start.elapsed().as_secs_f64() * 1000.0;
 
-    let gpu_ts_supported = backend.telemetry().gpu_timestamps_supported;
+    let is_vulkan = matches!(backend.kind(), ps2_gs::GsBackendKind::Vulkan);
+    let initial_telem = backend.telemetry();
+    let gpu_ts_supported = initial_telem.gpu_timestamps_supported;
     let mut decoders = [
         GifStreamDecoder::new(),
         GifStreamDecoder::new(),
@@ -1197,20 +1250,31 @@ fn bench_replay_uncompressed_gs_stream<R: Read>(
     let mut opcodes_seen = 0usize;
     let mut vsync_count = 0usize;
 
-    let mut cpu_frame_ms: Vec<f64> = Vec::new();
+    let mut frame_total_ms: Vec<f64> = Vec::new();
+    let mut cpu_submit_ms: Option<Vec<f64>> = is_vulkan.then(Vec::new);
     let mut gpu_frame_ms: Option<Vec<f64>> = gpu_ts_supported.then(Vec::new);
-    let mut warmup_telem = backend.telemetry();
+    let mut warmup_telem = initial_telem;
 
-    let bench_start = Instant::now();
-    let mut frame_start = bench_start;
-    let mut prev_gpu_ts_ns = backend.telemetry().gpu_timestamp_ns;
+    let loop_start = Instant::now();
+    let mut frame_start = loop_start;
+    let mut measured_start: Option<Instant> = (options.warmup_frames == 0).then_some(loop_start);
+    let mut measured_end: Option<Instant> = None;
+    let mut warmup_wall_ms = 0.0f64;
+    let mut prev_gpu_work_ns = initial_telem.gpu_work_ns;
+    let mut prev_gpu_ts_ns = initial_telem.gpu_timestamp_ns;
 
     loop {
+        if options
+            .max_measured_frames
+            .is_some_and(|cap| frame_total_ms.len() >= cap)
+        {
+            break;
+        }
         let mut op_byte = [0u8; 1];
-        match reader.read(&mut op_byte)? {
+        match cursor.read(&mut op_byte)? {
             0 => break,
             _ => {
-                if reader.limit() == 0 {
+                if cursor.limit() == 0 {
                     return Err(GsDumpError::StreamLimitExceeded);
                 }
             }
@@ -1222,17 +1286,17 @@ fn bench_replay_uncompressed_gs_stream<R: Read>(
 
         match op_byte[0] {
             gs_opcode::TRANSFER => {
-                let path = read_u8_or_eof(reader, "Transfer path")?;
+                let path = read_u8_or_eof(&mut cursor, "Transfer path")?;
                 if path > 2 {
                     return Err(GsDumpError::InvalidTransferPath(path));
                 }
-                let size_bytes = read_u32_or_eof(reader, "Transfer size_in_bytes")?;
+                let size_bytes = read_u32_or_eof(&mut cursor, "Transfer size_in_bytes")?;
                 if size_bytes > MAX_TRANSFER_BYTES || (size_bytes & 15) != 0 {
                     return Err(GsDumpError::InvalidTransferSize(size_bytes));
                 }
                 transfer_buf.resize(size_bytes as usize, 0);
-                read_exact_or_eof(reader, &mut transfer_buf, "Transfer GIF payload")?;
-                if reader.limit() == 0 {
+                read_exact_or_eof(&mut cursor, &mut transfer_buf, "Transfer GIF payload")?;
+                if cursor.limit() == 0 {
                     return Err(GsDumpError::StreamLimitExceeded);
                 }
                 let decoder = &mut decoders[usize::from(path)];
@@ -1249,29 +1313,43 @@ fn bench_replay_uncompressed_gs_stream<R: Read>(
                 }
             }
             gs_opcode::VSYNC => {
-                let _field_raw = read_u8_or_eof(reader, "VSync field")?;
+                let _field_raw = read_u8_or_eof(&mut cursor, "VSync field")?;
                 backend.flush_frame_end();
                 backend.on_frame_end();
 
                 let now = Instant::now();
                 let telem_now = backend.telemetry();
-                let cpu_ms = now.duration_since(frame_start).as_secs_f64() * 1000.0;
+                let frame_total_ns = now
+                    .duration_since(frame_start)
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64;
+                let gpu_work_delta_ns = telem_now.gpu_work_ns.saturating_sub(prev_gpu_work_ns);
                 let gpu_delta_ns = telem_now.gpu_timestamp_ns.saturating_sub(prev_gpu_ts_ns);
+                prev_gpu_work_ns = telem_now.gpu_work_ns;
                 prev_gpu_ts_ns = telem_now.gpu_timestamp_ns;
                 frame_start = now;
 
-                if vsync_count >= warmup_frames {
-                    cpu_frame_ms.push(cpu_ms);
+                if vsync_count >= options.warmup_frames {
+                    frame_total_ms.push((frame_total_ns as f64) / 1_000_000.0);
+                    if let Some(ref mut cvec) = cpu_submit_ms {
+                        // `gpu_work_ns` runs strictly inside this frame interval; clamp against
+                        // monotonic timer granularity rounding.
+                        let clamped_ns = gpu_work_delta_ns.min(frame_total_ns);
+                        cvec.push((clamped_ns as f64) / 1_000_000.0);
+                    }
                     if let Some(ref mut gvec) = gpu_frame_ms {
                         gvec.push((gpu_delta_ns as f64) / 1_000_000.0);
                     }
-                } else if vsync_count + 1 == warmup_frames {
+                    measured_end = Some(now);
+                } else if vsync_count + 1 == options.warmup_frames {
                     warmup_telem = telem_now;
+                    warmup_wall_ms = now.duration_since(loop_start).as_secs_f64() * 1000.0;
+                    measured_start = Some(now);
                 }
                 vsync_count += 1;
             }
             gs_opcode::READ_FIFO2 => {
-                let qwc_count = read_u32_or_eof(reader, "ReadFIFO2 size_in_qwords")?;
+                let qwc_count = read_u32_or_eof(&mut cursor, "ReadFIFO2 size_in_qwords")?;
                 if qwc_count > MAX_READFIFO2_QWC {
                     return Err(GsDumpError::ReadFifo2TooLarge(qwc_count));
                 }
@@ -1282,8 +1360,8 @@ fn bench_replay_uncompressed_gs_stream<R: Read>(
                 }
             }
             gs_opcode::REGISTERS => {
-                read_exact_or_eof(reader, &mut priv_bytes, "Registers 8 KB snapshot")?;
-                if reader.limit() == 0 {
+                read_exact_or_eof(&mut cursor, &mut priv_bytes, "Registers 8 KB snapshot")?;
+                if cursor.limit() == 0 {
                     return Err(GsDumpError::StreamLimitExceeded);
                 }
                 if !backend.load_privileged_snapshot(&priv_bytes) {
@@ -1294,20 +1372,31 @@ fn bench_replay_uncompressed_gs_stream<R: Read>(
         }
     }
 
+    let measured_wall_ms = match (measured_start, measured_end) {
+        (Some(start), Some(end)) => end.duration_since(start).as_secs_f64() * 1000.0,
+        _ => 0.0,
+    };
+    let measured_frames = frame_total_ms.len();
+    let actual_warmup = options.warmup_frames.min(vsync_count);
+    if vsync_count < options.warmup_frames {
+        warmup_wall_ms = loop_start.elapsed().as_secs_f64() * 1000.0;
+        warmup_telem = backend.telemetry();
+    }
+    let telemetry_after = backend.telemetry();
     backend.flush();
-    let total_wall_ms = bench_start.elapsed().as_secs_f64() * 1000.0;
-    let measured_frames = cpu_frame_ms.len();
-    let actual_warmup = warmup_frames.min(vsync_count);
     Ok(GsBenchReplayStats {
         crc,
         compressed_zstd,
         total_frames: vsync_count,
         warmup_frames: actual_warmup,
         measured_frames,
-        cpu_frame_ms,
+        frame_total_ms,
+        cpu_submit_ms,
         gpu_frame_ms,
-        total_wall_ms,
-        telemetry_after: backend.telemetry(),
+        measured_wall_ms,
+        setup_ms,
+        warmup_wall_ms,
+        telemetry_after,
         telemetry_warmup: warmup_telem,
     })
 }
@@ -1742,19 +1831,90 @@ mod tests {
         .expect("emit C");
         assert_ne!(a, c);
 
-        // Replay frame 0 on SW and check `--bench-replay` stats on SW (`gpu_frame_ms == None`).
+        // Replay frame 0 on SW and check `--bench-replay` stats on SW (`gpu_frame_ms == None`, `cpu_submit_ms == None`).
         let mut sw = GsBackend::new_sw();
         let sw_bench = bench_replay_gs_reader(Cursor::new(&a), &mut sw, 1).expect("sw bench");
         assert_eq!(sw_bench.total_frames, 3);
         assert_eq!(sw_bench.warmup_frames, 1);
         assert_eq!(sw_bench.measured_frames, 2);
+        assert_eq!(sw_bench.frame_total_ms.len(), 2);
+        assert!(sw_bench.cpu_submit_ms.is_none());
         assert!(sw_bench.gpu_frame_ms.is_none());
+        let sum_sw_ms: f64 = sw_bench.frame_total_ms.iter().sum();
+        assert!(
+            (sw_bench.measured_wall_ms - sum_sw_ms).abs() < 5.0,
+            "measured_wall_ms ({}) should match sum of frame_total_ms ({sum_sw_ms})",
+            sw_bench.measured_wall_ms
+        );
+
+        // Verify warmup exclusion + early-stop `--bench-frames` cap on a 5-frame Zstd stream.
+        let mut zst_bytes = Vec::new();
+        {
+            let mut enc = zstd::stream::write::Encoder::new(&mut zst_bytes, 1).expect("zstd enc");
+            let _ = emit_synthetic_bench_gs(
+                &mut enc,
+                BenchGsConfig {
+                    frames: 5,
+                    draws_per_frame: 12,
+                    seed: 0x5EED_C0DE_0000_0005,
+                },
+            )
+            .expect("emit zst");
+            enc.finish().expect("zstd finish");
+        }
+        let capped = bench_replay_gs_reader_with_options(
+            Cursor::new(&zst_bytes),
+            &mut sw,
+            BenchReplayOptions {
+                warmup_frames: 2,
+                max_measured_frames: Some(2),
+            },
+        )
+        .expect("capped sw bench");
+        assert!(capped.compressed_zstd);
+        assert_eq!(capped.warmup_frames, 2);
+        assert_eq!(capped.measured_frames, 2);
+        assert_eq!(capped.total_frames, 4, "must stop early after warmup + cap");
+        assert_eq!(capped.frame_total_ms.len(), 2);
+        let sum_capped_ms: f64 = capped.frame_total_ms.iter().sum();
+        assert!(
+            (capped.measured_wall_ms - sum_capped_ms).abs() < 5.0,
+            "capped measured_wall_ms ({}) must exclude warmup ({}) & setup ({}) and track sum(frame_total_ms) ({sum_capped_ms})",
+            capped.measured_wall_ms,
+            capped.warmup_wall_ms,
+            capped.setup_ms
+        );
+
+        // Verify warmup >= total_frames yields 0 measured frames and 0.0 measured_wall_ms.
+        let all_warmup = bench_replay_gs_reader(Cursor::new(&a), &mut sw, 5).expect("all warmup");
+        assert_eq!(all_warmup.total_frames, 3);
+        assert_eq!(all_warmup.warmup_frames, 3);
+        assert_eq!(all_warmup.measured_frames, 0);
+        assert_eq!(all_warmup.measured_wall_ms, 0.0);
 
         #[cfg(feature = "vulkan")]
         if let Ok(mut vk) = GsBackend::new_vulkan() {
             let vk_bench = bench_replay_gs_reader(Cursor::new(&a), &mut vk, 1).expect("vk bench");
             assert_eq!(vk_bench.total_frames, 3);
             assert_eq!(vk_bench.measured_frames, 2);
+            assert_eq!(vk_bench.frame_total_ms.len(), 2);
+            let cpu_sub = vk_bench
+                .cpu_submit_ms
+                .as_ref()
+                .expect("vulkan cpu_submit_ms present");
+            assert_eq!(cpu_sub.len(), 2);
+            for (ft, cs) in vk_bench.frame_total_ms.iter().zip(cpu_sub.iter()) {
+                assert!(
+                    *cs <= *ft + 1e-6,
+                    "cpu_submit_ms ({cs}) must not exceed frame_total_ms ({ft})"
+                );
+            }
+            let sum_vk_ms: f64 = vk_bench.frame_total_ms.iter().sum();
+            assert!(
+                (vk_bench.measured_wall_ms - sum_vk_ms).abs() < 5.0,
+                "vk measured_wall_ms ({}) should track sum(frame_total_ms) ({sum_vk_ms})",
+                vk_bench.measured_wall_ms
+            );
             let t = vk_bench.telemetry_after;
             assert!(t.dual_src_draws_total > 0, "expected DualSrc draws");
             assert!(

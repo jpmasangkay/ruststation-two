@@ -13,7 +13,7 @@ vulkan = ["ps2-gs/vulkan", "ps2-core/vulkan", "ps2-gs-runner/vulkan"]
 clap.workspace = true
 png.workspace = true
 ps2-cdvd.workspace = true
-ps2-common = { path = "../ps2-common" }
+ps2-common = { path = "../ps2-common", features = ["host-env"] }
 ps2-core = { path = "../ps2-core" }
 ps2-gs.workspace = true
 ps2-gs-runner = { path = "../ps2-gs-runner" }

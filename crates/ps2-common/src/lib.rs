@@ -1,6 +1,8 @@
 //! Common foundation types, non-IEEE 754 `ps2float` arithmetic, and virtual memory
 //! primitives shared across the PS2 emulator workspace.
 
+#[cfg(feature = "host-env")]
+pub mod host_env;
 pub mod ps2float;
 pub mod spsc;
 pub mod types;

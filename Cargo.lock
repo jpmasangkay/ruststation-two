@@ -776,6 +776,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "png",
+ "ps2-common",
  "ps2-gs",
  "thiserror",
  "tracing",

@@ -382,9 +382,14 @@ impl VulkanGsBackend {
 
                     let uses_dual_src = probe_cls.hw_blend.uses_dual_src();
                     // Test weights:
-                    // - Dual-Source modes: `0x00, 0x01, 0x3F, 0x40, 0x41, 0x7F, 0x80` (FIX & As)
-                    // - Exact modes (`AddOneOne`, `RevSubOneOne`, `ShaderOnly`, `ForceZeroRgb`, `a==b`):
-                    //   include `0xC0` and `0xFF` (`> 0x80`) in addition to `0x00..=0x80`.
+                    // - Dual-Source modes (`8` eqs × `12` weights = `96` cases):
+                    //   `FIX`: `0x00, 0x01, 0x3F, 0x40, 0x41, 0x7F, 0x80`
+                    //   `As` : `0x00, 0x3F, 0x41, 0x7F, 0x80`
+                    // - Exact non-Dual-Source modes (`16` eqs × `16` weights = `256` cases;
+                    //   `AddOneOne`, `RevSubOneOne`, `ShaderOnly`, `ForceZeroRgb`, `a == b`):
+                    //   `FIX`: `0x00, 0x01, 0x3F, 0x40, 0x41, 0x7F, 0x80, 0xC0, 0xFF`
+                    //   `As` : `0x3F, 0x40, 0x41, 0x7F, 0x80, 0xC0, 0xFF`
+                    // Total on `dualSrcBlend`-capable GPUs: `96 + 256 = 352` cases.
                     let test_points: &[(u8, u8)] = if uses_dual_src {
                         &[
                             (2, 0x00),
@@ -397,6 +402,7 @@ impl VulkanGsBackend {
                             (0, 0x00),
                             (0, 0x3F),
                             (0, 0x41),
+                            (0, 0x7F),
                             (0, 0x80),
                         ]
                     } else {
@@ -405,11 +411,16 @@ impl VulkanGsBackend {
                             (2, 0x01),
                             (2, 0x3F),
                             (2, 0x40),
+                            (2, 0x41),
                             (2, 0x7F),
                             (2, 0x80),
                             (2, 0xC0),
                             (2, 0xFF),
+                            (0, 0x3F),
                             (0, 0x40),
+                            (0, 0x41),
+                            (0, 0x7F),
+                            (0, 0x80),
                             (0, 0xC0),
                             (0, 0xFF),
                         ]
@@ -5937,15 +5948,21 @@ mod tests {
             report.exact_feedback_draws, 0,
             "statically safe GPU blend sweep must trigger 0 ExactFeedback draws"
         );
-        assert!(
-            report.total_cases >= 170,
-            "expected >= 170 GPU blend sweep cases, got {}",
-            report.total_cases
-        );
         if report.gpu.dual_src_blend {
+            assert_eq!(
+                report.total_cases, 352,
+                "expected 352 GPU blend sweep cases on dualSrcBlend-capable GPU, got {}",
+                report.total_cases
+            );
             assert!(
                 report.dual_src_draws > 0,
                 "expected hardware dual-source draws to execute on dualSrcBlend-capable GPU"
+            );
+        } else {
+            assert!(
+                report.total_cases >= 256,
+                "expected >= 256 non-dual-source GPU blend sweep cases, got {}",
+                report.total_cases
             );
         }
     }
