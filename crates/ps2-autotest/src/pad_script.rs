@@ -11,6 +11,9 @@
 //! - `[port0|port1] <start>+<len>  <btn[,btn,...]>` — hold buttons for `<len>` VBlanks (`>= 1`)
 //! - `[port0|port1] <start>..<end> stick <rx> <ry> <lx> <ly>`
 //! - `[port0|port1] <start>+<len>  stick <rx> <ry> <lx> <ly>`
+//! - `[port0|port1] <start> mash <btn[,btn,...]> every <period> [hold <h>] for <duration>` —
+//!   repeat button pulses within `[start, start + duration)` (`hold >= 6`, `period - hold >= 6`,
+//!   default `hold = period / 2`, strictly bounded by [`MAX_PAD_SCRIPT_EVENTS`])
 
 use std::fs::File;
 use std::io::Read;
@@ -26,6 +29,12 @@ pub const MAX_PAD_SCRIPT_EVENTS: usize = 4_096;
 
 /// Supported DualShock 2 port count (`port0` and `port1`).
 pub const MAX_PAD_PORTS: usize = 2;
+
+/// Minimum active hold duration (in GS VBlanks) for `mash` pulses so games reliably sample edges.
+pub const MIN_MASH_HOLD_VBLANKS: u64 = 6;
+
+/// Minimum released gap (in GS VBlanks, `period - hold`) between consecutive `mash` pulses.
+pub const MIN_MASH_GAP_VBLANKS: u64 = 6;
 
 /// Scheduled controller action active over a half-open `[start_vblank, end_vblank)` interval.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -92,15 +101,14 @@ impl PadScript {
             if stripped.is_empty() {
                 continue;
             }
-            if events.len() >= MAX_PAD_SCRIPT_EVENTS {
+            let remaining = MAX_PAD_SCRIPT_EVENTS.saturating_sub(events.len());
+            if remaining == 0 {
                 return Err(format!(
                     "pad script line {line_no}: exceeds maximum of {MAX_PAD_SCRIPT_EVENTS} events"
                 ));
             }
-            let event = parse_line(stripped, line_no)?;
-            debug_assert!(usize::from(event.port) < MAX_PAD_PORTS);
-            debug_assert!(event.start_vblank < event.end_vblank);
-            events.push(event);
+            parse_line_into(stripped, line_no, &mut events)?;
+            debug_assert!(events.len() <= MAX_PAD_SCRIPT_EVENTS);
         }
         Ok(Self { events })
     }
@@ -161,10 +169,10 @@ fn split_first_token(s: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn parse_line(line: &str, line_no: usize) -> Result<PadEvent, String> {
+fn parse_line_into(line: &str, line_no: usize, out: &mut Vec<PadEvent>) -> Result<(), String> {
     let Some((first, after_first)) = split_first_token(line) else {
         return Err(format!(
-            "pad script line {line_no}: expected '[port0|port1] <start>..<end> <action>'"
+            "pad script line {line_no}: expected '[port0|port1] <start>..<end> <action>' or '<start> mash ...'"
         ));
     };
 
@@ -185,19 +193,139 @@ fn parse_line(line: &str, line_no: usize) -> Result<PadEvent, String> {
 
     if action_str.is_empty() {
         return Err(format!(
-            "pad script line {line_no}: missing action after VBlank interval '{interval_tok}'"
+            "pad script line {line_no}: missing action after VBlank specifier '{interval_tok}'"
         ));
     }
 
+    if let Some((kw, after_mash)) = split_first_token(action_str) {
+        if kw.eq_ignore_ascii_case("mash") {
+            return parse_mash_into(port, interval_tok, after_mash, line_no, out);
+        }
+    }
+
+    if out.len() >= MAX_PAD_SCRIPT_EVENTS {
+        return Err(format!(
+            "pad script line {line_no}: exceeds maximum of {MAX_PAD_SCRIPT_EVENTS} events"
+        ));
+    }
     let (start_vblank, end_vblank) = parse_vblank_interval(interval_tok, line_no)?;
     let action = parse_action(action_str, line_no)?;
+    debug_assert!(usize::from(port) < MAX_PAD_PORTS);
+    debug_assert!(start_vblank < end_vblank);
 
-    Ok(PadEvent {
+    out.push(PadEvent {
         port,
         start_vblank,
         end_vblank,
         action,
-    })
+    });
+    Ok(())
+}
+
+fn parse_mash_into(
+    port: u8,
+    start_tok: &str,
+    after_mash: &str,
+    line_no: usize,
+    out: &mut Vec<PadEvent>,
+) -> Result<(), String> {
+    let start_vblank = start_tok.parse::<u64>().map_err(|e| {
+        format!("pad script line {line_no}: invalid mash start VBlank '{start_tok}': {e}")
+    })?;
+    let tokens: Vec<&str> = after_mash.split_whitespace().collect();
+    let Some(every_idx) = tokens.iter().position(|t| t.eq_ignore_ascii_case("every")) else {
+        return Err(format!(
+            "pad script line {line_no}: mash syntax requires 'every <period> [hold <h>] for <duration>'"
+        ));
+    };
+    if every_idx == 0 {
+        return Err(format!(
+            "pad script line {line_no}: mash requires at least one button before 'every'"
+        ));
+    }
+    let buttons_str = tokens[..every_idx].join(" ");
+    let mask = parse_button_mask(&buttons_str, line_no)?;
+
+    let tail = &tokens[every_idx + 1..];
+    let (period, hold, duration) = match tail {
+        [period_s, kw_for, dur_s] if kw_for.eq_ignore_ascii_case("for") => {
+            let period = period_s.parse::<u64>().map_err(|e| {
+                format!("pad script line {line_no}: invalid mash period '{period_s}': {e}")
+            })?;
+            let duration = dur_s.parse::<u64>().map_err(|e| {
+                format!("pad script line {line_no}: invalid mash duration '{dur_s}': {e}")
+            })?;
+            (period, period / 2, duration)
+        }
+        [period_s, kw_hold, hold_s, kw_for, dur_s]
+            if kw_hold.eq_ignore_ascii_case("hold") && kw_for.eq_ignore_ascii_case("for") =>
+        {
+            let period = period_s.parse::<u64>().map_err(|e| {
+                format!("pad script line {line_no}: invalid mash period '{period_s}': {e}")
+            })?;
+            let hold = hold_s.parse::<u64>().map_err(|e| {
+                format!("pad script line {line_no}: invalid mash hold '{hold_s}': {e}")
+            })?;
+            let duration = dur_s.parse::<u64>().map_err(|e| {
+                format!("pad script line {line_no}: invalid mash duration '{dur_s}': {e}")
+            })?;
+            (period, hold, duration)
+        }
+        _ => {
+            return Err(format!(
+                "pad script line {line_no}: expected 'every <period> [hold <h>] for <duration>'"
+            ));
+        }
+    };
+
+    if hold < MIN_MASH_HOLD_VBLANKS {
+        return Err(format!(
+            "pad script line {line_no}: mash hold {hold} must be >= {MIN_MASH_HOLD_VBLANKS} VBlanks"
+        ));
+    }
+    let gap = period.checked_sub(hold).ok_or_else(|| {
+        format!("pad script line {line_no}: mash hold {hold} cannot exceed period {period}")
+    })?;
+    if gap < MIN_MASH_GAP_VBLANKS {
+        return Err(format!(
+            "pad script line {line_no}: mash gap (period {period} - hold {hold} = {gap}) must be >= {MIN_MASH_GAP_VBLANKS} VBlanks"
+        ));
+    }
+    if duration < hold {
+        return Err(format!(
+            "pad script line {line_no}: mash duration {duration} must be >= hold {hold} VBlanks"
+        ));
+    }
+    let window_end = start_vblank.checked_add(duration).ok_or_else(|| {
+        format!("pad script line {line_no}: mash window {start_vblank}+{duration} overflows u64")
+    })?;
+
+    // Every emitted pulse has full length `hold` inside `[start_vblank, window_end)`, spaced by
+    // `period` (`gap = period - hold >= 6`).
+    let pulse_count = ((duration - hold) / period).saturating_add(1);
+    let remaining = MAX_PAD_SCRIPT_EVENTS.saturating_sub(out.len()) as u64;
+    if pulse_count > remaining {
+        return Err(format!(
+            "pad script line {line_no}: mash expands to {pulse_count} events, exceeding maximum of {MAX_PAD_SCRIPT_EVENTS} total events"
+        ));
+    }
+
+    let count_usize = pulse_count as usize;
+    debug_assert!(count_usize <= MAX_PAD_SCRIPT_EVENTS);
+    for i in 0..count_usize {
+        let pulse_start = start_vblank + (i as u64) * period;
+        let pulse_end = pulse_start + hold;
+        debug_assert!(usize::from(port) < MAX_PAD_PORTS);
+        debug_assert!(pulse_start < pulse_end);
+        debug_assert!(pulse_end <= window_end);
+        out.push(PadEvent {
+            port,
+            start_vblank: pulse_start,
+            end_vblank: pulse_end,
+            action: PadAction::Buttons(mask),
+        });
+    }
+    Ok(())
 }
 
 fn parse_port_prefix(token: &str) -> Option<u8> {
@@ -265,6 +393,12 @@ fn parse_action(action_str: &str, line_no: usize) -> Result<PadAction, String> {
         return Ok(PadAction::Sticks(sticks));
     }
 
+    let mask = parse_button_mask(action_str, line_no)?;
+    Ok(PadAction::Buttons(mask))
+}
+
+fn parse_button_mask(action_str: &str, line_no: usize) -> Result<u16, String> {
+    let ws_tokens: Vec<&str> = action_str.split_whitespace().collect();
     let mut mask = 0u16;
     if action_str.contains(',') {
         for part in action_str.split(',') {
@@ -294,7 +428,7 @@ fn parse_action(action_str: &str, line_no: usize) -> Result<PadAction, String> {
             "pad script line {line_no}: at least one button must be specified"
         ));
     }
-    Ok(PadAction::Buttons(mask))
+    Ok(mask)
 }
 
 fn parse_u8_value(token: &str) -> Result<u8, String> {
@@ -478,5 +612,130 @@ mod tests {
             script.snapshot_for_vblank(1, 20),
             DualShock2InputSnapshot::neutral()
         );
+    }
+
+    #[test]
+    fn parses_and_expands_mash_with_default_and_explicit_hold() {
+        let src = r#"
+            # Default hold = period / 2 (10 VBlanks), gap = 10 VBlanks
+            100 mash cross every 20 for 60
+            # Explicit hold = 8, period = 24, gap = 16, two buttons on port1
+            port1 200 mash start, circle every 24 hold 8 for 56
+        "#;
+        let script = PadScript::parse(src).expect("valid mash lines");
+        // Line 1: [100,110), [120,130), [140,150) => 3 pulses
+        // Line 2: [200,208), [224,232), [248,256) => 3 pulses
+        assert_eq!(script.len(), 6);
+        assert_eq!(
+            script.events()[0..3],
+            [
+                PadEvent {
+                    port: 0,
+                    start_vblank: 100,
+                    end_vblank: 110,
+                    action: PadAction::Buttons(Ds2Button::Cross.bit()),
+                },
+                PadEvent {
+                    port: 0,
+                    start_vblank: 120,
+                    end_vblank: 130,
+                    action: PadAction::Buttons(Ds2Button::Cross.bit()),
+                },
+                PadEvent {
+                    port: 0,
+                    start_vblank: 140,
+                    end_vblank: 150,
+                    action: PadAction::Buttons(Ds2Button::Cross.bit()),
+                },
+            ]
+        );
+        let mask2 = Ds2Button::Start.bit() | Ds2Button::Circle.bit();
+        assert_eq!(
+            script.events()[3..6],
+            [
+                PadEvent {
+                    port: 1,
+                    start_vblank: 200,
+                    end_vblank: 208,
+                    action: PadAction::Buttons(mask2),
+                },
+                PadEvent {
+                    port: 1,
+                    start_vblank: 224,
+                    end_vblank: 232,
+                    action: PadAction::Buttons(mask2),
+                },
+                PadEvent {
+                    port: 1,
+                    start_vblank: 248,
+                    end_vblank: 256,
+                    action: PadAction::Buttons(mask2),
+                },
+            ]
+        );
+
+        // Verify snapshot transitions across hold/gap boundaries.
+        assert_eq!(script.snapshot_for_vblank(0, 99).buttons, 0);
+        assert_eq!(
+            script.snapshot_for_vblank(0, 100).buttons,
+            Ds2Button::Cross.bit()
+        );
+        assert_eq!(
+            script.snapshot_for_vblank(0, 109).buttons,
+            Ds2Button::Cross.bit()
+        );
+        assert_eq!(script.snapshot_for_vblank(0, 110).buttons, 0);
+        assert_eq!(script.snapshot_for_vblank(0, 119).buttons, 0);
+        assert_eq!(
+            script.snapshot_for_vblank(0, 120).buttons,
+            Ds2Button::Cross.bit()
+        );
+        assert_eq!(script.snapshot_for_vblank(0, 150).buttons, 0);
+        assert_eq!(script.snapshot_for_vblank(1, 248).buttons, mask2);
+        assert_eq!(script.snapshot_for_vblank(1, 256).buttons, 0);
+
+        // Partial tail smaller than `hold` does not emit a runt < MIN_MASH_HOLD_VBLANKS pulse.
+        let no_runt = PadScript::parse("100 mash start every 20 hold 8 for 25")
+            .expect("partial tail without runt pulse");
+        assert_eq!(no_runt.len(), 1);
+        assert_eq!(no_runt.events()[0].start_vblank, 100);
+        assert_eq!(no_runt.events()[0].end_vblank, 108);
+    }
+
+    #[test]
+    fn mash_enforces_hold_gap_duration_and_event_cap_bounds() {
+        // hold < 6 rejected (explicit and default from period < 12).
+        assert!(PadScript::parse("10 mash cross every 10 for 100").is_err());
+        assert!(PadScript::parse("10 mash cross every 11 for 100").is_err());
+        assert!(PadScript::parse("10 mash cross every 20 hold 5 for 100").is_err());
+        // gap = period - hold < 6 rejected.
+        assert!(PadScript::parse("10 mash cross every 12 hold 7 for 100").is_err());
+        assert!(PadScript::parse("10 mash cross every 20 hold 15 for 100").is_err());
+        assert!(PadScript::parse("10 mash cross every 20 hold 20 for 100").is_err());
+        assert!(PadScript::parse("10 mash cross every 20 hold 25 for 100").is_err());
+        // duration < hold or zero rejected; u64 overflow rejected.
+        assert!(PadScript::parse("10 mash cross every 20 hold 8 for 0").is_err());
+        assert!(PadScript::parse("10 mash cross every 20 hold 8 for 7").is_err());
+        assert!(PadScript::parse("18446744073709551610 mash cross every 12 for 20").is_err());
+        // Malformed keywords or missing buttons rejected.
+        assert!(PadScript::parse("10 mash every 20 for 100").is_err());
+        assert!(PadScript::parse("10 mash cross every 20").is_err());
+        assert!(PadScript::parse("10 mash cross every 20 hold 8 for 100 extra").is_err());
+        assert!(PadScript::parse("10 mash bogus every 20 for 100").is_err());
+
+        // Exact 4,096 expanded pulses succeeds: ((49152 - 6) / 12) + 1 = 4096.
+        let exact = PadScript::parse("0 mash cross every 12 hold 6 for 49152")
+            .expect("4096 expanded mash events allowed");
+        assert_eq!(exact.len(), MAX_PAD_SCRIPT_EVENTS);
+
+        // 4,097 expanded pulses rejected cleanly without allocating 4097 events.
+        let over = PadScript::parse("0 mash cross every 12 hold 6 for 49158")
+            .expect_err("4097 expanded mash events must fail");
+        assert!(over.contains("4096"), "unexpected error: {over}");
+
+        // Combined explicit + mash exceeding 4,096 rejected.
+        let combined = "0+6 start\n10 mash cross every 12 hold 6 for 49152\n";
+        let err = PadScript::parse(combined).expect_err("4097 total events must fail");
+        assert!(err.contains("4096"), "unexpected error: {err}");
     }
 }
