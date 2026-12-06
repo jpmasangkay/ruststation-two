@@ -1409,8 +1409,9 @@ fn format_mtgs_stats_line(st: &MtgsStats) -> String {
     };
     let fb = t.exact_feedback_reasons;
     let rb = t.cpu_rb_reasons;
+    let tr = t.tex_in_rt_reasons;
     format!(
-        "{base}\nVK-GS: dual_src={} | one_one={} | exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}, frames={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}] | rt_copy={} | depth_clear={} | z32_lossy={} | shuffles={} | cpu_rb={} [tex_rt={}, depth_tex={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}] | vk_submits={} ({avg_submits:.2}/f) | pipelines={} | disk_cache_hit={} (loaded={}B)",
+        "{base}\nVK-GS: dual_src={} | one_one={} | exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}, frames={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}] | rt_copy={} | depth_clear={} | z32_lossy={} | shuffles={} | cpu_rb={} [tex_rt={}, depth_tex={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}] | tex_rt_reasons=[fmt={}, subpage={}, diff_fbp={}, bw={}, dim={}, partial={}] | vk_submits={} ({avg_submits:.2}/f) | pipelines={} | disk_cache_hit={} (loaded={}B)",
         t.dual_src_draws_total,
         t.one_one_blend_draws_total,
         t.exact_feedback_draws_total,
@@ -1440,6 +1441,12 @@ fn format_mtgs_stats_line(st: &MtgsStats) -> String {
         rb.format_switch,
         rb.pcrtc_fallback,
         rb.surface_readout,
+        tr.fmt_mismatch,
+        tr.subpage_tbp,
+        tr.different_fbp,
+        tr.bw_mismatch,
+        tr.dim_exceeds_rt,
+        tr.partial_owner,
         t.vk_submits_total,
         t.pipelines_compiled,
         t.pipeline_cache_loaded_from_disk,
@@ -8484,6 +8491,35 @@ ee_cycle_rate_pct = 125
         assert!(
             skip_cycles > 0,
             "expected scph10000 idle-poll fast-forward to trigger (got idle_skip_cycles=0)"
+        );
+    }
+
+    #[test]
+    fn format_mtgs_stats_line_surfaces_tex_rt_reasons_breakdown() {
+        let st = MtgsStats {
+            backend_kind_is_vulkan: true,
+            gs_telemetry: ps2_gs::GsBackendTelemetry {
+                cpu_rt_readbacks: 21,
+                cpu_rb_reasons: ps2_gs::CpuReadbackBreakdown {
+                    tex_in_rt: 21,
+                    ..Default::default()
+                },
+                tex_in_rt_reasons: ps2_gs::TexInRtBreakdown {
+                    fmt_mismatch: 1,
+                    subpage_tbp: 2,
+                    different_fbp: 3,
+                    bw_mismatch: 4,
+                    dim_exceeds_rt: 5,
+                    partial_owner: 6,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let line = format_mtgs_stats_line(&st);
+        assert!(
+            line.contains("tex_rt_reasons=[fmt=1, subpage=2, diff_fbp=3, bw=4, dim=5, partial=6]"),
+            "missing tex_rt_reasons breakdown in VK-GS line: {line}"
         );
     }
 }

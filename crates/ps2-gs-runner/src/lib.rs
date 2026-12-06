@@ -60,6 +60,10 @@ pub struct Cli {
     #[arg(long, value_name = "N")]
     pub gpu_index: Option<usize>,
 
+    /// Force `BlendAccuracy::ExactFeedback` on the Vulkan backend instead of default `DualSrcFast` (requires `--backend vulkan`).
+    #[arg(long)]
+    pub vulkan_exact_blend: bool,
+
     /// Run standalone SW-oracle GPU alpha-blend sweep (`0` BIOS files needed; requires `--backend vulkan`).
     #[arg(long)]
     pub blend_sweep: bool,
@@ -236,6 +240,8 @@ pub enum RunnerError {
     BlendSweepRequiresVulkan,
     #[error("`--gpu-index` requires `--backend vulkan`")]
     GpuIndexRequiresVulkan,
+    #[error("`--vulkan-exact-blend` requires `--backend vulkan`")]
+    VulkanExactBlendRequiresVulkan,
     #[error(
         "GPU alpha-blend sweep failed: {failed_equations} equation(s) exceeded tolerance (overall max |hw - sw| = {overall_max_delta}, gt1 = {total_pixels_gt1}, exact_feedback = {exact_feedback_draws})"
     )]
@@ -723,19 +729,200 @@ pub fn rgba8_to_rgb_image(rgba_buf: &[u8], width: u32, height: u32) -> RgbImage 
     }
 }
 
-fn create_backend(kind: BackendArg, gpu_index: Option<usize>) -> Result<GsBackend, RunnerError> {
+fn create_backend(
+    kind: BackendArg,
+    gpu_index: Option<usize>,
+    vulkan_exact_blend: bool,
+) -> Result<GsBackend, RunnerError> {
     match kind {
         BackendArg::Sw => {
             if gpu_index.is_some() {
                 return Err(RunnerError::GpuIndexRequiresVulkan);
             }
+            if vulkan_exact_blend {
+                return Err(RunnerError::VulkanExactBlendRequiresVulkan);
+            }
             Ok(GsBackend::new_sw())
         }
-        BackendArg::Vulkan => Ok(GsBackend::new_vulkan_with_gpu_index(
-            BlendAccuracy::DualSrcFast,
-            gpu_index,
-        )?),
+        BackendArg::Vulkan => {
+            let accuracy = if vulkan_exact_blend {
+                BlendAccuracy::ExactFeedback
+            } else {
+                BlendAccuracy::DualSrcFast
+            };
+            Ok(GsBackend::new_vulkan_with_gpu_index(accuracy, gpu_index)?)
+        }
     }
+}
+
+/// Inclusive pixel bounding box `(x0, y0)..=(x1, y1)` for diff reporting.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PixelBbox {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+impl PixelBbox {
+    fn include(&mut self, x: u32, y: u32) {
+        self.x0 = self.x0.min(x);
+        self.y0 = self.y0.min(y);
+        self.x1 = self.x1.max(x);
+        self.y1 = self.y1.max(y);
+    }
+
+    fn format_opt(bbox: Option<Self>) -> String {
+        match bbox {
+            Some(b) => format!("({},{})..=({},{})", b.x0, b.y0, b.x1, b.y1),
+            None => "none".to_string(),
+        }
+    }
+}
+
+/// Per-frame RGB comparison statistics including changed-pixel bounding boxes.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct FrameRgbDiffMetrics {
+    total_px: usize,
+    exact: usize,
+    pm1: usize,
+    gt1: usize,
+    exact_pct: f64,
+    mae: f64,
+    rmse: f64,
+    diff_bbox: Option<PixelBbox>,
+    gt1_bbox: Option<PixelBbox>,
+}
+
+fn compute_frame_rgb_diff_metrics(actual: &RgbImage, sw: &RgbImage) -> FrameRgbDiffMetrics {
+    debug_assert_eq!(actual.width, sw.width);
+    debug_assert_eq!(actual.height, sw.height);
+    debug_assert_eq!(actual.pixels.len(), sw.pixels.len());
+
+    let width = actual.width.max(1) as usize;
+    let total_px = actual.pixels.len();
+    let mut exact = 0usize;
+    let mut pm1 = 0usize;
+    let mut gt1 = 0usize;
+    let mut sum_abs = 0u64;
+    let mut sum_sq = 0u64;
+    let mut diff_bbox: Option<PixelBbox> = None;
+    let mut gt1_bbox: Option<PixelBbox> = None;
+
+    for (idx, (&a, &b)) in actual.pixels.iter().zip(sw.pixels.iter()).enumerate() {
+        let dr = u64::from(a[0].abs_diff(b[0]));
+        let dg = u64::from(a[1].abs_diff(b[1]));
+        let db = u64::from(a[2].abs_diff(b[2]));
+        let m = dr.max(dg).max(db);
+        if m == 0 {
+            exact += 1;
+        } else {
+            let x = (idx % width) as u32;
+            let y = (idx / width) as u32;
+            match &mut diff_bbox {
+                Some(bb) => bb.include(x, y),
+                None => {
+                    diff_bbox = Some(PixelBbox {
+                        x0: x,
+                        y0: y,
+                        x1: x,
+                        y1: y,
+                    });
+                }
+            }
+            if m == 1 {
+                pm1 += 1;
+            } else {
+                gt1 += 1;
+                match &mut gt1_bbox {
+                    Some(bb) => bb.include(x, y),
+                    None => {
+                        gt1_bbox = Some(PixelBbox {
+                            x0: x,
+                            y0: y,
+                            x1: x,
+                            y1: y,
+                        });
+                    }
+                }
+            }
+        }
+        sum_abs += dr + dg + db;
+        sum_sq += dr * dr + dg * dg + db * db;
+    }
+
+    let exact_pct = if total_px > 0 {
+        (exact as f64) * 100.0 / (total_px as f64)
+    } else {
+        100.0
+    };
+    let denom = (total_px.saturating_mul(3)).max(1) as f64;
+    let mae = (sum_abs as f64) / denom;
+    let rmse = ((sum_sq as f64) / denom).sqrt();
+
+    FrameRgbDiffMetrics {
+        total_px,
+        exact,
+        pm1,
+        gt1,
+        exact_pct,
+        mae,
+        rmse,
+        diff_bbox,
+        gt1_bbox,
+    }
+}
+
+fn format_vk_telemetry_line(telem: &ps2_gs::GsBackendTelemetry) -> String {
+    let avg_fb = if telem.frames_counted > 0 {
+        (telem.exact_feedback_draws_total as f64) / (telem.frames_counted as f64)
+    } else {
+        0.0
+    };
+    let fb = telem.exact_feedback_reasons;
+    let rb = telem.cpu_rb_reasons;
+    let tr = telem.tex_in_rt_reasons;
+    format!(
+        "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, rt_copy={}, z_clear={}, rp={}, cpu_rb={} [tex_rt={}, depth_tex={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], tex_rt_reasons=[fmt={}, subpage={}, diff_fbp={}, bw={}, dim={}, partial={}], z32_lossy={}, pipelines={}, disk_cache_hit={} ({}B)",
+        telem.dual_src_draws_total,
+        telem.one_one_blend_draws_total,
+        telem.exact_feedback_draws_total,
+        telem.exact_feedback_draws_max_frame,
+        telem.exact_feedback_draws_last_frame,
+        fb.blend_eq,
+        fb.c_gt_80,
+        fb.c_ad,
+        fb.pabe,
+        fb.date,
+        fb.colclamp0,
+        fb.dthe_16bit,
+        fb.bitwise_fbmsk,
+        fb.afail_rgb_only,
+        fb.forced_exact,
+        telem.channel_shuffles_folded,
+        telem.rt_fast_copies,
+        telem.depth_clear_fast_paths,
+        telem.render_passes_total,
+        telem.cpu_rt_readbacks,
+        rb.tex_in_rt,
+        rb.depth_as_tex,
+        rb.clut_from_rt,
+        rb.trxdir_0,
+        rb.trxdir_1_2,
+        rb.format_switch,
+        rb.pcrtc_fallback,
+        rb.surface_readout,
+        tr.fmt_mismatch,
+        tr.subpage_tbp,
+        tr.different_fbp,
+        tr.bw_mismatch,
+        tr.dim_exceeds_rt,
+        tr.partial_owner,
+        telem.psmz32_lossy_readbacks,
+        telem.pipelines_compiled,
+        telem.pipeline_cache_loaded_from_disk,
+        telem.pipeline_cache_loaded_bytes,
+    )
 }
 
 /// Result of comparing a backend's RGBA8 output against the reference SW GS oracle.
@@ -808,7 +995,7 @@ fn run_diff_sw(cli: &Cli) -> Result<(), RunnerError> {
     if cli.diff_out.is_some() && cli.inputs.len() > 1 {
         return Err(RunnerError::CompareWithMultipleInputs);
     }
-    let mut target_backend = create_backend(cli.backend, cli.gpu_index)?;
+    let mut target_backend = create_backend(cli.backend, cli.gpu_index, cli.vulkan_exact_blend)?;
     let backend_label = match cli.backend {
         BackendArg::Sw => "sw",
         BackendArg::Vulkan => "vulkan",
@@ -903,7 +1090,7 @@ fn run_render_pngs(cli: &Cli) -> Result<(), RunnerError> {
         return Err(RunnerError::OutWithMultipleInputs);
     }
 
-    let mut backend = create_backend(cli.backend, cli.gpu_index)?;
+    let mut backend = create_backend(cli.backend, cli.gpu_index, cli.vulkan_exact_blend)?;
 
     for input_path in &cli.inputs {
         let input_str = input_path.display().to_string();
@@ -1063,7 +1250,7 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
         BackendArg::Sw => "sw",
         BackendArg::Vulkan => "vulkan",
     };
-    let mut target_backend = create_backend(cli.backend, cli.gpu_index)?;
+    let mut target_backend = create_backend(cli.backend, cli.gpu_index, cli.vulkan_exact_blend)?;
     let file = File::open(gs_path).map_err(|source| RunnerError::ReadFile {
         path: path_str.clone(),
         source,
@@ -1101,44 +1288,28 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
             let sw_rgb = pcrtc_frame_to_rgb_image(&sw_entry.frame);
             let report = compare_rgb_images_with_limit(&actual_rgb, &sw_rgb, cli.max_mismatches)?;
 
-            let total_px = actual_rgb.pixels.len();
-            let mut exact = 0usize;
-            let mut pm1 = 0usize;
-            let mut gt1 = 0usize;
-            let mut sum_abs = 0u64;
-            let mut sum_sq = 0u64;
-            for (&a, &b) in actual_rgb.pixels.iter().zip(sw_rgb.pixels.iter()) {
-                let dr = u64::from(a[0].abs_diff(b[0]));
-                let dg = u64::from(a[1].abs_diff(b[1]));
-                let db = u64::from(a[2].abs_diff(b[2]));
-                let m = dr.max(dg).max(db);
-                if m == 0 {
-                    exact += 1;
-                } else if m == 1 {
-                    pm1 += 1;
-                } else {
-                    gt1 += 1;
-                }
-                sum_abs += dr + dg + db;
-                sum_sq += dr * dr + dg * dg + db * db;
-            }
-            let exact_pct = if total_px > 0 {
-                (exact as f64) * 100.0 / (total_px as f64)
-            } else {
-                100.0
-            };
-            let denom = (total_px.saturating_mul(3)).max(1) as f64;
-            let mae = (sum_abs as f64) / denom;
-            let rmse = ((sum_sq as f64) / denom).sqrt();
+            let metrics = compute_frame_rgb_diff_metrics(&actual_rgb, &sw_rgb);
             let max_delta = report.max_channel_delta();
+            let bbox_str = PixelBbox::format_opt(metrics.diff_bbox);
+            let gt1_bbox_suffix = match metrics.gt1_bbox {
+                Some(bb) => format!(", gt1_bbox={}", PixelBbox::format_opt(Some(bb))),
+                None => String::new(),
+            };
 
             println!(
-                "[{backend_label} vs sw] {} frame {} ({}x{}, field {:?}): exact={exact}/{total_px} ({exact_pct:.4}%), pm1={pm1}, gt1={gt1}, max_channel_delta={max_delta}, MAE={mae:.4}, RMSE={rmse:.4}",
+                "[{backend_label} vs sw] {} frame {} ({}x{}, field {:?}): exact={}/{} ({:.4}%), pm1={}, gt1={}, bbox={bbox_str}{gt1_bbox_suffix}, max_channel_delta={max_delta}, MAE={:.4}, RMSE={:.4}",
                 gs_path.display(),
                 actual_entry.frame_index,
                 actual_entry.frame.width,
                 actual_entry.frame.height,
                 actual_entry.field,
+                metrics.exact,
+                metrics.total_px,
+                metrics.exact_pct,
+                metrics.pm1,
+                metrics.gt1,
+                metrics.mae,
+                metrics.rmse,
             );
 
             if let Some(diff_path) = &cli.diff_out {
@@ -1153,8 +1324,17 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
             }
         }
 
+        let blend_suffix = if matches!(cli.backend, BackendArg::Vulkan) {
+            if cli.vulkan_exact_blend {
+                ", blend=exact"
+            } else {
+                ", blend=dual_src"
+            }
+        } else {
+            ""
+        };
         println!(
-            "replayed {} [backend={backend_label}, diff-sw] (crc=0x{:08X}, v{}, zstd={}, transfers={}, vsyncs={}, readfifo2={} [{} QWC], regs={}, compared={})",
+            "replayed {} [backend={backend_label}{blend_suffix}, diff-sw] (crc=0x{:08X}, v{}, zstd={}, transfers={}, vsyncs={}, readfifo2={} [{} QWC], regs={}, compared={})",
             gs_path.display(),
             summary.crc,
             summary.state_version,
@@ -1167,48 +1347,7 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
             summary.frames.len()
         );
         if matches!(cli.backend, BackendArg::Vulkan) {
-            let avg_fb = if telem.frames_counted > 0 {
-                (telem.exact_feedback_draws_total as f64) / (telem.frames_counted as f64)
-            } else {
-                0.0
-            };
-            let fb = telem.exact_feedback_reasons;
-            let rb = telem.cpu_rb_reasons;
-            println!(
-                "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, rt_copy={}, z_clear={}, rp={}, cpu_rb={} [tex_rt={}, depth_tex={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], z32_lossy={}, pipelines={}, disk_cache_hit={} ({}B)",
-                telem.dual_src_draws_total,
-                telem.one_one_blend_draws_total,
-                telem.exact_feedback_draws_total,
-                telem.exact_feedback_draws_max_frame,
-                telem.exact_feedback_draws_last_frame,
-                fb.blend_eq,
-                fb.c_gt_80,
-                fb.c_ad,
-                fb.pabe,
-                fb.date,
-                fb.colclamp0,
-                fb.dthe_16bit,
-                fb.bitwise_fbmsk,
-                fb.afail_rgb_only,
-                fb.forced_exact,
-                telem.channel_shuffles_folded,
-                telem.rt_fast_copies,
-                telem.depth_clear_fast_paths,
-                telem.render_passes_total,
-                telem.cpu_rt_readbacks,
-                rb.tex_in_rt,
-                rb.depth_as_tex,
-                rb.clut_from_rt,
-                rb.trxdir_0,
-                rb.trxdir_1_2,
-                rb.format_switch,
-                rb.pcrtc_fallback,
-                rb.surface_readout,
-                telem.psmz32_lossy_readbacks,
-                telem.pipelines_compiled,
-                telem.pipeline_cache_loaded_from_disk,
-                telem.pipeline_cache_loaded_bytes,
-            );
+            println!("{}", format_vk_telemetry_line(&telem));
         }
 
         if worst_max_delta > cli.tolerance {
@@ -1250,8 +1389,17 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
         );
     }
 
+    let blend_suffix = if matches!(cli.backend, BackendArg::Vulkan) {
+        if cli.vulkan_exact_blend {
+            ", blend=exact"
+        } else {
+            ", blend=dual_src"
+        }
+    } else {
+        ""
+    };
     println!(
-        "replayed {} [backend={backend_label}] (crc=0x{:08X}, v{}, zstd={}, transfers={}, vsyncs={}, readfifo2={} [{} QWC], regs={}, exported={})",
+        "replayed {} [backend={backend_label}{blend_suffix}] (crc=0x{:08X}, v{}, zstd={}, transfers={}, vsyncs={}, readfifo2={} [{} QWC], regs={}, exported={})",
         gs_path.display(),
         summary.crc,
         summary.state_version,
@@ -1264,48 +1412,7 @@ fn run_replay_gs(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerError
         summary.frames.len()
     );
     if matches!(cli.backend, BackendArg::Vulkan) {
-        let avg_fb = if telem.frames_counted > 0 {
-            (telem.exact_feedback_draws_total as f64) / (telem.frames_counted as f64)
-        } else {
-            0.0
-        };
-        let fb = telem.exact_feedback_reasons;
-        let rb = telem.cpu_rb_reasons;
-        println!(
-            "vk-telemetry: dual_src={}, one_one={}, exact_feedback={} (avg={avg_fb:.2}/frame, max={}/frame, last={}) [blend_eq={}, c_gt80={}, c_ad={}, pabe={}, date={}, colclamp0={}, dthe16={}, fbmsk={}, afail_rgb={}, forced={}], shuffles={}, rt_copy={}, z_clear={}, rp={}, cpu_rb={} [tex_rt={}, depth_tex={}, clut={}, trx0={}, trx12={}, fmt_sw={}, pcrtc={}, surf={}], z32_lossy={}, pipelines={}, disk_cache_hit={} ({}B)",
-            telem.dual_src_draws_total,
-            telem.one_one_blend_draws_total,
-            telem.exact_feedback_draws_total,
-            telem.exact_feedback_draws_max_frame,
-            telem.exact_feedback_draws_last_frame,
-            fb.blend_eq,
-            fb.c_gt_80,
-            fb.c_ad,
-            fb.pabe,
-            fb.date,
-            fb.colclamp0,
-            fb.dthe_16bit,
-            fb.bitwise_fbmsk,
-            fb.afail_rgb_only,
-            fb.forced_exact,
-            telem.channel_shuffles_folded,
-            telem.rt_fast_copies,
-            telem.depth_clear_fast_paths,
-            telem.render_passes_total,
-            telem.cpu_rt_readbacks,
-            rb.tex_in_rt,
-            rb.depth_as_tex,
-            rb.clut_from_rt,
-            rb.trxdir_0,
-            rb.trxdir_1_2,
-            rb.format_switch,
-            rb.pcrtc_fallback,
-            rb.surface_readout,
-            telem.psmz32_lossy_readbacks,
-            telem.pipelines_compiled,
-            telem.pipeline_cache_loaded_from_disk,
-            telem.pipeline_cache_loaded_bytes,
-        );
+        println!("{}", format_vk_telemetry_line(&telem));
     }
     Ok(())
 }
@@ -1354,7 +1461,7 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
         BackendArg::Sw => "sw",
         BackendArg::Vulkan => "vulkan",
     };
-    let mut backend = create_backend(cli.backend, cli.gpu_index)?;
+    let mut backend = create_backend(cli.backend, cli.gpu_index, cli.vulkan_exact_blend)?;
     let file = File::open(gs_path).map_err(|source| RunnerError::ReadFile {
         path: path_str.clone(),
         source,
@@ -1442,6 +1549,30 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
             .cpu_rb_reasons
             .depth_as_tex
             .saturating_sub(w.cpu_rb_reasons.depth_as_tex);
+        let tr_fmt = t
+            .tex_in_rt_reasons
+            .fmt_mismatch
+            .saturating_sub(w.tex_in_rt_reasons.fmt_mismatch);
+        let tr_subpage = t
+            .tex_in_rt_reasons
+            .subpage_tbp
+            .saturating_sub(w.tex_in_rt_reasons.subpage_tbp);
+        let tr_diff_fbp = t
+            .tex_in_rt_reasons
+            .different_fbp
+            .saturating_sub(w.tex_in_rt_reasons.different_fbp);
+        let tr_bw = t
+            .tex_in_rt_reasons
+            .bw_mismatch
+            .saturating_sub(w.tex_in_rt_reasons.bw_mismatch);
+        let tr_dim = t
+            .tex_in_rt_reasons
+            .dim_exceeds_rt
+            .saturating_sub(w.tex_in_rt_reasons.dim_exceeds_rt);
+        let tr_partial = t
+            .tex_in_rt_reasons
+            .partial_owner
+            .saturating_sub(w.tex_in_rt_reasons.partial_owner);
         let submits = t.vk_submits_total.saturating_sub(w.vk_submits_total);
         let sub_reasons = t.vk_submit_reasons.saturating_sub(w.vk_submit_reasons);
         let sub_ns = t.vk_queue_submit_ns.saturating_sub(w.vk_queue_submit_ns);
@@ -1472,8 +1603,13 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
         } else {
             0.0
         };
+        let blend_mode = if cli.vulkan_exact_blend {
+            "exact"
+        } else {
+            "dual_src"
+        };
         println!(
-            "BENCH-REPLAY-VK | measured_deltas: dual_src={dual_src} one_one={one_one} exact_feedback={exact_fb} [c_ad={c_ad}] shuffles={shuffles} rt_copy={rt_copy} z_clear={z_clear} rp={rp} cpu_rb={cpu_rb} [tex_rt={tex_rt} depth_tex={depth_tex}] z32_lossy={z32_lossy} | pipelines={} disk_cache_hit={} ({}B) | gpu_ts_supported={}",
+            "BENCH-REPLAY-VK | blend={blend_mode} | measured_deltas: dual_src={dual_src} one_one={one_one} exact_feedback={exact_fb} [c_ad={c_ad}] shuffles={shuffles} rt_copy={rt_copy} z_clear={z_clear} rp={rp} cpu_rb={cpu_rb} [tex_rt={tex_rt} depth_tex={depth_tex}] tex_rt_reasons=[fmt={tr_fmt} subpage={tr_subpage} diff_fbp={tr_diff_fbp} bw={tr_bw} dim={tr_dim} partial={tr_partial}] z32_lossy={z32_lossy} | pipelines={} disk_cache_hit={} ({}B) | gpu_ts_supported={}",
             t.pipelines_compiled,
             t.pipeline_cache_loaded_from_disk,
             t.pipeline_cache_loaded_bytes,
@@ -1607,8 +1743,18 @@ pub fn run_cli(cli: Cli) -> Result<(), RunnerError> {
         || cli.bench_replay.is_some()
         || cli.list_gpus
         || cli.blend_sweep;
+    if cli.vulkan_exact_blend && !matches!(cli.backend, BackendArg::Vulkan) {
+        return Err(RunnerError::VulkanExactBlendRequiresVulkan);
+    }
+    let exact_blend_conflict = cli.vulkan_exact_blend
+        && (cli.list_gpus
+            || cli.blend_sweep
+            || cli.emit_elf
+            || cli.emit_bench_gs.is_some()
+            || cli.compare_png.is_some());
     if primary_modes > 1
         || diff_conflict
+        || exact_blend_conflict
         || (standalone_mode && !cli.inputs.is_empty())
         || (cli.list_gpus && cli.gpu_index.is_some())
     {
@@ -1896,5 +2042,134 @@ mod tests {
             run_cli(conflict),
             Err(RunnerError::ConflictingModes)
         ));
+
+        // --vulkan-exact-blend parsing and validation guards.
+        let parsed_exact_replay = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--replay-gs",
+            "local/sample.gs.zst",
+            "--backend",
+            "vulkan",
+            "--vulkan-exact-blend",
+            "--diff-sw",
+        ])
+        .expect("--replay-gs --backend vulkan --vulkan-exact-blend parses");
+        assert!(parsed_exact_replay.vulkan_exact_blend);
+        assert_eq!(parsed_exact_replay.backend, BackendArg::Vulkan);
+        assert!(parsed_exact_replay.diff_sw);
+
+        let parsed_exact_bench = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--bench-replay",
+            "local/sample.gs.zst",
+            "--backend",
+            "vulkan",
+            "--vulkan-exact-blend",
+        ])
+        .expect("--bench-replay --backend vulkan --vulkan-exact-blend parses");
+        assert!(parsed_exact_bench.vulkan_exact_blend);
+
+        let sw_exact_render =
+            Cli::try_parse_from(["ps2-gs-runner", "--vulkan-exact-blend", "dummy.gsp"])
+                .expect("sw --vulkan-exact-blend parses");
+        assert!(matches!(
+            run_cli(sw_exact_render),
+            Err(RunnerError::VulkanExactBlendRequiresVulkan)
+        ));
+        let sw_exact_replay = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--replay-gs",
+            "local/sample.gs.zst",
+            "--vulkan-exact-blend",
+        ])
+        .expect("sw replay --vulkan-exact-blend parses");
+        assert!(matches!(
+            run_cli(sw_exact_replay),
+            Err(RunnerError::VulkanExactBlendRequiresVulkan)
+        ));
+        let exact_conflict = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--backend",
+            "vulkan",
+            "--vulkan-exact-blend",
+            "--blend-sweep",
+        ])
+        .expect("vk blend-sweep --vulkan-exact-blend parses");
+        assert!(matches!(
+            run_cli(exact_conflict),
+            Err(RunnerError::ConflictingModes)
+        ));
+    }
+
+    #[test]
+    fn frame_rgb_diff_metrics_tracks_exact_pm1_gt1_and_bboxes() {
+        let base = RgbImage {
+            width: 4,
+            height: 3,
+            pixels: vec![[10, 20, 30]; 12],
+        };
+        let mut actual = base.clone();
+        // Exact match has no bbox.
+        let m_eq = compute_frame_rgb_diff_metrics(&actual, &base);
+        assert_eq!(m_eq.exact, 12);
+        assert_eq!(m_eq.pm1, 0);
+        assert_eq!(m_eq.gt1, 0);
+        assert_eq!(m_eq.diff_bbox, None);
+        assert_eq!(m_eq.gt1_bbox, None);
+        assert_eq!(PixelBbox::format_opt(m_eq.diff_bbox), "none");
+
+        // Pixel (1, 0): pm1 diff (+1 on R); pixel (3, 2): gt1 diff (+5 on B); pixel (2, 1): gt1 diff (-3 on G).
+        actual.pixels[1] = [11, 20, 30];
+        actual.pixels[4 + 2] = [10, 17, 30];
+        actual.pixels[2 * 4 + 3] = [10, 20, 35];
+        let m = compute_frame_rgb_diff_metrics(&actual, &base);
+        assert_eq!(m.total_px, 12);
+        assert_eq!(m.exact, 9);
+        assert_eq!(m.pm1, 1);
+        assert_eq!(m.gt1, 2);
+        assert_eq!(
+            m.diff_bbox,
+            Some(PixelBbox {
+                x0: 1,
+                y0: 0,
+                x1: 3,
+                y1: 2,
+            })
+        );
+        assert_eq!(
+            m.gt1_bbox,
+            Some(PixelBbox {
+                x0: 2,
+                y0: 1,
+                x1: 3,
+                y1: 2,
+            })
+        );
+        assert_eq!(PixelBbox::format_opt(m.diff_bbox), "(1,0)..=(3,2)");
+    }
+
+    #[test]
+    fn format_vk_telemetry_line_includes_tex_rt_reasons_breakdown() {
+        let t = ps2_gs::GsBackendTelemetry {
+            cpu_rt_readbacks: 21,
+            cpu_rb_reasons: ps2_gs::CpuReadbackBreakdown {
+                tex_in_rt: 21,
+                ..Default::default()
+            },
+            tex_in_rt_reasons: ps2_gs::TexInRtBreakdown {
+                fmt_mismatch: 1,
+                subpage_tbp: 2,
+                different_fbp: 3,
+                bw_mismatch: 4,
+                dim_exceeds_rt: 5,
+                partial_owner: 6,
+            },
+            ..Default::default()
+        };
+        let line = format_vk_telemetry_line(&t);
+        assert!(
+            line.contains("tex_rt_reasons=[fmt=1, subpage=2, diff_fbp=3, bw=4, dim=5, partial=6]"),
+            "unexpected telemetry line: {line}"
+        );
     }
 }
