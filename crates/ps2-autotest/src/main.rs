@@ -8851,8 +8851,7 @@ ee_cycle_rate_pct = 125
                 // End frame with a TriangleStrip (`PRE=1, PRIM=4`) so `queue_len == 2` across VBlank!
                 let tx = (28 + frame_idx * 3) << 4;
                 let ty = (24 + frame_idx * 2) << 4;
-                let tri_col =
-                    0x8000_0000 | (((200 - frame_idx * 20) & 0xFF) << 16) | 0x0000_40E0;
+                let tri_col = 0x8000_0000 | (((200 - frame_idx * 20) & 0xFF) << 16) | 0x0000_40E0;
                 push_and_drain(
                     &mut bus,
                     &[

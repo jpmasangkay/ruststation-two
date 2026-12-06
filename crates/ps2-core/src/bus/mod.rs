@@ -8863,179 +8863,178 @@ mod tests {
         use ps2_gs::gs_reg;
         use std::sync::{Arc, Mutex};
 
-            #[derive(Clone, Default)]
-            struct MemWriter(Arc<Mutex<Vec<u8>>>);
-            impl std::io::Write for MemWriter {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    self.0.lock().expect("lock").extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
+        #[derive(Clone, Default)]
+        struct MemWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for MemWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
             }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
 
-            let step_to_next_vblank = |bus: &mut Bus| {
-                let target = bus.gs.vblank_count + 1;
-                let mut steps = 0usize;
-                while bus.gs.vblank_count < target && steps < 2_000_000 {
-                    bus.step_timers(4096);
-                    steps += 1;
-                }
-                assert_eq!(bus.gs.vblank_count, target);
-            };
+        let step_to_next_vblank = |bus: &mut Bus| {
+            let target = bus.gs.vblank_count + 1;
+            let mut steps = 0usize;
+            while bus.gs.vblank_count < target && steps < 2_000_000 {
+                bus.step_timers(4096);
+                steps += 1;
+            }
+            assert_eq!(bus.gs.vblank_count, target);
+        };
 
-            // Helper: PACKED A+D GIFtag (`NLOOP = n, EOP = 1, PRE = pre, PRIM = prim, REGS = 0xE`).
-            let ad_tag = |nloop: u16, pre: bool, prim: u16| -> Reg128 {
-                let lo = u64::from(nloop & 0x7FFF)
+        // Helper: PACKED A+D GIFtag (`NLOOP = n, EOP = 1, PRE = pre, PRIM = prim, REGS = 0xE`).
+        let ad_tag = |nloop: u16, pre: bool, prim: u16| -> Reg128 {
+            let lo = u64::from(nloop & 0x7FFF)
                     | (1u64 << 15) // EOP
                     | (u64::from(pre) << 46)
                     | (u64::from(prim & 0x7FF) << 47)
                     | (1u64 << 60); // NREG=1
-                Reg128::from_u64_pair(lo, 0xE)
-            };
-            let ad_qwc =
-                |reg: u8, data: u64| -> Reg128 { Reg128::from_u64_pair(data, u64::from(reg)) };
+            Reg128::from_u64_pair(lo, 0xE)
+        };
+        let ad_qwc = |reg: u8, data: u64| -> Reg128 { Reg128::from_u64_pair(data, u64::from(reg)) };
 
-            // 1. Mid-packet GIF + active TRXDIR=0 deferral across start_vblank=1.
-            let mut bus = Bus::new();
-            let sink1 = MemWriter::default();
-            bus.schedule_gs_recorder(Box::new(sink1.clone()), 0x1111_2222, 1, Some(2))
-                .expect("schedule mid-run");
-            assert!(bus.is_gs_recorder_pending());
-            assert!(!bus.is_gs_recorder_attached());
+        // 1. Mid-packet GIF + active TRXDIR=0 deferral across start_vblank=1.
+        let mut bus = Bus::new();
+        let sink1 = MemWriter::default();
+        bus.schedule_gs_recorder(Box::new(sink1.clone()), 0x1111_2222, 1, Some(2))
+            .expect("schedule mid-run");
+        assert!(bus.is_gs_recorder_pending());
+        assert!(!bus.is_gs_recorder_attached());
 
-            // Push an A+D packet starting a 2x1 PSMCT32 TRXDIR=0 upload (1 HWREG word needed),
-            // PLUS start a 2-QWC IMAGE packet with only the GIFtag pushed (mid-packet!).
-            bus.write128(0x1000_6000, ad_tag(4, false, 0));
-            bus.write128(0x1000_6000, ad_qwc(gs_reg::BITBLTBUF, 1u64 << 48)); // DBW=1, PSMCT32
-            bus.write128(0x1000_6000, ad_qwc(gs_reg::TRXPOS, 0));
-            bus.write128(0x1000_6000, ad_qwc(gs_reg::TRXREG, 2 | (1u64 << 32))); // 2x1 px = 8B
-            bus.write128(0x1000_6000, ad_qwc(gs_reg::TRXDIR, 0)); // Host->Local active
-                                                                  // Step GIF so TRXDIR=0 is active, then push ONLY an IMAGE GIFtag (NLOOP=1, FLG=2, EOP=1)
-                                                                  // without its payload QWC so GIF stays mid-packet across VBlank 1.
-            for _ in 0..32 {
-                bus.step_timers(4);
-            }
-            assert!(bus.gs.is_host_to_local_active());
-            let img_tag = Reg128::from_u64_pair(1 | (1u64 << 15) | (2u64 << 58), 0);
-            bus.write128(0x1000_6000, img_tag);
-            for _ in 0..8 {
-                bus.step_timers(4);
-            }
-            assert!(!bus.gif.is_all_paths_idle());
+        // Push an A+D packet starting a 2x1 PSMCT32 TRXDIR=0 upload (1 HWREG word needed),
+        // PLUS start a 2-QWC IMAGE packet with only the GIFtag pushed (mid-packet!).
+        bus.write128(0x1000_6000, ad_tag(4, false, 0));
+        bus.write128(0x1000_6000, ad_qwc(gs_reg::BITBLTBUF, 1u64 << 48)); // DBW=1, PSMCT32
+        bus.write128(0x1000_6000, ad_qwc(gs_reg::TRXPOS, 0));
+        bus.write128(0x1000_6000, ad_qwc(gs_reg::TRXREG, 2 | (1u64 << 32))); // 2x1 px = 8B
+        bus.write128(0x1000_6000, ad_qwc(gs_reg::TRXDIR, 0)); // Host->Local active
+                                                              // Step GIF so TRXDIR=0 is active, then push ONLY an IMAGE GIFtag (NLOOP=1, FLG=2, EOP=1)
+                                                              // without its payload QWC so GIF stays mid-packet across VBlank 1.
+        for _ in 0..32 {
+            bus.step_timers(4);
+        }
+        assert!(bus.gs.is_host_to_local_active());
+        let img_tag = Reg128::from_u64_pair(1 | (1u64 << 15) | (2u64 << 58), 0);
+        bus.write128(0x1000_6000, img_tag);
+        for _ in 0..8 {
+            bus.step_timers(4);
+        }
+        assert!(!bus.gif.is_all_paths_idle());
 
-            // Advance to VBlank 1: MUST remain deferred because both GIF mid-packet and TRXDIR=0 are active.
-            step_to_next_vblank(&mut bus);
-            assert!(bus.is_gs_recorder_pending());
-            assert!(!bus.is_gs_recorder_attached());
+        // Advance to VBlank 1: MUST remain deferred because both GIF mid-packet and TRXDIR=0 are active.
+        step_to_next_vblank(&mut bus);
+        assert!(bus.is_gs_recorder_pending());
+        assert!(!bus.is_gs_recorder_attached());
 
-            // Supply the missing IMAGE payload QWC: finishes BOTH the IMAGE packet and TRXDIR=0!
-            bus.write128(0x1000_6000, Reg128::from_u64_pair(0x8011_2233_8044_5566, 0));
-            for _ in 0..16 {
-                bus.step_timers(4);
-            }
-            assert!(bus.gif.is_all_paths_idle());
-            assert!(!bus.gs.is_host_to_local_active());
-            assert!(
-                bus.is_gs_recorder_attached(),
-                "recorder must attach as soon as mid-packet GIF + TRXDIR=0 finish"
-            );
-            assert_eq!(bus.gs_record_stats().expect("stats").actual_start_vblank, 1);
+        // Supply the missing IMAGE payload QWC: finishes BOTH the IMAGE packet and TRXDIR=0!
+        bus.write128(0x1000_6000, Reg128::from_u64_pair(0x8011_2233_8044_5566, 0));
+        for _ in 0..16 {
+            bus.step_timers(4);
+        }
+        assert!(bus.gif.is_all_paths_idle());
+        assert!(!bus.gs.is_host_to_local_active());
+        assert!(
+            bus.is_gs_recorder_attached(),
+            "recorder must attach as soon as mid-packet GIF + TRXDIR=0 finish"
+        );
+        assert_eq!(bus.gs_record_stats().expect("stats").actual_start_vblank, 1);
 
-            // Emit 2 VBlanks -> hits max_frames=2 stop bound cleanly.
-            step_to_next_vblank(&mut bus);
-            assert!(!bus.is_gs_record_complete());
-            step_to_next_vblank(&mut bus);
-            assert!(bus.is_gs_record_complete());
-            let st1 = bus
-                .finish_gs_recorder()
-                .expect("attached")
-                .expect("finish ok");
-            assert_eq!(st1.requested_start_vblank, 1);
-            assert_eq!(st1.actual_start_vblank, 1);
-            assert_eq!(st1.vsync_opcodes, 2);
-            assert!(st1.completed_frame_limit);
+        // Emit 2 VBlanks -> hits max_frames=2 stop bound cleanly.
+        step_to_next_vblank(&mut bus);
+        assert!(!bus.is_gs_record_complete());
+        step_to_next_vblank(&mut bus);
+        assert!(bus.is_gs_record_complete());
+        let st1 = bus
+            .finish_gs_recorder()
+            .expect("attached")
+            .expect("finish ok");
+        assert_eq!(st1.requested_start_vblank, 1);
+        assert_eq!(st1.actual_start_vblank, 1);
+        assert_eq!(st1.vsync_opcodes, 2);
+        assert!(st1.completed_frame_limit);
 
-            // 2. Vertex-queue deferral: split Sprite (PRE=0 continuation) stays deferred until vertex 2.
-            let mut bus2 = Bus::new();
-            bus2.schedule_gs_recorder(Box::new(MemWriter::default()), 0x3333_4444, 1, Some(1))
-                .expect("schedule");
-            bus2.write128(0x1000_6000, ad_tag(2, false, 0));
-            bus2.write128(0x1000_6000, ad_qwc(gs_reg::PRIM, 6)); // Sprite
-            bus2.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0)); // vertex 1 of 2
-            for _ in 0..32 {
-                bus2.step_timers(4);
-            }
-            assert!(bus2.gif.is_all_paths_idle());
-            assert!(!bus2.gs.is_vertex_queue_empty());
+        // 2. Vertex-queue deferral: split Sprite (PRE=0 continuation) stays deferred until vertex 2.
+        let mut bus2 = Bus::new();
+        bus2.schedule_gs_recorder(Box::new(MemWriter::default()), 0x3333_4444, 1, Some(1))
+            .expect("schedule");
+        bus2.write128(0x1000_6000, ad_tag(2, false, 0));
+        bus2.write128(0x1000_6000, ad_qwc(gs_reg::PRIM, 6)); // Sprite
+        bus2.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0)); // vertex 1 of 2
+        for _ in 0..32 {
+            bus2.step_timers(4);
+        }
+        assert!(bus2.gif.is_all_paths_idle());
+        assert!(!bus2.gs.is_vertex_queue_empty());
 
-            step_to_next_vblank(&mut bus2);
-            assert!(
-                bus2.is_gs_recorder_pending() && !bus2.is_gs_recorder_attached(),
-                "incomplete Sprite vertex queue must defer attachment at start_vblank"
-            );
+        step_to_next_vblank(&mut bus2);
+        assert!(
+            bus2.is_gs_recorder_pending() && !bus2.is_gs_recorder_attached(),
+            "incomplete Sprite vertex queue must defer attachment at start_vblank"
+        );
 
-            // Second packet (PRE=0) kicks vertex 2 -> Sprite completes, queue_len becomes 0 -> attaches!
-            bus2.write128(0x1000_6000, ad_tag(1, false, 0));
-            bus2.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0010_0010));
-            for _ in 0..32 {
-                bus2.step_timers(4);
-            }
-            assert!(bus2.gs.is_vertex_queue_empty());
-            assert!(
-                bus2.is_gs_recorder_attached(),
-                "recorder must attach immediately after split Sprite clears vertex queue"
-            );
+        // Second packet (PRE=0) kicks vertex 2 -> Sprite completes, queue_len becomes 0 -> attaches!
+        bus2.write128(0x1000_6000, ad_tag(1, false, 0));
+        bus2.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0010_0010));
+        for _ in 0..32 {
+            bus2.step_timers(4);
+        }
+        assert!(bus2.gs.is_vertex_queue_empty());
+        assert!(
+            bus2.is_gs_recorder_attached(),
+            "recorder must attach immediately after split Sprite clears vertex queue"
+        );
 
-            // 3. Leftover TriangleStrip tail (queue_len==2) breaks deadlock on next PRE=1 GIFtag.
-            let mut bus3 = Bus::new();
-            bus3.schedule_gs_recorder(Box::new(MemWriter::default()), 0x5555_6666, 1, Some(1))
-                .expect("schedule");
-            bus3.write128(0x1000_6000, ad_tag(3, true, 4)); // PRE=1, PRIM=TriangleStrip (4)
-            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0));
-            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0010_0000));
-            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0000_0010));
-            for _ in 0..32 {
-                bus3.step_timers(4);
-            }
-            assert!(bus3.gif.is_all_paths_idle());
-            assert!(!bus3.gs.is_vertex_queue_empty());
+        // 3. Leftover TriangleStrip tail (queue_len==2) breaks deadlock on next PRE=1 GIFtag.
+        let mut bus3 = Bus::new();
+        bus3.schedule_gs_recorder(Box::new(MemWriter::default()), 0x5555_6666, 1, Some(1))
+            .expect("schedule");
+        bus3.write128(0x1000_6000, ad_tag(3, true, 4)); // PRE=1, PRIM=TriangleStrip (4)
+        bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0));
+        bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0010_0000));
+        bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0000_0010));
+        for _ in 0..32 {
+            bus3.step_timers(4);
+        }
+        assert!(bus3.gif.is_all_paths_idle());
+        assert!(!bus3.gs.is_vertex_queue_empty());
 
-            step_to_next_vblank(&mut bus3);
-            assert!(bus3.is_gs_recorder_pending());
-            assert!(!bus3.is_gs_recorder_attached());
+        step_to_next_vblank(&mut bus3);
+        assert!(bus3.is_gs_recorder_pending());
+        assert!(!bus3.is_gs_recorder_attached());
 
-            // Next frame starts with another TriangleStrip (PRE=1): MUST attach right before the
-            // PRE=1 GIFtag so the new strip is recorded without deadlocking on queue_len==2!
-            bus3.write128(0x1000_6000, ad_tag(3, true, 4));
-            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0020_0020));
-            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0030_0020));
-            bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0020_0030));
-            for _ in 0..32 {
-                bus3.step_timers(4);
-            }
-            assert!(
-                bus3.is_gs_recorder_attached(),
-                "leftover TriangleStrip tail must attach cleanly before next PRE=1 GIFtag"
-            );
-            let st3 = bus3
-                .finish_gs_recorder()
-                .expect("attached")
-                .expect("finish");
-            assert_eq!(st3.actual_start_vblank, 1);
-            assert_eq!(
-                st3.qwcs_recorded, 4,
-                "must record GIFtag + 3 vertices of new strip"
-            );
+        // Next frame starts with another TriangleStrip (PRE=1): MUST attach right before the
+        // PRE=1 GIFtag so the new strip is recorded without deadlocking on queue_len==2!
+        bus3.write128(0x1000_6000, ad_tag(3, true, 4));
+        bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0020_0020));
+        bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0030_0020));
+        bus3.write128(0x1000_6000, ad_qwc(gs_reg::XYZ2, 0x0020_0030));
+        for _ in 0..32 {
+            bus3.step_timers(4);
+        }
+        assert!(
+            bus3.is_gs_recorder_attached(),
+            "leftover TriangleStrip tail must attach cleanly before next PRE=1 GIFtag"
+        );
+        let st3 = bus3
+            .finish_gs_recorder()
+            .expect("attached")
+            .expect("finish");
+        assert_eq!(st3.actual_start_vblank, 1);
+        assert_eq!(
+            st3.qwcs_recorded, 4,
+            "must record GIFtag + 3 vertices of new strip"
+        );
 
-            // 4. Mid-run snapshot rejects active MTGS fail-fast.
-            let mut bus4 = Bus::new();
-            bus4.attach_mtgs().expect("attach sw mtgs");
-            let err = bus4
-                .schedule_gs_recorder(Box::new(MemWriter::default()), 0x7777_8888, 1, Some(1))
-                .expect_err("start_vblank > 0 must reject MTGS");
-            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-            let _ = bus4.detach_mtgs();
+        // 4. Mid-run snapshot rejects active MTGS fail-fast.
+        let mut bus4 = Bus::new();
+        bus4.attach_mtgs().expect("attach sw mtgs");
+        let err = bus4
+            .schedule_gs_recorder(Box::new(MemWriter::default()), 0x7777_8888, 1, Some(1))
+            .expect_err("start_vblank > 0 must reject MTGS");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        let _ = bus4.detach_mtgs();
     }
 }
