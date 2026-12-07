@@ -7995,4 +7995,68 @@ mod tests {
             assert_eq!(vk_px, sw_px, "Depth-as-Texture mismatch on FBP={fbp}");
         }
     }
+
+    /// Deliberate LunarG Vulkan SyncVal positive-control probe (`#[ignore]` by default so routine
+    /// tests and clean SyncVal runs stay at `0` errors).
+    ///
+    /// Executes `vkCmdFillBuffer(src)` followed immediately by `vkCmdCopyBuffer(src -> dst)` in
+    /// the same command buffer with **no** intervening `TRANSFER_WRITE -> TRANSFER_READ` pipeline
+    /// barrier. When run under `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` with
+    /// `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`, LunarG SyncVal MUST emit a
+    /// `SYNC-HAZARD-READ-AFTER-WRITE` validation error, proving SyncVal is actively intercepting
+    /// our Vulkan calls.
+    #[test]
+    #[ignore = "deliberate SyncVal hazard positive control; run explicitly under VK_LAYER_KHRONOS_validation + VALIDATE_SYNC=true"]
+    fn vulkan_syncval_positive_control_missing_barrier_triggers_hazard() {
+        use super::{GpuBuffer, VulkanContext, VulkanGsError};
+        use crate::backend::VkSubmitReason;
+        use ash::vk;
+        use gpu_allocator::MemoryLocation;
+
+        let mut ctx = match VulkanContext::new() {
+            Ok(c) => c,
+            Err(VulkanGsError::Loader(_) | VulkanGsError::NoSuitableDevice) => return,
+            Err(other) => panic!("unexpected Vulkan init error: {other}"),
+        };
+        let mut src = GpuBuffer::new(
+            &mut ctx,
+            "syncval_pos_src",
+            256,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )
+        .expect("alloc src");
+        let mut dst = GpuBuffer::new(
+            &mut ctx,
+            "syncval_pos_dst",
+            256,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )
+        .expect("alloc dst");
+        let src_h = src.buffer;
+        let dst_h = dst.buffer;
+        ctx.record_into_cmd(|device, cmd| {
+            let region = vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: 256,
+            };
+            // SAFETY: Deliberate positive-control hazard: `src_h` and `dst_h` are valid 256-byte
+            // device-local transfer buffers with matching `TRANSFER_SRC`/`TRANSFER_DST` usage;
+            // omitting the `TRANSFER_WRITE -> TRANSFER_READ` barrier between `cmd_fill_buffer`
+            // and `cmd_copy_buffer` intentionally triggers LunarG `SYNC-HAZARD-READ-AFTER-WRITE`
+            // without undefined host memory behavior.
+            unsafe {
+                device.cmd_fill_buffer(cmd, src_h, 0, 256, 0xA5A5_A5A5);
+                device.cmd_copy_buffer(cmd, src_h, dst_h, &[region]);
+            }
+            Ok(())
+        })
+        .expect("record positive-control hazard");
+        ctx.submit_open_cmd(VkSubmitReason::Flush)
+            .expect("submit positive-control hazard");
+        src.destroy(&mut ctx);
+        dst.destroy(&mut ctx);
+    }
 }
