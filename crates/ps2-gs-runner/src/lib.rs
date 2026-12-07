@@ -24,9 +24,9 @@ use thiserror::Error;
 use crate::elf_emit::{build_elf_from_gsp, disassemble_stub, ElfEmitError};
 use crate::gs_dump::{
     bench_replay_gs_reader_with_options, create_gs_dump_file_writer, emit_synthetic_bench_gs,
-    percentile_ms, replay_gs_reader_with_backend, BenchGsConfig, BenchReplayOptions, FrameRange,
-    GsBenchReplayStats, GsDumpError, DEFAULT_BENCH_DRAWS_PER_FRAME, DEFAULT_BENCH_FRAMES,
-    DEFAULT_BENCH_SEED, MAX_BENCH_DRAWS_PER_FRAME, MAX_BENCH_FRAMES,
+    percentile_ms, replay_gs_reader_with_backend, BenchGsConfig, BenchProfile, BenchReplayOptions,
+    FrameRange, GsBenchReplayStats, GsDumpError, DEFAULT_BENCH_SEED, MAX_BENCH_DRAWS_PER_FRAME,
+    MAX_BENCH_FRAMES,
 };
 use crate::png_diff::{
     compare_rgb_images_with_limit, decode_png_rgb, write_rgb_png, PngDiffError, RgbImage,
@@ -39,6 +39,27 @@ pub enum BackendArg {
     #[default]
     Sw,
     Vulkan,
+}
+
+/// Synthetic benchmark workload profile selectable via `--bench-profile`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum BenchProfileArg {
+    #[default]
+    Default,
+    #[value(name = "w3-approx")]
+    W3Approx,
+    #[value(name = "w4-approx")]
+    W4Approx,
+}
+
+impl From<BenchProfileArg> for BenchProfile {
+    fn from(arg: BenchProfileArg) -> Self {
+        match arg {
+            BenchProfileArg::Default => Self::Default,
+            BenchProfileArg::W3Approx => Self::W3Approx,
+            BenchProfileArg::W4Approx => Self::W4Approx,
+        }
+    }
 }
 
 /// CLI arguments for `ps2-gs-runner`.
@@ -128,13 +149,25 @@ pub struct Cli {
     #[arg(long, value_name = "OUT_GS")]
     pub emit_bench_gs: Option<PathBuf>,
 
-    /// Number of VSync frames emitted by `--emit-bench-gs` (`1..=10000`).
-    #[arg(long, default_value_t = DEFAULT_BENCH_FRAMES, value_parser = parse_bench_frames, value_name = "N")]
-    pub frames: usize,
+    /// Synthetic benchmark workload profile for `--emit-bench-gs` (`default`, `w3-approx`, `w4-approx`).
+    #[arg(long, value_enum, default_value_t = BenchProfileArg::Default)]
+    pub bench_profile: BenchProfileArg,
 
-    /// Number of GS draws per frame emitted by `--emit-bench-gs` (`1..=8192`).
-    #[arg(long, default_value_t = DEFAULT_BENCH_DRAWS_PER_FRAME, value_parser = parse_bench_draws, value_name = "N")]
-    pub draws_per_frame: usize,
+    /// Number of VSync frames emitted by `--emit-bench-gs` (`1..=10000`; defaults per `--bench-profile`).
+    #[arg(long, value_parser = parse_bench_frames, value_name = "N")]
+    pub frames: Option<usize>,
+
+    /// Number of GS draws per frame emitted by `--emit-bench-gs` (`1..=32768`; defaults per `--bench-profile`).
+    #[arg(long, value_parser = parse_bench_draws, value_name = "N")]
+    pub draws_per_frame: Option<usize>,
+
+    /// Fraction of textured draws emitted by `--emit-bench-gs` (`0.0..=1.0`; defaults per `--bench-profile`).
+    #[arg(long, value_parser = parse_unit_fraction, value_name = "FRAC")]
+    pub textured_fraction: Option<f32>,
+
+    /// Number of overlapping `c_gt80` `ExactFeedback` draws per frame emitted by `--emit-bench-gs` (`0..=draws-per-frame`).
+    #[arg(long, value_parser = parse_bench_feedback_draws, value_name = "N")]
+    pub feedback_draws_per_frame: Option<usize>,
 
     /// Deterministic PRNG seed (`u64`, decimal or `0x` hex) for `--emit-bench-gs`.
     #[arg(long, default_value_t = DEFAULT_BENCH_SEED, value_parser = parse_u64_lit, value_name = "U64")]
@@ -246,6 +279,8 @@ pub enum RunnerError {
     GpuIndexRequiresVulkan,
     #[error("`--vulkan-exact-blend` requires `--backend vulkan`")]
     VulkanExactBlendRequiresVulkan,
+    #[error("invalid `--emit-bench-gs` configuration: {0}")]
+    InvalidBenchConfig(String),
     #[error(
         "GPU alpha-blend sweep failed: {failed_equations} equation(s) exceeded tolerance (overall max |hw - sw| = {overall_max_delta}, gt1 = {total_pixels_gt1}, exact_feedback = {exact_feedback_draws})"
     )]
@@ -344,6 +379,29 @@ fn parse_bench_draws(token: &str) -> Result<usize, String> {
         ));
     }
     Ok(n)
+}
+
+fn parse_bench_feedback_draws(token: &str) -> Result<usize, String> {
+    let n = parse_u32_lit(token)? as usize;
+    if n > MAX_BENCH_DRAWS_PER_FRAME {
+        return Err(format!(
+            "feedback-draws-per-frame must be in 0..={MAX_BENCH_DRAWS_PER_FRAME}"
+        ));
+    }
+    Ok(n)
+}
+
+fn parse_unit_fraction(token: &str) -> Result<f32, String> {
+    let v: f32 = token
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid fraction '{token}': {e}"))?;
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(format!(
+            "textured-fraction must be finite in 0.0..=1.0 (got '{token}')"
+        ));
+    }
+    Ok(v)
 }
 
 fn parse_psm(token: &str) -> Result<PixelFormat, String> {
@@ -1491,12 +1549,34 @@ fn format_bench_replay_summary_line(
     )
 }
 
-fn run_emit_bench_gs(cli: &Cli, out_path: &std::path::Path) -> Result<(), RunnerError> {
-    let cfg = BenchGsConfig {
-        frames: cli.frames,
-        draws_per_frame: cli.draws_per_frame,
+fn resolve_bench_gs_config(cli: &Cli) -> Result<BenchGsConfig, RunnerError> {
+    let profile: BenchProfile = cli.bench_profile.into();
+    let base = BenchGsConfig::for_profile(profile);
+    let frames = cli.frames.unwrap_or(base.frames);
+    let draws_per_frame = cli.draws_per_frame.unwrap_or(base.draws_per_frame);
+    let textured_fraction = cli.textured_fraction.or(base.textured_fraction);
+    let feedback_draws_per_frame = cli
+        .feedback_draws_per_frame
+        .or(base.feedback_draws_per_frame);
+    if let Some(fb) = feedback_draws_per_frame {
+        if fb > draws_per_frame {
+            return Err(RunnerError::InvalidBenchConfig(format!(
+                "--feedback-draws-per-frame ({fb}) exceeds --draws-per-frame ({draws_per_frame})"
+            )));
+        }
+    }
+    Ok(BenchGsConfig {
+        frames,
+        draws_per_frame,
         seed: cli.seed,
-    };
+        profile,
+        textured_fraction,
+        feedback_draws_per_frame,
+    })
+}
+
+fn run_emit_bench_gs(cli: &Cli, out_path: &std::path::Path) -> Result<(), RunnerError> {
+    let cfg = resolve_bench_gs_config(cli)?;
     let mut writer =
         create_gs_dump_file_writer(out_path).map_err(|source| RunnerError::WriteIo {
             path: out_path.display().to_string(),
@@ -1509,9 +1589,16 @@ fn run_emit_bench_gs(cli: &Cli, out_path: &std::path::Path) -> Result<(), Runner
     })?;
     drop(writer);
     let size_bytes = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    let tex_str = cfg
+        .textured_fraction
+        .map_or_else(|| "legacy".to_owned(), |f| format!("{f:.2}"));
+    let fb_str = cfg
+        .feedback_draws_per_frame
+        .map_or_else(|| "legacy".to_owned(), |n| n.to_string());
     println!(
-        "wrote {} ({size_bytes}B, crc=0x{:08X}, frames={}, draws_per_frame={}, total_draws={}, qwcs={}, seed=0x{:016X})",
+        "wrote {} ({size_bytes}B, profile={}, crc=0x{:08X}, frames={}, draws_per_frame={}, tex_frac={tex_str}, c_gt80_per_frame={fb_str}, total_draws={}, qwcs={}, seed=0x{:016X})",
         out_path.display(),
+        cfg.profile.as_str(),
         stats.crc,
         stats.frames,
         stats.draws_per_frame,
@@ -1584,6 +1671,10 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
         let exact_fb = t
             .exact_feedback_draws_total
             .saturating_sub(w.exact_feedback_draws_total);
+        let c_gt80 = t
+            .exact_feedback_reasons
+            .c_gt_80
+            .saturating_sub(w.exact_feedback_reasons.c_gt_80);
         let c_ad = t
             .exact_feedback_reasons
             .c_ad
@@ -1668,7 +1759,7 @@ fn run_bench_replay(cli: &Cli, gs_path: &std::path::Path) -> Result<(), RunnerEr
             "dual_src"
         };
         println!(
-            "BENCH-REPLAY-VK | blend={blend_mode} | measured_deltas: dual_src={dual_src} one_one={one_one} exact_feedback={exact_fb} [c_ad={c_ad}] shuffles={shuffles} rt_copy={rt_copy} z_clear={z_clear} rp={rp} cpu_rb={cpu_rb} [tex_rt={tex_rt} depth_tex={depth_tex}] tex_rt_reasons=[fmt={tr_fmt} subpage={tr_subpage} diff_fbp={tr_diff_fbp} bw={tr_bw} dim={tr_dim} partial={tr_partial}] z32_lossy={z32_lossy} | pipelines={} disk_cache_hit={} ({}B) | gpu_ts_supported={}",
+            "BENCH-REPLAY-VK | blend={blend_mode} | measured_deltas: dual_src={dual_src} one_one={one_one} exact_feedback={exact_fb} [c_gt80={c_gt80} c_ad={c_ad}] shuffles={shuffles} rt_copy={rt_copy} z_clear={z_clear} rp={rp} cpu_rb={cpu_rb} [tex_rt={tex_rt} depth_tex={depth_tex}] tex_rt_reasons=[fmt={tr_fmt} subpage={tr_subpage} diff_fbp={tr_diff_fbp} bw={tr_bw} dim={tr_dim} partial={tr_partial}] z32_lossy={z32_lossy} | pipelines={} disk_cache_hit={} ({}B) | gpu_ts_supported={}",
             t.pipelines_compiled,
             t.pipeline_cache_loaded_from_disk,
             t.pipeline_cache_loaded_bytes,
@@ -2042,8 +2133,8 @@ mod tests {
             parsed_emit.emit_bench_gs,
             Some(PathBuf::from("local/bench.gs.zst"))
         );
-        assert_eq!(parsed_emit.frames, 120);
-        assert_eq!(parsed_emit.draws_per_frame, 512);
+        assert_eq!(parsed_emit.frames, Some(120));
+        assert_eq!(parsed_emit.draws_per_frame, Some(512));
         assert_eq!(parsed_emit.seed, 0xDEAD_BEEF);
 
         let parsed_bench = Cli::try_parse_from([
@@ -2286,5 +2377,68 @@ mod tests {
             line.contains("gpu_ts: P50=0.250ms P99=n/a P99.9=n/a max=0.250ms"),
             "line={line}"
         );
+    }
+
+    #[test]
+    fn bench_profile_cli_parsing_and_validation() {
+        let w3 = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--emit-bench-gs",
+            "local/bench_w3_synth.gs.zst",
+            "--bench-profile",
+            "w3-approx",
+        ])
+        .expect("w3-approx parses");
+        let w3_cfg = resolve_bench_gs_config(&w3).expect("w3 config resolves");
+        assert_eq!(w3_cfg.profile, BenchProfile::W3Approx);
+        assert_eq!(w3_cfg.draws_per_frame, 12_000);
+        assert_eq!(w3_cfg.feedback_draws_per_frame, Some(0));
+        assert_eq!(w3_cfg.textured_fraction, Some(0.75));
+
+        let w4 = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--emit-bench-gs",
+            "local/bench_w4_synth.gs.zst",
+            "--bench-profile",
+            "w4-approx",
+        ])
+        .expect("w4-approx parses");
+        let w4_cfg = resolve_bench_gs_config(&w4).expect("w4 config resolves");
+        assert_eq!(w4_cfg.profile, BenchProfile::W4Approx);
+        assert_eq!(w4_cfg.draws_per_frame, 8_000);
+        assert_eq!(w4_cfg.feedback_draws_per_frame, Some(3_000));
+        assert_eq!(w4_cfg.textured_fraction, Some(0.60));
+
+        // Reject out-of-range textured-fraction and feedback > draws.
+        assert!(Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--emit-bench-gs",
+            "local/bad.gs",
+            "--textured-fraction",
+            "1.5",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--emit-bench-gs",
+            "local/bad.gs",
+            "--textured-fraction",
+            "NaN",
+        ])
+        .is_err());
+        let bad_fb = Cli::try_parse_from([
+            "ps2-gs-runner",
+            "--emit-bench-gs",
+            "local/bad.gs",
+            "--draws-per-frame",
+            "100",
+            "--feedback-draws-per-frame",
+            "200",
+        ])
+        .expect("parses before cross-field check");
+        assert!(matches!(
+            resolve_bench_gs_config(&bad_fb),
+            Err(RunnerError::InvalidBenchConfig(_))
+        ));
     }
 }

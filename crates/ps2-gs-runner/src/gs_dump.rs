@@ -603,29 +603,121 @@ pub fn encode_gsp_to_gs_zst_bytes(
 
 /// Default frame count for `--emit-bench-gs` (`120` frames -> `104` measured after `16` warmup -> real `P50` & `P99`).
 pub const DEFAULT_BENCH_FRAMES: usize = 120;
-/// Default draws per frame for `--emit-bench-gs`.
+/// Default draws per frame for `--emit-bench-gs` (`default` profile).
 pub const DEFAULT_BENCH_DRAWS_PER_FRAME: usize = 512;
+/// Default frame count for `w3-approx` / `w4-approx` heavy synthetic profiles (`36` frames -> `20` measured after `16` warmup).
+pub const HEAVY_BENCH_FRAMES: usize = 36;
+/// Default draws per frame for `w3-approx` (`~12,000` mixed textured/blended draws, `0` `c_gt80` feedback).
+pub const W3_APPROX_DRAWS_PER_FRAME: usize = 12_000;
+/// Default textured draw fraction for `w3-approx`.
+pub const W3_APPROX_TEXTURED_FRACTION: f32 = 0.75;
+/// Default total draws per frame for `w4-approx` (`3,000` `c_gt80` feedback + `5,000` standard draws).
+pub const W4_APPROX_DRAWS_PER_FRAME: usize = 8_000;
+/// Default `c_gt80` feedback draws per frame for `w4-approx`.
+pub const W4_APPROX_FEEDBACK_DRAWS_PER_FRAME: usize = 3_000;
+/// Default textured draw fraction for `w4-approx`.
+pub const W4_APPROX_TEXTURED_FRACTION: f32 = 0.60;
 /// Default deterministic PRNG seed for `--emit-bench-gs` (`"PS2BENCH"`).
 pub const DEFAULT_BENCH_SEED: u64 = 0x5053_3242_454E_4348;
 /// Explicit upper bound on `--frames` for `--emit-bench-gs`.
 pub const MAX_BENCH_FRAMES: usize = 10_000;
 /// Explicit upper bound on `--draws-per-frame` for `--emit-bench-gs`.
-pub const MAX_BENCH_DRAWS_PER_FRAME: usize = 8_192;
+pub const MAX_BENCH_DRAWS_PER_FRAME: usize = 32_768;
+
+/// Built-in BIOS-free, game-data-free synthetic GPU benchmark profiles.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BenchProfile {
+    /// Balanced 6-class GS workload (`512` draws/frame across opaque, mipmap, dual-src, `rt_copy`,
+    /// shader-folded channel shuffle, and `c_ad` feedback).
+    #[default]
+    Default,
+    /// Heavy draw-count 3D approximation (`~12,000` mixed textured/blended draws/frame, `0` `c_gt80`
+    /// feedback draws, `0` CPU readbacks; synthetic counts only, zero game data).
+    W3Approx,
+    /// Heavy `c_gt80` destination-feedback approximation (`~3,000` overlapping `c_gt80` feedback
+    /// draws/frame + `5,000` standard mixed textured/blended draws/frame, `0` CPU readbacks;
+    /// synthetic counts only, zero game data).
+    W4Approx,
+}
+
+impl BenchProfile {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::W3Approx => "w3-approx",
+            Self::W4Approx => "w4-approx",
+        }
+    }
+
+    #[inline]
+    pub const fn default_frames(self) -> usize {
+        match self {
+            Self::Default => DEFAULT_BENCH_FRAMES,
+            Self::W3Approx | Self::W4Approx => HEAVY_BENCH_FRAMES,
+        }
+    }
+
+    #[inline]
+    pub const fn default_draws_per_frame(self) -> usize {
+        match self {
+            Self::Default => DEFAULT_BENCH_DRAWS_PER_FRAME,
+            Self::W3Approx => W3_APPROX_DRAWS_PER_FRAME,
+            Self::W4Approx => W4_APPROX_DRAWS_PER_FRAME,
+        }
+    }
+
+    #[inline]
+    pub const fn default_textured_fraction(self) -> Option<f32> {
+        match self {
+            Self::Default => None,
+            Self::W3Approx => Some(W3_APPROX_TEXTURED_FRACTION),
+            Self::W4Approx => Some(W4_APPROX_TEXTURED_FRACTION),
+        }
+    }
+
+    #[inline]
+    pub const fn default_feedback_draws_per_frame(self) -> Option<usize> {
+        match self {
+            Self::Default => None,
+            Self::W3Approx => Some(0),
+            Self::W4Approx => Some(W4_APPROX_FEEDBACK_DRAWS_PER_FRAME),
+        }
+    }
+}
 
 /// Configuration for clean-room BIOS-free synthetic `.gs` / `.gs.zst` benchmark dump emission.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct BenchGsConfig {
     pub frames: usize,
     pub draws_per_frame: usize,
     pub seed: u64,
+    pub profile: BenchProfile,
+    /// Optional fraction (`0.0..=1.0`) of draws that are textured (`PRIM.TME = 1`).
+    /// When `None` and `profile == Default` with `feedback_draws_per_frame == None`, emits the
+    /// exact legacy 6-class `bench_synth` stream byte-for-byte.
+    pub textured_fraction: Option<f32>,
+    /// Optional count (`0..=draws_per_frame`) of overlapping `c_gt80` `ExactFeedback` draws/frame.
+    pub feedback_draws_per_frame: Option<usize>,
 }
 
 impl Default for BenchGsConfig {
     fn default() -> Self {
+        Self::for_profile(BenchProfile::Default)
+    }
+}
+
+impl BenchGsConfig {
+    /// Construct default configuration for a given synthetic [`BenchProfile`].
+    #[must_use]
+    pub const fn for_profile(profile: BenchProfile) -> Self {
         Self {
-            frames: DEFAULT_BENCH_FRAMES,
-            draws_per_frame: DEFAULT_BENCH_DRAWS_PER_FRAME,
+            frames: profile.default_frames(),
+            draws_per_frame: profile.default_draws_per_frame(),
             seed: DEFAULT_BENCH_SEED,
+            profile,
+            textured_fraction: profile.default_textured_fraction(),
+            feedback_draws_per_frame: profile.default_feedback_draws_per_frame(),
         }
     }
 }
@@ -749,6 +841,22 @@ pub fn emit_synthetic_bench_gs<W: Write>(
         cfg.draws_per_frame >= 1 && cfg.draws_per_frame <= MAX_BENCH_DRAWS_PER_FRAME,
         "bench draws_per_frame must be in 1..={MAX_BENCH_DRAWS_PER_FRAME}"
     );
+    if let Some(frac) = cfg.textured_fraction {
+        assert!(
+            frac.is_finite() && (0.0..=1.0).contains(&frac),
+            "bench textured_fraction must be finite in 0.0..=1.0"
+        );
+    }
+    if let Some(fb_draws) = cfg.feedback_draws_per_frame {
+        assert!(
+            fb_draws <= cfg.draws_per_frame,
+            "bench feedback_draws_per_frame ({fb_draws}) must be <= draws_per_frame ({})",
+            cfg.draws_per_frame
+        );
+    }
+    let use_legacy_default = cfg.profile == BenchProfile::Default
+        && cfg.textured_fraction.is_none()
+        && cfg.feedback_draws_per_frame.is_none();
 
     const WIDTH: u32 = 640;
     const HEIGHT: u32 = 448;
@@ -821,12 +929,26 @@ pub fn emit_synthetic_bench_gs<W: Write>(
     let disp_b = make_disp_gs(FBP_B);
     initial_gs.regs.priv_display = disp_a.regs.priv_display;
 
-    let crc = (cfg.seed as u32) ^ ((cfg.seed >> 32) as u32) ^ 0xB3C4_0001;
+    let base_crc = (cfg.seed as u32) ^ ((cfg.seed >> 32) as u32) ^ 0xB3C4_0001;
+    let crc = if use_legacy_default {
+        base_crc
+    } else {
+        let profile_tag: u32 = match cfg.profile {
+            BenchProfile::Default => 0x0001_0000,
+            BenchProfile::W3Approx => 0x0003_0000,
+            BenchProfile::W4Approx => 0x0004_0000,
+        };
+        let tex_q = (cfg.textured_fraction.unwrap_or(0.5) * 1000.0).round() as u32;
+        let fb_n = cfg.feedback_draws_per_frame.unwrap_or(0) as u32;
+        base_crc ^ profile_tag ^ (tex_q << 4) ^ fb_n.rotate_left(11)
+    };
     write_gs_header(writer, crc, &initial_gs)?;
 
-    // Partition `draws_per_frame` across the 6 PS2 GS workload classes.
+    // Partition `draws_per_frame` across the 6 PS2 GS workload classes (legacy `default` mode).
     let d = cfg.draws_per_frame;
-    let (n_opaque, n_mipmap, n_dualsrc, n_rt_copy, n_shuffle, n_feedback) = if d >= 6 {
+    let (n_opaque, n_mipmap, n_dualsrc, n_rt_copy, n_shuffle, n_feedback) = if !use_legacy_default {
+        (0, 0, 0, 0, 0, 0)
+    } else if d >= 6 {
         let n_shuffle = (d * 2 / 100).max(1);
         let n_mipmap = (d * 8 / 100).max(1);
         let n_rt_copy = (d * 10 / 100).max(1);
@@ -851,16 +973,23 @@ pub fn emit_synthetic_bench_gs<W: Write>(
     let ztest_always = (1u64 << 16) | (1u64 << 17); // ZTE=1, ZTST=1 (ALWAYS)
     let ztest_gequal = (1u64 << 16) | (2u64 << 17); // ZTE=1, ZTST=2 (GEQUAL)
     let alpha_dualsrc = 0x44u64; // (Cs - Cd) * As + Cd
+    let alpha_one_one = 0x48u64; // Cs * As + Cd (exact ONE, ONE additive blend)
     let alpha_cad_feedback = 0x54u64; // (Cs - Cd) * Ad + Cd -> ExactFeedback c_ad
+    let alpha_cgt80_feedback = (0x90u64 << 32) | 0x64u64; // (Cs - Cd) * FIX(0x90) + Cd -> ExactFeedback c_gt80
     let miptbp1_val =
         u64::from(MIP1_TBP) | (1u64 << 14) | (u64::from(MIP2_TBP) << 20) | (1u64 << 34);
     let tex0_mip = pack_tex0(MIP0_TBP, 1, 0, 6, 6, true, 0, 0, 0, 0);
+    let tex0_levels = [
+        pack_tex0(MIP0_TBP, 1, 0, 6, 6, true, 0, 0, 0, 0), // 64x64 PSMCT32
+        pack_tex0(MIP1_TBP, 1, 0, 5, 5, true, 0, 0, 0, 0), // 32x32 PSMCT32
+        pack_tex0(MIP2_TBP, 1, 0, 4, 4, true, 0, 0, 0, 0), // 16x16 PSMCT32
+    ];
     // LCM=0, MXL=2, MMAG=1 (LINEAR), MMIN=5 (LINEAR_MIPMAP_LINEAR), MTBA=0
     let tex1_mip = (2u64 << 2) | (1u64 << 5) | (5u64 << 6);
     let tex1_bilinear = (1u64 << 5) | (1u64 << 6); // MXL=0, MMAG=1, MMIN=1
 
-    let mut pairs: Vec<[u64; 2]> = Vec::with_capacity(d * 8 + 64);
-    let mut qwcs: Vec<[u64; 2]> = Vec::with_capacity(d * 8 + 96);
+    let mut pairs: Vec<[u64; 2]> = Vec::with_capacity(d * 10 + 64);
+    let mut qwcs: Vec<[u64; 2]> = Vec::with_capacity(d * 10 + 96);
     let mut total_qwcs = 0usize;
 
     for frame_idx in 0..cfg.frames {
@@ -892,6 +1021,170 @@ pub fn emit_synthetic_bench_gs<W: Write>(
         ]);
         pairs.push([pack_xyz2(0, 0, 0), u64::from(gs_reg::XYZ2)]);
         pairs.push([pack_xyz2(WIDTH, HEIGHT, 0), u64::from(gs_reg::XYZ2)]);
+
+        if !use_legacy_default {
+            // Parameterized heavy profile (`w3-approx`, `w4-approx`, or custom `--textured-fraction`
+            // / `--feedback-draws-per-frame`): synthetic counts only, zero game data, 0 CPU readbacks.
+            let tex_frac = cfg.textured_fraction.unwrap_or(0.5);
+            let n_fb = cfg.feedback_draws_per_frame.unwrap_or(0).min(d);
+            let n_std = d.saturating_sub(n_fb);
+            let n_std_tex = ((n_std as f64) * f64::from(tex_frac)).round() as usize;
+            let n_std_tex = n_std_tex.min(n_std);
+            let n_fb_tex = ((n_fb as f64) * f64::from(tex_frac)).round() as usize;
+            let n_fb_tex = n_fb_tex.min(n_fb);
+
+            pairs.push([ztest_gequal, u64::from(gs_reg::TEST_1)]);
+            pairs.push([tex1_bilinear, u64::from(gs_reg::TEX1_1)]);
+            pairs.push([0x5, u64::from(gs_reg::CLAMP_1)]); // CLAMP
+
+            // A. Standard mixed textured/untextured `DualSrcFast` + `OneOne` draws.
+            //    Alternate cached texture slots (`MIP0/1/2`) and blend modes so consecutive draws
+            //    exercise realistic per-draw state changes without collapsing to 1 coalesced draw.
+            let mut cur_tex_slot = usize::MAX;
+            let mut cur_alpha = u64::MAX;
+            let mut cur_prim = u64::MAX;
+            let mut std_tex_emitted = 0usize;
+            for i in 0..n_std {
+                // Distribute textured draws evenly across `0..n_std` via Bresenham accumulator.
+                let want_tex =
+                    std_tex_emitted < n_std_tex && ((i + 1) * n_std_tex > std_tex_emitted * n_std);
+                if want_tex {
+                    std_tex_emitted += 1;
+                }
+                let use_one_one = (i % 16) == 15;
+                let want_alpha = if use_one_one {
+                    alpha_one_one
+                } else {
+                    alpha_dualsrc
+                };
+                if want_alpha != cur_alpha {
+                    pairs.push([want_alpha, u64::from(gs_reg::ALPHA_1)]);
+                    cur_alpha = want_alpha;
+                }
+                let want_prim = if want_tex {
+                    // Triangle | IIP | TME | ABE
+                    3 | (1 << 3) | (1 << 4) | (1 << 6)
+                } else {
+                    // Triangle | IIP | ABE (alternate with opaque on even/odd when all untextured)
+                    if n_std_tex == 0 && (i & 1) == 1 && !use_one_one {
+                        3 | (1 << 3)
+                    } else {
+                        3 | (1 << 3) | (1 << 6)
+                    }
+                };
+                if want_prim != cur_prim {
+                    pairs.push([want_prim, u64::from(gs_reg::PRIM)]);
+                    cur_prim = want_prim;
+                }
+                if want_tex {
+                    // Cycle cached mip textures every draw so `GsGeometryAssembler` emits distinct draws
+                    // while staying 100% resident in `tex_cache` (`0` uploads, `0` readbacks).
+                    let slot = i % tex0_levels.len();
+                    if slot != cur_tex_slot {
+                        pairs.push([tex0_levels[slot], u64::from(gs_reg::TEX0_1)]);
+                        cur_tex_slot = slot;
+                    }
+                } else if n_std_tex == 0 {
+                    cur_tex_slot = usize::MAX;
+                }
+
+                let cx = 24 + rng.range_u32(WIDTH - 48);
+                let cy = 24 + rng.range_u32(HEIGHT - 48);
+                let dx = 14 + rng.range_u32(44);
+                let dy = 14 + rng.range_u32(44);
+                let z = 0x0020_0000 + rng.range_u32(0x00C0_0000);
+                let c = rng.next_u64();
+                let a = (0x20 + (rng.next_u64() & 0x5F)) as u8; // 0x20..=0x7F (<= 0x80 DualSrc safe)
+                let rgba = pack_rgbaq(c as u8, (c >> 8) as u8, (c >> 16) as u8, a, 1.0);
+                pairs.push([rgba, u64::from(gs_reg::RGBAQ)]);
+                if want_tex {
+                    pairs.push([pack_st(0.0, 0.0), u64::from(gs_reg::ST)]);
+                }
+                pairs.push([
+                    pack_xyz2(cx, cy.saturating_sub(dy / 2), z),
+                    u64::from(gs_reg::XYZ2),
+                ]);
+                if want_tex {
+                    pairs.push([pack_st(1.0, 0.0), u64::from(gs_reg::ST)]);
+                }
+                pairs.push([
+                    pack_xyz2(cx.saturating_sub(dx / 2), (cy + dy / 2).min(HEIGHT - 1), z),
+                    u64::from(gs_reg::XYZ2),
+                ]);
+                if want_tex {
+                    pairs.push([pack_st(0.5, 1.0), u64::from(gs_reg::ST)]);
+                }
+                pairs.push([
+                    pack_xyz2(
+                        (cx + dx / 2).min(WIDTH - 1),
+                        (cy + dy / 2).min(HEIGHT - 1),
+                        z,
+                    ),
+                    u64::from(gs_reg::XYZ2),
+                ]);
+            }
+
+            // B. Overlapping `c_gt80` `ExactFeedback` sprites (`ALPHA.C=2 (FIX), FIX=0x90 > 0x80`).
+            //    Center-overlapping bounds guarantee each consecutive draw triggers a real feedback
+            //    snapshot + render pass split (`FeedbackReason::CGt80`), mirroring heavy translucent
+            //    overlay scenes while using purely synthetic counts and colors.
+            if n_fb > 0 {
+                pairs.push([ztest_always, u64::from(gs_reg::TEST_1)]);
+                pairs.push([alpha_cgt80_feedback, u64::from(gs_reg::ALPHA_1)]);
+                let mut fb_prim = u64::MAX;
+                let mut fb_tex_slot = usize::MAX;
+                let mut fb_tex_emitted = 0usize;
+                for i in 0..n_fb {
+                    let want_tex =
+                        fb_tex_emitted < n_fb_tex && ((i + 1) * n_fb_tex > fb_tex_emitted * n_fb);
+                    if want_tex {
+                        fb_tex_emitted += 1;
+                    }
+                    let want_prim = if want_tex {
+                        6 | (1 << 4) | (1 << 6) // Sprite | TME | ABE
+                    } else {
+                        6 | (1 << 6) // Sprite | ABE
+                    };
+                    if want_prim != fb_prim {
+                        pairs.push([want_prim, u64::from(gs_reg::PRIM)]);
+                        fb_prim = want_prim;
+                    }
+                    if want_tex {
+                        let slot = i % tex0_levels.len();
+                        if slot != fb_tex_slot {
+                            pairs.push([tex0_levels[slot], u64::from(gs_reg::TEX0_1)]);
+                            fb_tex_slot = slot;
+                        }
+                    }
+                    // Every sprite covers the screen center `(320, 224)` with deterministic jitter
+                    // so consecutive `c_gt80` draws overlap reliably.
+                    let x0 = 160 + rng.range_u32(140); // [160..300)
+                    let y0 = 112 + rng.range_u32(100); // [112..212)
+                    let w = 160 + rng.range_u32(64); // x1 >= 320
+                    let h = 116 + rng.range_u32(48); // y1 >= 228
+                    let c = rng.next_u64();
+                    pairs.push([
+                        pack_rgbaq(c as u8, (c >> 8) as u8, (c >> 16) as u8, 0x60, 1.0),
+                        u64::from(gs_reg::RGBAQ),
+                    ]);
+                    if want_tex {
+                        pairs.push([pack_st(0.0, 0.0), u64::from(gs_reg::ST)]);
+                    }
+                    pairs.push([pack_xyz2(x0, y0, 0x00F8_0000), u64::from(gs_reg::XYZ2)]);
+                    if want_tex {
+                        pairs.push([pack_st(1.0, 1.0), u64::from(gs_reg::ST)]);
+                    }
+                    pairs.push([
+                        pack_xyz2(
+                            (x0 + w).min(WIDTH - 1),
+                            (y0 + h).min(HEIGHT - 1),
+                            0x00F8_0000,
+                        ),
+                        u64::from(gs_reg::XYZ2),
+                    ]);
+                }
+            }
+        }
 
         // 1. Opaque Gouraud triangles (`ZTE=1, ZTST=GEQUAL`).
         if n_opaque > 0 {
@@ -1809,6 +2102,7 @@ mod tests {
             frames: 3,
             draws_per_frame: 24,
             seed: 0x1234_5678_9ABC_DEF0,
+            ..BenchGsConfig::default()
         };
         let mut a = Vec::new();
         let mut b = Vec::new();
@@ -1857,6 +2151,7 @@ mod tests {
                     frames: 5,
                     draws_per_frame: 12,
                     seed: 0x5EED_C0DE_0000_0005,
+                    ..BenchGsConfig::default()
                 },
             )
             .expect("emit zst");
@@ -1959,6 +2254,102 @@ mod tests {
                     "expected non-zero GPU timestamp ns when supported"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn synthetic_bench_w3_and_w4_profiles_are_deterministic_and_hit_expected_classes() {
+        // Default profile CRC must remain unchanged for backward compatibility.
+        let mut def_buf = Vec::new();
+        let def_stats = emit_synthetic_bench_gs(
+            &mut def_buf,
+            BenchGsConfig {
+                frames: 1,
+                draws_per_frame: 12,
+                ..BenchGsConfig::default()
+            },
+        )
+        .expect("emit default");
+        let expected_default_crc =
+            (DEFAULT_BENCH_SEED as u32) ^ ((DEFAULT_BENCH_SEED >> 32) as u32) ^ 0xB3C4_0001;
+        assert_eq!(def_stats.crc, expected_default_crc);
+
+        // W3-approx: mixed textured/blended draws, 0 c_gt80 feedback draws, deterministic bytes.
+        let w3_cfg = BenchGsConfig {
+            frames: 3,
+            draws_per_frame: 64,
+            ..BenchGsConfig::for_profile(BenchProfile::W3Approx)
+        };
+        let mut w3_a = Vec::new();
+        let mut w3_b = Vec::new();
+        let w3_stats = emit_synthetic_bench_gs(&mut w3_a, w3_cfg).expect("emit w3 a");
+        let _ = emit_synthetic_bench_gs(&mut w3_b, w3_cfg).expect("emit w3 b");
+        assert_eq!(w3_a, w3_b, "w3-approx must be seed-deterministic");
+        assert_eq!(w3_stats.total_draws, 3 * 64);
+
+        // W4-approx: c_gt80 feedback draws + standard draws, deterministic bytes.
+        let w4_cfg = BenchGsConfig {
+            frames: 3,
+            draws_per_frame: 64,
+            feedback_draws_per_frame: Some(24),
+            ..BenchGsConfig::for_profile(BenchProfile::W4Approx)
+        };
+        let mut w4_a = Vec::new();
+        let w4_stats = emit_synthetic_bench_gs(&mut w4_a, w4_cfg).expect("emit w4");
+        assert_eq!(w4_stats.total_draws, 3 * 64);
+        assert_ne!(w3_stats.crc, w4_stats.crc);
+
+        // SW replay sanity check on both profiles.
+        let mut sw = GsBackend::new_sw();
+        let w3_sw = bench_replay_gs_reader(Cursor::new(&w3_a), &mut sw, 1).expect("w3 sw");
+        assert_eq!(w3_sw.measured_frames, 2);
+        let w4_sw = bench_replay_gs_reader(Cursor::new(&w4_a), &mut sw, 1).expect("w4 sw");
+        assert_eq!(w4_sw.measured_frames, 2);
+
+        #[cfg(feature = "vulkan")]
+        if let Ok(mut vk) = GsBackend::new_vulkan() {
+            let w3_vk = bench_replay_gs_reader(Cursor::new(&w3_a), &mut vk, 1).expect("w3 vk");
+            let w3_t = w3_vk.telemetry_after;
+            let w3_w = w3_vk.telemetry_warmup;
+            let w3_dual = w3_t.dual_src_draws_total - w3_w.dual_src_draws_total;
+            let w3_one = w3_t.one_one_blend_draws_total - w3_w.one_one_blend_draws_total;
+            let w3_fb = w3_t.exact_feedback_draws_total - w3_w.exact_feedback_draws_total;
+            assert!(
+                w3_dual + w3_one >= 2 * 60,
+                "w3-approx must emit distinct blended draws without collapsing (got dual={w3_dual} one={w3_one})"
+            );
+            assert_eq!(
+                w3_fb, 0,
+                "w3-approx must emit 0 feedback draws in DualSrcFast"
+            );
+            assert_eq!(
+                w3_t.exact_feedback_reasons.c_gt_80, 0,
+                "w3-approx must have 0 c_gt80 draws"
+            );
+            assert_eq!(
+                w3_t.cpu_rt_readbacks, 0,
+                "w3-approx must have 0 CPU readbacks"
+            );
+
+            let w4_vk = bench_replay_gs_reader(Cursor::new(&w4_a), &mut vk, 1).expect("w4 vk");
+            let w4_t = w4_vk.telemetry_after;
+            let w4_w = w4_vk.telemetry_warmup;
+            let w4_cgt80 =
+                w4_t.exact_feedback_reasons.c_gt_80 - w4_w.exact_feedback_reasons.c_gt_80;
+            let w4_dual = w4_t.dual_src_draws_total - w4_w.dual_src_draws_total;
+            assert_eq!(
+                w4_cgt80,
+                2 * 24,
+                "w4-approx must emit exact requested c_gt80 feedback draws per measured frame"
+            );
+            assert!(
+                w4_dual > 0,
+                "w4-approx must also emit standard DualSrc draws"
+            );
+            assert_eq!(
+                w4_t.cpu_rt_readbacks, 0,
+                "w4-approx must have 0 CPU readbacks"
+            );
         }
     }
 }
