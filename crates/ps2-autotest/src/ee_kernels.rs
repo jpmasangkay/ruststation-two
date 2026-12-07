@@ -81,7 +81,7 @@ impl EeKernelId {
             Self::ScalarAluBranch => 20_000_000,
             Self::MmiSimd128 => 250_000,
             Self::Cop1Fpu => 160_000,
-            Self::Cop2Vu0Vu1Micro => 80_000,
+            Self::Cop2Vu0Vu1Micro => 56_000,
             Self::MmioPollRdramStream => 1_000,
         }
     }
@@ -94,11 +94,12 @@ impl EeKernelId {
             Self::ScalarAluBranch => 120_000,
             Self::MmiSimd128 => 4_000,
             Self::Cop1Fpu => 4_000,
-            Self::Cop2Vu0Vu1Micro => 4_000,
+            Self::Cop2Vu0Vu1Micro => 8_000,
             Self::MmioPollRdramStream => 400,
         };
         if timed_iters <= 32 {
             match self {
+                Self::Cop2Vu0Vu1Micro => 128,
                 Self::MmioPollRdramStream => 150,
                 _ => base,
             }
@@ -433,7 +434,8 @@ const fn vu_sq(fs: u32, imm11: i16, it: u32) -> u32 {
 }
 #[inline]
 const fn vu_iaddiu(it: u32, is: u32, imm15: u32) -> u32 {
-    (0x04 << 25)
+    // VU Lower Type 7/8/9 op7 = 0x08 (`IADDIU it, is, imm15`).
+    (0x08 << 25)
         | (((imm15 >> 11) & 0xF) << 21)
         | ((it & 31) << 16)
         | ((is & 31) << 11)
@@ -441,7 +443,8 @@ const fn vu_iaddiu(it: u32, is: u32, imm15: u32) -> u32 {
 }
 #[inline]
 const fn vu_isubiu(it: u32, is: u32, imm15: u32) -> u32 {
-    (0x05 << 25)
+    // VU Lower Type 7/8/9 op7 = 0x09 (`ISUBIU it, is, imm15`).
+    (0x09 << 25)
         | (((imm15 >> 11) & 0xF) << 21)
         | ((it & 31) << 16)
         | ((is & 31) << 11)
@@ -747,6 +750,7 @@ fn build_cop1_fpu_kernel() -> BuiltKernel {
 /// alongside sustained `VU1` microprogram execution (`DMAC D1 -> VIF1 MSCAL 0 -> VU1` + `CFC2 $29` sync).
 fn build_cop2_vu0_vu1_micro_kernel() -> BuiltKernel {
     const VU1_LOOP_ITERS: u32 = 32;
+    const COP2_INNER_ITERS: u16 = 24;
 
     // 1. One-time INIT DMA packet at VU1_INIT_PKT_ADDR:
     //    MPG (12 LIWs at VU1 Micro PC 0) + UNPACK 5 vectors at VU1 Data QWC 0..5.
@@ -864,13 +868,23 @@ fn build_cop2_vu0_vu1_micro_kernel() -> BuiltKernel {
     code.push(ori(9, 0, 0x0101));
     code.push(sw(9, 0x00, 17)); // D1_CHCR = DIR|STR
 
-    // EE COP2 VU0 Macro work (6 vector FMAC steps + SQC2/LQC2):
+    // EE COP2 VU0 Macro inner loop (`COP2_INNER_ITERS` x 6 vector ops, overlapping VU1 execution
+    // so launch overhead is amortized and both VU0 macro and VU1 micro sustain ~30M cycles):
+    code.push(ori(12, 0, COP2_INNER_ITERS));
+    let cop2_loop = code.len();
     code.push(cop2_macro(0xF, 3, 1, 5, 0x2A)); // VMUL.xyzw vf05, vf01, vf03
     code.push(cop2_macro(0xF, 2, 5, 5, 0x28)); // VADD.xyzw vf05, vf05, vf02
     code.push(cop2_macro(0xF, 4, 5, 6, 0x2C)); // VSUB.xyzw vf06, vf05, vf04
     code.push(cop2_macro(0xF, 1, 6, 6, 0x2A)); // VMUL.xyzw vf06, vf06, vf01
     code.push(cop2_macro(0xF, 2, 6, 3, 0x28)); // VADD.xyzw vf03, vf06, vf02
     code.push(sqc2(3, 32, 18)); // store updated vf03 to BUF_A + 32
+    code.push(addiu(12, 12, -1));
+    code.push(bne(
+        12,
+        0,
+        (cop2_loop as i32 - code.len() as i32 - 1) as i16,
+    ));
+    code.push(0);
 
     // Wait for D1 + VU1 completion (`CFC2 $t1, $29` VPU-STAT bit 8):
     let wait_d1 = code.len();
@@ -1472,6 +1486,16 @@ mod tests {
                     "kernel '{}' warmup should compile at least one block",
                     kernel.name()
                 );
+
+                if kernel == EeKernelId::Cop2Vu0Vu1Micro {
+                    // Non-vacuity guard: confirms VU1 `IADDIU`/`ISUBIU`/`IBNE` inner loop (`32`
+                    // iterations = `520` VU1 cycles) and `COP2` VU0 macro inner loop actually execute.
+                    assert!(
+                        interp.ee_cycles_per_run >= u64::from(iters) * 500,
+                        "cop2_vu0_vu1_micro executed too few cycles ({}) for {iters} outer iters",
+                        interp.ee_cycles_per_run
+                    );
+                }
 
                 if kernel == EeKernelId::Cop1Fpu {
                     let jit_fast = run_ee_kernel_bench(
